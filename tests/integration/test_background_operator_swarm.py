@@ -2013,7 +2013,7 @@ launch_operator_swarm(sys.argv[2], owner="owner", config_path=Path(sys.argv[1]),
         assert original["swarm_batch"] == batch and original["started"] is None
         assert not script.requests and not journal.streams(workspace, "swarm")
         with jobs.journal.transaction(write=True) as db:
-            db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, original["id"]))
+            db.execute("UPDATE local_jobs SET launch_retry_at=launch_retry_at-? WHERE id=?", (2 * START_GRACE, original["id"]))
         if changed:
             manifest.write_text(json.dumps({**spec, "items": ["Review the network client."]}))
 

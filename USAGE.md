@@ -5166,6 +5166,13 @@ returned `next_offset` as the next `--offset`. Each stream retains its latest
 512 KiB. A `gap` describes bytes that have been evicted. For exact bytes,
 including a UTF-8 character split across pages, use `--base64`.
 
+Set `startup_timeout_seconds` in `[wairu.plugins.jobs]` to give the local
+supervisor up to that many seconds to claim a new job. The default is
+10 seconds. The job keeps its admitted allowance across restarts. An
+armed, queued job reports `supervisor_start_deadline` as a Unix timestamp
+in `wairu jobs show`. A recorded foreground turn can reopen while its
+first supervisor is starting and continue waiting on the same job ID.
+
 Windows jobs capture stdout and stderr in pipes. Use `/shell COMMAND` in the
 REPL to run Windows shell text as a background job. Interactive jobs
 started with `--pty` require a POSIX terminal.

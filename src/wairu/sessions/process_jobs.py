@@ -128,17 +128,20 @@ def terminal_control_proof(turn, step, call):
 class ProcessJobs:
     """Store job facts next to the session journal in a separate SQLite database."""
 
-    def __init__(self, journal: SessionJournal, workspace: Path | str, owner: str | None = None):
+    def __init__(self, journal: SessionJournal, workspace: Path | str, owner: str | None = None, *,
+                 startup_timeout_seconds=START_GRACE):
         self.session_journal = journal
         self.journal = SessionJournal(journal.path.parent / "process-jobs")
         self.workspace = str(Path(workspace).resolve())
         self.owner = owner
+        self.startup_timeout_seconds = startup_timeout_seconds
 
     @classmethod
     def for_worker(cls, journal_dir: Path):
         jobs = cls.__new__(cls)
         jobs.journal = SessionJournal(journal_dir)
         jobs.workspace = jobs.owner = None
+        jobs.startup_timeout_seconds = START_GRACE
         return jobs
 
     @contextmanager
@@ -158,7 +161,8 @@ class ProcessJobs:
                         launch_retry_at REAL, resource_usage TEXT, process_sample TEXT,
                         verifier_edit_plan TEXT, verifier_edit_inputs TEXT,
                         spec_verifier_item TEXT, spec_verifier_observations TEXT,
-                        require_attachment INTEGER NOT NULL DEFAULT 0, absolute_deadline REAL
+                        require_attachment INTEGER NOT NULL DEFAULT 0, absolute_deadline REAL,
+                        startup_timeout_seconds INTEGER, launch_confirmed_at REAL
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -194,6 +198,10 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN require_attachment INTEGER NOT NULL DEFAULT 0")
                 if "absolute_deadline" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN absolute_deadline REAL")
+                if "startup_timeout_seconds" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN startup_timeout_seconds INTEGER")
+                if "launch_confirmed_at" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN launch_confirmed_at REAL")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -271,7 +279,7 @@ class ProcessJobs:
         if state in _ACTIVE:
             launch_requested = self._launch_requested_at(row)
             probe_alive = alive or self._alive
-            if (state == "running" or time.time() - launch_requested >= START_GRACE) and not probe_alive(row["id"]):
+            if (state == "running" or self._startup_expired(row)) and not probe_alive(row["id"]):
                 if refresh:
                     with self._db() as latest_db:
                         latest = latest_db.execute("SELECT * FROM local_jobs WHERE id=?", (row["id"],)).fetchone()
@@ -283,6 +291,8 @@ class ProcessJobs:
                 data.update(state="unknown", detail=detail)
             elif row["cancel_requested"]:
                 data["state"] = "stopping"
+            elif state == "queued" and self._has_startup_policy(row) and row["launch_retry_at"] is not None:
+                data["supervisor_start_deadline"] = launch_requested + row["startup_timeout_seconds"]
         if include_sample and data["state"] in {"running", "stopping"} and "process_sample" in row.keys():
             if sample := self._fresh_process_sample(row["process_sample"]):
                 data["process_sample"] = sample
@@ -308,6 +318,14 @@ class ProcessJobs:
         if "launch_retry_at" in row.keys() and row["launch_retry_at"] is not None:
             return row["launch_retry_at"]
         return row["created"]
+
+    @staticmethod
+    def _has_startup_policy(row):
+        return "startup_timeout_seconds" in row.keys() and row["startup_timeout_seconds"] is not None
+
+    def _startup_expired(self, row):
+        allowance = row["startup_timeout_seconds"] if self._has_startup_policy(row) else START_GRACE
+        return time.time() - self._launch_requested_at(row) >= allowance
 
     @staticmethod
     def _unstarted(row):
@@ -344,7 +362,7 @@ class ProcessJobs:
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
         large_swarm_input=False, env=None, _windows_shell=False, defer_supervisor=False, verifier_edit_plan=None,
-        spec_verifier_item=None, require_attachment=False, absolute_deadline=None,
+        spec_verifier_item=None, require_attachment=False, absolute_deadline=None, startup_timeout_seconds=None,
     ):
         if os.name not in ("posix", "nt"):
             raise JobError("Persistent local jobs require a POSIX or Windows supervisor")
@@ -379,6 +397,9 @@ class ProcessJobs:
             raise JobError("Command matches a blocked shell pattern")
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= MAX_JOB_TIMEOUT_SECONDS:
             raise JobError(f"Job timeout must be between 1 and {MAX_JOB_TIMEOUT_SECONDS} seconds")
+        startup = self.startup_timeout_seconds if startup_timeout_seconds is None else startup_timeout_seconds
+        if type(startup) is not int or not 1 <= startup <= MAX_JOB_TIMEOUT_SECONDS:
+            raise JobError(f"jobs.startup_timeout_seconds must be between 1 and {MAX_JOB_TIMEOUT_SECONDS} seconds")
         if not isinstance(label, str) or (label and (not label.isprintable() or len(label.encode()) > 200)):
             raise JobError("Use a one-line job label up to 200 UTF-8 bytes")
         label = label or "".join(char for char in Path(argv[0]).name[:48] if char.isprintable()) or "Command"
@@ -421,16 +442,18 @@ class ProcessJobs:
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
             self._check_start_capacity(db, job_id)
+            now = time.time()
             db.execute("""INSERT INTO local_jobs (
                             id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
                             detach_after_seconds,terminal,swarm_review,swarm_input,verifier_edit_plan,spec_verifier_item,
-                            require_attachment,absolute_deadline
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)""",
+                            require_attachment,absolute_deadline,startup_timeout_seconds,launch_retry_at
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
-                        time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input,
-                        verifier_edit_plan, spec_verifier_item, require_attachment, absolute_deadline))
+                        now, foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input,
+                        verifier_edit_plan, spec_verifier_item, require_attachment, absolute_deadline,
+                        startup, None if defer_supervisor else now))
         if not defer_supervisor:
-            self._launch_supervisor(job_id, env=env)
+            self._launch_supervisor(job_id, env=env, foreground_launch_at=now if foreground_turn is not None else None)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
 
     def start_shell(self, command, *, pipefail=False, **options):
@@ -451,7 +474,7 @@ class ProcessJobs:
         if active >= MAX_ACTIVE:
             raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
 
-    def _launch_supervisor(self, job_id, *, env=None):
+    def _launch_supervisor(self, job_id, *, env=None, foreground_launch_at=None):
         if os.name == "nt":
             # The worker passes the workspace to the command explicitly. Keep
             # the supervisor's own current directory out of the job checkout.
@@ -470,6 +493,16 @@ class ProcessJobs:
             self._settle(job_id, "queued", "failed", detail="Could not launch the local job supervisor.")
         else:
             Thread(target=proc.wait, daemon=True).start()
+            if foreground_launch_at is not None:
+                # The worker lease still governs execution if the launcher
+                # exits after spawning and before saving this acknowledgement.
+                with suppress(OSError, sqlite3.Error):
+                    with self._db(write=True) as db:
+                        db.execute(
+                            """UPDATE local_jobs SET launch_confirmed_at=?
+                               WHERE id=? AND state='queued' AND launch_retry_at=?""",
+                            (foreground_launch_at, job_id, foreground_launch_at),
+                        )
 
     @staticmethod
     def _verifier_plan_digest(row, column):
@@ -481,7 +514,15 @@ class ProcessJobs:
             row = self._row(db, job_id)
             if row["foreground_turn"] != turn:
                 raise JobError("The foreground command does not belong to this turn")
-            return self._unstarted_foreground(row) and not self._alive(job_id)
+            return self._foreground_launch_needed(row)
+
+    def _foreground_launch_needed(self, row):
+        if not self._unstarted_foreground(row):
+            return False
+        confirmed = row["launch_confirmed_at"] if "launch_confirmed_at" in row.keys() else None
+        if confirmed is not None and confirmed == row["launch_retry_at"] and not self._startup_expired(row):
+            return False
+        return not self._alive(row["id"])
 
     def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False, before_launch=None,
                           verifier_edit_plan_sha256=None, spec_verifier_item_sha256=None):
@@ -503,7 +544,7 @@ class ProcessJobs:
                 shell = admitted
             if not matches:
                 raise JobError("The queued job differs from the approved command")
-            if not self._unstarted_foreground(row) or self._alive(job_id):
+            if not self._foreground_launch_needed(row):
                 return
             if not allow_launch:
                 raise JobError("Current shell policy blocks launching the queued command")
@@ -511,10 +552,10 @@ class ProcessJobs:
                 raise JobError("Current shell policy differs from the queued command's shell")
             if before_launch is not None:
                 before_launch(db)
-            self._requeue_supervisor(db, job_id)
+            launch_at = self._requeue_supervisor(db, job_id)
         # A delayed first supervisor and this one must both acquire the job lease
         # and atomically change queued to running before they can run the command.
-        self._launch_supervisor(job_id, env=env)
+        self._launch_supervisor(job_id, env=env, foreground_launch_at=launch_at)
 
     def relaunch_swarm(self, job_id, batch):
         """Reissue the same scoped job only when no supervisor began execution."""
@@ -538,10 +579,12 @@ class ProcessJobs:
 
     def _requeue_supervisor(self, db, job_id):
         self._check_start_capacity(db, job_id)
+        launch_at = time.time()
         db.execute(
-            "UPDATE local_jobs SET state='queued', detail=NULL, launch_retry_at=? WHERE id=?",
-            (time.time(), job_id),
+            "UPDATE local_jobs SET state='queued', detail=NULL, launch_retry_at=?, launch_confirmed_at=NULL WHERE id=?",
+            (launch_at, job_id),
         )
+        return launch_at
 
     @staticmethod
     def _admission(row):
@@ -858,7 +901,7 @@ class ProcessJobs:
             if row["state"] != "queued":
                 return None
             now = time.time()
-            if now - self._launch_requested_at(row) >= START_GRACE:
+            if self._startup_expired(row):
                 db.execute("UPDATE local_jobs SET state='failed', finished=?, detail=? WHERE id=?",
                            (now, "The local job supervisor started too late.", job_id))
                 return None

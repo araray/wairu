@@ -190,7 +190,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
         from wairu.sessions.process_jobs import ProcessJobs
 
-        def interrupt_supervisor(self, job_id, *, env=None):
+        def interrupt_supervisor(self, job_id, **_options):
             reached.set()
             Event().wait()
 

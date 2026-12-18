@@ -790,7 +790,7 @@ def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tm
     argv = shell_command_argv(command, pipefail=pipefail)
     first = jobs.start(argv, foreground_turn=turn)["job_id"]
     with jobs.journal.transaction(write=True) as db:
-        db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, first))
+        db.execute("UPDATE local_jobs SET launch_retry_at=launch_retry_at-? WHERE id=?", (2 * START_GRACE, first))
     with pytest.raises(JobError, match="approved command"):
         jobs.resume_foreground(first, turn, "printf different", allow_launch=True, pipefail=pipefail)
     with pytest.raises(JobError, match="Current shell policy"):
@@ -812,6 +812,77 @@ def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tm
     jobs.resume_foreground(second, turn, command, allow_launch=True, pipefail=not pipefail, before_launch=expired)
     assert jobs.inspect(second)["state"] == "unknown"
     assert launched == [first, second]
+
+
+@pytest.fixture
+def supervisor_launches(monkeypatch):
+    launched = []
+
+    class PendingSupervisor:
+        @staticmethod
+        def wait():
+            return 0
+
+    def spawn(argv, **_):
+        launched.append(argv[-1])
+        return PendingSupervisor()
+
+    monkeypatch.setattr("wairu.sessions.process_jobs.subprocess.Popen", spawn)
+    return launched
+
+
+def test_reopening_a_foreground_job_waits_for_its_first_supervisor(tmp_path, supervisor_launches):
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owned")
+    turn = "a" * 32
+    command = "printf hello"
+    job = jobs.start_shell(command, foreground_turn=turn, defer_supervisor=True)["job_id"]
+    with jobs.journal.transaction(write=True) as db:
+        db.execute("UPDATE local_jobs SET created=created-120 WHERE id=?", (job,))
+    assert jobs.foreground_needs_launch(job, turn)
+    assert not supervisor_launches
+    jobs.resume_foreground(job, turn, command, allow_launch=True)
+    jobs.resume_foreground(job, turn, command, allow_launch=True)
+    assert supervisor_launches == [job]
+    assert not jobs.foreground_needs_launch(job, turn)
+
+
+@pytest.mark.parametrize("worker_arrives", [True, False])
+def test_supervisor_startup_timeout_survives_a_new_profile(tmp_path, supervisor_launches, worker_arrives):
+    journal = SessionJournal(tmp_path / "journal")
+    jobs = ProcessJobs(journal, tmp_path, "owned", startup_timeout_seconds=120)
+    turn, command = "a" * 32, "printf hello"
+    job = jobs.start_shell(command, foreground_turn=turn, defer_supervisor=True)["job_id"]
+    jobs.resume_foreground(job, turn, command, allow_launch=True)
+    with jobs.journal.transaction(write=True) as db:
+        db.execute(
+            "UPDATE local_jobs SET launch_retry_at=launch_retry_at-30,launch_confirmed_at=launch_confirmed_at-30 WHERE id=?",
+            (job,),
+        )
+    reopened = ProcessJobs(journal, tmp_path, "owned", startup_timeout_seconds=1)
+    row = reopened.inspect(job)
+    assert row["state"] == "queued" and row["supervisor_start_deadline"] > time.time()
+    assert reopened.start_shell(command, job_id=job, foreground_turn=turn, defer_supervisor=True)["job_id"] == job
+    assert reopened.inspect(job)["supervisor_start_deadline"] == row["supervisor_start_deadline"]
+    reopened.resume_foreground(job, turn, command, allow_launch=True)
+    assert supervisor_launches == [job]
+
+    if worker_arrives:
+        worker = ProcessJobs.for_worker(jobs.journal.path.parent)
+        with worker.worker_lease(job):
+            assert worker.begin(job) is not None
+            assert reopened.inspect(job)["state"] == "running"
+        return
+
+    with jobs.journal.transaction(write=True) as db:
+        db.execute(
+            "UPDATE local_jobs SET launch_retry_at=launch_retry_at-120,launch_confirmed_at=launch_confirmed_at-120 WHERE id=?",
+            (job,),
+        )
+    assert reopened.inspect(job)["state"] == "unknown"
+    reopened.resume_foreground(job, turn, command, allow_launch=True)
+    reopened.resume_foreground(job, turn, command, allow_launch=True)
+    assert supervisor_launches == [job, job]
+    assert reopened.inspect(job)["state"] == "queued"
 
 
 @pytest.mark.parametrize("hard_timeout", [1, 3])

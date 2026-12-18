@@ -1211,6 +1211,9 @@ retrieval_config = {}
 # "unsupported" result at call time if the active model/provider lacks the
 # capability (never crashes). The generation tools (generate_image /
 # generate_speech) WRITE files and always stay behind HITL approval.
+# [wairu.plugins.jobs]
+# startup_timeout_seconds = 10  # Limit the wait for a local supervisor to claim an admitted job.
+
 [wairu.plugins.media]
 # Advertise the media tools. Read-only tools are safe defaults; generation
 # stays approval-gated regardless.

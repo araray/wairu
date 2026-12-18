@@ -381,6 +381,8 @@ def workspace_plugin_config(
         config.setdefault("shell", {}).update(
             managed_foreground=True, detach_after_seconds=config["jobs"].get("detach_after_seconds", 0),
         )
+    if "startup_timeout_seconds" in config.get("jobs", {}):
+        config.setdefault("shell", {})["job_startup_timeout_seconds"] = config["jobs"]["startup_timeout_seconds"]
     # Transient default for the wairu-next profile: opt the files plugin into
     # read_file_ranges unless the user set batch_reads explicitly.  Applied to
     # this in-memory copy only — never persisted back to the profile.

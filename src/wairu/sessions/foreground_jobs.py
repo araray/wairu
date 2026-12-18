@@ -140,7 +140,7 @@ class ForegroundCommand:
                     "message": "The command continues under this job ID. Use read_job for output and the final exit status.",
                 }
             if state["state"] == "unknown":
-                raise JobError("The foreground command lost its supervisor. Its exit status is unknown.")
+                raise JobError(state["detail"] or "The foreground command lost its supervisor. Its exit status is unknown.")
             if state["state"] not in ACTIVE_JOB_STATES:
                 return await asyncio.to_thread(self._terminal_result, state)
             await asyncio.sleep(_POLL_INTERVAL)

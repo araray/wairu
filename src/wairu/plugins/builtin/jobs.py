@@ -14,6 +14,7 @@ from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     START_CODE_INDEX,
+    START_GRACE,
     SWARM_REVIEW_TOOLS,
     TERMINAL_TOOLS,
     JobError,
@@ -53,7 +54,10 @@ class ProcessJobsPlugin(WairuPlugin):
 
     async def on_session_start(self, session_id: str) -> None:
         self.journal = default_journal()
-        self.jobs = ProcessJobs(self.journal, Path.cwd(), session_id)
+        self.jobs = ProcessJobs(
+            self.journal, Path.cwd(), session_id,
+            startup_timeout_seconds=self.config.get("startup_timeout_seconds", START_GRACE),
+        )
 
     def get_tools(self) -> list[ToolDefinition]:
         if not self.enabled or self.jobs is None:

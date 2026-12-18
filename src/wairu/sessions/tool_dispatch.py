@@ -10050,6 +10050,7 @@ class ToolDispatcher:
     def _foreground_binding(self, definition, receipts, step, call, *, recover=False, defer_supervisor=False):
         from wairu.sessions.foreground_jobs import ForegroundCommand, capture_foreground_output
         from wairu.sessions.local_process import valid_output_tail_lines
+        from wairu.sessions.process_jobs import START_GRACE
 
         tail_lines = call["arguments"].get("output_tail_lines", 0)
         key = receipts.call_key(step, call["id"])
@@ -10086,7 +10087,10 @@ class ToolDispatcher:
                 raise UnsettledTurn("outcome_unknown", "The original job has no execution-time edit observations")
             if recover or defer_supervisor:
                 edit_plan = verifier_edit_plan(receipts)
-        jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
+        jobs = ProcessJobs(
+            receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}",
+            startup_timeout_seconds=shell.config.get("job_startup_timeout_seconds", START_GRACE),
+        )
         policy = receipts.opened.get("host_tool_validation")
         capture = (
             partial(capture_foreground_output, receipts)

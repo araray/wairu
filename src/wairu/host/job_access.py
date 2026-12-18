@@ -19,14 +19,17 @@ class LocalJobAccess:
         terminal = not command.strip()
         if terminal and (os.name != "posix" or not (sys.stdin.isatty() and sys.stdout.isatty())):
             raise ValueError("Open /shell from a local POSIX terminal, or use /shell COMMAND.")
-        shell = (config or {}).get("wairu", {}).get("plugins", {}).get("shell", {})
+        plugins = (config or {}).get("wairu", {}).get("plugins", {})
+        shell = plugins.get("shell", {})
         blocked = shell.get("blocked_commands", ("rm -rf /", ":(){ :|:& };:"))
+        jobs = plugins.get("jobs", {})
+        startup = {"startup_timeout_seconds": jobs["startup_timeout_seconds"]} if "startup_timeout_seconds" in jobs else {}
         if terminal:
             return await asyncio.to_thread(
                 self.store.start, [os.environ.get("SHELL") or "/bin/sh", "-i"],
-                label="Interactive shell", blocked=blocked, terminal=True,
+                label="Interactive shell", blocked=blocked, terminal=True, **startup,
             )
-        return await asyncio.to_thread(self.store.start_shell, command, label="Operator shell", blocked=blocked)
+        return await asyncio.to_thread(self.store.start_shell, command, label="Operator shell", blocked=blocked, **startup)
 
     async def list(self):
         return await asyncio.to_thread(self.store.list, include_sample=True)

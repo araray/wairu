@@ -12,7 +12,7 @@ from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES, ForegroundCom
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.local_process import shell_command_argv
 from wairu.sessions.process_jobs import (
-    MAX_JOB_TIMEOUT_SECONDS, ProcessJobs, fits_supervised_shell, job_command_digest, recorded_job_id,
+    MAX_JOB_TIMEOUT_SECONDS, START_GRACE, ProcessJobs, fits_supervised_shell, job_command_digest, recorded_job_id,
 )
 from wairu.sessions.required_edits import valid_supervisor_edit_observations
 
@@ -100,7 +100,10 @@ class DarwinVerifierJob:
                 proof, writer.id, self.arguments, recording.opening.get("deadline"), terminal_plan=self.edit_plan,
             ):
                 raise ValueError("The verifier job no longer matches its approved edit images.")
-        self.jobs = ProcessJobs(writer.journal, writer.workspace, writer.parent or f"headless-{writer.id}")
+        self.jobs = ProcessJobs(
+            writer.journal, writer.workspace, writer.parent or f"headless-{writer.id}",
+            startup_timeout_seconds=getattr(shell, "config", {}).get("job_startup_timeout_seconds", START_GRACE),
+        )
         self.foreground = ForegroundCommand(
             self.jobs, proof["id"], writer.id, proof["output_limit"],
             env=shell.command_environment() if shell is not None else None,

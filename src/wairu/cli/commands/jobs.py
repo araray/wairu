@@ -15,6 +15,7 @@ from wairu.sessions.process_jobs import (
     COMPLETION_LIMIT,
     MAX_JOB_WAIT_SECONDS,
     PAGE_BYTES,
+    START_GRACE,
     JobError,
     ProcessJobs,
     wait_for_job_output,
@@ -25,8 +26,8 @@ jobs_app = typer.Typer(help="Run and inspect persistent local commands.")
 jobs_app.add_typer(managed_jobs_app, name="managed")
 
 
-def _store(session=None):
-    return ProcessJobs(default_journal(), Path.cwd(), session)
+def _store(session=None, *, startup_timeout_seconds=START_GRACE):
+    return ProcessJobs(default_journal(), Path.cwd(), session, startup_timeout_seconds=startup_timeout_seconds)
 
 
 def _invoke(operation, *args, **kwargs):
@@ -54,7 +55,9 @@ def start_job(
     """Run a command in the background and return its job ID."""
     config = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("plugins", {})
     blocked = config.get("shell", {}).get("blocked_commands", ("rm -rf /", ":(){ :|:& };:"))
-    _print(_store(session).start, argv, cwd=cwd, label=label, timeout_seconds=seconds, blocked=blocked, terminal=pty)
+    startup = config.get("jobs", {}).get("startup_timeout_seconds", START_GRACE)
+    _print(_store(session, startup_timeout_seconds=startup).start,
+           argv, cwd=cwd, label=label, timeout_seconds=seconds, blocked=blocked, terminal=pty)
 
 
 def _require_terminal_support():
