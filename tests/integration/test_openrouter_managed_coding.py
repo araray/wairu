@@ -286,8 +286,7 @@ def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(co
         return await add(self, kind, key, **body)
 
     async def old_opening(*args, **options):
-        opening, _ = options.pop("direct_opening")
-        options.update(direct_route=False, deferred_opening=opening)
+        options.update(direct_route=False, deferred_opening=options.pop("direct_opening"))
         return await execute(*args, **options)
 
     with monkeypatch.context() as patch:
@@ -295,7 +294,8 @@ def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(co
         if legacy:
             patch.setattr(print_cmd, "_run_headless", old_opening)
         stopped = invoke(*start)
-    assert stopped.exit_code == 1 and json.loads(stopped.stdout)["state"] == "fixture_cut"
+    assert stopped.exit_code == 1 and stopped.stdout, (stopped.output, stopped.exception)
+    assert json.loads(stopped.stdout)["state"] == "fixture_cut"
     assert source.read_text() == "answer = 1\n" and len(wire) == len(accounting) == 2
 
     journal, workspace = default_journal(), str(Path.cwd())
