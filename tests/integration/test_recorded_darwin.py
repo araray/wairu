@@ -732,6 +732,46 @@ def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_pa
         assert ledger.read_text() == "started\n" and len(provider.requests) == before
 
 
+@pytest.mark.parametrize("supervised", [False, True], ids=["direct", "supervised"])
+def test_recorded_darwin_closes_a_settled_pipeline_with_an_unconfirmed_test_exit(tmp_path, supervised):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    runner = workspace / "go"
+    runner.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' verified >> executions\n"
+        "printf '%s\\n' '{\"Action\":\"fail\",\"Package\":\"fixture/broken\"}' "
+        "'{\"Action\":\"pass\",\"Package\":\"fixture/valid\"}'\n"
+        "exit 1\n"
+    )
+    runner.chmod(0o755)
+    provider = Script()
+    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                    else "Final Answer: The synthesized answer.")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if not supervised:
+            profile.write_text(profile.read_text().replace(
+                "[wairu.protocol]\n", "[wairu.protocol]\nsupervise_required_check = false\n",
+            ))
+        command = "./go test -json ./... | tail -n 1"
+        result = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--output-format", "json",
+                        "--allowed-tools", "run_command", "--require-check", command, "-p", "Answer the fixture.")
+        assert result.returncode == 9, result.stdout + result.stderr
+        payload = json.loads(result.stdout)
+        assert payload["response"] == "The synthesized answer."
+        check = payload["required_check"]
+        assert check["status"] == "unconfirmed" and check["exit_code"] == 0 and check["test_pipeline_runner"] == "go_test"
+        [tool] = payload["tool_calls"]
+        assert tool["ok"] is False and tool["test_pipeline_runner"] == "go_test"
+        assert ("job_id" in tool) is supervised
+        requests = len(provider.requests)
+        replay = invoke(workspace, env, profile, "--resume-turn", payload["turn_id"], "--output-format", "json")
+        assert replay.returncode == 9 and json.loads(replay.stdout) == payload, replay.stdout + replay.stderr
+        assert len(provider.requests) == requests and not provider.failures
+    assert (workspace / "executions").read_text() == "verified\n"
+
+
 @pytest.mark.parametrize("boundary", ["queued", "running", "exited", "failed"])
 def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, boundary):
     from base64 import b64decode
