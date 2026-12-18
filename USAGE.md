@@ -5614,6 +5614,14 @@ in the same capture. Recovery that spans files has no single measured interval.
 The report surfaces unmeasured windows and time
 outside known categories. Omit `--tree` for JSON with the longest windows and
 their capture-relative offsets.
+
+Recorded Lite traces also show the saved completion check, preparation
+of the model receipt and its publication. An individual journal append
+separates the queue and executor wait, write acquisition, SQL, commit
+and delivery after commit. A grouped append reports the total receipt
+time for its model step. The timing view leaves the shared commit
+unattributed to an individual step.
+
 Use `/trace timing latest` for this conversation's latest saved capture. In
 AVUI's private trace browser, press F6 for timing. When following an active
 capture, the timing view updates as requests and tool calls settle. Enter on
