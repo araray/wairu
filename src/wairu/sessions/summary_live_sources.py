@@ -29,10 +29,10 @@ def valid_live_limits(limits):
             and all(type(value) is int and value > 0 for value in limits.values()))
 
 
-def live_limits(settings, *, scope="summary"):
+def live_limits(settings, *, scope="summary", section="wairu.compaction"):
     limits = {key: (settings or {}).get(f"{scope}_live_max_{key}", default) for key, default in _DEFAULT_LIMITS.items()}
     if any(type(value) is not int or value < 0 for value in limits.values()):
-        raise ValueError(f"wairu.compaction {scope} live limits must be nonnegative integers")
+        raise ValueError(f"{section} {scope} live limits must be nonnegative integers")
     return limits if all(limits.values()) else None
 
 

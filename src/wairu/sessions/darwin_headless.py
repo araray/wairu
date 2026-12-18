@@ -381,6 +381,7 @@ async def run_headless_darwin_turn(
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
            **({"retire_stale_tool_sources": True} if darwin_config.get("retire_stale_tool_sources") is True else {}),
            **({"retire_whole_file_sources": True} if darwin_config.get("retire_whole_file_sources") is True else {}),
+           **({"live_source_limits": darwin_config["live_source_limits"]} if "live_source_limits" in darwin_config else {}),
            **({"reflect_initial_context": True} if reflect_context else {}),
            **({"policy_shell_observation": 1} if policy_shell_review else {}),
            **({"swarm_scope": recording.opening["swarm_scope"]} if swarm is not None else {}),
@@ -401,7 +402,12 @@ async def run_headless_darwin_turn(
 
             if not callable(getattr(cycle, "with_history_summary_projection", None)):
                 raise DarwinUnavailable("The installed llmcore cannot project this recorded Darwin source history.")
-            source_history = DarwinSourceHistory(recording, tools, checkpoint_limits["max_iterations"])
+            if (darwin_config.get("live_source_limits") and getattr(cycle, "supports_prompt_source_checks", False) is not True):
+                raise DarwinUnavailable("The installed llmcore cannot recheck this recorded Darwin source history.")
+            live_readers = ()
+            if not any(getattr(admitted_hooks, field, False) for field in ("has_pre_tool", "has_post_tool")):
+                live_readers = (tool for tool in tools if persona_tool_allow is None or tool.name in persona_tool_allow)
+            source_history = DarwinSourceHistory(recording, tools, checkpoint_limits["max_iterations"], live_readers=live_readers)
         read_tools = ()
         if retains_read_decisions:
             names = SOURCE_READERS | ({"read_file"} if source_history is not None and source_history.plain_enabled else set())
@@ -933,6 +939,9 @@ async def run_headless_darwin_turn(
                 observe_resume=observe_resume,
                 reflect_initial_context=reflect_context,
                 **({"history_summary_projection": source_history.project} if source_history is not None else {}),
+                **({"prepare_history_projection": source_history.prepare,
+                    "project_source_observation": source_history.project_observation}
+                   if source_history is not None and source_history.checks_live_sources else {}),
             )))
             finished = bool(response_contract and earlier.get("final_ready")
                             and (required_check is None or earlier.get("terminal_verified")))

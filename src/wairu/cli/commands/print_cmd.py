@@ -1885,6 +1885,8 @@ async def _run_headless(
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_source_history import (
+                    LIVE_SOURCE_LIMITS,
+                    darwin_live_source_limits,
                     grep_source_history_enabled,
                     plain_source_history_enabled,
                     source_history_enabled,
@@ -1917,6 +1919,11 @@ async def _run_headless(
                 recorded_config["retire_grep_sources"] = grep_source_history_enabled(
                     recorded_config, recorded_config["retire_stale_tool_sources"],
                 )
+                recorded_config.pop(LIVE_SOURCE_LIMITS, None)
+                if source_limits := darwin_live_source_limits(
+                    recorded_config, CognitiveCycle, recorded_config["retire_stale_tool_sources"],
+                ):
+                    recorded_config[LIVE_SOURCE_LIMITS] = source_limits
                 grouped = recorded_config.setdefault("headless_grouped_patches", recorded_config["headless_observe_file_edits"])
                 if type(grouped) is not bool or (grouped and not recorded_config["headless_observe_file_edits"]):
                     raise ValueError("headless_grouped_patches requires a boolean and headless_observe_file_edits.")

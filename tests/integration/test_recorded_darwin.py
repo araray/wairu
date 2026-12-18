@@ -2546,13 +2546,26 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
     ("headless", "numbered"), ("interactive", "numbered"),
     ("headless", "plain"), ("interactive", "plain"), ("headless", "plain-recovered"),
     ("headless", "grep-lines"), ("interactive", "grep-grouped"), ("headless", "grep-recovered"),
+    ("headless", "numbered-external"), ("interactive", "numbered-external"),
+    ("headless", "plain-external"), ("headless", "grep-external"), ("headless", "numbered-observe-external"),
+    ("headless", "numbered-delete-external"),
 ], ids=["numbered-headless", "numbered-interactive", "plain-headless", "plain-interactive", "plain-recovered",
-        "grep-lines", "grep-grouped", "grep-recovered"])
+        "grep-lines", "grep-grouped", "grep-recovered", "external-headless", "external-avui",
+        "external-plain", "external-grep", "external-observe", "external-delete"])
 def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_path, monkeypatch, surface, reader):
+    import select
+
+    from tests.integration.test_process_jobs import until
+
     interactive = surface == "interactive"
     plain = reader.startswith("plain")
     grep = reader.startswith("grep")
+    external = reader.endswith("-external")
+    recover_observe = reader == "numbered-observe-external"
     recover_read = reader.endswith("-recovered")
+    deleted = reader == "numbered-delete-external"
+    test_reflection = external and reader == "numbered-external" and not interactive
+    retain_raw = recover_read or recover_observe or (grep and external)
     if interactive:
         pytest.importorskip("avui")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -2570,8 +2583,9 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
     neighbor.write_text(other + "\n" + ("EXTRA-LATER-MATCH-ROW\n" if grep else ""), encoding="utf-8")
     final = "Verified the revised numbered source."
     prompt = "Check the source, change the selected line, and read it again."
-    seen = []
+    seen, observations = [], []
     edit_step = 2 if plain else 1
+    reread_step = edit_step + int(not external)
 
     def answer(body):
         messages = body["messages"]
@@ -2579,6 +2593,13 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
         if "strategic planning agent" in text:
             return "1. Inspect both source files.\n2. Edit the candidate and verify its current revision."
         if "You are a reflective AI agent" in text:
+            if recover_observe:
+                observations.append(text)
+                if len(observations) == 1:
+                    assert "source_revision_superseded" in text and "read_current" in text
+                    assert old not in text
+            if test_reflection and len(seen) == 1:
+                return f"STEP_COMPLETED: no\nPROGRESS: 0.5\nNEXT_FOCUS: Inspect {old}"
             return "STEP_COMPLETED: no\nPROGRESS: 0.5"
         if replacement.TITLE in text and not body.get("tools"):
             return "Darwin source freshness"
@@ -2595,7 +2616,7 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
         history, = [content[content.index(prefix):] for message in messages
                     if prefix in (content := message.get("content") or "")]
         data, _ = json.JSONDecoder().raw_decode(history)
-        if step == edit_step + 2:
+        if step == reread_step + 1:
             [current] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "current"]
             assert current["tool_result"]["execution_success"] and new in current["tool_result"]["content"]
             assert "sha256:" + hashlib.sha256(edited.read_bytes()).hexdigest() in current["tool_result"]["content"]
@@ -2607,7 +2628,7 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
             if recover_read:
                 edited.write_bytes(original_bytes)
             return "neighbor", "read_file", {"path": neighbor.name}
-        if step == edit_step:
+        if step == edit_step and not external:
             assert old in result
             if grep:
                 assert nearby in result and "next_search" in result
@@ -2616,7 +2637,7 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
                     edited.write_bytes(original_bytes)
             return "edit", "patch_file", {"path": edited.name, "old_string": old, "new_string": new}
         assert "source_revision_superseded" in result, "Darwin carried stale source through the edit"
-        assert old not in result and old not in read["observation"]["content"]
+        assert old not in json.dumps(read)
         if plain:
             changed = json.loads(result)
             [unaffected] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "neighbor"]
@@ -2633,11 +2654,14 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
                 assert read_again["path"] == str(neighbor)
         else:
             changed, unaffected = json.loads(result)["results"]
-            if interactive:
-                assert other in json.dumps(unaffected)
-            else:
+            if "read_again" in unaffected:
                 assert unaffected["read_again"]["path"] == str(neighbor)
-        assert step == edit_step + 1
+            else:
+                assert other in json.dumps(unaffected)
+        assert step == reread_step
+        if deleted:
+            assert changed == {"source_revision_superseded": True, "source_state": "missing", "path": str(edited)}
+            return f"Final Answer: {final}"
         cursor = changed["read_current"]
         assert cursor["path"] == str(edited)
         assert cursor["expected_revision"] == "sha256:" + hashlib.sha256(edited.read_bytes()).hexdigest()
@@ -2661,6 +2685,9 @@ async def stop_after_original_read(self, *, extra, **options):
     saved = extra.get("pending_read_observation") or {}
     if os.environ.get("STOP_AFTER_READ") and saved.get("act", {}).get("action", {}).get("id") == "original":
         os._exit(75)
+    if (os.environ.get("STOP_AFTER_COMPLETED_READ") == str(extra.get("iteration"))
+            and extra.get("numbered_source_history")):
+        os._exit(74)
 
 DarwinRecording.checkpoint = stop_after_original_read
 DarwinEffectCheckpoint.settle = stop_after_edit
@@ -2676,28 +2703,44 @@ main()
         before = profile.read_text() + "repl_record_turns = true\n"
         if not interactive:
             before += "headless_resume_snapshot = {max_observation_chars = 560}\n"
+        if retain_raw:
+            before += "headless_read_observation_bytes = 8192\n"
+        if recover_observe or test_reflection:
+            before = before.replace('mode = "on_failure"', 'mode = "always"')
         if recover_read:
-            before += "headless_read_observation_bytes = 4096\n"
+            before += "source_live_max_paths = 0\n"
         batch = "\n[wairu.plugins.files]\nbatch_reads = true\n"
         profile.write_text(before + batch)
         entry = Path(sys.executable).with_name("wairu")
         common = ["--config", str(profile)]
+        initial_env = {**env, "STOP_AFTER_COMPLETED_READ": str(edit_step)} if external else env
         if interactive:
             command = [*common, "run", "--engine", "darwin", "--session", "source-history", "--tui-backend", "avui"]
-            with Peer([*launcher, *command], env, workspace, 75, tmp_path / "original.log") as peer:
+            with Peer([*launcher, *command], initial_env, workspace, 75, tmp_path / "original.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(prompt.encode() + b"\r")
-                peer.terminal(b"/allow 1")
-                peer.send(b"/allow 1\r")
-                assert peer.process.wait(timeout=25) == 74, provider.failures
+                if not external:
+                    peer.terminal(b"/allow 1")
+                    peer.send(b"/allow 1\r")
+
+                def stopped():
+                    outcome = peer.process.poll()
+                    if outcome is None and select.select([peer.output], [], [], 0)[0]:
+                        try:
+                            peer.read("the Darwin process cut")
+                        except ValueError:
+                            outcome = peer.process.wait(timeout=2)
+                    return None if outcome is None else (outcome,)
+
+                assert until(stopped, seconds=25) == (74,), provider.failures
         else:
             initial_tool = "read_file" if plain else "grep" if grep else "read_file_ranges"
             tools = f"{initial_tool},read_file_lines,patch_file"
             code, expired, output, error = replacement.invoke(launcher[0], [
                 *launcher[1:], *common, "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
                 "--allowed-tools", tools, "-p", prompt,
-            ], {**env, "STOP_AFTER_READ": "1"} if recover_read else env, workspace, 75)
-            assert (code, expired) == (75 if recover_read else 74, False), (provider.failures, output, error)
+            ], {**env, "STOP_AFTER_READ": "1"} if recover_read or recover_observe else initial_env, workspace, 75)
+            assert (code, expired) == (75 if recover_read or recover_observe else 74, False), (provider.failures, output, error)
             turn = next(row["turn_id"] for line in output.splitlines()
                         if (row := json.loads(line))["type"] == "turn.opened")
             if recover_read:
@@ -2707,9 +2750,17 @@ main()
                     launcher[0], [*launcher[1:], *common, "--resume-turn", turn, "--output-format", "jsonl"], env, workspace, 75,
                 )
                 assert (code, expired) == (74, False), (provider.failures, output, error)
-        assert seen == list(range(edit_step + 1)) and new in edited.read_text()
+        assert seen == list(range(reread_step))
+        assert not observations
+        if external:
+            assert edited.read_bytes() == original_bytes
+            if deleted:
+                edited.unlink()
+            else:
+                edited.write_bytes(original_bytes.replace(old.encode(), new.encode()))
+        assert not edited.exists() if deleted else new in edited.read_text()
         option = "retire_whole_file_sources" if plain else "retire_grep_sources" if grep else "retire_stale_tool_sources"
-        profile.write_text(before + f"{option} = false\n" + batch)
+        profile.write_text(before + f"{option} = false\n" + ("source_live_max_paths = 0\n" if external else "") + batch)
         if interactive:
             with Peer([str(entry), *command], env, workspace, 75, tmp_path / "resumed.log") as peer:
                 peer.terminal(b"Enter sends")
@@ -2723,7 +2774,9 @@ main()
             )
             assert (code, expired) == (0, False), (provider.failures, output, error)
             assert final.encode() in output
-        assert not provider.failures and seen == list(range(edit_step + 3))
+        assert not provider.failures and seen == list(range(reread_step + (1 if deleted else 2)))
+        if recover_observe:
+            assert len(observations) >= 2
 
     db = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
     with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as connection:
@@ -2735,18 +2788,25 @@ main()
     if plain:
         assert read["cursors"] == [{"path": str(edited), "expected_revision": "sha256:" + hashlib.sha256(original_bytes).hexdigest()}]
         assert edited.read_bytes().startswith((new + ending).encode())
-    if recover_read:
+    if retain_raw:
         pending = next(row["pending_read_observation"] for row in checkpoints if row.get("pending_read_observation"))
         assert old in pending["result"]["content"]
+        from wairu.sessions.journal import contract_digest
+
+        assert read["digest"] == contract_digest(pending["result"]["content"])
         if plain:
             assert pending["plain"] == read
     original_result = next(row["state"]["iterations"][0]["tool_result"] for row in checkpoints
                            if row.get("numbered_source_history") and row.get("state", {}).get("iterations"))
-    if grep and recover_read:
+    if grep and retain_raw:
         prefix = original_result["content"].removesuffix("...[truncated]")
         assert pending["result"]["content"].startswith(prefix)
     else:
         assert old in original_result["content"]
+    if test_reflection:
+        original_reflection = next(row["state"]["iterations"][0]["reflection"] for row in checkpoints
+                                   if row.get("numbered_source_history") and row.get("state", {}).get("iterations"))
+        assert old in original_reflection["next_focus"]
 
 
 @pytest.mark.parametrize("surface,pre_hook", [("headless", False), ("headless", True), ("avui", False)],

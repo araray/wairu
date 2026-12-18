@@ -1,5 +1,6 @@
 """Project superseded native reads out of recorded foreground Darwin history."""
 
+import asyncio
 import json
 import re
 from ast import literal_eval
@@ -9,9 +10,9 @@ from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT, numbered_page_hand
 from wairu.sessions.darwin_read_observation import SOURCE_READERS, is_observation_reader
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.summary_live_sources import LiveSourceChecks, live_limits
 from wairu.sessions.swarm_source_retirement import (
     latest_native_revisions,
-    retire_native_read_payload,
     retire_whole_file_source,
 )
 
@@ -20,6 +21,7 @@ SOURCE_POLICY = "retire_stale_tool_sources"
 PLAIN_SOURCE_POLICY = "retire_whole_file_sources"
 GREP_SOURCE_POLICY = "retire_grep_sources"
 PLAIN_READER = "read_file"
+LIVE_SOURCE_LIMITS = "live_source_limits"
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CURSOR_INTS = {"offset": 1, "column_offset": 0, "limit": 1, "max_chars": 1}
@@ -51,6 +53,12 @@ def grep_source_history_enabled(config, source_history):
     if type(enabled) is not bool or (enabled and not source_history):
         raise ValueError(f"[wairu.darwin].{GREP_SOURCE_POLICY} must be a boolean and requires {SOURCE_POLICY} when enabled")
     return enabled
+
+
+def darwin_live_source_limits(config, cycle, source_history):
+    if source_history and getattr(cycle, "supports_prompt_source_checks", False) is True:
+        return live_limits(config, scope="source", section="wairu.darwin")
+    return None
 
 
 def _decode(text):
@@ -146,7 +154,8 @@ def validate_source_history(rows, maximum, tail, *, plain_root=None, grep_root=N
 
 
 class DarwinSourceHistory:
-    def __init__(self, recording, tools, retained):
+    def __init__(self, recording, tools, retained, *, live_readers=()):
+        from wairu.sessions.darwin_source_guidance import workspace_read_resolver
         from wairu.sessions.tool_dispatch import _is_builtin_whole_file_reader
 
         self._recording = recording
@@ -163,6 +172,12 @@ class DarwinSourceHistory:
         )
         if self.plain_enabled:
             self._readers.add(PLAIN_READER)
+        self._limits = config.get(LIVE_SOURCE_LIMITS)
+        self._resolvers = {
+            tool.name: resolver for tool in live_readers
+            if tool.name in self._readers and (resolver := workspace_read_resolver(tool)) is not None
+        }
+        self._live_revisions = {}
         rows = recording.extra.get(SOURCE_HISTORY, ())
         self._reads = {row["iteration"]: row for row in rows if row["tool"] in self._readers}
         # Filter a full saved page before applying the model's history excerpt limit.
@@ -177,6 +192,10 @@ class DarwinSourceHistory:
         self._pending_plain = None
         self._cache_tail = None
         self._latest = {}
+
+    @property
+    def checks_live_sources(self):
+        return bool(self._limits and self._resolvers)
 
     def bind_plain(self, state, call, result, source):
         """Bind the local reader's bytes to the result returned by ToolManager."""
@@ -202,22 +221,14 @@ class DarwinSourceHistory:
         action = iteration.think_output.proposed_action if iteration.think_output else None
         output = iteration.act_output
         number = iteration.iteration_number
-        if (number in self._reads or action is None or action.name not in self._readers or output is None
-                or not output.success or (result := output.tool_result).is_error or result.tool_call_id != action.id):
+        if number in self._reads or output is None or not output.success:
             return {}
-        observed = contract_digest(result.content)
-        if action.name == PLAIN_READER:
-            row, self._pending_plain = self._pending_plain, None
-            if not row or (row["iteration"], row["call"], row["digest"]) != (number, action.id, observed):
-                return {}
-        else:
-            if (payload := _decode(result.content)) is None:
-                return {}
-            cursors = _grep_cursors(payload, self._root) if action.name == "grep" else _cursors(action.name, payload)
-            if not any(cursors):
-                return {}
-            row = {"iteration": number, "call": action.id, "tool": action.name, "through": self._recording.writer.tail,
-                   "digest": observed, "cursors": list(cursors)}
+        result = output.tool_result
+        row = self._read_receipt(number, action, result)
+        if action is not None and action.name == PLAIN_READER:
+            self._pending_plain = None
+        if row is None:
+            return {}
         self._reads[number] = row
         if action.name == "grep":
             self._grep_results[number] = result.content
@@ -225,6 +236,72 @@ class DarwinSourceHistory:
                 del self._grep_results[next(iter(self._grep_results))]
         # Live history can retain more turns than the configured snapshot.
         return {SOURCE_HISTORY: list(self._reads.values())[-self._retained:]}
+
+    def _read_receipt(self, number, action, result):
+        if action is None or action.name not in self._readers or result.is_error or result.tool_call_id != action.id:
+            return None
+        digest = contract_digest(result.content)
+        if action.name == PLAIN_READER:
+            row = self._pending_plain
+            return row if row and (row["iteration"], row["call"], row["digest"]) == (number, action.id, digest) else None
+        if (payload := _decode(result.content)) is None:
+            return None
+        cursors = _grep_cursors(payload, self._root) if action.name == "grep" else _cursors(action.name, payload)
+        if not any(cursors):
+            return None
+        return {"iteration": number, "call": action.id, "tool": action.name, "through": self._recording.writer.tail,
+                "digest": digest, "cursors": list(cursors)}
+
+    def _allowed_live_read(self, name, relative):
+        resolver = self._resolvers.get(name)
+        target = self._root / relative
+        try:
+            return resolver is not None and Path.cwd().resolve() == self._root and resolver(str(target)) == target
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def _snapshot_sources(self, reads):
+        checks = LiveSourceChecks(self._root, self._limits, self._allowed_live_read)
+        revisions, changed = {}, False
+        for read in reads:
+            observed = {}
+            for cursor in read["cursors"]:
+                if not cursor or not _valid_grep_cursor({key: cursor[key] for key in ("path", "expected_revision")}, self._root):
+                    continue
+                path = Path(cursor["path"])
+                revision = checks.revision(read["tool"], path.relative_to(self._root).as_posix())
+                if revision != "unavailable":
+                    observed[cursor["path"]] = revision
+                    changed |= revision != cursor["expected_revision"]
+            if observed:
+                revisions[read["iteration"]] = observed
+        return revisions, changed
+
+    async def prepare(self, state, iteration_numbers):
+        reads = [self._reads[number] for number in reversed(iteration_numbers) if number in self._reads]
+        if not reads:
+            self._live_revisions = {}
+            return
+        revisions, changed = await asyncio.to_thread(self._snapshot_sources, reads)
+        if changed and revisions != self._live_revisions:
+            state.invalidate_workspace_reads()
+        self._live_revisions = revisions
+
+    async def project_observation(self, state, iteration, bound):
+        """Recheck the pending ACT result before its observation is reflected to the model."""
+        action = iteration.think_output.proposed_action
+        result = iteration.act_output.tool_result
+        if (read := self._read_receipt(iteration.iteration_number, action, result)) is None:
+            return None
+        revisions, changed = await asyncio.to_thread(self._snapshot_sources, (read,))
+        if not changed:
+            return None
+        summary = {"tool_result": {"content": result.content}}
+        projected = self._project_read(summary, summary["tool_result"], read, {}, revisions[read["iteration"]], bound)
+        if projected is not summary:
+            state.invalidate_workspace_reads()
+            return projected["tool_result"]["content"]
+        return None
 
     def _confirmed_edits(self):
         recording = self._recording
@@ -246,43 +323,48 @@ class DarwinSourceHistory:
         if (not read or action.get("id") != read["call"] or result.get("tool_call_id") != read["call"]
                 or action.get("name") != read["tool"] or not result.get("execution_success") or result.get("is_error")):
             return summary
-        current = self._confirmed_edits()
+        return self._project_read(summary, result, read, self._confirmed_edits(),
+                                  self._live_revisions.get(read["iteration"], {}), bound)
+
+    def _project_read(self, summary, result, read, current, live, bound):
         cursors, tool = read["cursors"], read["tool"]
-        if tool == PLAIN_READER:
-            source = cursors[0]
-            replacement = retire_whole_file_source(Path(source["path"]), source["expected_revision"], read["through"], current)
-            return _project_summary(summary, result, json_line(replacement[0]), bound, source="file") if replacement else summary
-        current = {path: edit for path, edit in current.items() if edit[1] > read["through"]}
-        if not current:
-            return summary
         if tool == "grep":
             raw = self._grep_results.get(read["iteration"], result.get("content", ""))
-            return _project_grep(summary, result, read, raw, current, bound)
-        compact = cursors[0] if tool == "read_file_lines" else {"results": cursors}
-        fallback, retired = retire_native_read_payload(tool, compact, current, live_cursor=True)
-        if not retired:
+            return _project_grep(summary, result, read, raw, current, bound, live=live)
+        markers = [_cursor_marker(cursor, read["through"], current, live) if cursor else None for cursor in cursors]
+        if not any(markers):
             return summary
-        if tool == "read_file_ranges":
-            fallback = {"results": [
-                {"read_again": page} if page and "expected_revision" in page else page or {"range_result_unavailable": True}
-                for page in fallback["results"]
-            ]}
+        if tool != "read_file_ranges":
+            return _project_summary(summary, result, json_line(markers[0]), bound, source="file")
+        fallback = {"results": [marker or ({"read_again": cursor} if cursor else {"range_result_unavailable": True})
+                                for cursor, marker in zip(cursors, markers, strict=True)]}
         text = json_line(fallback)
         raw = result.get("content", "")
         if contract_digest(raw) == read["digest"] and (payload := _decode(raw)) is not None:
-            projected, _ = retire_native_read_payload(tool, payload, current, live_cursor=True)
+            projected = {**payload, "results": [marker or page for page, marker in zip(payload["results"], markers, strict=True)]}
             if len(rendered := json_line(projected)) <= bound:
                 text = rendered
         return _project_summary(summary, result, text, bound, source="numbered")
 
 
-def _project_grep(summary, result, read, raw, current, bound):
+def _cursor_marker(cursor, through, current, live):
+    path, revision = cursor["path"], cursor["expected_revision"]
+    if path in live:
+        observed = live[path]
+        if observed == revision:
+            return None
+        if observed == "missing":
+            return {"source_revision_superseded": True, "source_state": "missing", "path": path}
+        return {"source_revision_superseded": True, "read_current": {"path": path, "expected_revision": observed}}
+    retired = retire_whole_file_source(Path(path), revision, through, current)
+    return retired[0] if retired else None
+
+
+def _project_grep(summary, result, read, raw, current, bound, *, live=None):
     superseded, retained = {}, []
     for cursor in read["cursors"]:
         path, revision = cursor["path"], cursor["expected_revision"]
-        replacement = retire_whole_file_source(Path(path), revision, read["through"], current)
-        if replacement:
-            marker, _ = replacement
+        if marker := _cursor_marker(cursor, read["through"], current, live or {}):
             superseded[path, revision] = marker if "read_current" in marker else {"path": path, **marker}
         else:
             retained.append(cursor)
@@ -326,7 +408,11 @@ def _bounded_grep_coordinates(affected, retained, bound):
 def _project_summary(summary, result, text, bound, *, source):
     observation = summary.get("observation")
     if observation is not None:
-        note = f"A later approved edit superseded {source} source. The tool result carries the current read coordinates."
-        observation = {**observation, "content": note[:bound], "truncated": len(note) > bound, "insights": []}
+        note = f"The working copy superseded {source} evidence. The tool result carries the available read coordinates."
+        observation = {**observation, "content": note[:bound], "truncated": len(note) > bound,
+                       "matches_expectation": None, "insights": [], "follow_up_needed": True}
+    reflection = summary.get("reflection")
+    if reflection is not None:
+        reflection = {**reflection, "next_focus": None}
     return {**summary, "tool_result": {**result, "content": text[:bound], "truncated": len(text) > bound},
-            "observation": observation}
+            "observation": observation, "reflection": reflection}

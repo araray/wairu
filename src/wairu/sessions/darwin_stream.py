@@ -1308,6 +1308,8 @@ async def stream_cognitive_updates(
     observe_resume: ObserveResumeCheckpoint | None = None,
     reflect_initial_context: bool = False,
     history_summary_projection: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
+    prepare_history_projection: Callable[[Any, tuple[int, ...]], Awaitable[None]] | None = None,
+    project_source_observation: Callable[[Any, Any, int], Awaitable[str | None]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -1346,6 +1348,8 @@ async def stream_cognitive_updates(
         observe_resume: The settled native result to observe in the saved iteration.
         reflect_initial_context: Include admitted run context in reflection requests.
         history_summary_projection: Apply a recorded run's prompt-only history projection.
+        prepare_history_projection: Take bounded workspace snapshots for one history rendering.
+        project_source_observation: Supply current source guidance before observing a saved read.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -1357,7 +1361,11 @@ async def stream_cognitive_updates(
     if cycle is None or not callable(getattr(cycle, "run_streaming", None)):
         raise RuntimeError("Darwin streaming surface unavailable on this llmcore")
     if history_summary_projection is not None:
-        cycle = cycle.with_history_summary_projection(history_summary_projection)
+        cycle = cycle.with_history_summary_projection(
+            history_summary_projection,
+            **({"prepare": prepare_history_projection, "project_observation": project_source_observation}
+               if prepare_history_projection is not None or project_source_observation is not None else {}),
+        )
     cycle_config = getattr(cycle, "agents_config", None)
     inventory = getattr(cycle_config, "tool_inventory", None)
     native_override = native_decision_prompt is not None and type(getattr(inventory, "native_decision_prompt", None)) is bool
