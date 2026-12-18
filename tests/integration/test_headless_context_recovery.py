@@ -1221,6 +1221,8 @@ main()
 
 
 def test_avui_rechecks_native_source_during_the_same_turn(tmp_path, monkeypatch):
+    import select
+
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
     from wairu.sessions.journal import SessionJournal
@@ -1270,16 +1272,23 @@ def test_avui_rechecks_native_source_during_the_same_turn(tmp_path, monkeypatch)
         entry = Path(sys.executable).with_name("wairu-next")
         command = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns",
                    "--session", "owner", "--max-tool-rounds", "4"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         with Peer(command, env, workspace, 45, tmp_path / "terminal.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Verify the two workspace files.\r")
             peer.terminal(final.encode())
+            [stream] = journal.streams(str(workspace), "coding")
+
+            def closed_turn():
+                if select.select([peer.output], [], [], 0)[0]:
+                    peer.read("the recorded terminal turn to close")
+                rows = list(journal.replay(str(workspace), "coding", stream["id"]))
+                return rows if any(row["kind"] == "turn.closed" for row in rows) else None
+
+            rows = until(closed_turn)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert script.position == 3 and not script.failures, script.failures
-    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-    [stream] = journal.streams(str(workspace), "coding")
-    rows = list(journal.replay(str(workspace), "coding", stream["id"]))
     [read] = [row for row in rows if row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "source"]
     [attempt] = [row for row in rows if row["kind"] == "attempt.started" and row["body"]["step"] == 2]
     assert attempt["body"]["live_source_retirement"] == {str(read["seq"]): {source.name: byte_revision(current)}}
