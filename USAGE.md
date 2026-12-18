@@ -13281,8 +13281,33 @@ Use `/search --strategy lexical 'retry after (timeout)'` to find that exact text
 in current files, including unindexed edits. Quote phrases to preserve spacing
 and punctuation.
 
+Use `/search chessdawn::Position::make` to locate a qualified C++ declaration
+in current files. The same query works with `wairu index search`.
+Automatic and local search use Semantiscan's C++ parser for qualified
+names. A suffix such as `Position::make` matches complete scope components.
+A leading `::` requires the full scope. The result shows the exact
+qualified name, any available overload selector, the source line and a
+revision-bound read. Text mentions and similar spellings contribute zero
+declaration hits. Use `--strategy cpp-symbol` to select this lookup explicitly.
+
+The lookup uses the active collection directory, file grants and project
+ignore rules. Limit the scan with `--path` or configure its bounds.
+
+```toml
+[wairu.plugins.semantiscan.cpp_symbol_search]
+file_limit = 4096
+byte_limit = 67108864
+file_byte_limit = 4194304
+```
+
+Search reports identify time, scope and parser limits when they affect
+coverage. A saved declaration receipt carries the current path, revision
+and excerpt. Reopen the receipt to inspect an older location and use
+`wairu index verify RECEIPT --checkout DIRECTORY` to check whether it is still current.
+
 Add `--path src/wairu` or `--path src/wairu/cli/main.py` to search a
-checkout-relative directory or file. A path defaults to lexical search.
+checkout-relative directory or file. A path defaults to lexical search
+for ordinary text or parser-backed lookup for a qualified C++ name.
 Use `/search '^async def .*search' --strategy regex --path src/wairu` to match
 a regular expression one line at a time. Both options work with
 `wairu index search`. Live search respects the collection's source directory,
