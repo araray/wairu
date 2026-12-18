@@ -229,7 +229,12 @@ class DarwinAcp(WairuAcp):
             params.update(after_position=page["next_after"], through_position=page["through_position"])
 
     async def _show_recovery(self, bridge, turn):
+        from wairu.sessions.darwin_verifier_job import pending_verifier_job_status
+        from wairu.sessions.foreground_jobs import format_foreground_job
+
         status = turn.status()
+        verifier = await asyncio.to_thread(pending_verifier_job_status, turn)
+        status.update(verifier)
         message = f"Darwin turn {turn.writer.id} · {status['state']}."
         if pause := status.get("paused"):
             message += f" Paused by a companion at journal #{pause['sequence']}."
@@ -250,6 +255,8 @@ class DarwinAcp(WairuAcp):
             message += " Steering · " + " · ".join(f"{count} {state}" for state, count in sorted(amounts.items())) + "."
             status["steering"] = steering
         await bridge.send_text(message)
+        if job := verifier.get("verifier_job_id"):
+            await bridge.send_text(format_foreground_job(job, verifier.get("verifier_job_observation")))
         if question := turn.pending_question:
             if "questions" in question:
                 token = question["question_id"][:12]

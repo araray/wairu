@@ -119,6 +119,8 @@ def read_darwin_provider_retry(journal, workspace, turn_id, at):
 
 
 def inspect_darwin_provider_retry(journal, workspace, turn_id):
+    from wairu.sessions.darwin_verifier_job import pending_verifier_job_status
+
     turn = _read_turn(journal, workspace, turn_id)
     live = turn.recovery_coordinator.claimed()
     status = turn.status()
@@ -134,6 +136,7 @@ def inspect_darwin_provider_retry(journal, workspace, turn_id):
         "attempt_phase": turn.attempts.get(attempt, {}).get("phase"),
         "authorization": active,
         "retry_at": turn.writer.tail if candidate is not None and not live and active is None else None,
+        **pending_verifier_job_status(turn),
         **({"last_stale_file_review": stale} if (stale := status.get("last_stale_file_review")) else {}),
         **({"resolvable_shell": shell} if (shell := status.get("resolvable_shell")) else {}),
         **({"shell_owner_observation": observation} if (observation := status.get("shell_owner_observation")) else {}),
@@ -162,10 +165,14 @@ def authorize_darwin_provider_retry(journal, workspace, turn_id, at):
 
 
 def format_darwin_provider_retry(snapshot, *, can_authorize, surface="observer"):
+    from wairu.sessions.foreground_jobs import format_foreground_job
+
     lines = [f"Darwin turn {snapshot['turn_id']} · {snapshot['state']} · journal #{snapshot['through_seq']}",
              f"Model {snapshot['provider']}:{snapshot['model']}."]
     if snapshot["coordinator_active"]:
         lines.append("The owning client is active.")
+    if job := snapshot.get("verifier_job_id"):
+        lines.append(format_foreground_job(job, snapshot.get("verifier_job_observation")))
     if stale := snapshot.get("last_stale_file_review"):
         lines.append(f"File review for {stale['tool']} became stale before dispatch at #{stale['sequence']}.")
     if (effect := snapshot.get("resolvable_shell")) and surface == "cli" and not snapshot["coordinator_active"]:

@@ -13,7 +13,7 @@ from threading import Event, Lock
 
 import pytest
 
-from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt, _wait_for_cut, acp
+from tests.integration.test_acp_recorded import EditorClient, _initialize, _messages, _new, _prompt, _wait_for_cut, acp
 from tests.integration.test_process_jobs import PYTHON, settled, until
 from tests.integration.test_reviewed_plan import plan_host as plan_host
 from wairu.host.protocol import HostError
@@ -694,6 +694,24 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
             async with connect(resumed) as (connection, _):
                 await _initialize(connection)
                 await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                if action == "recover":
+                    await asyncio.to_thread(until, lambda: jobs.inspect(job)["stdout_bytes"] > 0)
+                    reply = await _prompt(connection, session, "/recovery")
+                    view = reply.field_meta["wairu.dev/providerRecovery"]
+                    [effect] = view["effects"]
+                    assert not view["coordinator_active"] and effect["job_id"] == job
+                    observation = effect["job_observation"]
+                    assert observation["job_state"] == "running"
+                    assert observation["attachment"] == "foreground" and observation["stdout_bytes"] == 14
+                    assert "returncode" not in observation and "command" not in observation
+                    companion = await asyncio.to_thread(
+                        HostService(journal, str(workspace), read_only=True).call,
+                        "turn.provider_retry.inspect", {"turn_id": turn},
+                    )
+                    stable = ("job_state", "attachment", "stdout_bytes", "stderr_bytes")
+                    assert all(companion["effects"][0]["job_observation"][key] == observation[key] for key in stable)
+                    assert f"Supervised shell job · {job} · running · foreground" in _messages(resumed, "agent_message_chunk")
+                    assert not feedback and len((workspace / "invocations").read_text().splitlines()) == 1
                 work = asyncio.create_task(_prompt(connection, session, "resume"))
                 if action in return_after_recovery:
                     await asyncio.to_thread((workspace / "finish").touch)

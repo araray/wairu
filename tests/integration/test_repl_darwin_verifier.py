@@ -296,7 +296,8 @@ def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path
         with Peer([str(entry), *options], env, workspace, 55, tmp_path / "recovered.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
-            peer.terminal(b"Required verifier job")
+            peer.terminal(b"Supervised shell job")
+            peer.terminal(b"exit 0")
             peer.send(b"/resume-turn\r")
             expected = b"Required shell check superseded" if drift else b"Required shell check passed"
             assert peer.terminal(expected, b"Required shell check passed") == expected

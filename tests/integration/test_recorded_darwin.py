@@ -763,6 +763,13 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
             snapshot = json.loads(inspected.stdout)
             assert snapshot["pending_verifier"] and snapshot["recovery"]["kind"] == "resume", snapshot
             assert snapshot["verifier_job_state"] == ("exited" if boundary == "failed" else boundary)
+            observation = snapshot["verifier_job_observation"]
+            assert observation["job_state"] == snapshot["verifier_job_state"]
+            assert observation["attachment"] == "foreground" and observation["attachment_required"]
+            if boundary in ("exited", "failed"):
+                assert observation["returncode"] == (7 if boundary == "failed" else 0)
+            else:
+                assert "returncode" not in observation
             if boundary == "queued":
                 assert not ledger.exists()
                 original = profile.read_text()

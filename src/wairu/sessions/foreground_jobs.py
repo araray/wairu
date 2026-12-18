@@ -24,6 +24,17 @@ FOREGROUND_EXIT_STATES = frozenset({"exited", "timed_out"})
 _POLL_INTERVAL = 0.1
 
 
+def format_foreground_job(job_id, observation=None):
+    parts = ["Supervised shell job", job_id]
+    if observation is None:
+        return " · ".join((*parts, "supervisor observation unavailable"))
+    parts.extend((observation["job_state"].replace("_", " "), observation["attachment"]))
+    if "returncode" in observation:
+        parts.append(f"exit {observation['returncode']}")
+    parts.append(f"stdout {observation['stdout_bytes']:,} B, stderr {observation['stderr_bytes']:,} B")
+    return " · ".join(parts)
+
+
 async def stop_foreground_job(jobs, job_id, turn_id) -> None:
     """Stop the still-attached job and wait for the supervisor's outcome."""
     with suppress(JobNotFound):

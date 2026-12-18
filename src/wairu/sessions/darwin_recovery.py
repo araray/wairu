@@ -2,7 +2,6 @@
 
 import os
 import shlex
-import sqlite3
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -10,9 +9,10 @@ from datetime import datetime, timezone
 from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
 from wairu.sessions.darwin_verifier_job import (
     VERIFIER_POST_HOOK,
-    DarwinVerifierJob,
     pending_verifier_job,
+    pending_verifier_job_status,
 )
+from wairu.sessions.foreground_jobs import format_foreground_job
 from wairu.sessions.required_check import required_check_summary
 
 
@@ -20,6 +20,7 @@ def inspect_headless_darwin_recovery(recording, *, config_path=None):
     recording.load()
     snapshot = recording.status()
     snapshot["coordinator_active"] = recording.writer.claimed()
+    snapshot.update(pending_verifier_job_status(recording))
     kind, detail, command = _next_boundary(recording, snapshot)
     if config_path is not None:
         command = [command[0], "--config", str(config_path), *command[1:]]
@@ -46,11 +47,7 @@ def _next_boundary(recording, snapshot):
             return "review_hook", "The verifier shell finished. Review its interrupted post-tool hook before skipping it.", command
         if recording.extra.get(VERIFIER_POST_HOOK) and not recording.has_skipped_verifier_hook(proof["id"]):
             return "resume", "The verifier shell finished. Resume uses its original post-tool hook.", resume
-        try:
-            state = DarwinVerifierJob(recording, proof).status()
-        except (OSError, ValueError, sqlite3.Error):
-            state = "unknown"
-        snapshot["verifier_job_state"] = state
+        state = snapshot["verifier_job_state"]
         if state in ("queued", "running", "exited", "timed_out"):
             if "iteration" in proof:
                 return "resume", f"The checkpoint verifier job is {state}. Resume delivers its result to Darwin's repair context.", resume
@@ -163,6 +160,8 @@ def format_headless_darwin_recovery(snapshot):
         f"Model {snapshot['provider']}:{snapshot['model']}",
         recovery["detail"],
     ]
+    if "verifier_job_state" in snapshot:
+        lines.append(format_foreground_job(snapshot["verifier_job_id"], snapshot.get("verifier_job_observation")))
     if budget := snapshot.get("parent_budget_id"):
         parent_route = f"pool {snapshot['parent_pool']}" if snapshot.get("parent_pool") else "direct route"
         lines.append(f"Darwin parent · {parent_route} · budget {budget}")

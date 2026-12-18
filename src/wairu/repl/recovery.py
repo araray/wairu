@@ -878,6 +878,8 @@ class TurnRecovery:
 
     async def _describe_recorded_darwin(self, turn, status, owner_live, guard, *, actions) -> str:
         from wairu.sessions.darwin_attempts import format_input_refusal
+        from wairu.sessions.darwin_verifier_job import pending_verifier_job_status
+        from wairu.sessions.foreground_jobs import format_foreground_job
         from wairu.sessions.trace_darwin_turn import format_darwin_shell_exit
 
         lines = [
@@ -939,6 +941,9 @@ class TurnRecovery:
             lines.extend(format_darwin_shell_exit(shell_exit))
         if gate := status.get("edit_gate"):
             lines.append(f"Edit verifier {gate['status']} · {', '.join(gate['paths'])}.")
+        job = await asyncio.to_thread(pending_verifier_job_status, turn) if status["pending_verifier"] else {}
+        if job:
+            lines.append(format_foreground_job(job["verifier_job_id"], job.get("verifier_job_observation")))
         if owner_live:
             lines.append("A coordinator still owns this turn.")
         elif status["state"] == "completed":
@@ -953,8 +958,8 @@ class TurnRecovery:
             elif status.get("verifier_hook_due"):
                 lines.append("The verifier shell finished. Use /resume-turn to run its saved post-tool hook.")
                 lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
-            elif status["pending_verifier"] and (job := status.get("verifier_job_id")):
-                lines.append(f"Required verifier job {job}. Use /resume-turn to check its recorded outcome.")
+            elif job:
+                lines.append("Use /resume-turn to check the required verifier's recorded outcome.")
             elif status["pending_verifier"]:
                 lines.append("The verifier outcome is unknown. Inspect effects before abandoning the turn.")
             elif "verifier_guard" in status:

@@ -12,7 +12,8 @@ from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES, ForegroundCom
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.local_process import shell_command_argv
 from wairu.sessions.process_jobs import (
-    MAX_JOB_TIMEOUT_SECONDS, START_GRACE, ProcessJobs, fits_supervised_shell, job_command_digest, recorded_job_id,
+    MAX_JOB_TIMEOUT_SECONDS, START_GRACE, ProcessJobs, fits_supervised_shell, foreground_job_observation,
+    job_command_digest, recorded_job_id,
 )
 from wairu.sessions.required_edits import valid_supervisor_edit_observations
 
@@ -232,9 +233,19 @@ class DarwinVerifierJob:
 
     def status(self):
         row = self._verified_job()
+        return self._recovery_state(row)
+
+    def _recovery_state(self, row):
         if self.jobs.foreground_needs_launch(self.proof["id"], self.foreground.turn_id):
             return "queued"
         return row["state"]
+
+    def recovery_status(self):
+        row = self._verified_job()
+        return {
+            "verifier_job_state": self._recovery_state(row),
+            "verifier_job_observation": foreground_job_observation(row),
+        }
 
     async def collect(self, *, allow_launch):
         try:
@@ -276,6 +287,17 @@ def pending_verifier_job(recording):
     if proof and checkpoint.get("status") == "unconfirmed" and proof["iteration"] == recording.extra.get("iteration", 0):
         return proof
     return None
+
+
+def pending_verifier_job_status(recording):
+    """Read the supervisor for the currently pending, validated verifier."""
+    if not (proof := pending_verifier_job(recording)):
+        return {}
+    status = {"verifier_job_id": proof["id"]}
+    try:
+        return {**status, **DarwinVerifierJob(recording, proof).recovery_status()}
+    except (OSError, ValueError, sqlite3.Error):
+        return {**status, "verifier_job_state": "unknown"}
 
 
 async def restore_verifier_job(recording, *, shell=None, hooks=None):

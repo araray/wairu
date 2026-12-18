@@ -74,6 +74,17 @@ class JobCursorError(JobError):
         self.through = through
 
 
+def foreground_job_observation(view):
+    """Project supervisor evidence without commands, labels, or output content."""
+    fields = ("attachment", "attachment_required", "detach_reason", "supervisor_start_deadline",
+              "stdout_bytes", "stderr_bytes", "resource_usage", "process_sample")
+    return {
+        "job_state": view["state"], "output_basis": "retained",
+        **{field: view[field] for field in fields if field in view},
+        **({"returncode": view["returncode"]} if view["returncode"] is not None else {}),
+    }
+
+
 def recorded_job_id(turn: str, step: int, call_id: str) -> str:
     return uuid5(NAMESPACE_URL, json.dumps(["wairu/local-process", turn, step, call_id])).hex
 
@@ -861,9 +872,7 @@ class ProcessJobs:
             if "foreground_turn" not in row.keys() or row["foreground_turn"] != turn:
                 raise JobError("The foreground command does not belong to this turn")
         view = self._view(row, include_sample=True)
-        return {"job_state": view["state"], "attachment": view["attachment"], "output_basis": "retained",
-                "stdout_bytes": view["stdout_bytes"], "stderr_bytes": view["stderr_bytes"],
-                **{field: view[field] for field in ("resource_usage", "process_sample") if field in view}}
+        return foreground_job_observation(view)
 
     def detach(self, job_id):
         self.admission(job_id)

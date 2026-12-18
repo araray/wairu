@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,8 +12,10 @@ from pathlib import Path
 from wairu.sessions.coding_archive import archive_provider_lines, read_bound_saved_completion
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.context_retry_evidence import format_context_retry_stop, saved_context_stop
+from wairu.sessions.foreground_jobs import format_foreground_job
 from wairu.sessions.journal import JournalConflict, UninitializedJournal
 from wairu.sessions.mcp_recovery import resolvable_mcp_effect
+from wairu.sessions.process_jobs import JobError, ProcessJobs
 from wairu.sessions.provider_replay import replay_change_labels
 from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in, read_timeout_resend_route
 from wairu.sessions.recorded_throttle import throttle_retry_status
@@ -52,11 +55,20 @@ def read_turn_recovery_with_reply(journal, workspace, turn_id=None, *, parent=""
             snapshot = turn_recovery_in(db, turn, live=turn.claimed())
             if work := _recorded_work(turn):
                 snapshot["recorded_work"] = work
-            return snapshot, pending_saved_reply(turn, snapshot)
+            candidate = pending_saved_reply(turn, snapshot)
     except (FileNotFoundError, UninitializedJournal):
         if turn_id:
             raise ValueError("Unknown recorded turn in this workspace") from None
         return None, None
+    # The job store has its own clock and transaction. Its observation never
+    # changes the turn cursor or grants authority to adopt a result.
+    supervised_effects = [effect for effect in snapshot["effects"] if "job_id" in effect]
+    if supervised_effects:
+        jobs = ProcessJobs(journal, workspace, turn.parent or f"headless-{turn.id}")
+        for effect in supervised_effects:
+            with suppress(JobError, OSError, UninitializedJournal, sqlite3.Error):
+                effect["job_observation"] = jobs.observe_foreground(effect["job_id"], turn.id)
+    return snapshot, candidate
 
 
 def recorded_turn_route(turn: CodingReceipts) -> dict[str, str]:
@@ -590,7 +602,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         state = "Editor acknowledgement pending" if row["editor"] else "Tool result pending"
         lines.append(f"{state} · #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
         if job_id := row.get("job_id"):
-            lines.append(f"Supervised shell job · {job_id}")
+            lines.append(format_foreground_job(job_id, row.get("job_observation")))
             if not live and phase == "effects":
                 lines.append("Resume checks the original job before continuing.")
             if surface != "picker":
