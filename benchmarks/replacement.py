@@ -586,19 +586,19 @@ def invoke(command, flags, env, workspace, timeout):
         return process.returncode, timed_out, stdout, stderr
 
 
-def final_record(arm, stdout):
+def final_record(arm, stdout, *, expected=FINAL):
     """Read the public completion record for the named surface."""
     try:
         if arm == "wairu":
             record = json.loads(stdout)
-            return record if record.get("response") == FINAL else None
+            return record if record.get("response") == expected else None
         records = [json.loads(line) for line in stdout.splitlines() if line.strip()]
         if arm == "kimi":
             assistant = [event for event in records if event.get("role") == "assistant"]
-            return assistant[-1] if assistant and assistant[-1].get("content") == FINAL else None
+            return assistant[-1] if assistant and assistant[-1].get("content") == expected else None
         final = records[-1]
         if final.get("type") == "final" and final.get("reason", {}).get("kind") == "completed":
-            return final if final.get("text") == FINAL else None
+            return final if final.get("text") == expected else None
     except (ValueError, AttributeError, IndexError):
         return None
     return None
@@ -804,7 +804,8 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
     }
 
 
-def run_suite(runner, description, *, cuts=(), cut_help="Withhold this model response before killing the host"):
+def run_suite(runner, description, *, cuts=(), wairu_only_cuts=(),
+              cut_help="Withhold this model response before killing the host"):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--output", type=Path, required=True, help="New private results directory")
     parser.add_argument("--timeout", type=float, default=90, help="Subprocess wall limit in seconds")
@@ -817,8 +818,8 @@ def run_suite(runner, description, *, cuts=(), cut_help="Withhold this model res
     selected = {arm: getattr(options, arm) for arm in TOOLS if getattr(options, arm)}
     if not selected or not math.isfinite(options.timeout) or options.timeout <= 0:
         parser.error("Select at least one arm and a positive timeout")
-    if cuts and options.cut in RESTART_CUTS and set(selected) != {"wairu"}:
-        parser.error("The 429 restart cuts require the recorded Wairu profile. Select --wairu alone.")
+    if cuts and options.cut in (*RESTART_CUTS, *wairu_only_cuts) and set(selected) != {"wairu"}:
+        parser.error(f"{options.cut} requires the recorded Wairu profile. Select --wairu alone.")
     for command, _ in selected.values():
         path = Path(command)
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):

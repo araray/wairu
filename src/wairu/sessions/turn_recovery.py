@@ -112,6 +112,7 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     effects = [
         {"tool": call["name"], "step": step["step"], "sequence": turn.effect_sequences[key],
          "editor": "editor_handoff" in proof,
+         **({"job_id": proof["foreground_job"]} if "foreground_job" in proof else {}),
          **({"repeatable_local_search": True} if "local_code_search" in proof else {}),
          **({"repeatable_whole_file_read": True} if "local_whole_file_read" in proof else {}),
          **({"mcp_result_allowed": True} if resolvable_mcp_effect(turn, step["step"], key) else {}),
@@ -295,6 +296,8 @@ def describe_recovery_phase(snapshot):
                   "hook": "Session hook in progress"}
         if phase in active:
             return active[phase]
+    if phase == "effects" and (effects := snapshot.get("effects")) and all(row.get("job_id") for row in effects):
+        return "Supervised shell job awaits recovery"
     return _PHASE_LABELS.get(phase, "Model request pending")
 
 
@@ -586,6 +589,12 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     for row in snapshot.get("effects", [])[:4]:
         state = "Editor acknowledgement pending" if row["editor"] else "Tool result pending"
         lines.append(f"{state} · #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
+        if job_id := row.get("job_id"):
+            lines.append(f"Supervised shell job · {job_id}")
+            if not live and phase == "effects":
+                lines.append("Resume checks the original job before continuing.")
+            if surface != "picker":
+                lines.append(f"Use wairu jobs show {job_id} to inspect the job.")
         if row.get("repeatable_local_search") and not live:
             lines.append("Resume checks the original scope before repeating this local search.")
         if row.get("repeatable_whole_file_read") and not live:
