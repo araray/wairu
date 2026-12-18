@@ -3,6 +3,7 @@
 import asyncio
 import json
 import multiprocessing
+import os
 import shlex
 import sys
 import time
@@ -335,10 +336,10 @@ def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(co
 @pytest.mark.parametrize(("surface", "boundary"), [
     ("headless", "charged"), ("headless", "key-present"), ("headless", "unsettled"),
     ("headless", "proposal"), ("terminal-resume", "charged"), ("terminal-session", "charged"),
+    ("avui", "charged"), ("avui", "proposal"), ("acp", "charged"), ("acp", "proposal"),
 ])
 def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(coding, router_script, monkeypatch, surface, boundary):
     import inspect
-    import os
 
     from llmcore.api import LLMCore
     from llmcore.providers.manager import ProviderManager
@@ -425,7 +426,20 @@ def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(codin
     monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", refuse_startup)
     router_script.update(respond=refuse_request, on_catalog=refuse_request,
                          on_model_catalog=refuse_request, on_accounting=refuse_request)
-    if interactive:
+    if surface in {"avui", "acp"}:
+        workspace = source.parent
+        command = [str(Path(sys.executable).with_name("wairu")), "--config", str(workspace / "wairu.toml")]
+        if surface == "avui":
+            _reopen_managed_answer_in_avui(command, workspace, monkeypatch, turn, boundary)
+        else:
+            asyncio.run(_reopen_managed_answer_in_acp(command, workspace, turn, boundary))
+        if boundary == "proposal":
+            turn.load()
+            assert turn.closed is None and not turn.requests and not turn.effects
+            assert source.read_text() == "answer = 0\n"
+            assert json.loads(invoke("budget", "show", budget, "--attempts").stdout) == balance
+            return
+    elif interactive:
         async def reopen(self, **kwargs):
             assert await self.resume_recorded_turn()
 
@@ -454,6 +468,48 @@ def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(codin
     assert len(turn.reconciled_attempts) == 1
     del draft_charge["completion_saved"]
     assert json.loads(invoke("budget", "show", budget, "--attempts").stdout) == balance
+
+
+def _reopen_managed_answer_in_avui(command, workspace, monkeypatch, turn, boundary):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    target = ["--resume-turn", turn.id] if boundary == "proposal" else ["--session", "fixture"]
+    command = [*command, "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui", *target]
+    env = {**os.environ, "TERM": "xterm-256color"}
+    with Peer(command, env, workspace, 40, workspace / "recovered.terminal", screen=True) as peer:
+        if boundary == "proposal":
+            peer.visible("provider_credentials_required", "API key required for router-fixture")
+        else:
+            peer.visible("Updated the file.")
+        peer.send(b"/quit --after-turn\r")
+        assert peer.process.wait(timeout=10) == 0
+
+
+async def _reopen_managed_answer_in_acp(command, workspace, turn, boundary):
+    acp = pytest.importorskip("acp")
+    from tests.integration.test_acp_recorded import EditorClient, _initialize, _messages, _prompt
+
+    client = EditorClient(workspace)
+    async with acp.spawn_agent_process(client, *command, "acp", cwd=workspace,
+                                       env=os.environ.copy(), use_unstable_protocol=True) as (peer, _):
+        await _initialize(peer)
+        loaded = await peer.load_session(session_id="fixture", cwd=str(workspace), mcp_servers=[])
+        recovery = loaded.field_meta["wairu.dev/providerRecovery"]
+        assert recovery["openrouter_native_reply"] == "settled" and recovery["through_seq"] == turn.tail
+        assert not recovery["recovery"]["retry_eligible"] and not client.permissions
+        assert "Enter `resume` to use the original reply." in _messages(client, "agent_message_chunk")
+        result = await _prompt(peer, "fixture", "/resume")
+    assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/turnId"] == turn.id
+    assert not client.permissions
+    if boundary == "proposal":
+        assert result.field_meta["wairu.dev/providerRecovery"]["blocked"] == "provider_credentials_required"
+        assert "`wairu auth add INSTANCE`" in _messages(client, "agent_message_chunk")
+        return
+    messages = [row.content.text for _, row in client.updates if row.session_update == "agent_message_chunk"
+                and row.message_id == f"{turn.id}/turn.closed"]
+    assert messages == ["Updated the file."]
 
 
 @pytest.mark.parametrize("interruption", ["upstream-finished", "upstream-cancelled", "process-cut"])
@@ -887,6 +943,7 @@ def test_delayed_openrouter_accounting_recovers_the_same_native_reply(coding, ro
     assert recovery.exit_code == 0, recovery.output
     snapshot = json.loads(recovery.output)
     assert snapshot["openrouter_native_reply"] == "unknown"
+    assert not snapshot["recovery"]["retry_eligible"]
     text = invoke("turn", "recovery", turn["id"]).output
     assert "Saved OpenRouter reply awaiting accounting" in text and "--retry-provider-at" not in text
     resend = invoke("turn", "retry-provider", turn["id"], "--at", str(snapshot["through_seq"]))

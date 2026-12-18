@@ -209,6 +209,7 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         if phase == "provider":
             if accounting := turn.pending_openrouter_reply_in(db):
                 snapshot["openrouter_native_reply"] = accounting
+                snapshot["recovery"]["retry_eligible"] = False
             elif accounting := turn.pending_card_reply_in(db):
                 snapshot["card_native_reply"] = accounting
                 snapshot["recovery"]["retry_eligible"] = False
