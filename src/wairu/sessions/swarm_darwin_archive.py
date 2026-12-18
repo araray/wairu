@@ -231,7 +231,42 @@ def darwin_transcript_id(source_session: str, terminal_turn: str | None = None) 
     return str(uuid5(NAMESPACE_URL, key))
 
 
-async def darwin_follow_history(client, source, max_bytes, runtime=None, *, recall_source_reads=False):
+def _follow_source_projection(messages, checkout, limits):
+    """Prepare a model-facing brief from the verified transcript and its mounted worktree."""
+    from wairu.sessions.handoff_summary import json_line
+    from wairu.sessions.summary_live_sources import LiveSourceChecks
+    from wairu.sessions.swarm_source_retirement import retire_native_read_payload
+
+    def allowed(_tool, relative):
+        path = checkout.root / relative
+        try:
+            return checkout.resolve(relative, [str(checkout.root)]) == path
+        except PermissionError:
+            return False
+
+    checks = LiveSourceChecks(checkout.root, limits, allowed)
+    projected = list(messages)
+    changed = set()
+    for position, tool, pages in _transcript_reads(messages):
+        current = {}
+        for _, page in pages:
+            if isinstance(page, dict) and isinstance(raw_path := page.get("path"), str):
+                path = Path(raw_path)
+                if checkout.owns(path):
+                    relative = path.relative_to(checkout.root).as_posix()
+                    current[path] = (checks.revision(tool, relative), True)
+        if current:
+            index = position - 1
+            message = messages[index]
+            payload, retired = retire_native_read_payload(tool, json.loads(message.content), current, live_cursor=True)
+            if retired:
+                projected[index] = message.model_copy(update={"content": json_line(payload)})
+                changed.add(message.id)
+    return projected, changed
+
+
+async def darwin_follow_history(client, source, max_bytes, runtime=None, *, recall_source_reads=False,
+                                checkout=None, source_limits=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
     from wairu.integrations.grimoire_runtime import bundled_runtime
@@ -244,13 +279,18 @@ async def darwin_follow_history(client, source, max_bytes, runtime=None, *, reca
         raise ValueError(f"Set wairu.swarm_darwin.follow_history_bytes from 1 through {MAX_HANDOFF_BYTES}")
     _, messages = await read_review_prefix(client, source)
     options = {"native_calls": True, "worker_evidence": True, "line_evidence": True, "alias_repeated_user_text": True}
+    replaced = ()
+    if checkout is not None and source_limits:
+        messages, replaced = await asyncio.to_thread(_follow_source_projection, messages, checkout, source_limits)
     try:
         try:
-            text, excerpts = await asyncio.to_thread(_bounded_literal_extract, messages, max_bytes, **options)
+            text, excerpts = await asyncio.to_thread(
+                _bounded_literal_extract, messages, max_bytes, exact_tool_feedback=replaced, **options,
+            )
         except HandoffSizeExceeded:
             text, excerpts = await asyncio.to_thread(
                 _archive_extract, messages, max_bytes, archive_notice="Some older exchanges remain in the source archive.",
-                **options,
+                priority_sources=replaced, **options,
             )
     except HandoffSizeExceeded as exc:
         raise ValueError("The recorded instructions exceed wairu.swarm_darwin.follow_history_bytes") from exc
