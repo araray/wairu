@@ -6352,8 +6352,9 @@ class ToolDispatcher:
             prior_handoff_retirement = {}
             retry_cut = receipts.context_retry_active_handoff or {}
             preserve_retry_handoff_size = bool(
-                retirement_key == "active_history_handoff" and interactive_cut
-                and interactive_cut["sequence"] == retry_cut.get("sequence")
+                (retirement_key == "active_history_handoff" and interactive_cut
+                 and interactive_cut["sequence"] == retry_cut.get("sequence"))
+                or (retirement_key == "history_handoff" and receipts.context_retry_handoff)
             )
             from wairu.sessions.live_native_sources import LiveNativeSources, live_grep_enabled, live_native_source_limits
 
