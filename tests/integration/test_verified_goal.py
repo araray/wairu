@@ -1698,7 +1698,8 @@ app()
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
-async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host, candidate):
+@pytest.mark.parametrize("hold_observer", [False, True], ids=["quiet", "stalled-transcript"])
+async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host, candidate, hold_observer):
     from replacement_interactive import Peer
 
     pytest.importorskip("avui")
@@ -1722,6 +1723,34 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
         return "Candidate ready for review. GOAL_COMPLETE"
 
     model.answer = answer
+    gate, stall_entered = workspace.parent / "hold-observer", workspace.parent / "observer-is-waiting"
+    host_command = (*command, "host")
+    if hold_observer:
+        delayed_reply = """\
+import json
+import sys
+import time
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+
+gate, observed = map(Path, sys.argv[1:3])
+del sys.argv[1:3]
+reply = HostConnection.reply
+
+def hold(self, frame):
+    if gate.exists() and not observed.exists() and json.loads(frame).get('method') == 'conversation.transcript':
+        observed.touch()
+        deadline = time.monotonic() + 12
+        while gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        observed.with_suffix('.finished').touch()
+    return reply(self, frame)
+
+HostConnection.reply = hold
+main()
+"""
+        host_command = (sys.executable, "-c", delayed_reply, str(gate), str(stall_entered), *command[1:], "host")
     with TemporaryDirectory(prefix="verified-goal-") as directory:
         endpoint = Path(directory) / "host.sock"
         with local_host(workspace, workspace, endpoint, "--read-only", command=(*command, "host")) as process:
@@ -1732,7 +1761,7 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
                                                           route=route, budget=budget["budget_id"])
                 assert forbidden.value.error["code"] == "forbidden"
 
-        with local_host(workspace, workspace, endpoint, command=(*command, "host")) as process:
+        with local_host(workspace, workspace, endpoint, command=host_command) as process:
             async with ready_socket(process, endpoint, workspace) as client:
                 obsolete = uuid4().hex
                 fields = {"limit": 2, "route": route, "budget": budget["budget_id"], "verify_rounds": True}
@@ -1777,9 +1806,23 @@ async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host,
                             peer.terminal(b"Shared host connected")
                             peer.send(b"/goal status\r")
                             peer.terminal(f"revision {active['at']}".encode())
-                            peer.send((f"/goal run {active['at']} --rounds 2 --route {route} "
-                                       f"--budget {budget['budget_id']} --verify-rounds\r").encode())
-                            peer.terminal(b"Goal run queued")
+                            if hold_observer:
+                                gate.touch()
+                            try:
+                                if hold_observer:
+                                    import time
+
+                                    deadline = time.monotonic() + 5
+                                    while not stall_entered.exists() and time.monotonic() < deadline:
+                                        time.sleep(0.01)
+                                    assert stall_entered.exists()
+                                peer.send((f"/goal run {active['at']} --rounds 2 --route {route} "
+                                           f"--budget {budget['budget_id']} --verify-rounds\r").encode())
+                                peer.terminal(b"Goal run queued")
+                                if hold_observer:
+                                    assert not stall_entered.with_suffix(".finished").exists()
+                            finally:
+                                gate.unlink(missing_ok=True)
                             peer.send(b"/quit\r")
                             assert peer.process.wait(timeout=8) == 0
                         assert not worker_requests

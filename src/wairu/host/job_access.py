@@ -3,6 +3,7 @@
 import asyncio
 import os
 import sys
+from contextlib import nullcontext
 
 from rich.text import Text
 
@@ -47,8 +48,9 @@ class LocalJobAccess:
 
 
 class HostJobAccess:
-    def __init__(self, connection, anchor, *, conversation):
+    def __init__(self, connection, anchor, *, conversation, output_connection=None):
         self.connection = connection
+        self.output_connection = output_connection
         self.anchor = anchor
         self.conversation = conversation
 
@@ -56,9 +58,11 @@ class HostJobAccess:
         return await self.connection("job.list").list_jobs(self.anchor, conversation=self.conversation)
 
     async def read(self, job, stream, offset, limit=4096):
-        return await self.connection("job.read").read_job(
-            self.anchor, job, conversation=self.conversation, stream=stream, offset=offset, limit=limit,
-        )
+        scope = self.output_connection() if self.output_connection is not None else nullcontext()
+        async with scope:
+            return await self.connection("job.read").read_job(
+                self.anchor, job, conversation=self.conversation, stream=stream, offset=offset, limit=limit,
+            )
 
     async def stop(self, job):
         return await self.connection("job.stop").stop_job(self.anchor, job, conversation=self.conversation)

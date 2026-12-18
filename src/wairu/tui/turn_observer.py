@@ -3,6 +3,8 @@
 import asyncio
 import json
 import re
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -137,6 +139,7 @@ class TurnObserver:
         self.approval_message = None
         self.latest_state = "open"
         self.client = None
+        self._operator_peer = ContextVar("attached_operator_peer", default=None)
         self.action = None
         self.ready_position = 0
         self.unconfirmed_prompt = None
@@ -176,7 +179,8 @@ class TurnObserver:
         self.attempt_view = None
         self.job_notices = JobNotices()
         self.review_notices = JobNotices(reviewers=True)
-        self.jobs = HostJobAccess(self._connected, turn_id, conversation=conversation)
+        self.jobs = HostJobAccess(self._connected, turn_id, conversation=conversation,
+                                  output_connection=self._operator_connection)
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
@@ -720,24 +724,29 @@ class TurnObserver:
         self.action = asyncio.create_task(self._command(draft, done, steer=self.composer.steering_submission))
 
     async def _command(self, draft, done, *, steer=False):
+        connections = AsyncExitStack()
         try:
             words = draft.split()
             if not words:
                 raise ValueError("Enter /review, /allow, or /deny")
             command, *rest = words
             receipt_command = command == "/tools" and rest[:1] == ["receipt"]
+            if steer or (command not in {"/quit", "/editor", "/notices", "/theme", "/history", "/text"}
+                         and not receipt_command):
+                await connections.enter_async_context(self._operator_connection())
             if self.include_darwin:
                 allowed = {"/history", "/text", "/theme", "/notices", "/quit"}
                 if receipt_command and self.receipt_available:
                     allowed.add("/tools")
-                if self.client is not None:
-                    if self.client.hello.get("question_conversation_mixed") == 1:
+                peer = self._operator_or_watcher()
+                if peer is not None:
+                    if peer.hello.get("question_conversation_mixed") == 1:
                         allowed.update(FORM_COMMANDS, ("/questions", "/question", "/withdraw"))
-                    if "conversation.approvals" in self.client.hello["capabilities"]:
+                    if "conversation.approvals" in peer.hello["capabilities"]:
                         allowed.update(("/review", "/allow", "/deny"))
-                    if self.client.hello.get("mixed_turn_controls") == 1:
+                    if peer.hello.get("mixed_turn_controls") == 1:
                         allowed.update(("/pause", "/cancel", "/steer"))
-                    if self.client.hello.get("mixed_turn_submissions") == 1:
+                    if peer.hello.get("mixed_turn_submissions") == 1:
                         allowed.add("/send")
                 if self.unconfirmed is not None:
                     allowed.update(("/allow", "/deny"))
@@ -855,12 +864,36 @@ class TurnObserver:
         else:
             done(True, "")
         finally:
-            self.action = None
+            try:
+                await connections.aclose()
+            finally:
+                self.action = None
+
+    def _current_operator(self):
+        peer = self._operator_peer.get()
+        return peer[1] if peer and peer[0] is asyncio.current_task() else None
+
+    def _operator_or_watcher(self):
+        return self._current_operator() or self.client
+
+    @asynccontextmanager
+    async def _operator_connection(self):
+        """Share one socket within an action and keep it separate from transcript polling."""
+        if client := self._current_operator():
+            yield client
+            return
+        async with attach_host(self.endpoint, workspace=self.workspace, request_timeout=3) as client:
+            token = self._operator_peer.set((asyncio.current_task(), client))
+            try:
+                yield client
+            finally:
+                self._operator_peer.reset(token)
 
     def _connected(self, method):
-        if self.client is None:
+        peer = self._operator_or_watcher()
+        if peer is None:
             raise ValueError("Wait for the shared host to reconnect")
-        if method not in self.client.hello["capabilities"]:
+        if method not in peer.hello["capabilities"]:
             if method in ("interaction.decide", "darwin.review.decide", "job.stop", "job.detach"):
                 raise ValueError("Shared host is read-only")
             if method == "turn.submit":
@@ -883,14 +916,12 @@ class TurnObserver:
                           "question.background.withdraw"):
                 raise ValueError("This shared host does not accept answers")
             raise ValueError("Review unavailable")
-        return self.client
+        return peer
 
     async def _show_usage(self):
         from wairu.repl.usage_stats import format_attached_conversation_usage
 
-        if self.client is None:
-            raise ValueError("Wait for the shared host to reconnect")
-        report = await self.client.read_conversation_usage(self.turn_id)
+        report = await self._connected("conversation.usage").read_conversation_usage(self.turn_id)
         text = format_attached_conversation_usage(report)
         self.model.append_block(TranscriptRole.SYSTEM, text, 0, TranscriptStatus.COMPLETE)
 
@@ -942,21 +973,22 @@ class TurnObserver:
                 self.model.append_block(TranscriptRole.SYSTEM, text, time_ns() // 1_000_000, TranscriptStatus.COMPLETE)
 
     async def upcoming_goals(self, action="list", identifier=None, value=None, *, expected=None):
-        if action == "list" or self.goal_view is None:
-            self.goal_view = await self._connected("goal.queue.read").read_goal_queue(self.turn_id)
-        if action != "list":
-            view = self.goal_view
-            if expected is not None and view["entries"] != expected:
-                raise JournalConflict("The upcoming goals changed. Review the updated queue and try again.")
-            try:
-                self.goal_view = await self._connected("goal.queue.change").change_goal_queue(
-                    self.turn_id, action, at=view["at"], identifier=identifier, value=value,
-                )
-            except HostError as exc:
-                if exc.error["code"] == "conflict":
-                    self.goal_view = None
-                    raise JournalConflict(str(exc)) from exc
-                raise
+        async with self._operator_connection():
+            if action == "list" or self.goal_view is None:
+                self.goal_view = await self._connected("goal.queue.read").read_goal_queue(self.turn_id)
+            if action != "list":
+                view = self.goal_view
+                if expected is not None and view["entries"] != expected:
+                    raise JournalConflict("The upcoming goals changed. Review the updated queue and try again.")
+                try:
+                    self.goal_view = await self._connected("goal.queue.change").change_goal_queue(
+                        self.turn_id, action, at=view["at"], identifier=identifier, value=value,
+                    )
+                except HostError as exc:
+                    if exc.error["code"] == "conflict":
+                        self.goal_view = None
+                        raise JournalConflict(str(exc)) from exc
+                    raise
         return self.goal_view["entries"], None
 
     async def _goal_command(self, words):
@@ -1052,8 +1084,6 @@ class TurnObserver:
         from wairu.repl.tool_inventory import parse_tool_receipt_options
         from wairu.sessions.tool_inventory_receipts import format_tool_receipt
 
-        if self.client is None:
-            raise ValueError("Wait for the shared host to reconnect")
         coordinate, options = parse_tool_receipt_options(query, attached=True)
         expected = None
         if options.output and options.offset and self.receipt_output and self.receipt_output[0] == coordinate:
@@ -1147,21 +1177,20 @@ class TurnObserver:
             raise ValueError("Request history must use the attached turn")
 
         async def read(before):
-            if self.client is None:
-                raise ValueError("Wait for the shared host to reconnect")
-            return await self.client.read_turn_attempts(
-                turn_id, anchor_turn_id=self.turn_id if self.conversation else None,
-                limit=options.get("limit", 12), before=before,
-            )
+            async with self._operator_connection() as client:
+                return await client.read_turn_attempts(
+                    turn_id, anchor_turn_id=self.turn_id if self.conversation else None,
+                    limit=options.get("limit", 12), before=before,
+                )
 
         async def read_tools(sequence):
-            if self.client is None:
-                raise ValueError("Wait for the shared host to reconnect")
-            return await self.client.turn_tools(turn_id, attempt=sequence)
+            async with self._operator_connection() as client:
+                return await client.turn_tools(turn_id, attempt=sequence)
 
         before = options.get("before")
         report = await read(before)
-        tools = read_tools if self.client is not None and "turn.tools" in self.client.hello["capabilities"] else None
+        peer = self._operator_or_watcher()
+        tools = read_tools if peer is not None and "turn.tools" in peer.hello["capabilities"] else None
         view = AttemptHistoryView(report, before, read, tools, self._close_attempts)
         tree = self.surface.tree
         tree.mount(self.surface, view)
@@ -1759,7 +1788,8 @@ class TurnObserver:
         from wairu.tui.approval_view import ApprovalView
 
         try:
-            title, details, pin, writable = await self._read_approval(seq)
+            async with self._operator_connection():
+                title, details, pin, writable = await self._read_approval(seq)
             tree = self.surface.tree
             if tree is None or tree.focused_widget is not self.composer:
                 return
@@ -1767,7 +1797,8 @@ class TurnObserver:
             async def decide(approved):
                 if self.review is not pin or (seq not in self.pending and self.unconfirmed is None):
                     raise ValueError("The approval has already been resolved. Press Esc to return.")
-                await self._decide(seq, approved)
+                async with self._operator_connection():
+                    await self._decide(seq, approved)
 
             view = ApprovalView(title, details, self._close_approval_view, decide=decide if writable else None)
             tree.mount(self.surface, view)

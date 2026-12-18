@@ -2006,6 +2006,58 @@ async def test_attached_history_notifies_only_outstanding_approvals():
         await run
 
 
+async def test_attached_action_uses_its_own_connection_and_preserves_a_lost_goal_receipt(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from wairu.host.client import HostConnectionError
+    from wairu.tui import turn_observer
+
+    backend = HeadlessBackend(HeadlessConfig(Size(90, 24)))
+    observer = turn_observer.TurnObserver("workspace.sock", str(tmp_path), "anchor", conversation=True, backend=backend)
+    capabilities = ["goal.verified.run.submit"]
+    submitted = []
+    closed = []
+
+    async def unusable(*args, **kwargs):
+        raise HostConnectionError("Open a new host connection")
+
+    watch = SimpleNamespace(hello={"capabilities": capabilities}, submit_verified_goal_run=unusable)
+    observer.client = watch
+
+    async def submit(turn_id, command_id, *, at, **options):
+        assert turn_id == "anchor" and at == 3
+        submitted.append((command_id, options))
+        if len(submitted) == 1:
+            raise HostConnectionError("The reply was lost after admission")
+        return {"command_id": command_id, "goal_id": "goal", "at": at, "state": "queued"}
+
+    @asynccontextmanager
+    async def control(endpoint, *, workspace, request_timeout):
+        assert str(endpoint) == "workspace.sock" and workspace == str(tmp_path)
+        try:
+            yield SimpleNamespace(hello={"capabilities": capabilities}, submit_verified_goal_run=submit)
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(turn_observer, "attach_host", control)
+    results = []
+
+    def done(ok, message):
+        results.append((ok, message))
+
+    await observer._command("/goal run 3", done)
+    assert results == [(False, "The reply was lost after admission")]
+    assert len(submitted) == 1 and len(closed) == 1
+    assert observer.client is watch and observer.unconfirmed_goal_run[2] == submitted[0][0]
+
+    await observer._command("/goal run 3", done)
+    assert results[-1] == (True, "")
+    assert submitted == [submitted[0], submitted[0]] and len(closed) == 2
+    assert observer.client is watch and observer.unconfirmed_goal_run is None
+    assert observer.goal_run_watch == submitted[0][0]
+    assert "Goal run queued" in observer.model.blocks[-1].content
+
+
 async def test_background_question_notices_follow_new_offers_while_a_view_is_open():
     from avui.widget import WidgetConfig
     from avui.widgets import TextView
