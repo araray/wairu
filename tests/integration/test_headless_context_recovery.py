@@ -2390,7 +2390,9 @@ next_main()
         base = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"').replace(
             '[providers.deepseek]', '[providers.openrouter]',
         )
-        profile.write_text(base + "offload_file_feedback=true\n")
+        # This fixture reopens the saved bytes after changing the working copy.
+        historical = '\n[wairu.compaction]\nretire_whole_file_sources=false\n'
+        profile.write_text(base + "offload_file_feedback=true\n" + historical)
         args = [*flags[:2], "--output-format", "jsonl", "--model", f"openrouter:{fixture.MODEL}"]
         opening_trace, resumed_trace = tmp_path / "file-before.jsonl", tmp_path / "file-resumed.jsonl"
         code, expired, output, error = fixture.invoke(
@@ -2410,7 +2412,7 @@ next_main()
         assert len(opening_offloads) == source_reads
         offload = opening_offloads[-1]
         assert offload["file_results"] == 1 and offload["projected_bytes"] < 1000
-        profile.write_text(base)
+        profile.write_text(base + historical)
         source.write_text(changed)
         code, expired, output, error = fixture.invoke(
             entry, [*args, "--resume-turn", offload["turn_id"], "--trace-context", "--trace-file", str(resumed_trace)],
