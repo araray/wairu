@@ -1122,8 +1122,8 @@ class REPLCommandHandler:
             console.print(Text(f"Earlier page · /history older {cursor}{suffix}", style="dim"))
         return True
 
-    @command("session", options=("export", "--redacted", "--redact-file"),
-             help="Show session info or export history with /session export [--redacted [--redact-file FILE]] PATH")
+    @command("session", options=("export", "--include-images", "--redacted", "--redact-file"),
+             help="Show session info or export history with /session export [--include-images | --redacted] PATH")
     async def _cmd_session(self, args: str) -> bool:
         """Show session information."""
         if args.strip():
@@ -1133,16 +1133,28 @@ class REPLCommandHandler:
 
             action, _, path = args.strip().partition(" ")
             if action != "export" or not path.strip():
-                console.print("Use /session export [--redacted [--redact-file FILE]] PATH")
+                console.print("Use /session export [--include-images | --redacted [--redact-file FILE]] PATH")
                 return True
-            if path.split(maxsplit=1)[0] == "--redacted":
+            option, *operand = path.split(maxsplit=1)
+            if option == "--redacted":
                 return await self._export_redacted_session(path)
             if self.session._llmcore is None:
                 console.print("The llmcore session store is unavailable")
                 return True
             try:
+                include_images = option == "--include-images"
+                if include_images:
+                    if not operand or operand[0].startswith("--"):
+                        raise ValueError("Use /session export --include-images PATH")
+                    path = operand[0]
+                path = path.strip()
+                if path.startswith(('"', "'")):
+                    quoted = shlex.split(path)
+                    if len(quoted) != 1:
+                        raise ValueError("Supply one archive path")
+                    path = quoted[0]
                 result = await export_archive(self.session._llmcore, self.session.llmcore_session_id,
-                                              Path.cwd().resolve(), Path(path.strip()).expanduser())
+                                              Path.cwd().resolve(), Path(path).expanduser(), include_images=include_images)
             except LLMCoreError:
                 console.print("Could not read the conversation from the configured store")
             except (OSError, ValueError) as exc:

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+from base64 import b64encode
 from itertools import pairwise
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
@@ -17,6 +18,7 @@ from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 
 SCHEMA = "wairu.session.archive.v1"
+IMAGE_SCHEMA = "wairu.session.archive.v2"
 REDACTED_SCHEMA = "wairu.session.archive.redacted.v1"
 _REDACTED_TIMESTAMP = "2000-01-01T00:00:00Z"
 MAX_BYTES = 16 * 1024 * 1024
@@ -55,7 +57,18 @@ def _function_call(call) -> dict:
             "function": {key: function[key] for key in ("name", "arguments")}}
 
 
-def _project_message(row: dict) -> dict:
+def _validate_inline_images(images):
+    from wairu.sessions.handoff_images import MAX_IMAGES, decode_saved_image, draft_image_type
+
+    if not isinstance(images, list) or not 1 <= len(images) <= MAX_IMAGES:
+        raise ValueError("Unsupported inline image list in session archive")
+    for image in images:
+        raw = decode_saved_image(image)
+        if draft_image_type(raw) != image["media_type"] or b64encode(raw).decode("ascii") != image["data"]:
+            raise ValueError("Archived images must use a matching media type and canonical base64")
+
+
+def _project_message(row: dict, *, include_images=False) -> dict:
     if not isinstance(row, dict) or any(not isinstance(row.get(key), str) for key in ("role", "content", "timestamp")):
         raise ValueError("Invalid message in session archive")
     role = row["role"]
@@ -73,17 +86,25 @@ def _project_message(row: dict) -> dict:
         projected["tool_call_id"] = reply
     elif reply is not None:
         raise ValueError("Unexpected tool result ID in session archive")
+    metadata = row.get("metadata")
+    if include_images and isinstance(metadata, dict) and "inline_images" in metadata:
+        if role != "user":
+            raise ValueError("Only a user message can carry archived images")
+        projected["metadata"] = {"inline_images": metadata["inline_images"]}
     return projected
 
 
-def _validate_messages(rows):
+def _validate_messages(rows, *, include_images=False):
     from llmcore.context.messages import sanitize_tool_message_pairs
     from llmcore.models import Message
 
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_MESSAGES:
         raise ValueError(f"Session archive must contain between 1 and {MAX_MESSAGES:,} messages")
-    if any(_project_message(row) != row for row in rows):
-        raise ValueError("Session archive messages contain unsupported fields")
+    for row in rows:
+        if _project_message(row, include_images=include_images) != row:
+            raise ValueError("Session archive messages contain unsupported fields")
+        if "metadata" in row:
+            _validate_inline_images(row["metadata"]["inline_images"])
     try:
         messages = [Message(**row) for row in rows]
     except ValueError as exc:
@@ -102,7 +123,7 @@ def _validate_messages(rows):
 def _validate(payload: dict) -> dict:
     schema = payload.get("schema") if isinstance(payload, dict) else None
     keys = {"schema", "chat", "sha256"}
-    if schema == SCHEMA and _fields(payload, keys | {"source"}):
+    if schema in (SCHEMA, IMAGE_SCHEMA) and _fields(payload, keys | {"source"}):
         source = payload["source"]
         if (not _fields(source, {"session", "workspace_sha256"})
                 or not isinstance(source["session"], str) or not _SESSION_ID.fullmatch(source["session"])
@@ -115,7 +136,9 @@ def _validate(payload: dict) -> dict:
         raise ValueError("Unsupported session archive chat payload")
     if payload["sha256"] != _checksum({key: value for key, value in payload.items() if key != "sha256"}):
         raise ValueError("Session archive checksum mismatch")
-    _validate_messages(chat["messages"])
+    _validate_messages(chat["messages"], include_images=schema == IMAGE_SCHEMA)
+    if schema == IMAGE_SCHEMA and not any("metadata" in row for row in chat["messages"]):
+        raise ValueError("An image archive requires at least one inline image")
     if schema == REDACTED_SCHEMA and any(
         not _fields(row, {"role", "content", "timestamp"}) or row["timestamp"] != _REDACTED_TIMESTAMP
         or row["role"] not in {"user", "assistant"} for row in chat["messages"]
@@ -143,6 +166,8 @@ def describe_archive(payload: dict) -> dict:
     rows = payload["chat"]["messages"]
     return {"schema": payload["schema"], "sha256": payload["sha256"],
             **({"source": payload["source"]} if "source" in payload else {}),
+            **({"inline_images": sum(len(row["metadata"]["inline_images"]) for row in rows if "metadata" in row)}
+               if payload["schema"] == IMAGE_SCHEMA else {}),
             "messages": len(rows), "tool_results": sum(row["role"] == "tool" for row in rows)}
 
 
@@ -158,20 +183,25 @@ def _require_producer(client):
         raise ValueError("This llmcore build lacks portable session imports")
 
 
-async def export_archive(client, session_id: str, workspace: Path, output: Path) -> dict:
+async def export_archive(client, session_id: str, workspace: Path, output: Path, *, include_images=False) -> dict:
     _require_producer(client)
     if not _SESSION_ID.fullmatch(session_id):
         raise ValueError("Invalid source session ID")
-    chat = await client.export_session(session_id, format="dict", include_metadata=False, include_context_items=False)
-    rows = [_project_message(row) for row in chat["messages"] if row["role"] != "system"]
-    _validate_messages(rows)
+    chat = await client.export_session(session_id, format="dict", include_metadata=include_images, include_context_items=False)
+    return await asyncio.to_thread(_export_chat, chat, session_id, workspace, output, include_images=include_images)
+
+
+def _export_chat(chat, session_id, workspace, output, *, include_images):
+    rows = [_project_message(row, include_images=include_images) for row in chat["messages"] if row["role"] != "system"]
+    schema = IMAGE_SCHEMA if any("metadata" in row for row in rows) else SCHEMA
+    _validate_messages(rows, include_images=schema == IMAGE_SCHEMA)
     payload = {
-        "schema": SCHEMA,
+        "schema": schema,
         "source": {"session": session_id, "workspace_sha256": contract_digest({"workspace": str(workspace)})},
         "chat": {"llmcore_export_version": chat["llmcore_export_version"], "messages": rows},
     }
     payload["sha256"] = _checksum(payload)
-    await asyncio.to_thread(_write_archive, output, payload)
+    _write_archive(output, payload)
     return describe_archive(payload)
 
 
@@ -204,6 +234,7 @@ def export_redacted_archive(journal, workspace: str, parent: str, output: Path, 
 async def import_archive(client, payload: dict, workspace: Path) -> dict:
     from llmcore.exceptions import SessionNotFoundError
 
+    await asyncio.to_thread(_validate, payload)
     _require_producer(client)
     journal = default_journal()
     scope = {"workspace": str(workspace), "local_store": str(journal.path.resolve()), "llmcore_store": storage_binding(client)}
@@ -221,7 +252,8 @@ async def import_archive(client, payload: dict, workspace: Path) -> dict:
         else:
             count = len(payload["chat"]["messages"])
             prefix = [message for message in existing.messages if message.role != "system"][:count]
-            rows = [_project_message(message.model_dump(mode="json")) for message in prefix]
+            rows = [_project_message(message.model_dump(mode="json"), include_images=payload["schema"] == IMAGE_SCHEMA)
+                    for message in prefix]
             if existing.metadata.get("wairu_imported_archive") != payload["sha256"] or rows != payload["chat"]["messages"]:
                 raise ValueError("Reserved session no longer matches the imported history")
     return {"session_id": ident, "reused": existing is not None, **describe_archive(payload)}

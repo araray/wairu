@@ -192,14 +192,14 @@ def session_tool_profile(
     _history(read_tool_profile, session_id, tool=tool, limit=limit, before=before)
 
 
-def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -> dict:
+def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args, **options) -> dict:
     from llmcore.exceptions import LLMCoreError
 
     from wairu.sessions.coding_archive import session_store_client
 
     async def execute() -> dict:
         async with session_store_client((ctx.obj or {}).get("config_path")) as client:
-            return await operation(client, *args)
+            return await operation(client, *args, **options)
 
     try:
         return asyncio.run(execute())
@@ -230,14 +230,17 @@ def export(
     ctx: typer.Context, session_id: str, output: Path,
     redacted: bool = typer.Option(False, "--redacted", help="Export settled transcript text with redaction."),
     redact_file: Path | None = typer.Option(None, "--redact-file", help="UTF-8 file of literal text to mask, one per line."),
+    include_images: bool = typer.Option(False, "--include-images", help="Include saved inline images in the private archive."),
 ) -> None:
     """Write a private full archive or a redacted transcript archive."""
     if redacted:
+        if include_images:
+            raise typer.BadParameter("Choose either --redacted or --include-images")
         _history(export_redacted_archive, session_id, output, redact_file=redact_file)
         return
     if redact_file is not None:
         raise typer.BadParameter("Use --redact-file with --redacted")
-    result = _run(ctx, export_archive, session_id, Path.cwd().resolve(), output)
+    result = _run(ctx, export_archive, session_id, Path.cwd().resolve(), output, include_images=include_images)
     typer.echo(json.dumps(result))
 
 
