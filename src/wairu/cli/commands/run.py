@@ -649,9 +649,9 @@ async def _prepare_interactive(
     if (resume_turn is None and fresh is None and session_id is not None and record_turns and darwin is None
             and not resume_route_override and key_from_dotenv is None
             and all(value is None for value in (provider, model, launch_effort, named_launch_route, persona, budget, pool))):
-        from wairu.repl.recovery import pending_conversation_draft
+        from wairu.repl.recovery import pending_conversation_answer
 
-        receipts = await asyncio.to_thread(pending_conversation_draft, str(Path.cwd().resolve()), session_id)
+        receipts = await pending_conversation_answer(str(Path.cwd().resolve()), session_id, config)
         if receipts is not None:
             resume_turn = receipts.id
     if resume_turn and darwin is None:
@@ -899,7 +899,8 @@ async def _prepare_interactive(
         if fresh is not None and not fresh.reloading and fresh.worker_route is not None:
             await repl_session.restore_worker_route(fresh.worker_route)
         startup_notice = repl_session.startup_route_notice or startup_notice
-        notices = [startup_notice] if startup_notice else []
+        show_model_notice = not (repl_session.startup_credential_missing and repl_session.has_turn_to_resume)
+        notices = [startup_notice] if startup_notice and show_model_notice else []
         if record_turns and session_id is None and fresh is None and not launch_textual:
             from wairu.sessions.journal import default_journal
             from wairu.sessions.session_history import has_pending_workspace_conversation
@@ -913,7 +914,7 @@ async def _prepare_interactive(
             else:
                 if pending:
                     notices.append("This workspace has unfinished turns. Use /resume --pending to reopen one.")
-        if getattr(repl_session, "needs_model_selection", False) is True:
+        if show_model_notice and getattr(repl_session, "needs_model_selection", False) is True:
             notices.append("No active model. Use /model to choose a route or /provider to set up a key.")
         if fresh is not None:
             repl_session.manual_route = fresh.manual_route

@@ -350,6 +350,7 @@ class REPLSession:
         self._launch_provider_default = launch_provider_default
         self._restore_session_route = restore_session_route
         self.startup_route_notice = ""
+        self.startup_credential_missing = False
         self.startup_provider_dependency = None
         # F5 smart router: built in initialize() from [wairu.router] +
         # [wairu.model_tiers]; None until then (or on any build failure).
@@ -5582,6 +5583,7 @@ class REPLSession:
 
                 if requirement := await missing_terminal_answer_credential(self):
                     self.startup_route_notice = format_missing_provider_credential(requirement)
+                    self.startup_credential_missing = True
                     return
             self._llmcore = await self._build_route_client(bootstrap["provider"], bootstrap["model"])
             logger.info("LLMCore initialized with configuration")

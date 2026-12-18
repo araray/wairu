@@ -336,7 +336,8 @@ def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(co
 @pytest.mark.parametrize(("surface", "boundary"), [
     ("headless", "charged"), ("headless", "key-present"), ("headless", "unsettled"),
     ("headless", "proposal"), ("terminal-resume", "charged"), ("terminal-session", "charged"),
-    ("avui", "charged"), ("avui", "proposal"), ("acp", "charged"), ("acp", "proposal"),
+    ("avui", "charged"), ("avui", "published"), ("avui", "proposal"), ("avui-session", "proposal"),
+    ("acp", "charged"), ("acp", "proposal"),
 ])
 def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(coding, router_script, monkeypatch, surface, boundary):
     import inspect
@@ -347,6 +348,7 @@ def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(codin
 
     from wairu.repl.session import REPLSession
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.spending import BudgetGuard
 
     recover = getattr(LLMCore, "recover_openrouter_native_completion", None)
     if recover is None or "settled_only" not in inspect.signature(recover).parameters:
@@ -382,9 +384,19 @@ def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(codin
             assert len(wire) == len(accounting) == 2
             os._exit(74)
 
+    discard = BudgetGuard.discard_openrouter_native_completion
+
+    async def interrupt_after_publish(self, key):
+        await discard(self, key)
+        if len(wire) == 2:
+            assert len(accounting) == 2
+            os._exit(74)
+
     with monkeypatch.context() as cut:
         if boundary == "unsettled":
             router_script["on_accounting"] = interrupt_accounting
+        elif boundary == "published":
+            cut.setattr(BudgetGuard, "discard_openrouter_native_completion", interrupt_after_publish)
         else:
             cut.setattr(SessionManager, "save_session_if_input", interrupt_publication)
         child = multiprocessing.get_context("fork").Process(target=invoke, args=start)
@@ -405,9 +417,10 @@ def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(codin
     expected_edits = int(boundary != "proposal")
     assert len(turn.effects) == expected_edits and source.read_text() == f"answer = {expected_edits}\n"
     balance = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
-    [draft_charge] = [row for row in balance["attempts"] if row.get("completion_saved")]
+    draft_charge = balance["attempts"][-1]
+    assert bool(draft_charge.get("completion_saved")) is (boundary != "published")
     assert len(balance["attempts"]) == expected_edits + 1
-    assert balance["settled"] == (714 if boundary in {"charged", "key-present"} else 357)
+    assert balance["settled"] == (357 if boundary in {"unsettled", "proposal"} else 714)
     assert draft_charge["state"] == ("unknown" if boundary == "unsettled" else "settled")
     assert (balance["held"] > 0) is (boundary == "unsettled")
 
@@ -426,11 +439,12 @@ def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(codin
     monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", refuse_startup)
     router_script.update(respond=refuse_request, on_catalog=refuse_request,
                          on_model_catalog=refuse_request, on_accounting=refuse_request)
-    if surface in {"avui", "acp"}:
+    if surface in {"avui", "avui-session", "acp"}:
         workspace = source.parent
         command = [str(Path(sys.executable).with_name("wairu")), "--config", str(workspace / "wairu.toml")]
-        if surface == "avui":
-            _reopen_managed_answer_in_avui(command, workspace, monkeypatch, turn, boundary)
+        if surface != "acp":
+            _reopen_managed_answer_in_avui(command, workspace, monkeypatch, turn, boundary,
+                                           explicit=surface == "avui" and boundary == "proposal")
         else:
             asyncio.run(_reopen_managed_answer_in_acp(command, workspace, turn, boundary))
         if boundary == "proposal":
@@ -447,6 +461,7 @@ def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(codin
         target = ("--resume-turn", turn.id) if surface == "terminal-resume" else ("--session", "fixture")
         result = invoke("run", "--engine", "lite", "--record-turns", "--no-tui", *target)
         assert result.exit_code == 0 and "Updated the file." in result.stdout, (result.output, result.exception)
+        assert "API key required" not in result.stdout and "No active model" not in result.stdout
     else:
         args = ("--resume-turn", turn.id, "--allowed-tools", "edit_file", "--output-format", "json")
         result = invoke(*args)
@@ -466,23 +481,31 @@ def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(codin
     assert turn.closed["response"] == "Updated the file." and len(turn.effects) == 1
     assert turn.steps[1]["spend"]["attempt"] == draft_charge["id"]
     assert len(turn.reconciled_attempts) == 1
-    del draft_charge["completion_saved"]
+    draft_charge.pop("completion_saved", None)
     assert json.loads(invoke("budget", "show", budget, "--attempts").stdout) == balance
 
 
-def _reopen_managed_answer_in_avui(command, workspace, monkeypatch, turn, boundary):
+def _reopen_managed_answer_in_avui(command, workspace, monkeypatch, turn, boundary, *, explicit):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
-    target = ["--resume-turn", turn.id] if boundary == "proposal" else ["--session", "fixture"]
+    target = ["--resume-turn", turn.id] if explicit else ["--session", "fixture"]
     command = [*command, "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui", *target]
     env = {**os.environ, "TERM": "xterm-256color"}
     with Peer(command, env, workspace, 40, workspace / "recovered.terminal", screen=True) as peer:
+        if boundary == "proposal" and not explicit:
+            peer.visible("API key required for router-fixture", "Enter sends")
+            assert "Recovering saved answer" not in peer.screen.plain_text()
+            peer.send(b"/resume-turn\r")
         if boundary == "proposal":
             peer.visible("provider_credentials_required", "API key required for router-fixture")
+            if explicit:
+                assert peer.screen.plain_text().count("API key required for router-fixture") == 1
         else:
             peer.visible("Updated the file.")
+            screen = peer.screen.plain_text()
+            assert "API key required" not in screen and "No active model" not in screen
         peer.send(b"/quit --after-turn\r")
         assert peer.process.wait(timeout=10) == 0
 

@@ -17,6 +17,7 @@ from wairu.sessions.coding_archive import (
     describe_archive,
     inspect_archive,
     read_bound_saved_completion,
+    session_store_client,
 )
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
@@ -78,18 +79,58 @@ def _pending(workspace: str, parent: str) -> CodingReceipts | None:
     return None
 
 
-def pending_conversation_draft(workspace: str, parent: str) -> CodingReceipts | None:
-    """Select a retained reply before resolving the terminal's startup route."""
-    from wairu.sessions.recorded_answer import has_recoverable_answer_draft, recorded_answer_attempt
-
+async def pending_conversation_answer(workspace: str, parent: str, config_path: Path | None) -> CodingReceipts | None:
+    """Select a saved final answer before resolving the terminal's startup route."""
     try:
-        turn = _pending(workspace, parent)
-        if turn is None or not recorded_answer_attempt(turn) or turn.claimed() or not has_recoverable_answer_draft(turn):
+        turn = await asyncio.to_thread(_pending, workspace, parent)
+        if (turn is None or await asyncio.to_thread(turn.claimed)
+                or not await _has_startup_answer(turn, config_path, check_published=True)):
             return None
     except (OSError, ValueError, sqlite3.Error):
         return None
     turn.saved_answer_only = True
     return turn
+
+
+def _managed_draft_is_final(turn: CodingReceipts, key: str) -> bool | None:
+    """Classify an unpublished draft, or return None when the ledger has none."""
+    from wairu.sessions.spending import BudgetLedger
+
+    draft = BudgetLedger(turn.journal, turn.workspace).read_openrouter_native_completion(
+        turn.budget_id, turn.budget_owner, key,
+    )
+    if draft is None:
+        return None
+    pending, _, charge = draft
+    return charge is not None and pending.get("finish_reason") == "stop"
+
+
+async def _has_startup_answer(turn: CodingReceipts, config_path: Path | None, *, check_published: bool) -> bool:
+    from wairu.sessions.recorded_answer import (
+        has_recoverable_answer_draft, recorded_answer_attempt, saved_terminal_answer,
+    )
+
+    if (attempt := recorded_answer_attempt(turn)) is None:
+        return False
+    if turn.managed_budget_route is None:
+        return await asyncio.to_thread(has_recoverable_answer_draft, turn)
+    completion = attempt["completion"]
+    final = await asyncio.to_thread(_managed_draft_is_final, turn, completion["key"])
+    if final is not None or not check_published:
+        return bool(final)
+
+    from llmcore.api import LLMCore
+    from llmcore.exceptions import LLMCoreError
+
+    if not (getattr(LLMCore, "supports_optional_default_provider", False)
+            and getattr(LLMCore, "supports_scoped_provider_startup", False)):
+        return False
+    try:
+        async with session_store_client(config_path, route=turn.opened.get("llmcore_bootstrap")) as store:
+            reply = await read_bound_saved_completion(store, completion, turn.opened["llmcore_session_id"])
+    except LLMCoreError:
+        return False
+    return saved_terminal_answer(turn, reply) is not None
 
 
 def _archive_draft(turn: CodingReceipts) -> ArchivedDraft | None:
@@ -138,8 +179,6 @@ async def pending_terminal_answer(session):
                 or turn.session_hook == "session_hook.started" or await asyncio.to_thread(turn.claimed)):
             return None
         if attempt := turn.recoverable_provider_attempt:
-            from wairu.sessions.recorded_answer import has_recoverable_answer_draft, recorded_answer_attempt
-
             reply = (
                 await read_bound_saved_completion(client, attempt["completion"], session.llmcore_session_id)
                 if client is not None else None
@@ -147,7 +186,7 @@ async def pending_terminal_answer(session):
             if reply is not None:
                 if reply.assistant.tool_calls:
                     return None
-            elif not (recorded_answer_attempt(turn) and await asyncio.to_thread(has_recoverable_answer_draft, turn)):
+            elif not await _has_startup_answer(turn, session.config_path, check_published=client is None):
                 return None
         elif turn.inflight is not None or not turn.steps or turn.steps[max(turn.steps)]["calls"]:
             return None
