@@ -1,4 +1,4 @@
-"""Settle stored terminal replies from standalone guarded Lite workers."""
+"""Settle stored terminal replies from guarded Lite Swarm workers."""
 
 import asyncio
 import logging
@@ -35,6 +35,7 @@ from wairu.sessions.swarm_history import review_transcript
 from wairu.sessions.swarm_inbox import close_idle_inbox_in
 from wairu.sessions.swarm_job_notices import notice_tip
 from wairu.sessions.swarm_offline_settlement import tally_saved_worker_turn
+from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_required_paths import assigned_required_paths, worker_path_edits
 from wairu.sessions.swarm_timeline import (
     replay_worker_turn,
@@ -69,7 +70,7 @@ def _eligible_attempt(turn):
     return None
 
 
-def _candidates(receipt, roster):
+def _candidates(receipt, roster, parent_effect):
     pending = {member["ordinal"]: member["stream_origin"] for member in roster["members"]
                if member["state"] == "started" and member.get("generation", 1) == receipt.generation
                and "stop_requested_at" not in member and not member.get("retained_completion")}
@@ -79,6 +80,10 @@ def _candidates(receipt, roster):
     with receipt.journal.transaction() as db:
         db.execute("BEGIN")
         _, manifest, _, starts = swarm_batch_events(db, receipt, None)
+        if parent_effect is not None:
+            if manifest.get("parent_effect") != parent_effect:
+                raise JournalConflict("The saved workers do not belong to the recorded parent effect")
+            require_parent_effect(db, receipt, parent_effect)
         for ordinal, origin, iteration, _, _, worker in swarm_worker_turns(
             receipt.journal, db, receipt, manifest, starts, None, {},
         ):
@@ -102,12 +107,14 @@ def _append_turn(receipt, db, turn, kind, key, body):
     turn.tail = sequence
 
 
-def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout):
+def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout, parent_effect):
     lease = checkout.worktrees.coordinator.claim(wait_seconds=10) if checkout else nullcontext()
     with lease, receipt.journal.write_receipts() as db:
         batch = db.execute("SELECT tail FROM streams WHERE id=?", (receipt.id,)).fetchone()
         if batch is None or batch["tail"] != receipt.tail:
             raise JournalConflict("The reviewed roster has changed")
+        if parent_effect is not None:
+            require_parent_effect(db, receipt, parent_effect)
         ensure_dispatch_control(db)
         if dispatch_hold_in(db, receipt.id) is not None:
             raise JournalConflict("The Swarm dispatch hold changed before reply settlement")
@@ -186,7 +193,7 @@ def _retain_checked_edit(db, receipt, manifest, worker, checkout, result):
     )
 
 
-async def _retain_candidate(client, receipt, manifest, turns):
+async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
     from wairu.subagents import SubagentResult
 
     turn = turns[-1]
@@ -256,11 +263,11 @@ async def _retain_candidate(client, receipt, manifest, turns):
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug("No closed worker history (%s)", type(exc).__name__)
-    await receipt.journal.run_write(_retain, receipt, manifest, turns, reply, session, body, result, checkout)
+    await receipt.journal.run_write(_retain, receipt, manifest, turns, reply, session, body, result, checkout, parent_effect)
     return True
 
 
-async def retain_saved_worker_answers(receipt, roster, *, config_path):
+async def retain_saved_worker_answers(receipt, roster, *, config_path=None, client=None, parent_effect=None):
     """Use only the pinned local session store and already settled charges."""
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
@@ -269,16 +276,17 @@ async def retain_saved_worker_answers(receipt, roster, *, config_path):
             or getattr(LLMCore, "supports_optional_default_provider", False) is not True
             or getattr(LLMCore, "supports_scoped_provider_startup", False) is not True):
         return False
-    manifest, candidates = await asyncio.to_thread(_candidates, receipt, roster)
+    manifest, candidates = await asyncio.to_thread(_candidates, receipt, roster, parent_effect)
     if not candidates:
         return False
     retained = False
     try:
-        async with session_store_client(config_path) as client:
+        store = session_store_client(config_path) if client is None else nullcontext(client)
+        async with store as sessions:
             for turns in candidates:
                 try:
                     with turns[-1].claim():
-                        retained |= await _retain_candidate(client, receipt, manifest, turns)
+                        retained |= await _retain_candidate(sessions, receipt, manifest, turns, parent_effect)
                 except (ValueError, StopBeforeDispatch) as exc:
                     logger.debug("Saved worker reply remains pending (%s)", type(exc).__name__)
     except (LLMCoreError, OSError) as exc:

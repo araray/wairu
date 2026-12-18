@@ -526,8 +526,8 @@ class SwarmReceipts(JournalWriter):
         expected = {"ordinal": ordinal, "generation": self.generation, "result": result.to_dict()}
         return row is not None and contract_digest(json.loads(row["body"])) == contract_digest(expected)
 
-    async def reconcile_parent(self, effect, *, generation=None, reviewed_at=None):
-        """Publish an admitted parent's settled results using only the journal."""
+    async def reconcile_parent(self, effect, *, generation=None, reviewed_at=None, client=None):
+        """Publish an admitted parent's settled results without a provider request."""
         try:
             with self.claim():
                 admitted, sealed = await asyncio.to_thread(
@@ -543,7 +543,7 @@ class SwarmReceipts(JournalWriter):
                 if reviewed_at is not None and roster["through_seq"] != reviewed_at:
                     raise ValueError("The reviewed Swarm roster changed.")
                 if "dispatch_paused_at" not in roster:
-                    roster = await self.publish_parent_completions(effect, roster)
+                    roster = await self.publish_parent_completions(effect, roster, client=client)
                 result = swarm_parent_report(roster, {
                     "description": roster["description"], "batch_id": self.id, "generation": roster["generation"],
                 })
@@ -560,14 +560,19 @@ class SwarmReceipts(JournalWriter):
         except CoordinatorBusy:
             return None
 
-    async def publish_parent_completions(self, effect, roster):
+    async def publish_parent_completions(self, effect, roster, *, config_path=None, client=None):
         """Publish saved worker results while holding the original batch lease."""
         from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
+        from wairu.sessions.swarm_saved_answers import retain_saved_worker_answers
 
+        self.tail, self.generation = roster["through_seq"], roster["generation"]
+        if is_foreground_swarm_effect(effect) and await retain_saved_worker_answers(
+            self, roster, config_path=config_path, client=client, parent_effect=effect,
+        ):
+            roster = await asyncio.to_thread(read_swarm, self.journal, self.workspace, self.id, reconcile_stops=True)
         members = [member for member in roster["members"] if member.get("retained_completion")]
         if not members:
             return roster
-        self.tail, self.generation = roster["through_seq"], roster["generation"]
         published = await self.journal.run_write(
             commit_offline_swarm_settlement, self, "open", members, parent_effect=effect,
         )
@@ -729,7 +734,7 @@ async def settle_saved_swarm(journal, workspace, batch, generation, reviewed_at,
             if await _replayed_member_publication(journal, workspace, batch, roster, reviewed_at):
                 return roster
             raise JournalConflict("The reviewed roster has changed")
-        settled = await receipt.publish_parent_completions(effect, roster)
+        settled = await receipt.publish_parent_completions(effect, roster, config_path=config_path)
         if settled is roster:
             raise ValueError("This recorded Swarm has no saved worker results to publish. Inspect swarm recovery.")
         return settled

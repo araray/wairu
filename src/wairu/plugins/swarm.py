@@ -2737,7 +2737,9 @@ class LocalSwarm:
             self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, effect["batch"],
             on_receipt=self._on_batch_receipt,
         )
-        return await receipt.reconcile_parent(effect, generation=generation, reviewed_at=reviewed_at)
+        return await receipt.reconcile_parent(
+            effect, generation=generation, reviewed_at=reviewed_at, client=self.dispatcher._llmcore,
+        )
 
     async def resume(
         self,

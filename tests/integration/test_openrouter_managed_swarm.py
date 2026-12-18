@@ -954,6 +954,159 @@ def test_budgeted_coding_turn_calls_its_managed_openrouter_swarm(coding, router_
     assert sum(row["owner"].startswith(f"swarm/{batch['id']}/") for row in attempts) == 4
 
 
+@_NEEDS_FORK
+@pytest.mark.parametrize("boundary", ["charged-draft", "published", "charged-proposal", "parent-resume"])
+def test_foreground_swarm_recovers_a_saved_worker_reply(coding, router_script, monkeypatch, boundary):
+    from llmcore.providers.manager import ProviderManager
+    from llmcore.sessions.manager import SessionManager
+
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_streams import RecordedWorkerTurn
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    invoke, start, budget, source, wire, accounting, _ = coding
+    with source.with_name("wairu.toml").open("a") as profile:
+        profile.write("\n[wairu.subagents]\nmax_parallel=1\n")
+
+    def tool(name, call_id, arguments):
+        return 200, [({"tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments),
+        }}]}, "tool_calls")]
+
+    def respond(body):
+        feedback = [row for row in body["messages"] if row["role"] == "tool"]
+        names = {row["function"]["name"] for row in body.get("tools", [])}
+        if "agent_swarm" in names:
+            if not feedback:
+                return tool("agent_swarm", "swarm", {
+                    "description": "Review the fixture", "prompt_template": "Inspect {{item}}.",
+                    "items": ["fixture.py as first reviewer", "fixture.py as second reviewer"],
+                })
+            [returned] = feedback
+            assert returned["tool_call_id"] == "swarm"
+            report = json.loads(returned["content"])
+            assert report["generation"] == 1
+            assert len(report["members"]) == 2
+            for member in report["members"]:
+                assert member["ok"] and member["summary"] == "Line checked."
+                assert member["tools_used"] == ["read_file_lines"]
+            return 200, [({"content": "The reviewer checked the file."}, "stop")]
+        args = {"path": "fixture.py", "offset": 1, "limit": 1}
+        if not feedback:
+            return tool("read_file_lines", "read", args)
+        [returned] = feedback
+        assert returned["tool_call_id"] == "read" and "answer = 0" in returned["content"]
+        if boundary == "charged-proposal" and len(wire) == 5:
+            return tool("read_file_lines", "read-again", args)
+        return 200, [({"content": "Line checked. GOAL_COMPLETE"}, "stop")]
+
+    router_script["respond"] = respond
+    publish = SessionManager.save_session_if_input
+    verify = ToolDispatcher._require_coding_settlement
+
+    async def cut_before_publication(self, session, pin):
+        if (len(wire) == 5 and session.id.startswith("swarm-")
+                and any(message.role == "tool" for message in session.messages)):
+            assert len(accounting) == 5
+            os._exit(74)
+        return await publish(self, session, pin)
+
+    async def cut_after_publication(self, spend, receipts):
+        await verify(self, spend, receipts)
+        if len(wire) == 5 and isinstance(receipts, RecordedWorkerTurn) and receipts.provider_attempt["step"] == 1:
+            assert len(accounting) == 5
+            os._exit(74)
+
+    command = tuple("agent_swarm,read_file_lines" if arg == "edit_file" else arg for arg in start[:-1])
+    with monkeypatch.context() as cut:
+        if boundary == "published":
+            cut.setattr(ToolDispatcher, "_require_coding_settlement", cut_after_publication)
+        else:
+            cut.setattr(SessionManager, "save_session_if_input", cut_before_publication)
+        runner = multiprocessing.get_context("fork").Process(
+            target=invoke, args=("--swarm", *command, "Have a reviewer inspect fixture.py."),
+        )
+        runner.start()
+        try:
+            runner.join(90)
+            assert runner.exitcode == 74
+        finally:
+            if runner.is_alive():
+                runner.kill()
+                runner.join(10)
+
+    journal, workspace = default_journal(), str(Path.cwd())
+    [stream] = journal.streams(workspace, "swarm")
+    [parent] = journal.streams(workspace, "coding")
+    batch = stream["id"]
+    roster = read_swarm(journal, workspace, batch)
+    [read] = read_receipts(journal, workspace, batch, member=2)
+    sibling, pending = roster["members"]
+    assert roster["state"] == "open" and pending["state"] == "started"
+    assert sibling["state"] == "completed"
+    assert read["confirmation"] is None
+    ledger = BudgetLedger(journal, workspace)
+    charges = ledger.status(budget, attempts=True)
+    assert len(charges["attempts"]) == 5 and charges["held"] == 0
+    assert all(row["state"] == "settled" for row in charges["attempts"])
+
+    if boundary != "parent-resume":
+        def unavailable(*args, **kwargs):
+            pytest.fail("Offline settlement contacted a provider")
+
+        with monkeypatch.context() as offline:
+            offline.delenv("WAIRU_FIXTURE_TOOL_KEY")
+            offline.setattr(ProviderManager, "_initialize_configured_provider", unavailable)
+            offline.setitem(router_script, "respond", unavailable)
+            offline.setitem(router_script, "on_catalog", unavailable)
+            offline.setitem(router_script, "on_model_catalog", unavailable)
+            offline.setitem(router_script, "on_accounting", unavailable)
+            args = ("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(roster["through_seq"]))
+            recovery = invoke("swarm", "recovery", batch)
+            assert recovery.exit_code == 0, recovery.output
+            if boundary != "published":
+                [choice] = [row for row in json.loads(recovery.stdout)["choices"] if row["action"] == "check_saved_reply"]
+                assert choice["members"] == [2] and choice["command"].split()[1:] == list(args)
+            settled = invoke(*args)
+            if boundary == "charged-proposal":
+                assert settled.exit_code == 2 and "no saved worker results" in settled.output, settled.output
+                assert ledger.status(budget, attempts=True) == charges
+                assert read_swarm(journal, workspace, batch) == roster
+                assert read_receipts(journal, workspace, batch, member=2) == [read]
+                return
+            assert settled.exit_code == 0, (settled.output, settled.exception)
+            result = json.loads(settled.stdout)
+            assert result["state"] == "open" and result["generation"] == 1
+            assert result["members"][0] == sibling
+            assert result["members"][1]["result"]["summary"] == "Line checked."
+            assert invoke(*args).stdout == settled.stdout
+            receipts = CodingReceipts(journal, workspace, parent["id"])
+            receipts.load()
+            assert not receipts.results and not receipts.closed
+            observed = ledger.status(budget, attempts=True)
+            assert observed["settled"] == charges["settled"] and len(observed["attempts"]) == 5
+
+    # Keep generation IDs unique across the fork. Only the parent may now call the provider.
+    wire.extend([None] * 5)
+    resumed = invoke(
+        "--engine", "lite", "--model", f"router-fixture:{MODEL}", "--allowed-tools", "agent_swarm,read_file_lines",
+        "--output-format", "json", "--resume-turn", parent["id"],
+    )
+    assert resumed.exit_code == 0, (resumed.output, resumed.exception)
+    assert json.loads(resumed.stdout)["response"] == "The reviewer checked the file."
+    assert len(wire) == 6 and accounting == ["gen-tool-fixture-6"]
+    finished = read_swarm(journal, workspace, batch)
+    assert finished["generation"] == 1 and finished["coding_result_sealed"]
+    [confirmed] = read_receipts(journal, workspace, batch, member=2)
+    assert confirmed["id"] == read["id"] and confirmed["confirmation"]
+    after = ledger.status(budget, attempts=True)
+    assert len(after["attempts"]) == 6 and all(row["state"] == "settled" for row in after["attempts"])
+    assert sum(row["owner"].startswith(f"swarm/{batch}/") for row in after["attempts"]) == 4
+
+
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires a forked worker interruption")
 def test_managed_openrouter_swarm_recovers_its_settled_read_proposal(coding, router_script, monkeypatch):
     from wairu.sessions.swarm_reads import read_receipts
