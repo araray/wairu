@@ -179,7 +179,7 @@ class LiveNativeSources:
         selected = {message.id for message in messages if message.role == "tool"} - excluded
         return self._projections(messages, selected, options.get("tool_result_projections", ()))
 
-    def handoff(self, messages, handoff, base):
+    def handoff(self, messages, handoff, base, *, preserve_retry_size=False):
         """Retire only literal quotes backed by verified native result occurrences."""
         from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
@@ -194,7 +194,7 @@ class LiveNativeSources:
         changed = {}
         for message, sequence, update in self._updates(messages, selected, literal_quotes=quotes):
             index, quote = quotes[message.id]
-            envelope = {key: quote[key] for key in ("source", "role", "result_for") if key in quote}
+            envelope = {key: quote[key] for key in ("source", "role", "result_for", "saved_text") if key in quote}
             superseded = {**envelope, "source_revision_superseded": True}
             if isinstance(update, list):
                 revised = _batch_quote(quote, envelope, update, message.content)
@@ -205,7 +205,18 @@ class LiveNativeSources:
                 revised = {**envelope, **update}
                 if update.get("rerun_search"):
                     superseded["rerun_search"] = True
-            rendered = json_line(revised)
+            if preserve_retry_size:
+                # The retry was sized before these live observations. Keep
+                # its archived selector and fit the replacement into the
+                # quoted row's serialized allowance.
+                paths = sorted(self.retired.get(str(sequence), ()))
+                compact = {**superseded, "reread_paths": paths} if paths else superseded
+                variants = (revised, compact, superseded) if paths else (revised, superseded)
+                if "saved_text" in envelope:
+                    variants += ({"source": message.id, "saved_text": envelope["saved_text"]},)
+                rendered = _fit_retry_quote(lines[index], *variants)
+            else:
+                rendered = json_line(revised)
             if rendered != lines[index]:
                 changed[index] = (sequence, rendered, json_line(superseded))
         if not changed:
@@ -225,6 +236,18 @@ class LiveNativeSources:
             "projection_sha256": handoff_projection_digest(handoff, text),
             "read_results": sorted({sequence for sequence, _, _ in changed.values()}),
         }
+
+
+def _fit_retry_quote(original, *replacements):
+    # A quote is embedded as a string in the native request. Escaping
+    # affects both the token estimate and the bytes measured by llmcore.
+    bound = json_line(original)
+    for replacement in replacements:
+        line = json_line(replacement)
+        encoded = json_line(line)
+        if len(encoded) <= len(bound) and len(encoded.encode()) <= len(bound.encode()):
+            return line
+    return ""
 
 
 def _batch_quote(quote, envelope, markers, original):

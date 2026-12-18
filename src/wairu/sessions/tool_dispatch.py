@@ -6350,6 +6350,11 @@ class ToolDispatcher:
             live_retirement = live_edge_retirement = live_handoff_retirement = None
             prior_live_retirement = None
             prior_handoff_retirement = {}
+            retry_cut = receipts.context_retry_active_handoff or {}
+            preserve_retry_handoff_size = bool(
+                retirement_key == "active_history_handoff" and interactive_cut
+                and interactive_cut["sequence"] == retry_cut.get("sequence")
+            )
             from wairu.sessions.live_native_sources import LiveNativeSources, live_grep_enabled, live_native_source_limits
 
             prior_live = receipts.opened.get("prior_live_source_turns")
@@ -6374,6 +6379,7 @@ class ToolDispatcher:
                         base = original_active_handoff if retirement_key == "active_history_handoff" else original_handoff
                         handoff, live_handoff_retirement = await asyncio.to_thread(
                             live.handoff, source_session.messages, handoff, base,
+                            preserve_retry_size=preserve_retry_handoff_size,
                         )
                         if live_handoff_retirement:
                             prepared_options = {**prepared_options, retirement_key: handoff}
@@ -6420,6 +6426,10 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "source_retirement": source_retirement})
             if replay_basis is not None and live_handoff_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "live_handoff": live_handoff_retirement})
+                if preserve_retry_handoff_size:
+                    replay_basis["input"] = contract_digest({
+                        "input": replay_basis["input"], "live_revisions": live_retirement, "live_edges": live_edge_retirement,
+                    })
             if replay_basis is not None and prior_handoff_retirement:
                 replay_basis["input"] = contract_digest(
                     {"input": replay_basis["input"], "prior_handoffs": prior_handoff_retirement},
