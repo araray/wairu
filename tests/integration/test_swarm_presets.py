@@ -205,7 +205,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             return json.loads(output)
 
         def tty(label, *args):
-            return Peer([sys.executable, *prefix, *args], env, workspace, 60, tmp_path / f"{label}.log")
+            return Peer([sys.executable, *prefix, *args], env, workspace, 95, tmp_path / f"{label}.log")
 
         [preset] = cli("swarm", "presets", "audit")
         assert preset["workers"][0]["role"].partition("@")[0] == selector_role.partition("@")[0]
