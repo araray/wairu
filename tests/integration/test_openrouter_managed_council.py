@@ -202,6 +202,7 @@ def managed_council(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("engine", "cut"), [
     ("lite", "accounting_pending"), ("lite", "settled_before_publication"),
     ("darwin", "accounting_pending"), ("darwin", "settled_before_publication"), ("darwin", "host_deadline"),
+    ("darwin", "offline_published"), ("darwin", "offline_accounting"), ("darwin", "offline_next_phase"),
 ])
 async def test_managed_participant_recovers_original_training_reply(tmp_path, managed_council, monkeypatch, cut, engine):
     import sqlite3
@@ -291,7 +292,7 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
     workspace = str(tmp_path.resolve())
     host = ConversationParticipants(journal, workspace, "managed-training")
     session = REPLSession(config_path=profile, session_id=host.conversation, engine="lite")
-    pending_accounting = cut in {"accounting_pending", "host_deadline"}
+    pending_accounting = cut in {"accounting_pending", "host_deadline", "offline_accounting", "offline_next_phase"}
     try:
         await session.initialize()
         await participants_command(session, f"memory create persona:{persona.persona_id}")
@@ -321,6 +322,36 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
             assert owner_participant_memory(db, workspace, space).current() == []
     finally:
         await session.cleanup()
+
+    if cut == "offline_next_phase":
+        online = REPLSession(config_path=profile, session_id=host.conversation, engine="lite")
+        try:
+            await online.initialize()
+            assert "phase ready" in await participants_command(online, f"recover {request_id}")
+        finally:
+            await online.cleanup()
+
+    if cut.startswith("offline_"):
+        prior_calls = list(calls)
+        prior_starts = host.snapshot().managed_phase_starts
+        with monkeypatch.context() as offline:
+            offline.delenv("WAIRU_FIXTURE_MANAGED_KEY")
+            cold = REPLSession(config_path=profile, session_id=host.conversation, engine="lite")
+            try:
+                await cold.initialize()
+                assert cold._llmcore is None
+                flag = " --continue" if cut == "offline_next_phase" else ""
+                recovered = await participants_command(cold, f"recover {request_id}{flag}")
+                if cut == "offline_published":
+                    assert "Created proposal" in recovered and "USD 0.000000714" in recovered
+                    assert await participants_command(cold, f"recover {request_id}") == recovered
+                else:
+                    assert ("provider unavailable" if flag else "accounting pending") in recovered
+                    assert not host.snapshot().outcomes
+                    assert host.snapshot().managed_phase_starts == prior_starts
+                assert calls == prior_calls
+            finally:
+                await cold.cleanup()
 
     reopened = REPLSession(config_path=profile, session_id=host.conversation, engine="lite")
     try:

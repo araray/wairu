@@ -8,12 +8,13 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.openrouter_recovery import (
     OpenRouterReconciliationError,
     check_managed_text_charge,
+    managed_recovery_provider,
     read_managed_text_reply,
 )
 from wairu.sessions.participant_engine import run_darwin_advice
 from wairu.sessions.spending import BudgetLedger
 
-WAITING = frozenset({"accounting_pending", "reply_unconfirmed", "phase_ready"})
+WAITING = frozenset({"accounting_pending", "reply_unconfirmed", "phase_ready", "provider_unavailable"})
 
 
 async def run_managed_darwin(host, client, member, call, *, check_persona, allow_new):
@@ -53,6 +54,8 @@ async def run_managed_darwin(host, client, member, call, *, check_persona, allow
                 return previous
             if not allow_new:
                 raise AdviceModelRefused("phase_ready")
+            if managed_recovery_provider(client, seat.instance) is None:
+                raise AdviceModelRefused("provider_unavailable")
             seq = host._append(db, state, f"phase/{key}/{number}/started", "participant.phase_started", record)
             return seq, record
 
@@ -102,9 +105,9 @@ async def run_managed_darwin(host, client, member, call, *, check_persona, allow
         if saved:
             charge, _ = saved
             lookup = {}
-            if charge["state"] == "unknown":
+            if charge["state"] == "unknown" and (provider := managed_recovery_provider(client, seat.instance)) is not None:
                 guard = await asyncio.to_thread(ledger.bind, budget, owner)
-                lookup = {"provider": client.get_provider(seat.instance),
+                lookup = {"provider": provider,
                           "wait_seconds": min(limits["timeout_seconds"], guard.accounting_wait_seconds)}
             try:
                 reply = await read_managed_text_reply(
@@ -122,6 +125,8 @@ async def run_managed_darwin(host, client, member, call, *, check_persona, allow
                 return {"status": "reply_unconfirmed"}
             if not allow_new:
                 return {"status": "phase_ready"}
+            if managed_recovery_provider(client, seat.instance) is None:
+                return {"status": "provider_unavailable"}
             guard = await asyncio.to_thread(
                 ledger.bind, budget, owner, output_limit=limits["output_tokens"], attempt_limit=1, check_admission=admit,
             )

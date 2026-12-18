@@ -162,6 +162,20 @@ def check_managed_text_charge(ledger, db, budget, owner, seat, record):
     )
 
 
+def managed_recovery_provider(client, instance):
+    """Return the loaded provider for the recorded route, if it is available."""
+    from llmcore.exceptions import ConfigError
+
+    from wairu.credentials import released_provider_needs_key
+
+    if client is None or not instance or released_provider_needs_key(client, instance):
+        return None
+    try:
+        return client.get_provider(instance)
+    except ConfigError:
+        return None
+
+
 async def read_managed_text_reply(ledger, budget, owner, started, requested, seat, *, read_accounting=True, **lookup):
     saved = await asyncio.to_thread(ledger.managed_text_completion, budget, owner, started)
     if saved is None:

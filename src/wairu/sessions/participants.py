@@ -646,9 +646,11 @@ class ConversationParticipants:
             raise interrupted
         return reply
 
-    async def recover_managed(self, client, request_id, *, check_persona, allow_new=False):
+    async def recover_managed(self, client, request_id, *, check_persona, allow_new=False, open_local_client=None):
         """Look up and publish the original managed reply without resending inference."""
-        from wairu.sessions.openrouter_recovery import OpenRouterReconciliationError, read_managed_text_reply
+        from wairu.sessions.openrouter_recovery import (
+            OpenRouterReconciliationError, managed_recovery_provider, read_managed_text_reply,
+        )
 
         state = await asyncio.to_thread(self.snapshot)
         call = state.requests.get(request_id)
@@ -662,10 +664,14 @@ class ConversationParticipants:
         if state.active(member["alias"], self.clock()) != member:
             return await asyncio.to_thread(self.finish, member, call, {"status": "invitation_closed"})
         if call.get("engine") == "darwin":
-            return await self._execute_managed_darwin(
-                client, member, call, check_persona=partial(check_persona, member),
+            replay = partial(
+                self._execute_managed_darwin, member=member, call=call, check_persona=partial(check_persona, member),
                 allow_new=allow_new, recovering=True,
             )
+            if client is None and open_local_client is not None:
+                async with open_local_client() as local:
+                    return await replay(local)
+            return await replay(client)
         await asyncio.to_thread(check_persona, member)
         seat = Seat.from_record(member["seat"])
         ledger = BudgetLedger(self.journal, self.workspace)
@@ -675,9 +681,9 @@ class ConversationParticipants:
             return _managed_pending(member, call, status="reply_unconfirmed")
         charge, _ = saved
         lookup = {}
-        if charge["state"] == "unknown" and client is not None:
+        if charge["state"] == "unknown" and (provider := managed_recovery_provider(client, seat.instance)) is not None:
             guard = await asyncio.to_thread(ledger.bind, member["budget"], owner)
-            lookup = {"provider": client.get_provider(seat.instance),
+            lookup = {"provider": provider,
                       "wait_seconds": min(member["limits"]["timeout_seconds"], guard.accounting_wait_seconds)}
         try:
             reply = await read_managed_text_reply(

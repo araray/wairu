@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import shlex
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -176,6 +177,8 @@ def _reply_text(result):
             detail += f"\nUse /participants recover {result['request_id']} to check the original reply."
         if result["status"] == "phase_ready":
             detail += f"\nUse /participants recover {result['request_id']} --continue to run the next phase."
+        if result["status"] == "provider_unavailable" and result.get("recoverable"):
+            detail += "\nUse /provider or /auth to restore the participant's original route before continuing."
         return detail
     suffix = "\n[Reply clipped at the admitted limit]" if result["truncated"] else ""
     if (amount := result.get("charged_nusd")) is not None:
@@ -676,10 +679,21 @@ async def participants_command(session, arguments):
         fields = rest.split()
         if not fields or not _MEMORY_ID.fullmatch(fields[0]) or fields[1:] not in ([], ["--continue"]):
             raise ValueError("Use /participants recover REQUEST_ID [--continue] from /participants history.")
-        catalog = persona_catalog(_runtime(session))
+        runtime = _runtime(session)
+        catalog = persona_catalog(runtime)
+        open_local_client = None
+        if session._llmcore is None:
+            from llmcore.api import LLMCore
+
+            from wairu.sessions.coding_archive import session_store_client
+
+            if (getattr(LLMCore, "supports_optional_default_provider", False) is True
+                    and getattr(LLMCore, "supports_scoped_provider_startup", False) is True):
+                open_local_client = partial(session_store_client, session.config_path, grimoire_runtime=runtime)
         reply = await participants.recover_managed(
             session._llmcore, fields[0], allow_new=len(fields) == 2,
             check_persona=lambda member: check_participant_persona(catalog, member),
+            open_local_client=open_local_client,
         )
         return _reply_text(reply)
 

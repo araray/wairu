@@ -20,7 +20,7 @@ _PROVED_PROVIDER_OUTCOMES = (*PROVIDER_NO_SEND_SOURCES, "rate_limit")
 
 
 @asynccontextmanager
-async def session_store_client(config_path, *, route=None, session_keys=None):
+async def session_store_client(config_path, *, route=None, session_keys=None, grimoire_runtime=None):
     """Open the same session store as the live harness without starting model providers."""
     from llmcore.api import LLMCore
 
@@ -42,6 +42,7 @@ async def session_store_client(config_path, *, route=None, session_keys=None):
         config_file_path=llmcore_config_path(config_path),
         config_overrides=overrides,
         **llmcore_credential_options(LLMCore.create, session_keys=session_keys),
+        **(grimoire_runtime.llmcore_options() if grimoire_runtime is not None else {}),
         **startup,
     )
     try:
