@@ -6376,7 +6376,13 @@ class ToolDispatcher:
 
             prior_live = admitted_prior_live_turn_limit(receipts.opened)
             if (step or prior_live) and live_source_allowed and live_native_source_limits(receipts.opened):
-                replay_revisions = previous.get("live_source_retirement", {}) if worker_turn and owner_retry else None
+                # Reconstruct the exact verified summary the owner authorized. A changed
+                # file still supersedes the verifier at close. Tool-bearing decisions
+                # keep the foreground live checks and can refuse a changed resend.
+                replay_summary = (owner_retry and not worker_turn and not prepared_options.get("tools")
+                                  and receipts.summary_verifier(step) is not None)
+                replay_revisions = (previous.get("live_source_retirement", {})
+                                    if owner_retry and (worker_turn or replay_summary) else None)
                 live = LiveNativeSources(receipts, live_source_allowed, replay_revisions=replay_revisions)
                 if not worker_turn:
                     staged = await asyncio.to_thread(live.staged, step, prepared_options, self._session_id)

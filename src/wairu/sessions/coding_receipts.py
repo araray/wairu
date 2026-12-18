@@ -1899,9 +1899,8 @@ class CodingReceipts(JournalWriter):
             previous = self.provider_attempt or {}
             if "check_summary_inputs" in body:
                 inputs = body["check_summary_inputs"]
-                check = required_check_report(self)
-                if (step != self.check_summary_step or not isinstance(inputs, list)
-                        or not check or check["status"] != "passed" or check["step"] != step - 1
+                check = self.summary_verifier(step)
+                if (not check or not isinstance(inputs, list)
                         or validate_final_check_edits(self, check, inputs)["status"] != "superseded"):
                     raise ValueError("Summary drift requires a superseded verifier at the closing request")
             if previous.get("step") == step and previous.get("check_summary_inputs") != body.get("check_summary_inputs"):
@@ -4712,6 +4711,14 @@ class CodingReceipts(JournalWriter):
         if self.check_reminder_step is not None:
             return self.check_reminder_step + 1
         return self.tool_round_limit
+
+    def summary_verifier(self, step: int) -> dict | None:
+        """Identify the exact settled pass feeding this closing step, before any later drift."""
+        if type(step) is int and step == self.check_summary_step:
+            check = required_check_report(self)
+            if check and check["status"] == "passed" and check["step"] == step - 1:
+                return check
+        return None
 
     @property
     def tool_round_limit_reached(self) -> int | None:

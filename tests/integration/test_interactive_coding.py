@@ -75,6 +75,15 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     from wairu.repl import session
 
     provider = install_coding_provider(root, crash, reached)
+    if crash == "change-before-summary":
+        original_add = CodingReceipts.add
+
+        async def change_after_verification(self, kind, key, **kwargs):
+            await original_add(self, kind, key, **kwargs)
+            if kind == "check.finish":
+                (root / "answer.py").write_text("value = 3\n")
+
+        CodingReceipts.add = change_after_verification
     if crash == "revoke-shell-at-effect":
         from wairu.sessions.shell_grants import revoke_shell_grant
 
@@ -3051,15 +3060,18 @@ def test_recorded_avui_owner_explains_a_denial(workspace, monkeypatch):
 
 
 @pytest.mark.parametrize(("backend", "drift", "observe"), [
-    pytest.param("avui", False, True, id="avui-unchanged"),
-    pytest.param("avui", True, True, id="avui-changed-edit"),
-    pytest.param("avui", True, False, id="avui-changed-edit-opt-out"),
-    pytest.param("classic", True, True, id="classic-changed-edit"),
+    pytest.param("avui", None, True, id="avui-unchanged"),
+    pytest.param("avui", "before", True, id="avui-before-summary"),
+    pytest.param("avui", "restored", True, id="avui-restored-before-retry"),
+    pytest.param("avui", "after", True, id="avui-changed-edit"),
+    pytest.param("avui", "after", False, id="avui-changed-edit-opt-out"),
+    pytest.param("classic", "after", True, id="classic-changed-edit"),
 ])
 def test_recorded_terminal_recovers_a_cancelled_summary_without_repeating_verification(
     workspace, monkeypatch, backend, drift, observe,
 ):
-    (workspace / "finish-after-check").write_text("cancel-summary")
+    before = drift in {"before", "restored"}
+    (workspace / "finish-after-check").write_text("cancel-stale-summary" if before else "cancel-summary")
     verifier = workspace / "verify.py"
     verifier.write_text(
         'with open("verifier-attempts", "a") as attempts: attempts.write("started\\n")\n' + verifier.read_text()
@@ -3069,9 +3081,9 @@ def test_recorded_terminal_recovers_a_cancelled_summary_without_repeating_verifi
                       + ("" if observe else "observe_required_check_edits=false\n"))
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     command = f"{shlex.quote(sys.executable)} verify.py"
-    superseded = drift and observe
+    superseded = drift in {"before", "after"} and observe
     with terminal("summary-cancel.log", "--session", "owner", "--record-turns", "--max-tool-rounds", "8",
-                  backend=backend) as peer:
+                  backend=backend, fault="change-before-summary" if before else "") as peer:
         def operate(command):
             peer.deadline = time.monotonic() + 40
             peer.send(command)
@@ -3089,25 +3101,32 @@ def test_recorded_terminal_recovers_a_cancelled_summary_without_repeating_verifi
             else:
                 peer.terminal(f"Approve {tool}?".encode())
                 operate(b"y\r")
-        peer.terminal(b"The required check passed.")
+        verdict = "The required check was superseded." if before else "The required check passed."
+        peer.terminal(verdict.encode())
         peer.terminal(b"closing model request")
         peer.terminal(b"was interrupted")
         turn = _turn(workspace)
         assert turn.blocked["state"] == "provider_outcome_unknown"
         assert turn.blocked["detail"] == (
-            "The required check passed. The closing model request was interrupted before Wairu recorded a reply."
+            f"{verdict} The closing model request was interrupted before Wairu recorded a reply."
         )
         assert turn.inflight == turn.check_finish["step"] == 3 and turn.provider_retry_eligible
         verification = turn.check_finish["result_sequence"]
         assert turn.status()["required_check"]["result_sequence"] == verification
+        assert turn.status()["required_check"]["status"] == ("superseded" if before else "passed")
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
-        if drift:
+        admitted = turn.provider_attempt
+        if drift == "after":
             (workspace / "answer.py").write_text("value = 3\n")
+        elif drift == "restored":
+            (workspace / "answer.py").write_text("value = 2\n")
         operate(b"/recovery\r")
         peer.terminal(f"/retry-provider {turn.tail} authorizes one resend".encode())
         operate(f"/retry-provider {turn.tail} --resume\r".encode())
         expected_notice = b"Required shell check superseded" if superseded else b"Required shell check passed"
         assert peer.terminal(expected_notice, b"Required shell check passed") == expected_notice
+        if drift == "restored":
+            peer.terminal(b"matched again at close")
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
 
@@ -3115,9 +3134,13 @@ def test_recorded_terminal_recovers_a_cancelled_summary_without_repeating_verifi
     check = turn.closed["required_check"]
     assert check["status"] == ("superseded" if superseded else "passed")
     assert check["result_sequence"] == verification and check["exit_code"] == 0
+    assert turn.provider_attempt["replay_pin"] == admitted["replay_pin"]
+    assert turn.provider_attempt["live_source_retirement"] == admitted["live_source_retirement"]
+    if drift == "restored":
+        assert check["reconfirmed_edit_inputs"] == ["answer.py"]
     if observe:
         [image] = turn.closed["required_check_final_inputs"]
-        assert image["path"] == "answer.py" and image["state"] == ("diverged" if drift else "after")
+        assert image["path"] == "answer.py" and image["state"] == ("diverged" if superseded else "after")
     else:
         assert "required_check_final_inputs" not in turn.closed
     (workspace / "answer.py").write_text("value = 2\n")

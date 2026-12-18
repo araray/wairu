@@ -1548,12 +1548,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     if any("approved edits were unconfirmed" in (row.content or "") for row in context):
                         append_line("superseded-feedback", "unconfirmed approved edits")
                     return {"message": {"role": "assistant", "content": "The required check no longer covers this edit."}}
-                if finish_case == "stale-summary":
+                if finish_case in {"stale-summary", "cancel-stale-summary"}:
                     assert not tools
                     guidance = context[-1].content
                     assert "passed on the current work" not in guidance
                     assert "superseded" in guidance and '["answer.py"]' in guidance
                     assert "value = 3" not in guidance
+                    if finish_case == "cancel-stale-summary" and not (workspace / "summary-cancelled").exists():
+                        (workspace / "summary-cancelled").touch()
+                        raise asyncio.CancelledError
                     return {"message": {"role": "assistant", "content": "The required check no longer covers this edit."}}
                 if finish_case:
                     assert not tools
@@ -6227,6 +6230,22 @@ def test_reopen_superseded_summary_keeps_its_input_and_rechecks_at_close(workspa
     assert turn.closed == result
     assert (workspace / "requests").read_text().splitlines() == ["request"] * (4 + int(resend))
     assert (workspace / "checks").read_text() == "file checked\n"
+    if resend:
+        attempts = [row for row in turn.journal.replay(turn.workspace, turn.category, turn.id)
+                    if row["kind"] == "attempt.started" and row["body"]["step"] == 3]
+        first, retry = attempts
+        assert first["body"]["check_summary_inputs"] == retry["body"]["check_summary_inputs"] == [image]
+        # Corrupt copies in memory. A different edit, a clean image and a changed retry must all fail replay.
+        for attempt, change, reason in [
+            (first, {"result_sequence": image["result_sequence"] + 1}, "native edit receipts"),
+            (first, {"state": "after"}, "superseded verifier"),
+            (retry, {"state": "diverged"}, "retry changed"),
+        ]:
+            with turn.journal.transaction() as db:
+                turn.load_in(db, through=attempt["seq"] - 1)
+            invalid = {**attempt["body"], "check_summary_inputs": [{**image, **change}]}
+            with pytest.raises(ValueError, match=reason):
+                turn._apply("attempt.started", invalid, attempt["seq"])
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
