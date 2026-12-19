@@ -243,6 +243,20 @@ def test_repair_detects_changed_failure_id_even_when_counts_are_equal():
     assert repair_regression(turn, 2, call, payload) is None
 
 
+def test_sealed_repair_prefers_the_earlier_exact_check_named_in_its_regression():
+    from wairu.sessions.repair_progress import sealed_pytest_reference
+
+    turn_id = "a" * 32
+    earlier = {"turn_id": turn_id, "result_at": 19, "passed": 3, "failed": 1,
+               "failed_cases": ["tests/game.py::test_existing"]}
+    result = {"success": True, "result": {
+        "stdout": "2 failed, 2 passed in 1.01s", "stderr": "", "returncode": 1, "timed_out": False,
+        "repair_regression": {"reference": earlier},
+    }}
+    assert sealed_pytest_reference(turn_id, 38, result, policy_version=3) == earlier
+    assert sealed_pytest_reference(turn_id, 38, result, policy_version=2)["result_at"] == 38
+
+
 def test_repair_count_reference_requires_comparable_completed_pytest_verdicts():
     from wairu.sessions.repair_progress import prefer_reference, pytest_reference
 

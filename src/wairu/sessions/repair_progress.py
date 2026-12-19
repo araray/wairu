@@ -7,7 +7,7 @@ from uuid import UUID
 from wairu.sessions.pytest_output import PYTEST_FAILED_CASES, valid_pytest_failed_cases
 from wairu.sessions.test_output import observed_test_output
 
-REPAIR_PROGRESS_VERSION = 2
+REPAIR_PROGRESS_VERSION = 3
 REGRESSION_FIELD = "repair_regression"
 _MAX_CHANGED_PATHS = 8
 
@@ -86,9 +86,21 @@ def prefer_reference(current, candidate):
     return current
 
 
+def sealed_pytest_reference(turn_id, result_at, envelope, *, policy_version):
+    reference = pytest_reference(turn_id, result_at, envelope, include_cases=policy_version >= 2)
+    if reference is None or policy_version < 3:
+        return reference
+    # The settled regression receipt already validated this comparison against
+    # the exact earlier check, including any stronger intermediate result.
+    comparison = envelope["result"].get(REGRESSION_FIELD, {}).get("reference")
+    if valid_pytest_reference(comparison, include_cases=True):
+        return prefer_reference(reference, comparison)
+    return reference
+
+
 def valid_repair_progress(policy):
     return (isinstance(policy, dict) and policy.keys() == {"version", "reference"}
-            and type(policy["version"]) is int and policy["version"] in (1, REPAIR_PROGRESS_VERSION)
+            and type(policy["version"]) is int and policy["version"] in (1, 2, REPAIR_PROGRESS_VERSION)
             and (policy["reference"] is None or valid_pytest_reference(
                 policy["reference"], include_cases=policy["version"] >= 2,
             )))
