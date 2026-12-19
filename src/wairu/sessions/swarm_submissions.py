@@ -695,7 +695,7 @@ def operator_admission(body, workspace):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "required_edit_path_progress",
-                          "worker_generation_budget", "opening_sources"}:
+                          "worker_generation_budget", "opening_sources", "required_evidence_retry_turns"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "foreground_required_edits" in body:
             member_worktrees(body)
@@ -733,7 +733,7 @@ def operator_admission(body, workspace):
                           "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
                           "required_edit_count_uncapped_turns", "required_edit_path_progress",
-                          "worker_generation_budget", "opening_sources"}:
+                          "worker_generation_budget", "opening_sources", "required_evidence_retry_turns"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -776,6 +776,12 @@ def operator_admission(body, workspace):
         if commits and "review_source_receipts" not in body:
             raise ValueError("Required committed reads need the Git source receipt policy")
         validate_required_reads(body.get("member_required_reads"), len(body["items"]), admitted=True, commits=commits)
+    if "required_evidence_retry_turns" in body and (
+        type(body["required_evidence_retry_turns"]) is not int or body["required_evidence_retry_turns"] < 1
+        or not any(body.get("member_required_reads", ())) or body.get("parent_effect") or body.get("member_worktrees")
+        or any(body.get("member_engines", ())) or not (body.get("worker_checkpoint") or body.get("worker_transport"))
+    ):
+        raise ValueError("Required evidence retries need a recorded, read-only operator roster")
     if "member_required_findings" in body or "requires_findings" in marker:
         if (marker.get("requires_findings") is not True or marker.get("requires_reads") is not True
                 or "member_worktrees" in body):

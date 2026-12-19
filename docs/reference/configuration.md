@@ -254,6 +254,15 @@ immediately available tool catalog. Set the option to `false` for
 prompt-only repair on future turns. An opened turn recovers its saved
 policy.
 
+`wairu.subagents.required_evidence_retry_turns` defaults to `0`. Set
+it to a positive integer to authorize additional turns per checked
+read-only Lite reviewer after its ordinary iteration allowance. Each
+additional turn requires a completed reply with a failed required-read
+or required-finding check. The batch saves the allowance at admission.
+The existing request schedules, deadlines and spending limits also
+apply to the additional turns. The Swarm inspector shows the saved
+allowance.
+
 For `swarm run --opening-source`, `wairu.subagents.opening_source_max_bytes`
 defaults to 8,192 rendered bytes per writer.
 `opening_source_batch_max_bytes` defaults to 131,072 bytes across the

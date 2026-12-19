@@ -979,6 +979,8 @@ def _batch_detail(batch, roster, requests):
         lines.append(f"Deadline {datetime.fromtimestamp(deadline, timezone.utc).isoformat(timespec='seconds')}")
     if timeout := roster.get("member_timeout_seconds"):
         lines.append(f"Reviewer time limit {timeout:,} seconds after start")
+    if repairs := roster.get("required_evidence_retry_turns"):
+        lines.append(f"Evidence repair allowance · {repairs:,} additional turns per checked reviewer")
     if balance := roster.get("budget_detail"):
         lines.append(balance)
     members_by_ordinal = {member["ordinal"]: member for member in roster["members"]} if requests else {}

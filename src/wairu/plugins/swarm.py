@@ -2363,6 +2363,11 @@ class LocalSwarm:
                         "readers": reader_catalog(scoped),
                         **({"transport": OPERATOR_WORKER_STREAM} if native_stream else {}),
                     }
+                evidence_retries = (
+                    self.plugin.required_evidence_retry_turns
+                    if required_reads and any(required_reads) and not (_parent_effect or checkout_mounts)
+                    and "darwin" not in engine_names and (worker_checkpoint or guarded) else 0
+                )
                 schedule = self._can_schedule()
                 compaction = None
                 compaction_policy = self.worker_compaction
@@ -2644,6 +2649,7 @@ class LocalSwarm:
                         **submission,
                         **({"model_comparison": True} if compare_models else {}),
                         **({"member_required_reads": required_reads} if required_reads else {}),
+                        **({"required_evidence_retry_turns": evidence_retries} if evidence_retries else {}),
                         **({"member_required_findings": member_required_findings}
                            if member_required_findings is not None else {}),
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
@@ -2710,6 +2716,7 @@ class LocalSwarm:
                     worker_tool_schema=worker_tool_schema,
                     member_required_reads=required_reads,
                     member_required_findings=member_required_findings,
+                    required_evidence_retry_turns=evidence_retries,
                     nested_reviewers=nested.get("nested_reviewers"),
                     nested_depth=nested.get("nested_depth"),
                     nested_parent=nested_parent,
@@ -3194,6 +3201,7 @@ class LocalSwarm:
                     worker_tool_schema=manifest.get("worker_tool_schema"),
                     member_required_reads=manifest.get("member_required_reads"),
                     member_required_findings=manifest.get("member_required_findings"),
+                    required_evidence_retry_turns=manifest.get("required_evidence_retry_turns", 0),
                     nested_reviewers=manifest.get("nested_reviewers"),
                     nested_depth=manifest.get("nested_depth"),
                     nested_parent=nested_parent,
@@ -3539,6 +3547,7 @@ class LocalSwarm:
         worker_tool_schema: dict | None = None,
         member_required_reads: list | None = None,
         member_required_findings: list | None = None,
+        required_evidence_retry_turns: int = 0,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
         nested_parent: dict | None = None,
@@ -3855,6 +3864,9 @@ class LocalSwarm:
                     owner_memory=memories.get(ordinal),
                     compaction=None if member_engines and member_engines[ordinal - 1] else worker_compaction,
                     required_reads=tuple(member_required_reads[ordinal - 1]) if member_required_reads else (),
+                    required_evidence_retry_turns=(
+                        required_evidence_retry_turns if member_required_reads and member_required_reads[ordinal - 1] else 0
+                    ),
                     finding_policy=(member_required_findings[ordinal - 1] if member_required_findings is not None else None),
                     nested_reviewers=nested_reviewers,
                     nested_depth=nested_depth,

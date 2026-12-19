@@ -708,7 +708,11 @@ class SubagentRunner:
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
             iteration_limit = max(iteration_limit, repair_at + 1)
-        breaker = _make_circuit_breaker(iteration_limit)
+        evidence_limit = max(
+            iteration_limit,
+            self._max_iterations + (self._recorded_worker.required_evidence_retry_turns if self._recorded_worker else 0),
+        )
+        breaker = _make_circuit_breaker(evidence_limit)
         message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
         if checkpoint is None and self._fork_history and "dialogue" in self._fork_history:
             from wairu.sessions.swarm_history import validate_fork_dialogue
@@ -758,7 +762,7 @@ class SubagentRunner:
             self._checkout and engine.get("scope_limit_continuation")
             and (self._checkout.edit_baseline or engine.get("apply_edit_tool_reserve"))
         )
-        hard_cap = iteration_limit + 3
+        hard_cap = evidence_limit + 3
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
         worker_output = None
@@ -795,6 +799,9 @@ class SubagentRunner:
             focus_reads = min(focus_reads, self._max_tool_rounds - 1)
 
         while True:
+            if iteration_limit <= turns < evidence_limit:
+                result.error = f"reached max_iterations={iteration_limit} without completion"
+                break
             if breaker is not None:
                 check = breaker.check(
                     iteration=turns,
@@ -1012,9 +1019,10 @@ class SubagentRunner:
                     break
                 if not result.read_evidence["verified"]:
                     result.summary = completion
-                    if turns >= iteration_limit:
+                    if turns >= evidence_limit:
                         result.error = "required_read_evidence_missing"
                         break
+                    iteration_limit = max(iteration_limit, turns + 1)
                     message = required_read_prompt(required_reads, review=result.read_evidence, batch_reads=batch_reads)
                     if finding_instruction:
                         message = f"{message}\n\n{finding_instruction}"
@@ -1027,9 +1035,10 @@ class SubagentRunner:
                 if not findings_pass(turn.finding_evidence):
                     result.finding_evidence = turn.finding_evidence
                     result.summary = finding_summary(result.finding_evidence)
-                    if turns >= iteration_limit:
+                    if turns >= evidence_limit:
                         result.error = "required_findings_failed"
                         break
+                    iteration_limit = max(iteration_limit, turns + 1)
                     message = finding_prompt(finding_policy, required_reads, result.finding_evidence)
                     finding_repair = finding_repair_guidance(finding_policy, result.finding_evidence, text)
                     continue

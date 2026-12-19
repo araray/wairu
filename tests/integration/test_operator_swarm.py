@@ -166,6 +166,121 @@ main()
             assert len(reviewer.requests) == 2 and not proofs
 
 
+@pytest.mark.parametrize("stop_before_result", [False, True])
+def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, stop_before_result):
+    from collections import Counter
+
+    from benchmarks import replacement
+
+    assignments = ("repair-finding",) if stop_before_result else ("repair-finding", "still-missing", "unfinished")
+    source = "def fixture_declaration():"
+
+    class Reviewer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.calls = Counter()
+
+        def answer(self, body):
+            messages = body["messages"]
+            task = next(message["content"] for message in messages if message["role"] == "user")
+            [assignment] = [case for case in assignments if case in task]
+            self.calls[assignment] += 1
+            step = self.calls[assignment]
+            if assignment == "unfinished":
+                assert step == 1
+                return "I will investigate the source."
+            if assignment == "still-missing":
+                assert step in (1, 2)
+                if step == 2:
+                    assert "Required evidence is still missing" in messages[-1]["content"]
+                return "The evidence is ready. GOAL_COMPLETE"
+            if step == 1:
+                return "read-fixture", "read_file_lines", {"path": "evidence.py", "offset": 1, "limit": 1}
+            assert step in (2, 3)
+            if step == 2:
+                assert source in replacement.native_feedback(messages, "read-fixture")[-1][1]
+            else:
+                assert "literal_not_verified" in messages[-1]["content"] and source in messages[-1]["content"]
+            finding = {"id": "declaration", "claim": "The first line declares a function.",
+                       "citation": {"range": 1, "line": 1, "quote": source},
+                       "value": "fixture_declaration" if step == 3 else source}
+            return json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "evidence.py").write_text(source + "\n    return 1\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "description": "Verify numbered evidence",
+        "prompt_template": "Run {{item}} for the first line of evidence.py.",
+        "items": list(assignments),
+        "model": f"deepseek:{replacement.MODEL}",
+        "member_required_reads": [[{"path": "evidence.py", "start": 1, "end": 1}]] * len(assignments),
+        "member_required_findings": [{
+            "checks": [{"id": "declaration", "question": "Give the exact identifier on line one.",
+                        "ranges": [1], "literal": "fixture_declaration"}],
+            "correction_excerpt_bytes": 512,
+        }, *([None] * (len(assignments) - 1))],
+    }), encoding="utf-8")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires an installed Wairu entry point")
+    with replacement.serve(reviewer := Reviewer()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile = Path(flags[1])
+        with profile.open("a", encoding="utf-8") as stream:
+            stream.write('\n[wairu.subagents]\nmax_iterations_per_child=1\nrequired_evidence_retry_turns=1\n'
+                         'allow_tools=["read_file_lines"]\n')
+        common = [*flags[:2], "swarm"]
+        launch = [*common, "run", "--manifest", str(manifest)]
+        if stop_before_result:
+            cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+
+async def close_before_repair(self, kind, *args, **kwargs):
+    await add(self, kind, *args, **kwargs)
+    if kind == "turn.closed" and (report := kwargs.get("finding_evidence")):
+        if any(finding.get("issue") for finding in report["findings"]):
+            os._exit(74)
+
+RecordedWorkerTurn.add = close_before_repair
+main()
+"""
+            code, expired, _, error = replacement.invoke(sys.executable, ["-B", "-c", cut, *launch], env, workspace, 70)
+            assert code == 74 and not expired and reviewer.calls == {"repair-finding": 2}, error.decode()
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [batch] = journal.streams(str(workspace), "swarm")
+            profile.write_text(
+                profile.read_text(encoding="utf-8").replace("required_evidence_retry_turns=1",
+                                                             "required_evidence_retry_turns=0"),
+                encoding="utf-8",
+            )
+            code, expired, output, error = replacement.invoke(
+                entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 70,
+            )
+        else:
+            code, expired, output, error = replacement.invoke(entry, launch, env, workspace, 70)
+        assert code == 0 and not expired and not reviewer.failures, (error.decode(), reviewer.failures)
+
+    report = json.loads(output)
+    assert report["generation"] == (2 if stop_before_result else 1) and report["required_evidence_retry_turns"] == 1
+    corrected, *other = report["members"]
+    assert corrected["state"] == "completed" and corrected["result"]["iterations"] == 2
+    if stop_before_result:
+        assert not other and reviewer.calls == {"repair-finding": 3}
+        return
+    missing, unfinished = other
+    assert missing["result"]["error"] == "required_read_evidence_missing" and missing["result"]["iterations"] == 2
+    assert unfinished["state"] == "failed" and unfinished["result"]["iterations"] == 1
+    assert reviewer.calls == {"repair-finding": 3, "still-missing": 2, "unfinished": 1}
+
+
 def test_swarm_cli_can_require_all_workers_to_complete(tmp_path):
     from benchmarks import replacement as fixture
 

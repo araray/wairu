@@ -158,6 +158,7 @@ class RecordedWorker:
     role_reader_tools: tuple[str, ...] | None = None
     on_receipt: Callable[[RecordedWorker, int, str, str, dict, int], None] | None = None
     required_reads: tuple[dict, ...] = ()
+    required_evidence_retry_turns: int = 0
     finding_policy: dict | None = None
     native_stream: bool = False
     draft_check: dict | None = None
@@ -305,6 +306,11 @@ class RecordedWorker:
         requirements = manifest.get("member_required_reads")
         if self.required_reads != (tuple(requirements[self.member - 1]) if requirements else ()):
             raise ValueError("The worker's required reads differ from admission")
+        if (
+            self.required_evidence_retry_turns
+            and self.required_evidence_retry_turns != manifest.get("required_evidence_retry_turns")
+        ):
+            raise ValueError("The worker's evidence repair allowance differs from admission")
         if self.finding_policy != member_finding_policy(manifest, self.member):
             raise ValueError("The worker's required findings differ from admission")
         if self.role_reader_tools is not None or "member_roles" in manifest:
