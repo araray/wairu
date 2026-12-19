@@ -101,7 +101,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.deferred_tools import (
     compact_tool_annotations_from_config, eager_tools_from_config, exact_tool_search_from_config,
-    tool_schema_budget_from_config,
+    tool_schema_budget_from_config, valid_tool_names,
 )
 from wairu.sessions.saved_text_reads import offload_file_feedback_from_config, saved_text_requires_selector_from_config
 from wairu.sessions.headless_prompt import (
@@ -123,6 +123,7 @@ from wairu.sessions.headless_prompt import (
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_edits import (
+    NATIVE_EDIT_TOOLS,
     REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
     REQUIRED_EDIT_VERSION,
     required_edit_completion,
@@ -299,6 +300,7 @@ def print_command(
     retry_provider_at: int | None = None,
     retry_read_timeout: int | None = None,
     spec_workflow_scope: dict | None = None,
+    tool_scope: str | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -354,6 +356,18 @@ def print_command(
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
+    headless_tool_scope = None
+    if tool_scope is not None:
+        headless_tool_scope = sorted(name.strip() for name in tool_scope.split(","))
+        if not valid_tool_names(headless_tool_scope):
+            print("Error: --tool-scope requires distinct comma-separated tool names.", file=sys.stderr)
+            return EXIT_FATAL
+        if darwin_recording is not None or engine not in (None, "lite", "auto"):
+            print("Error: --tool-scope requires a headless Lite turn.", file=sys.stderr)
+            return EXIT_FATAL
+        if resume_turn is None:
+            engine = "lite"
+            record_turn |= not preview_context
     required_findings = None
     if require_findings_path is not None:
         from wairu.sessions.swarm_submissions import read_manifest
@@ -987,6 +1001,10 @@ def print_command(
                 spec_workflow_scope = receipts.opened.get("spec_workflow_scope")
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                pinned_tool_scope = receipts.opened.get("headless_tool_scope")
+                if headless_tool_scope is not None and headless_tool_scope != pinned_tool_scope:
+                    raise UnsettledTurn("contract_changed", "Resume with the originally recorded --tool-scope")
+                headless_tool_scope = pinned_tool_scope
                 pinned_findings = receipts.opened.get("required_findings")
                 if required_findings is not None and contract_digest(required_findings) != contract_digest(pinned_findings):
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded findings manifest")
@@ -1125,6 +1143,16 @@ def print_command(
                     allowed_tools = policy["allowed_tools"]
                 if policy or review_only_names:
                     approval_callback = build_approval_callback(permission_mode, allowed_tools, review_only_names)
+            if headless_tool_scope is not None:
+                effective_tool_allow = [name for name in headless_tool_scope
+                                        if persona_tool_allow is None or name in persona_tool_allow]
+                if not effective_tool_allow:
+                    raise ValueError("No tools in --tool-scope are allowed by the configured persona")
+                saved_check = receipts.opened.get("required_check") if receipts and receipts.opened else None
+                if (require_check or saved_check) and "run_command" not in effective_tool_allow:
+                    raise ValueError("A required check needs run_command in the effective tool scope")
+                if required_edit_paths and not set(effective_tool_allow).intersection(NATIVE_EDIT_TOOLS):
+                    raise ValueError("A required edit needs a native edit tool in the effective tool scope")
             # Old recorded print turns opened with the builtin catalog only.
             # Resolve configured sources for fresh turns and for their own resumes.
             mcp_sources = []
@@ -1176,6 +1204,7 @@ def print_command(
                     "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
+                    **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
@@ -1319,6 +1348,7 @@ def print_command(
                         **({"headless_pause": True} if headless_pause else {}),
                         **({"headless_review": True} if review_tools else {}),
                         **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
+                        **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         headless_approval_policy={"permission_mode": binding_fields["permission_mode"],
                                                   "allowed_tools": binding_fields["allowed_tools"]},
@@ -1397,6 +1427,7 @@ def print_command(
                 **({"darwin_limits": darwin_limits} if darwin_limits is not None else {}),
                 grimoire_config=grimoire_section,
                 persona_tool_allow=persona_tool_allow,
+                **({"tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                 mcp_sources=mcp_sources,
                 **({"program_config": early_config} if program_opt_in else {}),
                 **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
@@ -1646,6 +1677,7 @@ async def _run_headless(
     darwin_verifier: dict[str, Any] | None = None,
     grimoire_config: Optional[dict[str, Any]] = None,
     persona_tool_allow: Optional[list[str]] = None,
+    tool_scope: list[str] | None = None,
     coding_loop: bool = False,
     tool_schema_budget: int = 0,
     tool_schema_eager: frozenset[str] | None = None,
@@ -2220,10 +2252,13 @@ async def _run_headless(
 
             tools_for_prompt = [definition for definition in tools_for_prompt
                                 if scope_tool_allowed(workflow_scope, definition.name)]
+        if persona_tool_allow is not None:
+            tools_for_prompt = [td for td in tools_for_prompt if td.name in persona_tool_allow]
+        if tool_scope is not None:
+            tools_for_prompt = [td for td in tools_for_prompt if td.name in tool_scope]
         if tool_catalog_permission is not None:
             tools_for_prompt = [td for td in tools_for_prompt
-                                if (persona_tool_allow is None or td.name in persona_tool_allow)
-                                and tool_catalog_permission(rune_catalog.inspect_policy(td) if rune_catalog else td)]
+                                if tool_catalog_permission(rune_catalog.inspect_policy(td) if rune_catalog else td)]
         recall = None
         if not opening_preview and draft_context is None and (
             (prompt_profile in HEADLESS_RECALL_PROMPT_VERSIONS and saved_prompt is None)
@@ -2284,6 +2319,7 @@ async def _run_headless(
             # lite headless path too (hidden from the model AND blocked at
             # dispatch), matching the darwin handler's persona gate.
             tool_allow=persona_tool_allow,
+            tool_scope=tool_scope,
             program_config=program_config,
             **enrollment,
         )

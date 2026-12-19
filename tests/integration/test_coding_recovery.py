@@ -390,9 +390,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     host_rejection_case = host_proposal.read_text() if host_proposal.exists() else None
     if host_rejection_case == "legacy" and crash:
         from wairu.cli.commands import print_cmd
+        from wairu.sessions import swarm_source_retirement
         from wairu.sessions.tool_outcomes import TYPED_HOST_TOOL_VALIDATION_POLICY
 
-        print_cmd.HOST_TOOL_VALIDATION_POLICY = TYPED_HOST_TOOL_VALIDATION_POLICY
+        print_cmd.foreground_source_validation = lambda _options: TYPED_HOST_TOOL_VALIDATION_POLICY
+        print_cmd.foreground_argument_repair_options = lambda _profile: {}
+        swarm_source_retirement.source_history_options = lambda *args, **kwargs: {}
     handler_fixture = workspace / "handler-failure"
     handler_case = handler_fixture.read_text() if handler_fixture.exists() else None
     structured_result = {"stdout": ["first", "second"], "stderr": {"warnings": []}, "content": "summary"}
@@ -858,16 +861,25 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         if host_rejection_case is not None:
             assert not feedback and tools
             request = context[-1].content
+            if host_rejection_case == "scope":
+                assert {tool.name for tool in tools} == {"read_file_lines"}
             if request.startswith("=== read_file_lines executed successfully ==="):
                 return {"message": {"role": "assistant", "content": "Read the corrected target."}}
             if request.startswith("Your last native tool proposal was rejected"):
-                assert "a tool call requires a native function envelope" in request
+                if host_rejection_case != "scope":
+                    assert "a tool call requires a native function envelope" in request
                 assert all(not row.tool_calls for row in context)
-                if host_rejection_case == "fixed":
+                if host_rejection_case in {"fixed", "scope"}:
                     return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                         "id": "fixed", "type": "function",
                         "function": {"name": "read_file_lines", "arguments": '{"path":"answer.py"}'},
                     }]}}
+            if host_rejection_case == "scope":
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "outside-scope", "type": "function", "function": {
+                        "name": "patch_file", "arguments": '{"path":"answer.py","old_string":"1","new_string":"2"}',
+                    }},
+                ]}}
             return {"message": {"role": "assistant", "content": "Unverified proposal", "tool_calls": [
                 {"id": "edit", "type": "function", "function": {
                     "name": "patch_file", "arguments": '{"path":"answer.py","old_string":"1","new_string":"2"}',
@@ -2061,6 +2073,40 @@ def test_headless_fresh_default_is_pinned_across_a_restart(workspace):
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     turn.load()
     assert turn.status()["max_tool_rounds"] == 8
+
+
+def test_headless_tool_scope_survives_restart_and_blocks_an_approved_out_of_scope_tool(workspace):
+    (workspace / "host-proposal").write_text("scope")
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write('\n[wairu.protocol]\ntool_role="off"\n')
+    turn = interrupted(workspace, "attempt.settled", launch_options=("--tool-scope", "read_file_lines"))
+    assert turn.status()["headless_tool_scope"] == ["read_file_lines"]
+    assert "patch_file" in turn.opened["headless_approval_policy"]["allowed_tools"]
+    assert not turn.effects and not turn.approvals
+    assert turn.steps[0]["tool_rejection"]["reason"] == "host_validation"
+    sequence = turn.tail
+    resume = ["--resume-turn", turn.id]
+    code, result, error = run_host(workspace, [*resume, "--tool-scope", "read_file_lines,patch_file"])
+    assert code == 1 and result["state"] == "contract_changed", (result, error)
+    assert (workspace / "requests").read_text().splitlines() == ["request"]
+    turn.load()
+    [blocked] = [event for event in turn.journal.events(turn.workspace, "coding", turn.id) if event["seq"] > sequence]
+    assert blocked["kind"] == "recovery.blocked" and blocked["body"]["state"] == "contract_changed"
+
+    code, result, error = run_host(workspace, resume)
+    assert code == 0 and result["response"] == "Read the corrected target.", (result, error)
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+    turn.load()
+    assert len(turn.effects) == 1
+
+
+def test_headless_tool_scope_requires_the_enrolled_verifier_tool(workspace):
+    code, output, error = run_host(workspace, [
+        "-p", PROMPT, "--tool-scope", "read_file_lines", "--require-check", "python verify.py",
+    ], output_format="text")
+    assert code == 1 and "A required check needs run_command" in error, (output, error)
+    assert not (workspace / "requests").exists()
 
 
 def test_headless_recovers_the_admitted_approval_policy(workspace):

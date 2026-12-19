@@ -1481,6 +1481,12 @@ class CodingReceipts(JournalWriter):
                 or body["headless_review_only"] != sorted(body["headless_review_only"])
             ):
                 raise ValueError("Invalid recorded headless review scope")
+            if "headless_tool_scope" in body and (
+                self.stream_category != "coding" or version not in _HEADLESS_CODING_VERSIONS
+                or self.parent or body.get("parent_session")
+                or not valid_tool_names(scope := body["headless_tool_scope"]) or not scope or scope != sorted(scope)
+            ):
+                raise ValueError("Invalid recorded headless tool scope")
             if "headless_approval_catalog" in body and (
                 type(body["headless_approval_catalog"]) is not int
                 or body["headless_approval_catalog"] != HEADLESS_APPROVAL_CATALOG_VERSION
@@ -5968,6 +5974,7 @@ class CodingReceipts(JournalWriter):
                 for request in self.pending_approval_requests()
             ]} if self.opened.get("headless_review") else {}),
             **({"headless_review_only": self.opened["headless_review_only"]} if "headless_review_only" in self.opened else {}),
+            **({"headless_tool_scope": self.opened["headless_tool_scope"]} if "headless_tool_scope" in self.opened else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"required_edits": edits} if (edits := required_edits_report(self)) else {}),
             **({"spec_verification": self.closed["spec_verification"]}

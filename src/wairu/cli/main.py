@@ -315,6 +315,10 @@ def main_callback(
             " auto-approved tools stay eligible. Named tools still require review."
         ),
     ),
+    tool_scope: str | None = typer.Option(
+        None, "--tool-scope", metavar="TOOL[,TOOL...]",
+        help="Limit the visible and callable tools for a headless Lite task. Records the scope on launch.",
+    ),
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose an independent Swarm to a new recorded prompt."),
     swarm_worktree: list[str] = typer.Option(
@@ -598,6 +602,8 @@ def main_callback(
             )
         if not review_only.strip() or any(not part.strip() for part in review_only.split(",")):
             raise typer.BadParameter("--review-only requires nonblank comma-separated tool names.")
+    if tool_scope is not None and print_prompt is None and resume_turn is None:
+        raise typer.BadParameter("--tool-scope requires --print or --resume-turn.")
     if allow_questions and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-questions requires a new headless turn with -p")
     if trace_draft and (print_prompt is None or resume_turn is not None or preview_context or trace_file is None):
@@ -653,6 +659,7 @@ def main_callback(
                 **({"allow_steering": True} if allow_steering else {}),
                 **({"review_tools": True} if review_tools else {}),
                 **({"review_only": review_only} if review_only is not None else {}),
+                **({"tool_scope": tool_scope} if tool_scope is not None else {}),
                 **({"allow_questions": True} if allow_questions else {}),
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),

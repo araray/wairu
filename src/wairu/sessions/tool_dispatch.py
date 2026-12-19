@@ -2627,6 +2627,7 @@ class ToolDispatcher:
         provider_attempts: LastProviderAttempt | None = None,
         moderation: Optional["ModerationGuard"] = None,
         tool_allow: Optional[Iterable[str]] = None,
+        tool_scope: Iterable[str] | None = None,
         continuation_instruction: Optional[str] = None,
         rune_catalog: Optional[Any] = None,
         spend_guard: BudgetGuard | None = None,
@@ -2786,6 +2787,7 @@ class ToolDispatcher:
         self._tool_allowlist: Optional[set[str]] = (
             None if tool_allow is None else {str(name) for name in tool_allow}
         )
+        self._tool_scope = None if tool_scope is None else frozenset(tool_scope)
 
     @property
     def session_id(self) -> str:
@@ -2845,12 +2847,19 @@ class ToolDispatcher:
 
     @property
     def tool_allowlist(self) -> Optional[set[str]]:
-        """The active tool allowlist (``None`` = unrestricted)."""
-        return self._tool_allowlist
+        """The effective tool allowlist for this dispatcher and its delegates."""
+        if self._tool_scope is None:
+            return self._tool_allowlist
+        if self._tool_allowlist is None:
+            return set(self._tool_scope)
+        return self._tool_allowlist & self._tool_scope
 
     def _is_tool_allowed(self, tool_name: str) -> bool:
-        """Whether ``tool_name`` is permitted by the active allowlist (F7)."""
-        return spec_tool_allowed(tool_name) and (self._tool_allowlist is None or tool_name in self._tool_allowlist)
+        return (
+            spec_tool_allowed(tool_name)
+            and (self._tool_allowlist is None or tool_name in self._tool_allowlist)
+            and (self._tool_scope is None or tool_name in self._tool_scope)
+        )
 
     def _tool_is_advertisable(self, definition) -> bool:
         return self._is_tool_allowed(definition.name) and (
@@ -2967,7 +2976,9 @@ class ToolDispatcher:
                 owner = getattr(definition.handler, "__self__", None)
                 origin = owner.name if isinstance(owner, WairuPlugin) else "plugins"
             exposure = "on demand" if definition.name in deferred else "eligible"
-            if not self._is_tool_allowed(definition.name):
+            if self._tool_scope is not None and definition.name not in self._tool_scope:
+                exposure = "outside task scope"
+            elif not self._is_tool_allowed(definition.name):
                 exposure = "persona blocked"
             elif not self._tool_is_advertisable(definition):
                 exposure = "approval blocked"

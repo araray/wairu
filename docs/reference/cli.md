@@ -49,6 +49,7 @@ subcommand; put them after `run` instead.
 | `--output-format text\|json\|jsonl` | See [Headless output](headless-output.md). |
 | `--permission-mode default\|allow-low\|deny-all\|approve-all` | Policy for approval-gated tools. |
 | `--allowed-tools A,B` | Auto-approve these tool names under `default` and `allow-low`. This grants every permitted invocation of the named tool. |
+| `--tool-scope A,B` | Give a recorded headless Lite task only these available tools. Persona restrictions and approval rules still apply. A required check needs `run_command` in scope. Resume reuses the saved list and accepts the flag as an assertion. |
 | `--record-turn` | Record a recoverable Lite or Darwin coding turn. The CLI prints its ID on stderr. |
 | `--resume-turn TURN_ID` | Continue a recorded turn. Takes the prompt and any saved route from the journal. |
 | `--retry-provider-at CURSOR` | With `--resume-turn`, authorize one resend at the reviewed cursor. |
