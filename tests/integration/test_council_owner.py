@@ -1297,11 +1297,11 @@ if __name__ == "__main__":
     else:
         print_cmd._create_llmcore = create
     original = JournalWriter.record
+    original_group = JournalWriter.record_group
     count = 0
 
-    async def record(self, key, kind, body, **kwargs):
+    async def after_receipt(kind, body):
         global count
-        sequence = await original(self, key, kind, body, **kwargs)
         if kind == "seat.returned":
             count += 1
         if (kind == boundary or (boundary == "votes-complete" and count == 2)
@@ -1310,9 +1310,20 @@ if __name__ == "__main__":
                 or (boundary == "stability-seal" and kind == "round.sealed"
                     and body.get("decision", {}).get("stop_reason") == "stable_round_evidence")):
             await pause()
+
+    async def record(self, key, kind, body, **kwargs):
+        sequence = await original(self, key, kind, body, **kwargs)
+        await after_receipt(kind, body)
         return sequence
 
+    async def record_group(self, events):
+        sequences = await original_group(self, events)
+        for _, kind, body in events:
+            await after_receipt(kind, body)
+        return sequences
+
     JournalWriter.record = record
+    JournalWriter.record_group = record_group
     result = CliRunner().invoke(app, command)
     print(result.output, result.exception, flush=True)
     sys.exit(result.exit_code)
