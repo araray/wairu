@@ -5194,6 +5194,7 @@ main()
             assert "private-bad-value" not in json.dumps(snapshot) and "evidence.txt" not in json.dumps(snapshot)
         openings = [row["body"] for row in events if row["kind"] == "turn.opened"]
         assert sum(row.get("retry_argument_at_boundary") is True for row in openings) == int(boundary_enabled)
+        assert all("boundary_argument_repair" not in row["body"] for row in events)
         if boundary_enabled:
             [correction] = [row for row in openings if "rejected before any of its calls ran" in row["prompt"]]
             assert "retry_argument_at_boundary" not in correction

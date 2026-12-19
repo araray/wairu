@@ -1002,9 +1002,11 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid foreground enum repair policy")
             if "retry_argument_at_boundary" in body and (
-                self.stream_category != "coding" or "plan_policy" in body
-                or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
-                or body["retry_argument_at_boundary"] is not True
+                body["retry_argument_at_boundary"] is not True
+                or self.stream_category not in ("coding", "swarm-turn")
+                or (self.stream_category == "coding" and (
+                    "plan_policy" in body or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
+                ))
             ):
                 raise ValueError("Invalid last-round argument repair policy")
             if "saved_text_requires_selector" in body and (
@@ -4766,15 +4768,20 @@ class CodingReceipts(JournalWriter):
         return self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
 
     @property
+    def allows_boundary_argument_extension(self) -> bool:
+        # Swarm uses the same field to admit repair in the next worker iteration.
+        return self.stream_category == "coding" and self.opened.get("retry_argument_at_boundary") is True
+
+    @property
     def boundary_argument_repair_step(self) -> int | None:
-        if self.opened.get("retry_argument_at_boundary") is True:
+        if self.allows_boundary_argument_extension:
             step = self.admitted_tool_round_limit - self.check_round_reserved
             if self.steps.get(step - 1, {}).get("boundary_argument_repair") is True:
                 return step
         return None
 
     def can_extend_argument_rejection(self, step: int, rejection: dict) -> bool:
-        if (self.opened.get("retry_argument_at_boundary") is not True or not self.step_scoped
+        if (not self.allows_boundary_argument_extension or not self.step_scoped
                 or type(step) is not int or step < 0 or step + 1 != self.ordinary_tool_round_limit
                 or self.boundary_argument_repair_step is not None or self.check_reminder_step is not None
                 or step in self.checkpoints or self.check_finish is not None or self.tool_stall):

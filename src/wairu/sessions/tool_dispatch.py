@@ -4781,7 +4781,7 @@ class ToolDispatcher:
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
         check_summary_inputs = None
         saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
-        extra_repair = bool(receipts and receipts.opened.get("retry_argument_at_boundary")
+        extra_repair = bool(receipts and receipts.allows_boundary_argument_extension
                             and receipts.boundary_argument_repair_step is None)
         for _round in range(start, round_limit + findings_limit + extra_repair):
             if _round >= round_limit + findings_limit:
