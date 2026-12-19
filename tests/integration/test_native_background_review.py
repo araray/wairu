@@ -96,10 +96,11 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert "read_swarm_result" in names and "Use read_swarm_result" in request
                 assert "FINAL-SLOW-CHECK." not in request
                 reader = next(row["function"] for row in body["tools"] if row["function"]["name"] == "read_swarm_result")
-                assert "read_bytes" in reader["parameters"]["properties"]
+                assert {"read_bytes", "source_cursor"} <= reader["parameters"]["properties"].keys()
                 assert slow_source not in json.dumps(messages)
                 return "slow-page-one", "read_swarm_result", {
                     "job_id": launch["job_id"], "member": 2, "generation": 1, "read_bytes": 4096,
+                    "source_cursor": "start",
                 }
             if len(second := replacement.native_feedback(messages, "slow-page-two")) == 2:
                 page = json.loads(second[1][1])
@@ -114,7 +115,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert page["next_page"] == 2
                 sources = page["historical_sources"]
                 [quote] = sources["quotes"]
-                assert not sources["budget_limited"] and not sources["page_limited"]
+                assert sources["next_cursor"] is None
                 assert f"> 1|{slow_source}" in quote and "Source \"slow.txt\"" in quote and "Read ID " in quote
                 return "slow-page-two", "read_swarm_result", {
                     "job_id": page["job_id"], "member": page["member"], "generation": page["generation"],

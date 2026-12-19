@@ -11,7 +11,15 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_brief import read_swarm_brief, swarm_brief_command
 from wairu.sessions.swarm_receipts import SwarmReceipts
-from wairu.sessions.swarm_reads import confirm_reads, inspect_read_evidence, prepare_reads, read_receipts, worker_read_quote
+from wairu.sessions.swarm_reads import (
+    READ_PAGE_SIZE,
+    confirm_reads,
+    inspect_read_evidence,
+    page_swarm_read_quotes,
+    prepare_reads,
+    read_receipts,
+    worker_read_quote,
+)
 from wairu.sessions.swarm_view import WorkerResultRef
 from wairu.subagents import SubagentResult
 
@@ -60,6 +68,55 @@ def test_archived_private_worker_read_remains_inspectable_without_a_quote(tmp_pa
     assert receipt["id"] == private
     assert council_sources._checked_read(batch.id, public)["id"] == public
     assert "> 1|Public worker source" in worker_read_quote(inspect_read_evidence(journal, workspace, batch.id, public))
+
+
+async def test_confirmed_source_cursor_continues_across_page_limit_and_large_unicode_read(tmp_path):
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    batch = SwarmReceipts(journal, workspace, "reviewer")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": batch.parent, "description": "Deployment review",
+        "items": ["Release check", "Sibling"], "steering": 1,
+    })
+    await batch.member_event(1, None)
+    await batch.member_event(2, None)
+    sibling = save_read(tmp_path, batch, 2, "sibling.md", "Sibling evidence")
+    expected = [save_read(tmp_path, batch, 1, f"case-{n}.md", f"Release criterion {n}")
+                for n in range(READ_PAGE_SIZE + 2)]
+    body = "🧪" * 4700 + " Final archived criterion."
+    oversized = save_read(tmp_path, batch, 1, "wide.md", body)
+    pending = save_read(tmp_path, batch, 1, "pending.md", "Unknown delivery", delivered=False)
+    await batch.member_event(1, SubagentResult(ok=True, summary="Report with confirmed source reads."))
+    await batch.member_event(2, SubagentResult(ok=True, summary="Sibling report."))
+    await batch.record("close", "batch.closed", {"state": "completed"})
+    ref = WorkerResultRef(batch.id, 1, 1, 4)
+    (tmp_path / "wide.md").write_text("New working copy\n")
+
+    first = page_swarm_read_quotes(journal, workspace, ref, "start", 16_384)
+    assert len(first["quotes"]) == READ_PAGE_SIZE
+    second = page_swarm_read_quotes(journal, workspace, ref, first["next_cursor"], 16_384)
+    quotes = first["quotes"] + second["quotes"]
+    assert len(quotes) == len(expected)
+    assert all(identifier in quote for identifier, quote in zip(expected, quotes, strict=True))
+    assert all(sibling not in quote and pending not in quote for quote in quotes)
+
+    cursor = second["next_cursor"]
+    with pytest.raises(ValueError, match="for this worker result"):
+        page_swarm_read_quotes(journal, workspace, WorkerResultRef(batch.id, 1, 1, 5), cursor, 4096)
+    tiny = page_swarm_read_quotes(journal, workspace, ref, cursor, 10)
+    assert tiny["next_cursor"] == cursor and not tiny["quotes"] and tiny["minimum_read_bytes"] > 10
+
+    fragments = []
+    while cursor is not None:
+        page = page_swarm_read_quotes(journal, workspace, ref, cursor, 4096)
+        [quote] = page["quotes"]
+        assert len(quote.encode("utf-8")) + 2 <= 4096
+        assert oversized in quote and "New working copy" not in quote
+        text = quote.split("\n\n", 1)[1]
+        fragments.append(text if not fragments else text.removeprefix("> "))
+        assert page["next_cursor"] != cursor
+        cursor = page["next_cursor"]
+    assert "".join(fragments) == f"> 1|{body}"
 
 
 async def test_swarm_brief_includes_failed_and_pending_workers_without_reusing_old_results(tmp_path, monkeypatch):

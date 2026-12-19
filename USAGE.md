@@ -2876,6 +2876,13 @@ retrieve verified historical source quotes alongside the report. The quotes
 carry the original rows, revision, and read ID. The agent chooses an allowance
 per call and can cite the archived evidence when the question is about what
 the worker saw. Check the current file revision for workspace changes.
+
+To review a larger archive, ask the agent to call `read_swarm_result`
+with a positive `read_bytes` and `source_cursor="start"`. It can reuse
+`historical_sources.next_cursor` for the same worker and result receipt
+until that cursor is empty. Large archived reads come back in labeled
+fragments so the agent can collect the rest within its next allowance.
+
 Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use
 normal model steps. If a notice will not fit, Wairu defers it to a later step.
