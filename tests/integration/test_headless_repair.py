@@ -83,6 +83,7 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
         plan = json.loads(plan)
         assert plan["source"]["turn_id"] == original and plan["check"]["command"] == command
         assert plan["task_turn_id"] == original
+        assert plan["headless_compaction"]["threshold_bytes"] == 32_768
         assert "diagnostic before the recorded tail" in plan["prompt"] and "example-token-for-redaction" not in plan["prompt"]
         compact, _ = run(["turn", "repair", original, "--plan", "--diagnostic-bytes", "0"], 0)
         assert "diagnostic before the recorded tail" not in json.loads(compact)["prompt"]
@@ -125,5 +126,8 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
         assert frames[-1]["result"]["required_check"]["status"] == "passed"
         assert list(journal.replay(str(workspace), "coding", original)) == before
         assert list(journal.replay(str(workspace), "coding", partial)) == partial_before
+        admission = next(journal.replay(str(workspace), "coding", opened["turn_id"]))["body"]
+        assert admission["headless_compaction"]["threshold_bytes"] == 32_768
+        assert admission["headless_compaction"]["keep_recent"] == 4
         output, _ = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
         assert json.loads(output)["required_check"]["status"] == "passed" and len(script.requests) == 9

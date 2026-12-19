@@ -54,6 +54,8 @@ FOREGROUND_TOKENIZER_FALLBACK_EVENTS = (HEADLESS_TOKENIZER_FALLBACK_EVENT, INTER
 ROLLING_TOKENIZER_FALLBACK_EVENTS = (*FOREGROUND_TOKENIZER_FALLBACK_EVENTS, WORKER_TOKENIZER_FALLBACK_EVENT)
 ROLLING_TOKENIZER_FALLBACK_REASONS = frozenset({"timed_out", "unavailable", "provider_error", "inconsistent_window"})
 DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
+DEFAULT_REPAIR_HISTORY_BYTES = 32_768
+DEFAULT_REPAIR_KEEP_RECENT = 4
 ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
 ROLLING_SKIP_EVENTS = (HEADLESS_COMPACTION_SKIPPED, INTERACTIVE_COMPACTION_SKIPPED, WORKER_COMPACTION_SKIPPED)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -70,6 +72,19 @@ class NativeRollingMeasurementUnavailable(Exception):
 
 def headless_compaction_policy(settings):
     return _foreground_compaction_policy(settings, "headless")
+
+
+def repair_compaction_settings(settings):
+    """Supply a rolling watermark when the operator has no general headless watermark."""
+    settings = {} if settings is None else settings
+    if not isinstance(settings, dict):
+        raise ValueError("wairu.compaction must be a table")
+    default_bytes = settings.get("repair_history_bytes", DEFAULT_REPAIR_HISTORY_BYTES)
+    if type(default_bytes) is not int or not 0 <= default_bytes < 2**53:
+        raise ValueError("wairu.compaction.repair_history_bytes must be a nonnegative byte count")
+    if not default_bytes or {"headless_threshold_tokens", "headless_threshold_bytes"} & settings.keys():
+        return settings
+    return {"keep_recent": DEFAULT_REPAIR_KEEP_RECENT, **settings, "headless_threshold_bytes": default_bytes}
 
 
 def interactive_compaction_policy(settings):

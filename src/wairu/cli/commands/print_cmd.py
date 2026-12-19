@@ -874,12 +874,14 @@ def print_command(
         direct_input_window = False
         settings = wairu_config.get("compaction")
         if record_turn:
-            from wairu.sessions.headless_compaction import headless_compaction_policy
+            from wairu.sessions.headless_compaction import headless_compaction_policy, repair_compaction_settings
             from wairu.sessions.swarm_source_retirement import (
                 recent_source_retirement_enabled,
                 source_history_options,
             )
 
+            if repair_plan is not None:
+                settings = repair_compaction_settings(settings)
             headless_compaction = headless_compaction_policy(settings)
             recent_source_retirement = (
                 resume_turn is None and effective_engine == "lite" and recent_source_retirement_enabled(settings)

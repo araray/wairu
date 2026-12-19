@@ -57,7 +57,12 @@ def test_native_numbered_feedback_keeps_source_and_cursor_after_restart(tmp_path
             assert bool("\n" not in reply[1] and "♞" in reply[1]) is compact
             if len(self.requests) == 2:
                 self.pages.append(reply[1])
-                return "page-2", "read_file_lines", first["next_read"]
+                cues = [line for entry in messages for line in (entry.get("content") or "").splitlines()
+                        if line.startswith("To continue, call read_file_lines with these continuation arguments: ")]
+                [cue] = cues
+                arguments = json.loads(cue.split("continuation arguments: ", 1)[1])
+                assert arguments == {**first["next_read"], "path": "source.py"}
+                return "page-2", "read_file_lines", arguments
             assert len(self.requests) == 3 and reply[1] == self.pages[0]
             [_, second] = fixture.native_feedback(messages, "page-2")
             page = json.loads(second[1])
@@ -100,10 +105,11 @@ main()
         turn = CodingReceipts(journal, str(workspace), stream["id"])
         turn.load()
         assert turn.opened["compact_numbered_feedback"] is compact
+        assert turn.opened["numbered_read_guidance"] == 2
         key = turn.call_key(0, "page-1")
         original_at = turn.result_sequences[key]
         assert bool(turn.results[key]["result"].get("compact_line_json")) is compact
-        profile.write_text(base + f"compact_numbered_feedback={str(not compact).lower()}\n")
+        profile.write_text(base + f"compact_numbered_feedback={str(not compact).lower()}\nnumbered_page_guidance=false\n")
         frames = cli([str(entry), *launch, "--resume-turn", turn.id], 0)
         assert frames[-1]["status"] == "ok"
         turn.load()

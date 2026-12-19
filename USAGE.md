@@ -15430,6 +15430,14 @@ from each retained verifier stream. Zero carries the structured
 diagnostics alone. `--plan` reads the same evidence
 without contacting a provider or opening a turn.
 
+Repairs use the configured headless compaction watermarks. Without one,
+they use a 32 KiB estimated message watermark with four recent messages.
+`[wairu.compaction].repair_history_bytes` changes this fallback. Set it
+to `0` to disable the fallback and use `keep_recent` to change the retained
+suffix. `--plan` reports the effective `headless_compaction` policy. The
+watermark triggers compaction of settled history. The current native
+tool result and original task can still require a larger request.
+
 In a reserved Lite turn with `--require-edit`, Wairu switches to a
 tools-disabled summary once all required paths have edits and the final
 verifier passes on that work. Wairu saves the decision for the turn, so a

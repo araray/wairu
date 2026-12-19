@@ -351,16 +351,21 @@ def repair_turn(
 
     if output_format not in OUTPUT_FORMATS:
         raise typer.BadParameter("Choose text, json or jsonl for --output-format.")
+    settings = ctx.obj or {}
     try:
         repair = read_headless_repair(default_journal(), str(Path.cwd().resolve()), turn_id,
                                      diagnostic_bytes=diagnostic_bytes, instruction=instruction)
+        if plan:
+            from wairu.sessions.headless_compaction import headless_compaction_policy, repair_compaction_settings
+
+            compaction = (settings.get("early_config") or {}).get("wairu", {}).get("compaction")
+            repair["headless_compaction"] = headless_compaction_policy(repair_compaction_settings(compaction))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     rounds = max_tool_rounds if max_tool_rounds is not None else repair["max_tool_rounds"]
     if plan:
         typer.echo(json.dumps({**repair, "max_tool_rounds": rounds}, ensure_ascii=False, indent=2))
         return
-    settings = ctx.obj or {}
     check = repair["check"]
     options = dict(
         prompt=repair["prompt"], config=settings.get("config_path"), early_config=settings.get("early_config"),
