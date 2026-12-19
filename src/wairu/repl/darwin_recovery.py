@@ -34,6 +34,7 @@ from wairu.sessions.darwin_read_observation import (
     read_observation_limit,
     read_post_hook_scope,
     recover_read_decisions,
+    swarm_result_observation_limit,
 )
 from wairu.sessions.darwin_parent_spending import (
     PARENT_SPEND,
@@ -204,6 +205,26 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
     return None
 
 
+async def _swarm_result_reader(session, manager, recording, tools):
+    from wairu.plugins.builtin.jobs import ProcessJobsPlugin
+    from wairu.sessions.process_jobs import READ_SWARM_RESULT
+    from wairu.sessions.tool_dispatch import _native_job_plugin
+
+    definition = next((tool for tool in tools if tool.name == READ_SWARM_RESULT), None)
+    if definition is None:
+        plugin = ProcessJobsPlugin({"background_reviews": True})
+        await plugin.initialize()
+        await plugin.on_session_start(recording.writer.parent)
+        definition = next((tool for tool in plugin.get_tools() if tool.name == READ_SWARM_RESULT), None)
+    else:
+        plugin = _native_job_plugin(definition, READ_SWARM_RESULT)
+    jobs = plugin.jobs if plugin is not None else None
+    if (definition is None or jobs is None or jobs.workspace != recording.writer.workspace
+            or jobs.owner != recording.writer.parent or not _register_repl_tool(session, manager, definition)):
+        raise ValueError("Restore the native Swarm result reader for this recorded Darwin conversation.")
+    return definition
+
+
 async def start_recorded_darwin(
     session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
@@ -285,6 +306,13 @@ async def start_recorded_darwin(
             raise ValueError("The installed llmcore cannot continue a recorded file read at OBSERVE.")
         darwin_config["repl_read_observation_bytes"] = read_bytes
         darwin_config["observe_workspace_searches"] = observe_workspace_searches(cfg, default=True)
+    from wairu.sessions.process_jobs import READ_SWARM_RESULT
+
+    allowed = getattr(session._active_persona, "tool_allow", None)
+    if (swarm_bytes := swarm_result_observation_limit(cfg)) and (allowed is None or READ_SWARM_RESULT in allowed):
+        if getattr(cycle, "supports_observe_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot recover recorded Darwin Swarm result reads.")
+        darwin_config["repl_swarm_result_observation_bytes"] = swarm_bytes
     if recover_read_decisions(cfg):
         darwin_config["recover_read_decisions"] = True
         check_read_decision_policy(darwin_config, cycle, headless=False)
@@ -752,6 +780,11 @@ async def _drive(session, manager, recording, route, check) -> str:
         )
         coordination = {name for name in (council_name, swarm_name) if name is not None}
         admitted_tools = set(coordination)
+        if swarm_result_observation_limit(opening["darwin_config"]):
+            definition = await _swarm_result_reader(session, manager, recording, tools)
+            admitted_tools.add(definition.name)
+            if not any(tool.name == definition.name for tool in tools):
+                tools = (*tools, definition)
         if opening.get("editor_reader"):
             definition = (
                 session._tool_dispatcher.darwin_editor_reader(recording.writer.workspace)

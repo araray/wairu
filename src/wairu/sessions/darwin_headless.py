@@ -337,6 +337,7 @@ async def run_headless_darwin_turn(
             observe_workspace_searches,
             read_observation_limit,
             read_post_hook_scope,
+            swarm_result_observation_limit,
         )
         from wairu.sessions.darwin_recording import (
             DARWIN_COORDINATION_OBSERVATION_VERSION,
@@ -368,6 +369,7 @@ async def run_headless_darwin_turn(
         correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
         observe_file_edits = policy_file_review or (interactive is not None and darwin_config.get("repl_observe_file_edits") is True)
         read_observation_bytes = read_observation_limit(darwin_config, headless=interactive is None)
+        swarm_result_bytes = swarm_result_observation_limit(darwin_config) if interactive is not None else 0
         shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
         record_due_local_hooks = (interactive is not None or policy_effect_review) and (
             recording.opening.get("local_hook_recovery") is True
@@ -379,6 +381,7 @@ async def run_headless_darwin_turn(
         ], **({"edit_path_correction": 1} if correct_edit_prefixes else {}),
            **({"edit_observation": 1} if observe_file_edits else {}),
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
+           **({"swarm_result_observation_bytes": swarm_result_bytes} if swarm_result_bytes else {}),
            **({"retire_stale_tool_sources": True} if darwin_config.get("retire_stale_tool_sources") is True else {}),
            **({"retire_whole_file_sources": True} if darwin_config.get("retire_whole_file_sources") is True else {}),
            **({"live_source_limits": darwin_config["live_source_limits"]} if "live_source_limits" in darwin_config else {}),
@@ -420,14 +423,14 @@ async def run_headless_darwin_turn(
         supports_observe_resume = (interactive is not None or policy_effect_review or read_observation_bytes > 0) and getattr(
             cycle, "supports_observe_resume", False,
         ) is True
-        if read_observation_bytes or earlier.get(READ_OBSERVATION) is not None:
-            if not (read_observation_bytes and supports_observe_resume):
-                raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin file read.")
+        if read_observation_bytes or swarm_result_bytes or earlier.get(READ_OBSERVATION) is not None:
+            if not ((read_observation_bytes or swarm_result_bytes) and supports_observe_resume):
+                raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin read.")
             from wairu.sessions.saved_commands import approval_evidence_allowed
 
             read_observation = DarwinReadObservation(
                 recording, read_observation_bytes, checkpoint_limits, partial(approval_evidence_allowed, llmcore),
-                workspace_searches=observes_searches,
+                workspace_searches=observes_searches, swarm_result_bytes=swarm_result_bytes,
             )
         observe_shell_results = supports_observe_resume and (interactive is not None or policy_shell_review)
         if earlier.get("pending_shell_observation") and not observe_shell_results:
@@ -586,7 +589,9 @@ async def run_headless_darwin_turn(
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
         if (saved_read := earlier.get(READ_OBSERVATION)) is not None:
             eligible_readers = {
-                tool.name for tool in tools if is_observation_reader(tool, workspace_searches=observes_searches)
+                tool.name for tool in tools if is_observation_reader(
+                    tool, workspace_searches=observes_searches, swarm_results=bool(swarm_result_bytes),
+                )
                 and (persona_tool_allow is None or tool.name in persona_tool_allow)
             }
             if source_history is not None and source_history.plain_enabled and (

@@ -4827,13 +4827,16 @@ class REPLSession:
         from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL
         from wairu.plugins.patch_files import PATCH_FILES
         from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL
+        from wairu.sessions.process_jobs import READ_SWARM_RESULT
 
         allowed = getattr(self._active_persona, "tool_allow", None)
         registry = getattr(manager, "_tool_manager", None)
         unavailable = {COUNCIL_CONSULT_TOOL, "agent_swarm", DIALOGUE_LOOKUP_TOOL} - admitted_tools
+        plugins = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
+        if READ_SWARM_RESULT not in admitted_tools and not any(tool.name == READ_SWARM_RESULT for tool in plugins):
+            unavailable.add(READ_SWARM_RESULT)
         if PATCH_FILES not in admitted_tools:
             editor = getattr(self._ui, "requires_recorded_darwin", False) is True
-            plugins = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
             if editor or not any(tool.name == PATCH_FILES for tool in plugins):
                 unavailable.add(PATCH_FILES)
         if unavailable and callable(names := getattr(registry, "get_tool_names", None)):

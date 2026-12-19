@@ -766,7 +766,13 @@ def wrap_wairu_tool_calls(registry: Any) -> bool:
                 if call.read_post_hook is not None:
                     await call.read_post_hook(state, tool_call, result, plain)
                 elif (call.source_read or plain is not None) and usage.read_observation is not None:
-                    await usage.read_observation.save(state, tool_call, result, **({"plain": plain} if plain else {}))
+                    saved = await usage.read_observation.save(state, tool_call, result, **({"plain": plain} if plain else {}))
+                    if not saved and _swarm_archive_proposal(tool_call.name, tool_call.arguments):
+                        return result.model_copy(update={
+                            "content": "Wairu could not retain the Council proposal under this turn's read policy. "
+                                       "Propose the receipt in a separate call without returning archived quotes.",
+                            "is_error": True, "error_type": "tool_reported",
+                        })
             if not call.succeeded and not result.is_error:
                 return result.model_copy(update={"is_error": True})
             return result
@@ -1596,6 +1602,12 @@ def _argument_retry_message(error: ValueError, issue: dict, schema: dict) -> str
     return " ".join(part for part in details if part)
 
 
+def _swarm_archive_proposal(name, arguments):
+    from wairu.sessions.process_jobs import READ_SWARM_RESULT
+
+    return name == READ_SWARM_RESULT and ("council_read_id" in arguments or "council_seats" in arguments)
+
+
 def _rejected_arguments(message: str) -> Any:
     if _host_tool_outcome.get() is not None:
         try:
@@ -1697,6 +1709,7 @@ def build_darwin_tool_handler(
     from wairu.sessions.darwin_approval import StaleDarwinFileReview, recorded_local_shell
     from wairu.sessions.darwin_effects import approved_file_image
     from wairu.sessions.darwin_read_observation import WORKSPACE_SEARCH_READERS, is_observation_reader
+    from wairu.sessions.process_jobs import READ_SWARM_RESULT
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
@@ -1720,7 +1733,7 @@ def build_darwin_tool_handler(
     batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
     records_headless_edit = (policy_file_review and metadata["requires_approval"] and not idempotent
                              and (native_edit or (batch is not None and batch.workspace_only)))
-    source_read = is_observation_reader(tool_def, workspace_searches=True)
+    source_read = is_observation_reader(tool_def, workspace_searches=True, swarm_results=True)
     plain_reader = name == "read_file" and _is_builtin_whole_file_reader(tool_def)
     records_headless_hooks = (records_headless_edit or swarm is not None or private_council is not None
                               or (policy_shell_review and recorded_local_shell(tool_def)))
@@ -1760,7 +1773,8 @@ def build_darwin_tool_handler(
         usage = _usage_observer.get()
         record_plain = plain_reader and usage is not None and usage.source_history is not None and usage.source_history.plain_enabled
         record_source = (source_read and usage is not None and usage.read_observation is not None
-                         and (name not in WORKSPACE_SEARCH_READERS or usage.read_observation.workspace_searches))
+                         and (name not in WORKSPACE_SEARCH_READERS or usage.read_observation.workspace_searches)
+                         and (name != READ_SWARM_RESULT or usage.read_observation.swarm_result_bytes))
         if usage is not None:
             usage.admit()
         risk = metadata["risk_level"]
@@ -1785,6 +1799,9 @@ def build_darwin_tool_handler(
             issue = argument_schema_issue(error, name)
             _emit_outcome(on_outcome, name, False, False, argument_issue=issue)
             return _rejected_arguments(_argument_retry_message(error, issue, schema))
+        if _swarm_archive_proposal(name, arguments) and not record_source:
+            _emit_outcome(on_outcome, name, False, False)
+            return _rejected_arguments("Use recorded Darwin with a positive Swarm result observation allowance for a Council proposal.")
         if restored_review and approvals.pending.get("invalidated"):
             return stale_review_result()
         edit_path = None
@@ -2212,6 +2229,8 @@ def build_darwin_tool_handler(
             from wairu.sessions.swarm_parent import darwin_swarm_tool_return
 
             return darwin_swarm_tool_return(structured)
+        if name == READ_SWARM_RESULT and ok and record_source:
+            return json.dumps(structured, ensure_ascii=False)
         if ok or shell_detached(name, result):
             return structured
         if not returned:

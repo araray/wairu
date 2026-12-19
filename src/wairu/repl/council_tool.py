@@ -214,8 +214,8 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
         )
         from wairu.sessions.journal import default_journal
 
-        if engine != "lite" or not session._record_coding_turns:
-            raise ValueError("Use recorded Lite to review a proposed archived Council read.")
+        if engine == "lite" and not session._record_coding_turns:
+            raise ValueError("Use a recorded conversation to review a proposed archived Council read.")
         if (flags - {"--require-source-citations"} or citations or reads or receipts or dialogue or drafts
                 or draft_paths or source_ref is not None or parent_evidence_bytes is not None):
             raise ValueError("An archived read proposal uses its own source scope and per-call approval.")

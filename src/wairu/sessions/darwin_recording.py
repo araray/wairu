@@ -32,6 +32,7 @@ from wairu.sessions.darwin_read_observation import (
     observe_workspace_searches,
     read_observation_metadata,
     read_observation_limit,
+    swarm_result_observation_limit,
     recover_read_decisions,
 )
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
@@ -429,6 +430,10 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
+            if "repl_swarm_result_observation_bytes" in config and (
+                not interactive or not swarm_result_observation_limit(config)
+            ):
+                raise ValueError("A recorded Swarm result reader requires a positive interactive observation allowance.")
             if observe_workspace_searches(config) and not read_observation_limit(config, headless=not interactive):
                 raise ValueError("Recorded Darwin workspace searches require a read-observation byte limit.")
             if "retire_stale_tool_sources" in config and (

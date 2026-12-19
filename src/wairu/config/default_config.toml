@@ -242,6 +242,8 @@ repl_history_bytes = 8192
 # Journal a bounded local source read before its Darwin iteration settles.
 # Zero disables this. Each surface pins its byte limit when a recorded turn opens.
 repl_read_observation_bytes = 0
+# Verified Swarm results in recorded Darwin chat, including Council proposals.
+repl_swarm_result_observation_bytes = 24576
 headless_read_observation_bytes = 0
 # Include scoped glob and grep when a new recorded turn has a read-observation limit.
 observe_workspace_searches = true
