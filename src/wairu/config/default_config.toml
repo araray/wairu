@@ -460,6 +460,8 @@ interactive_native_response_repair = false
 # preserve_responses_tool_cache = true
 # Run exact local required checks under a recoverable supervisor in new recorded headless Lite turns.
 # supervise_required_check = true
+# Offer the exact command when a reserved verifier reply omits or rejects its tool call.
+# local_verifier_fallback = true  # defaults to true when run_command is scoped to admitted verifiers
 # Preserve the role and full assignment before the first guarded Lite worker send.
 # require_guarded_opening_input = true
 # Also preserve the assignment and enforce the verified window on guarded follow-ups.

@@ -305,6 +305,14 @@ reserved verifier, permissions, and any spending budget. Set it to
 `false` to keep the ordinary round limit without this allowance. Resume
 uses the setting recorded at the start of the turn.
 
+Set `wairu.protocol.local_verifier_fallback = true` to let a recorded
+Lite turn offer the exact reserved verifier after a settled reply
+omits or rejects its tool call. It defaults to `true` when
+`verifier_only_run_command = true`, and to `false` otherwise. The
+local offer follows normal shell approval and uses the configured
+command, timeout and output tail. Reopening the turn recovers the
+same offer or result.
+
 Focused managed writers can reopen the numbered reader after a
 literal replacement is rejected. Set
 `wairu.protocol.focused_anchor_read_retry = false` to disable all

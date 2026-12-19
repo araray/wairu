@@ -167,6 +167,7 @@ _COUNCIL_STATUSES = frozenset(
 _RECEIPT_KINDS = frozenset({
     SETTLEMENT_EVENT,
     "attempt.reconciled", "effect.reconciled", "feedback.compacted", "feedback.offloaded", "tools.stalled",
+    "check.local_fallback",
     *TOOL_COMPACTION_EVENTS,
     "turn.replayed", "turn.suspended", "turn.cancelled", "turn.paused", "turn.resumed",
 })

@@ -132,6 +132,7 @@ from wairu.sessions.required_check import (
     valid_checkpoints,
     valid_ready_file_evidence,
     valid_required_check_evidence,
+    verifier_arguments,
 )
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
 from wairu.sessions.shell_grants import (
@@ -729,6 +730,7 @@ class CodingReceipts(JournalWriter):
         self.response_repair: dict[str, Any] | None = None
         self.findings_repairs: dict[int, dict] = {}
         self.check_reminder_step: int | None = None
+        self.local_verifier_fallback: dict[str, Any] | None = None
         self.edit_reminder_step: int | None = None
         self.checkpoints: dict[int, int] = {}
         self.before_completion: int | None = None
@@ -1090,6 +1092,11 @@ class CodingReceipts(JournalWriter):
             if version in RESERVED_CHECK_TURN_VERSIONS:
                 if type(limit) is not int or limit < 2 or body.get("tool_limit_synthesis") not in TOOL_LIMIT_SYNTHESIS_POLICIES:
                     raise ValueError("A reserved check requires ordinary tool rounds and final synthesis")
+            if "local_verifier_fallback" in body and (
+                self.stream_category != "coding" or version not in RESERVED_CHECK_TURN_VERSIONS
+                or body["local_verifier_fallback"] is not True
+            ):
+                raise ValueError("A local verifier fallback requires a reserved coding check")
             if "check_after_rounds" in body or version in CHECKPOINT_TURN_VERSIONS:
                 if (version not in (*CHECKPOINT_TURN_VERSIONS, *CHECK_FINISH_TURN_VERSIONS)
                         or not valid_check_after_rounds(body.get("check_after_rounds"), limit)):
@@ -1975,6 +1982,14 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded required-check reminder")
             self.check_reminder_step = step
+        elif kind == "check.local_fallback":
+            step = body.get("step")
+            candidate = self.local_verifier_candidate(step)
+            if candidate is None or body != candidate or type(body.get("model_result_sequence")) is not int:
+                raise ValueError("A local verifier needs its original settled verifier request")
+            self.local_verifier_fallback = {**body, "sequence": sequence}
+            self.steps[step] = {**self.steps[step], "calls": [body["call"]]}
+            self.step_sequences[step] = sequence
         elif kind == "attempt.started":
             if "findings_guidance_bytes" in body:
                 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
@@ -4175,6 +4190,8 @@ class CodingReceipts(JournalWriter):
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
+        if kind == "check.local_fallback" and body != self.local_verifier_candidate(body.get("step")):
+            raise ValueError("A local verifier needs its original settled verifier request")
         if kind == "findings.repair_requested":
             from wairu.sessions.turn_findings import findings_repair_candidate
 
@@ -4969,6 +4986,23 @@ class CodingReceipts(JournalWriter):
     def _passing_check_before(self, step: int) -> dict | None:
         check = required_check_report(self)
         return check if check and check["status"] == "passed" and check["step"] == step - 1 else None
+
+    def local_verifier_candidate(self, step: int | None) -> dict | None:
+        if (self.opened.get("local_verifier_fallback") is not True or not self.step_scoped
+                or type(step) is not int or step != self.check_reminder_step
+                or self.local_verifier_fallback is not None or self.inflight is not None
+                or self.closed is not None or self.cancelled or self.paused or self.archive_request or self.archived
+                or not (settled := self.steps.get(step)) or settled["calls"] or not _valid_digest(settled.get("history"))
+                or step != max(self.steps) or not check_reminder_needed(self)):
+            return None
+        finish = settled.get("stream_finish_reason") or settled.get("buffered_finish_reason")
+        if not settled.get("tool_rejection") and finish != "stop":
+            return None
+        return {
+            "step": step, "model_result_sequence": self.step_sequences[step],
+            "call": {"id": f"wairu-verifier-{self.id}-{step}", "name": "run_command",
+                     "arguments": verifier_arguments(self.opened, self.opened["required_check"])},
+        }
 
     @property
     def check_summary_step(self) -> int:
@@ -6074,6 +6108,8 @@ class CodingReceipts(JournalWriter):
                if self.closed and "spec_verification" in self.closed else {}),
             **self.checkpoint_status_fields(),
             **({"check_finish": self.check_finish} if self.check_finish is not None else {}),
+            **({"local_verifier_fallback": {key: self.local_verifier_fallback[key] for key in
+                ("step", "model_result_sequence", "sequence")}} if self.local_verifier_fallback else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"truncated_tool_stream": True} if self.truncated_tool_stream else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),

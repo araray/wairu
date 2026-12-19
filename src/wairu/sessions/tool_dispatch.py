@@ -3821,6 +3821,7 @@ class ToolDispatcher:
             CHECK_REMINDER_VERSIONS,
             CHECKPOINT_NO_RESULT_PROMPT,
             CHECKPOINT_PROMPT,
+            LOCAL_VERIFIER_FEEDBACK,
             REJECTED_PROPOSAL_CHECK_GUIDANCE,
             SMOKE_CHECK_FEEDBACK,
             STALL_CHECK_GUIDANCE,
@@ -4496,6 +4497,8 @@ class ToolDispatcher:
                 runtime["native_argument_enum_repair_hint"] = enum_repair_policy
             if receipts.opened.get("retry_argument_at_boundary") is True:
                 runtime["retry_argument_at_boundary"] = True
+            if receipts.opened.get("local_verifier_fallback") is True:
+                runtime["local_verifier_fallback"] = True
             if worker_turn and worker_turn.opened.get("focused_revision_read_retry"):
                 runtime["focused_revision_read_retry"] = True
             if worker_turn and worker_turn.opened.get("focused_batch_anchor_read_retry"):
@@ -4791,6 +4794,8 @@ class ToolDispatcher:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name != "read_file_lines"] or None
             checkpoint_round = check_reminder_enabled and _round in receipts.checkpoints
             verifier_round = checkpoint_round or _round == check_step
+            allow_local_verifier = bool(receipts and _round == check_step and receipts.opened.get("local_verifier_fallback"))
+            local_verifier = bool(allow_local_verifier and receipts.local_verifier_fallback)
             if check_step is not None and _round >= check_step:
                 llmcore_tools = None
             ordinary_tools, ordinary_exclusive = llmcore_tools, exclusive
@@ -4960,7 +4965,7 @@ class ToolDispatcher:
                 hidden_preview = (tool_stall is not None or response_schema is not None or _round == redraft_step
                                   or findings_limit > 0)
                 # A verifier can supersede early answers. Release tool text after the group settles.
-                deferred_check_text = (checkpoint_round or provisional_check or provisional_edit) and not hidden_preview
+                deferred_check_text = (checkpoint_round or provisional_check or provisional_edit or allow_local_verifier) and not hidden_preview
                 self._suppress_model_text = hidden_preview or deferred_check_text
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
@@ -5091,7 +5096,7 @@ class ToolDispatcher:
                 proposal_tools = [tool for tool in llmcore_tools or () if tool.name != SAVED_TEXT_READ_TOOL] or None
             tool_calls = []
             request_id = None
-            rejected_round = bool(cached and cached.get("tool_round_rejected"))
+            rejected_round = bool(cached and cached.get("tool_round_rejected") and not local_verifier)
             reply = saved or (self._stream_completion if not cached else None)
             trace_settlement = (
                 receipts and not cached and self._recorder and self._recorder.captures_model_settlement
@@ -5110,7 +5115,7 @@ class ToolDispatcher:
                 reason = getattr(reply.usage, "finish_reason", None)
                 buffered_finish = reason if reason in ("stop", "length") else None
             finish_reason = stream_finish or buffered_finish
-            tool_rejection = cached.get("tool_rejection") if cached else None
+            tool_rejection = cached.get("tool_rejection") if cached and not local_verifier else None
             # [wairu.protocol] tools_disabled_stream_rejection: consume a
             # verified llmcore rejection receipt on a tools-disabled round
             # (empty active catalog).  The step stays a rejected model step
@@ -5403,7 +5408,7 @@ class ToolDispatcher:
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif (tool_calls or tool_rejection or follow_input or response_schema or redraft or edit_repair or needs_check
-                      or findings_limit or checkpoint_round) and reply is None:
+                      or findings_limit or checkpoint_round or allow_local_verifier) and reply is None:
                     history = await self._history_digest()
                 if receipts.interactive and not tool_calls and not rejected_round and not checkpoint_round and not edit_repair:
                     from wairu.sessions.session_forks import capture_fork_boundary
@@ -5429,7 +5434,7 @@ class ToolDispatcher:
                                 recovered=saved is not None, session=saved_session,
                             )} if worker_turn else {}),
                             runtime=runtime_digest,
-                            history=history if (tool_calls or tool_rejection or worker_turn or follow_input or retry_cutoff
+                            history=history if (tool_calls or tool_rejection or worker_turn or follow_input or retry_cutoff or allow_local_verifier
                                                 or response_schema or redraft or edit_repair or needs_check
                                                 or findings_limit or checkpoint_round) else None,
                             **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
@@ -5471,6 +5476,16 @@ class ToolDispatcher:
                     self._recorder.receipt("attempt.reconciled", receipts.tail)
                 if (saved or deferred_check_text) and tool_calls and finish_reason == "tool_calls" and response_text:
                     await self._emit_token(response_text)
+            if allow_local_verifier and (fallback := receipts.local_verifier_candidate(_round)):
+                if saved_answer_only:
+                    raise SavedAnswerNeedsReview
+                await receipts.add("check.local_fallback", str(_round), **fallback)
+                if self._recorder:
+                    self._recorder.receipt("check.local_fallback", receipts.tail)
+                tool_calls = [fallback["call"]]
+                local_verifier = True
+            if local_verifier:
+                response_text, tool_rejection = "", None
             if not tool_calls:
                 if repair_catalog is not None:
                     llmcore_tools = repair_catalog
@@ -5826,7 +5841,7 @@ class ToolDispatcher:
                     for result in round_results
                 ]
             reader_callable = bool(output_reader and any(tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or ()))
-            feedback_messages = self._build_tool_feedback_messages(
+            feedback_messages = None if local_verifier else self._build_tool_feedback_messages(
                 tool_calls, feedback_results, output_reader=reader_callable, include_error_code=include_error_code,
             )
             if feedback_messages is not None and self._context_window is not None:
@@ -5924,6 +5939,8 @@ class ToolDispatcher:
                     continuation += f"\n\n{check_hint}"
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
+            if local_verifier:
+                continuation = f"{LOCAL_VERIFIER_FEEDBACK}\n\n{continuation}"
             if worker_turn and not tool_stall and not limit_reached:
                 if worker_turn.settled_focused_patch_read(_round):
                     continuation += (

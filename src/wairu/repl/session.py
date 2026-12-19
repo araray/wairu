@@ -82,6 +82,7 @@ from wairu.sessions.required_check import (
     RESERVED_CHECK_FIELDS,
     RequiredCheckOverride,
     RequiredCheckSelection,
+    local_verifier_fallback_fields,
     pinned_verifier_arguments,
     read_workspace_check_selection,
     required_check_completion,
@@ -2317,6 +2318,7 @@ class REPLSession:
                 )
                 response_fields.update(required_check=spec_check, reserve_check_round=True,
                                        reserved_check_guidance=True, verifier_only_run_command=True)
+                response_fields.update(local_verifier_fallback_fields(protocol, scoped=True))
                 if timeout is not None:
                     response_fields["required_check_timeout"] = timeout
             elif spec_workflow_scope is None and self.required_check is not None and not planning and participant_guidance is None:

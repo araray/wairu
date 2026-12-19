@@ -505,6 +505,12 @@ class CodingFrames:
                       **origin)
         elif kind == "check.finish":
             self.emit(kind, step=body["step"], result_sequence=body["result_sequence"], **origin)
+        elif kind == "check.local_fallback":
+            step, call = body["step"], body["call"]
+            self.emit(kind, step=step, model_result_sequence=body["model_result_sequence"], **origin)
+            self._legacy_steps[call["id"]] = step
+            self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"],
+                      source="local_verifier", **origin)
         elif kind == "check.repair_needed":
             self.emit(kind, step=body["step"], result_sequence=body["result_sequence"],
                       unconfirmed_edit_count=sum(row["state"] != "after" for row in body["inputs"]), **origin)

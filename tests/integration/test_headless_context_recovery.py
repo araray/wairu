@@ -2881,6 +2881,199 @@ next_main()
     assert len(turn.approvals) == 1 and len(turn.results) == 1
 
 
+@pytest.mark.parametrize("mode", ["declined-offer-cut", "wrong-result-cut", "disabled", "native"])
+def test_reserved_check_local_fallback_uses_one_exact_approved_command(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("seed = 17\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'with Path("checks").open("a") as out: out.write("pinned\\n")\n'
+        'print("verified seed")\n'
+    )
+    pinned = f"{shlex.quote(sys.executable)} verify.py"
+    rejected = f"{shlex.quote(sys.executable)} -c 'open(\"unexpected-effect\", \"w\").close()'"
+    fallback = mode not in {"disabled", "native"}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            if step == 0:
+                return "read-seed", "read_file_lines", {"path": "answer.txt", "limit": 1}
+            if step == 1:
+                [schema] = [tool["function"] for tool in body["tools"]]
+                assert schema["name"] == "run_command" and schema["parameters"]["properties"]["command"]["enum"] == [pinned]
+                assert "seed = 17" in fixture.native_feedback(messages, "read-seed")[-1][1]
+                if mode == "declined-offer-cut":
+                    return "I will not run the check."
+                return "native-verifier", "run_command", {"command": pinned if mode == "native" else rejected}
+            assert step == 2 and mode != "disabled" and not body.get("tools")
+            encoded = json.dumps(messages)
+            assert "unexpected-effect" not in encoded and "verified seed" in encoded
+            assert ("Wairu's local fallback" in encoded) is fallback
+            assert not any((item.get("tool_call_id") or "").startswith("wairu-verifier-") for item in messages)
+            assert bool(fixture.native_feedback(messages, "native-verifier")) is (mode == "native")
+            return "The exact verifier passed."
+
+    cut = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+add, add_call = CodingReceipts.add, CodingReceipts.add_call
+
+async def stop(self, kind, *args, **fields):
+    await add(self, kind, *args, **fields)
+    if kind == 'check.local_fallback' and os.environ['WAIRU_VERIFIER_CUT'] == 'declined-offer-cut':
+        os._exit(79)
+
+async def stop_result(self, kind, step, wire_id, **fields):
+    await add_call(self, kind, step, wire_id, **fields)
+    if kind == 'tool.result' and wire_id.startswith('wairu-verifier-'):
+        os._exit(79)
+
+CodingReceipts.add = stop
+CodingReceipts.add_call = stop_result
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env["WAIRU_VERIFIER_CUT"] = mode
+        path = Path(flags[1])
+        base = path.read_text() + "verifier_only_run_command=true\n"
+        path.write_text(base + ("local_verifier_fallback=false\n" if mode == "disabled" else ""))
+        args = [*flags[:2], "--engine", "lite", "--max-tool-rounds", "2", "--output-format", "jsonl",
+                "--allowed-tools", "read_file_lines,run_command", "--tool-scope", "read_file_lines,run_command"]
+        initial = [*args, "--record-turn", "--require-check", pinned, "--reserve-check-round", "-p", "Read the seed and verify it."]
+        entry = Path(sys.executable).with_name("wairu-next")
+        if fallback:
+            code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cut, *initial], env, workspace, 55)
+            assert code == 79 and not expired and len(script.requests) == 2, (output, error, script.failures)
+            assert (workspace / "checks").exists() == (mode == "wrong-result-cut")
+            turn_id = next(frame["turn_id"] for line in output.splitlines() if (frame := json.loads(line))["type"] == "turn.opened")
+            path.write_text(base + "local_verifier_fallback=false\n")
+            code, expired, output, error = fixture.invoke(entry, [*args, "--resume-turn", turn_id], env, workspace, 55)
+        else:
+            code, expired, output, error = fixture.invoke(entry, initial, env, workspace, 55)
+        assert code == (7 if mode == "disabled" else 0) and not expired and not script.failures, (output, error, script.failures)
+        assert len(script.requests) == (2 if mode == "disabled" else 3)
+
+    frames = [json.loads(line) for line in output.splitlines()]
+    result = frames[-1]["result"]
+    assert result["required_check"]["status"] == ("missing" if mode == "disabled" else "passed")
+    assert not (workspace / "unexpected-effect").exists()
+    if mode != "disabled":
+        assert (workspace / "checks").read_text() == "pinned\n"
+    turn = CodingReceipts(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace), result["turn_id"])
+    turn.load()
+    assert bool(turn.local_verifier_fallback) is fallback
+    if fallback:
+        [event] = [row for row in frames if row["type"] == "check.local_fallback"]
+        assert event["model_result_sequence"] < event["at"] == turn.step_sequences[1]
+        assert turn.result_sequences[turn.call_key(1, turn.local_verifier_fallback["call"]["id"])] == result["required_check"]["result_sequence"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="AVUI process fixture requires a PTY")
+@pytest.mark.parametrize("approve", [True, False], ids=["approve", "deny"])
+def test_avui_local_verifier_reuses_its_pending_approval_after_restart(tmp_path, monkeypatch, approve):
+    import select
+
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("seed = 17\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\nwith Path("checks").open("a") as out: out.write("ran\\n")\n'
+    )
+    pinned = f"{shlex.quote(sys.executable)} verify.py"
+    final = "Recorded the verifier outcome."
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.step = 0
+
+        def answer(self, body):
+            messages = body["messages"]
+            encoded = json.dumps(messages)
+            if fixture.TITLE in encoded and not body.get("tools"):
+                return "Local verifier approval"
+            self.step += 1
+            if self.step == 1:
+                return "read-seed", "read_file_lines", {"path": "answer.txt", "limit": 1}
+            if self.step == 2:
+                [tool] = body["tools"]
+                assert tool["function"]["name"] == "run_command"
+                return "The model produced no verifier call."
+            assert self.step == 3 and not body.get("tools") and "Wairu's local fallback" in encoded
+            return final
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        with Path(flags[1]).open("a") as profile:
+            profile.write("local_verifier_fallback=true\n")
+        entry = str(Path(sys.executable).with_name("wairu-next"))
+        common = [entry, *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--session", "verifier",
+                  "--record-turns", "--max-tool-rounds", "2"]
+        verification = ["--require-check", pinned, "--reserve-check-round", "--check-tail-lines", "3"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        with Peer([*common, *verification], env, workspace, 60, tmp_path / "offer.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Read the seed and run the required verification.\r")
+            peer.terminal(b"/allow 1")
+            [stream] = journal.streams(str(workspace), "coding")
+            turn = CodingReceipts(journal, str(workspace), stream["id"])
+            turn.load()
+            [offer] = turn.pending_approval_requests()
+            assert turn.local_verifier_fallback["call"]["arguments"] == {"command": pinned, "output_tail_lines": 3}
+            assert offer["step"] == 1 and not (workspace / "checks").exists()
+            peer.kill()
+        with Peer([*common, "--resume-turn", turn.id], env, workspace, 60, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"/allow 1")
+            turn.load()
+            [restored] = turn.pending_approval_requests()
+            assert restored["request_id"] == offer["request_id"] and not (workspace / "checks").exists()
+            peer.send(b"/allow 1\r" if approve else b"/deny 1\r")
+            peer.terminal(final.encode())
+
+            def closed():
+                if select.select([peer.output], [], [], 0)[0]:
+                    peer.read("the verifier outcome to close")
+                turn.load()
+                return turn.closed
+
+            assert until(closed, seconds=20)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert not script.failures and script.step == 3
+    assert turn.closed["required_check"]["status"] == ("passed" if approve else "denied")
+    if approve:
+        assert (workspace / "checks").read_text() == "ran\n"
+    else:
+        assert not (workspace / "checks").exists()
+
+
 @pytest.mark.parametrize("policy", [True, 2, 3], ids=["legacy-offset", "literal-seek", "repeat-seek"])
 def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, policy):
     from benchmarks import replacement as fixture

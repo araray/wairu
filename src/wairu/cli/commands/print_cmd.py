@@ -142,6 +142,7 @@ from wairu.sessions.required_check import (
     REQUIRED_CHECK_TURN_VERSION,
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
     ShellTestPolicy,
+    local_verifier_fallback_fields,
     pinned_verifier_arguments,
     required_check_completion,
     required_check_summary,
@@ -637,6 +638,7 @@ def print_command(
         if reserve_check_round and resume_turn is None:
             if spec_workflow_scope is not None and "required_check" in spec_workflow_scope:
                 check_fields["verifier_only_run_command"] = True
+                check_fields.update(local_verifier_fallback_fields(protocol_section, scoped=True))
             else:
                 check_fields = reserved_check_fields(
                     protocol_section, max_tool_rounds, require_check, required_edits=bool(required_edit_paths),

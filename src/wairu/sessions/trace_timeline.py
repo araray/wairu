@@ -137,6 +137,7 @@ _CODING_LABELS = {
     "attempt.settled": "Model response settled",
     "attempt.reconciled": "Saved model response adopted",
     "check.reminder": "Required shell check requested",
+    "check.local_fallback": "Local verifier offered after the model reply",
     "check.checkpoint": "Early verification checkpoint requested",
     "check.finish": "Final answer requested after a passing check",
     "check.repair_needed": "Approved edits changed after verification",
@@ -486,6 +487,15 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 entry["tool_rejection"] = {"reason": rejected["reason"], "repair": rejected["repair"]}
                 if valid_tool_proposal_issue(issue := rejected.get("issue")) and rejected["reason"] != "malformed":
                     entry["tool_rejection"]["issue"] = issue
+        elif kind == "check.local_fallback" and "step" in entry:
+            call = body.get("call")
+            source = body.get("model_result_sequence")
+            if (isinstance(call, dict) and isinstance(call.get("id"), str) and call.get("name") == "run_command"
+                    and type(source) is int and source < tail
+                    and entries.get(source, {}).get("kind") in ("attempt.settled", "attempt.reconciled")
+                    and entries[source].get("step") == step):
+                proposals[step] = (tail, {call["id"]: [(1, "run_command")]})
+                entry["model_result_sequence"] = source
         elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
             _project_tool(entry, body, proposals, effect_starts, requests, decisions)
             if kind in ("approval.requested", "effect.started"):

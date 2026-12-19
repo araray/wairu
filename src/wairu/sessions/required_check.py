@@ -156,6 +156,10 @@ REJECTED_PROPOSAL_CHECK_GUIDANCE = (
     "The ordinary tool loop stopped after an invalid proposal. Verify the current candidate and report "
     "what remains unfinished even if the required check passes."
 )
+LOCAL_VERIFIER_FEEDBACK = (
+    "The result below came from Wairu's local fallback for the configured verifier. "
+    "Report verification from this recorded result."
+)
 CHECKPOINT_PROMPT = (
     "Run the early verification checkpoint now. Call run_command once with the exact command in its schema. "
     "After seeing the result, continue working on the task."
@@ -175,7 +179,7 @@ READY_CHECKPOINT_FIELDS = CHECKPOINT_READINESS_FIELDS | {"independent"}
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
                          "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance",
                          "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached",
-                         "observe_required_check_edits")
+                         "observe_required_check_edits", "local_verifier_fallback")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
@@ -398,6 +402,13 @@ def reserve_final_check_after_edits(protocol: object, tool_round_limit: int) -> 
     return reserve
 
 
+def local_verifier_fallback_fields(protocol: object, *, scoped: bool) -> dict:
+    fallback = protocol.get("local_verifier_fallback", scoped) if isinstance(protocol, dict) else scoped
+    if type(fallback) is not bool:
+        raise ValueError("[wairu.protocol] local_verifier_fallback must be true or false.")
+    return {"local_verifier_fallback": True} if fallback else {}
+
+
 def reserved_check_fields(
     protocol: object, tool_round_limit: int, required_command: str | None = None, *, required_edits: bool = False,
 ) -> dict:
@@ -444,7 +455,7 @@ def reserved_check_fields(
         raise ValueError("[wairu.protocol] verifier_only_run_command must be true or false.")
     if scoped:
         fields["verifier_only_run_command"] = True
-    return fields
+    return {**fields, **local_verifier_fallback_fields(protocol, scoped=scoped)}
 
 
 def _workspace_check_row(db, workspace, stream):
