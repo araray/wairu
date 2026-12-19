@@ -158,8 +158,9 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
                 raise ValueError("Use --parent-evidence-bytes with a nonnegative integer.") from None
         elif option == "--archive-proposal" and archive_proposal is None:
             value = next(remaining, "")
-            pattern = r"([1-9][0-9]{0,18})" if preview_proposal else r"([1-9][0-9]{0,18})@[a-f0-9]{64}"
-            if not re.fullmatch(pattern, value) or int(value.split("@", 1)[0]) >= 2**63:
+            reference, separator, seal = value.partition("@")
+            if (not reference or (preview_proposal and separator)
+                    or (not preview_proposal and not re.fullmatch(r"[a-f0-9]{64}", seal))):
                 raise ValueError("Review the archived read with /council tool proposal PRESET --budget ID.")
             archive_proposal = value
         elif (option in {"--cite", "--cite-read", "--cite-receipt", "--cite-dialogue", "--cite-draft", "--draft-path"}
@@ -205,9 +206,12 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
         raise ValueError("Enable [wairu.darwin] repl_record_turns for the private Council tool.")
     source_session = session.session_id
     workspace = Path.cwd().resolve()
-    proposal_sequence = None
+    proposal_reference = None
     if preview_proposal or archive_proposal is not None:
-        from wairu.sessions.council_archive_proposals import saved_archive_proposal
+        from wairu.sessions.council_archive_proposals import (
+            parse_archive_proposal_reference,
+            saved_archive_proposal,
+        )
         from wairu.sessions.journal import default_journal
 
         if engine != "lite" or not session._record_coding_turns:
@@ -215,9 +219,9 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
         if (flags - {"--require-source-citations"} or citations or reads or receipts or dialogue or drafts
                 or draft_paths or source_ref is not None or parent_evidence_bytes is not None):
             raise ValueError("An archived read proposal uses its own source scope and per-call approval.")
-        sequence = int(archive_proposal.split("@", 1)[0]) if archive_proposal is not None else None
-        proposal_sequence, reads = await asyncio.to_thread(
-            saved_archive_proposal, default_journal(), str(workspace), source_session, sequence,
+        reference = archive_proposal.partition("@")[0] if archive_proposal is not None else None
+        proposal_reference, reads = await asyncio.to_thread(
+            saved_archive_proposal, default_journal(), str(workspace), source_session, reference,
         )
         flags.update(("--consultation", "--source-archive"))
     automatic = "--automatic" in flags
@@ -305,11 +309,16 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
     roster = preview["roster_preview"]
     generation = roster.get("generation_policy") or council_generation_policy(settings=settings())
 
-    if proposal_sequence is not None:
+    if proposal_reference is not None:
         from wairu.sessions.journal import contract_digest
 
+        address = proposal_reference
+        if not preview_proposal:
+            turn_id, event_sequence = parse_archive_proposal_reference(reference)
+            if turn_id is None:
+                address = event_sequence
         seal = contract_digest({
-            "proposal": proposal_sequence, "packet": packet["sha256"], "preset": snapshot["sha256"],
+            "proposal": address, "packet": packet["sha256"], "preset": snapshot["sha256"],
             "roster": roster["sha256"], "generation": generation, "budget": budget,
             "limits": {key: limits[key] for key in (
                 "council_tool_calls", "council_tool_ttl_seconds", "council_tool_seat_seconds",
@@ -319,13 +328,13 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
             )},
             "consultation": preview_contract,
         })
-        expected = f"{proposal_sequence}@{seal}"
+        expected = f"{address}@{seal}"
         if preview_proposal:
             from wairu.sessions.council_consultation import source_range
 
             draft = shlex.join(["/council", "tool", "on", *arguments[1:4], "--archive-proposal", expected,
                                 *sorted(flags & {"--require-source-citations"})])
-            lines = [f"Archived Council read proposal #{proposal_sequence}",
+            lines = [f"Archived Council read proposal {proposal_reference}",
                      f"Preset {preset.name} · budget {budget} · approve each consultation",
                      f"Up to {max_calls} consultations within {ttl / 60:g} min and "
                      f"{roster['max_model_calls']} model requests per consultation."]

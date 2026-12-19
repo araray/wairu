@@ -34,25 +34,37 @@ def propose_archived_read(journal, workspace, ref, read_id, seats):
     return {**selectors, **ref.coordinates(), "review": "/council tool proposal PRESET --budget ID"}
 
 
-def saved_archive_proposal(journal, workspace, parent, sequence=None):
-    """Read the most recent eligible proposal or one pinned to an event sequence."""
+def parse_archive_proposal_reference(value):
+    """Resolve a turn-local receipt or an unambiguous legacy event number."""
+    match = re.fullmatch(r"(?:([a-f0-9]{32})#)?([1-9][0-9]{0,18})", str(value))
+    if match is None or int(match[2]) >= 2**63:
+        raise ValueError("Use TURN#RECEIPT for an archived Council read proposal.")
+    return match[1], int(match[2])
+
+
+def saved_archive_proposal(journal, workspace, parent, reference=None):
+    """Read the latest eligible proposal or an exact turn and receipt."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.process_jobs import ProcessJobs
     from wairu.sessions.swarm_job_results import read_job_swarm_result
 
+    stream, sequence = parse_archive_proposal_reference(reference) if reference is not None else (None, None)
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            row = db.execute(
+            rows = db.execute(
                 """SELECT e.stream, e.seq FROM streams s JOIN events e ON e.stream=s.id
                    WHERE s.workspace=? AND s.category='coding' AND s.parent=?
-                     AND e.kind='tool.result' AND (? IS NULL OR e.seq=?)
+                     AND e.kind='tool.result' AND (? IS NULL OR e.seq=?) AND (? IS NULL OR e.stream=?)
                      AND json_extract(e.body,'$.result.tool_name')=?
                      AND json_type(e.body,'$.result.result.council_archive_proposal')='object'
                      AND EXISTS (SELECT 1 FROM events close WHERE close.stream=s.id AND close.kind='turn.closed')
-                   ORDER BY e.seq DESC LIMIT 1""",
-                (workspace, parent, sequence, sequence, READ_SWARM_RESULT),
-            ).fetchone()
+                   ORDER BY e.rowid DESC LIMIT 2""",
+                (workspace, parent, sequence, sequence, stream, stream, READ_SWARM_RESULT),
+            ).fetchall()
+            if sequence is not None and stream is None and len(rows) > 1:
+                raise ValueError("More than one turn has this archived proposal receipt. Use TURN#RECEIPT.")
+            row = rows[0] if rows else None
             if row is not None:
                 turn = CodingReceipts(journal, workspace, row["stream"], parent=parent)
                 turn.load_in(db)
@@ -91,4 +103,4 @@ def saved_archive_proposal(journal, workspace, parent, sequence=None):
     )
     if current["council_archive_proposal"] != proposal:
         raise ValueError("The saved Council proposal no longer matches the archived worker result.")
-    return row["seq"], [f"{seat}={batch}/{selectors['read_id']}" for seat in selectors["seats"]]
+    return f"{row['stream']}#{row['seq']}", [f"{seat}={batch}/{selectors['read_id']}" for seat in selectors["seats"]]
