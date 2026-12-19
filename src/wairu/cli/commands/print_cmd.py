@@ -2048,6 +2048,7 @@ async def _run_headless(
                 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
 
                 recorded_config = dict(darwin_config or {})
+                recorded_config.pop("repl_swarm_result_observation_bytes", None)
                 recorded_config["native_context_receipts"] = native_context_receipts(recorded_config)
                 recorded_config["max_phase_input_tokens"] = phase_input_limit(recorded_config)
                 recorded_config["reviewed_edit_preview_bytes"] = edit_preview_bytes(recorded_config)
