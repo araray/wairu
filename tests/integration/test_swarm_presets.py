@@ -314,6 +314,8 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             for member in roster["members"][1:]:
                 assert set(member["role"]["reader_tools"]) == {"glob", "grep", "read_file_lines"}
         if private:
+            from wairu.sessions.swarm_view import decode_worker_result_page, read_worker_comparison
+
             [opened] = journal.events(str(workspace), "swarm", roster["batch_id"], limit=1)
             policy = opened["body"]["policy"]
             assert opened["body"].get("memory_absence_notice") == (1 if notice else None)
@@ -322,6 +324,18 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             private_members = roster["members"][1:]
             assert all(row["results_audience"] == "owner" and "transcript" not in row["result"] for row in private_members)
             assert all(marker in row["result"]["summary"] for row in private_members)
+            shared, protected = (report.page for report in read_worker_comparison(
+                journal, str(workspace), batch["id"], "1", "2",
+            ))
+            assert not shared.owner_only and marker not in shared.quote()
+            record = protected.record()
+            assert record["results_audience"] == "owner" and marker in protected.display_text
+            decoded = decode_worker_result_page(record, protected.ref, protected.number)
+            assert decoded == protected
+            with pytest.raises(ValueError, match="Owner-only findings"):
+                decoded.quote()
+            with pytest.raises(ValueError, match="invalid worker result audience"):
+                decode_worker_result_page({**record, "results_audience": "shared"}, protected.ref, protected.number)
             assert [[{"id": pin["id"], "revision": pin["revision"]} for pin in row["memory_selection"]]
                     for row in private_members] == [selected, selected]
             stored = journal.events(str(workspace), "coding", turn["id"])

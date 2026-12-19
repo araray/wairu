@@ -4817,6 +4817,103 @@ async def test_swarm_search_stages_marked_pages_and_exact_council_findings(tmp_p
         await run
 
 
+async def test_swarm_owner_only_finding_stays_out_of_chat_drafts(tmp_path, monkeypatch):
+    from avui.runtime import Event
+
+    from wairu.sessions import swarm_view
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_assignments import read_worker_assignment
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.subagents import SubagentResult
+    from wairu.tui.swarm_assignment_view import SwarmAssignmentView
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = default_journal()
+    batch = SwarmReceipts(journal, str(tmp_path), "parent")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "parent", "items": ["Review storage", "Review parser"],
+        "description": "Review changes",
+    })
+    await batch.member_event(1, SubagentResult(ok=True, summary="Private storage finding."))
+    await batch.member_event(2, SubagentResult(ok=True, summary="Shared parser finding."))
+    await batch.record("close", "batch.closed", {"state": "completed"})
+    read_swarm = swarm_view.read_swarm
+
+    def read_with_audience(*args, **kwargs):
+        report = read_swarm(*args, **kwargs)
+        report["members"][0]["results_audience"] = "owner"
+        return report
+
+    monkeypatch.setattr(swarm_view, "read_swarm", read_with_audience)
+
+    class Session(ReviewSession):
+        session_id = "parent"
+        _llmcore = object()
+
+        async def _chat(self, prompt):
+            pytest.fail("Inspecting a saved result sent a model request")
+
+    backend = HeadlessBackend(HeadlessConfig(Size(110, 26)))
+    host = WairuAvui(Session(), backend)
+    run = asyncio.create_task(host.run())
+
+    def key(text):
+        host.surface.tree.router.dispatch_input(Event("input.text", source="test", payload={"text": text}))
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("/swarm find private storage finding")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_history is not None and host.inspection.done())
+        history = host.swarm_history
+        await wait_for(lambda: host.surface.tree.focused_widget is history.selection and history.selection.cursor_key)
+        host.composer.set_text("Keep the existing draft.")
+        existing = host.composer.value
+        key("a")
+        await wait_for(lambda: "Owner-only findings" in history.hint.text)
+        assert host.composer.value == existing and host.swarm_history is history
+
+        assert history.selection.activate_cursor()
+        await wait_for(lambda: host.swarm_roster is not None and host.swarm_roster.result_view is not None)
+        roster = host.swarm_roster
+        private = roster.result_view.page
+        assert private.owner_only and "Private storage finding." in private.display_text
+        assert "a Draft page" not in roster.result_view.hint.text and not roster.result_view.review
+        key("a")
+        await wait_for(lambda: "Owner-only findings" in roster.result_view.hint.text)
+        assert host.composer.value == existing
+
+        host._leave_roster_for_chat(roster)
+        host.composer.set_text(f"/swarm compare {batch.id} 2 1")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_comparison is not None and host.inspection.done())
+        comparison = host.swarm_comparison
+        first, second = comparison.reports
+        assert not first.page.owner_only and second.page.owner_only
+        assert "a draft both" not in comparison.hint.text
+        host.composer.set_text(existing)
+        key("a")
+        await wait_for(lambda: "Owner-only findings" in comparison.hint.text)
+        assert host.composer.value == existing
+        host._close_swarm_comparison(comparison)
+
+        host.composer.set_text("/swarm find shared parser finding")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_history is not None and host.inspection.done())
+        key("a")
+        await wait_for(lambda: host.swarm_history is None)
+        assert "Shared parser finding." in host.composer.value and "Private storage finding." not in host.composer.value
+
+        assignment = read_worker_assignment(journal, str(tmp_path), batch.id, 1)
+        assignment_view = SwarmAssignmentView(assignment, 1, lambda _: None, finding=private)
+        assert assignment_view.quotes() == (assignment.quote(1),)
+        assert host.turn is None
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_council_finding_opens_and_grants_reads_from_its_exact_generation(tmp_path, monkeypatch):
     from wairu.plugins.text_edits import file_revision
     from wairu.sessions.council import Seat

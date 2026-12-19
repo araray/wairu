@@ -8412,10 +8412,14 @@ Use `/swarm on --preset release --budget ID` in a recorded Lite session.
 Ask the agent to assign fresh reviews to the `trained` profile. The model
 route must support guarded native streaming. A preset can also include
 ordinary review profiles. The owner reads the results with
-`wairu swarm result BATCH --member N`. The main assistant receives an
+`wairu swarm result BATCH N`. The main assistant receives an
 `owner_review` receipt for a batch containing a memory-enabled worker.
-Independent workers and background result tools cannot retrieve its
-private findings. Readers stay inside the workspace, with the private
+AVUI labels those workers' reports **Owner-only finding**. Open the
+report to inspect it locally. To draft a follow-up for the assistant,
+select ordinary findings from the same batch. A mixed comparison stays
+available for inspection and the draft action refuses the selection.
+Independent workers and background result tools cannot retrieve private
+findings. Readers stay inside the workspace, with the private
 journal and worker session store outside it. The run disables peer
 messaging, delegation, and steering. Launch a fresh review when a change to a pinned lesson
 blocks recovery.
