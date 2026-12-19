@@ -3883,9 +3883,9 @@ main()
     (False, False, False, False, None), (True, False, False, False, None), (False, True, False, False, None),
     (False, False, True, False, None), (False, False, False, True, None), (True, False, False, True, None),
     (False, False, False, True, "current"), (False, False, False, True, "legacy"),
-    (False, False, False, "indexed", None), (False, False, False, "mixed", None),
+    (False, False, False, "indexed", None), (False, False, False, "mixed", None), (False, False, False, True, "quoted"),
 ], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch", "successive-batches",
-        "legacy-successive-batches", "indexed-batch", "mixed-batch"])
+        "legacy-successive-batches", "indexed-batch", "mixed-batch", "quote-after-resume"])
 def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected, batch_read, successive):
     from benchmarks import replacement
 
@@ -3906,6 +3906,9 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
     later = workspace / "later.txt"
     if successive:
         later.write_text("later background\n" * 70 + "second answer 81\n" + "other background\n" * 70)
+    reuse_pages = successive == "quoted"
+    if reuse_pages:
+        (workspace / "pressure.txt").write_text("Additional context for the final read.\n" * 125)
     if managed:
         for args in (("init", "-b", "fixture-base"), ("add", "."), ("-c", "user.name=Test", "-c",
                      "user.email=test@example.invalid", "commit", "-m", "Seed sources")):
@@ -3923,6 +3926,19 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 assert page["data"].startswith("second answer 81")
                 assert page["data"].encode() == self.later_bytes[page["start"]:page["end"]]
                 return "Reopened both batches from their original results. GOAL_COMPLETE"
+            if reuse_pages and feedback(messages, "pressure"):
+                return "after-pressure", "read_file_lines", {"path": "current.txt", "limit": 1}
+            if reuse_pages and feedback(messages, "after-pressure"):
+                rows = [json.loads(line) for message in messages if message["role"] == "assistant"
+                        for line in (message["content"] or "").splitlines() if line.startswith("{")]
+                [quoted] = [row for row in rows if row.get("result_for") == "opened-first"]
+                assert quoted["text"] == self.archived_first
+                guidance = "\n".join(message["content"] or "" for message in messages if message["role"] == "user")
+                [cue] = [row for line in guidance.splitlines() if line.startswith('{"ref":')
+                         and (row := json.loads(line))["ref"] == self.first_ref]
+                assert cue["quoted_page"] == quoted["source"]
+                [other_ref] = [row["saved_text"] for row in rows if row.get("result_for") == "later"]
+                return "opened-second", "read_saved_text", {"ref": other_ref, "match": "second answer 81", "limit": 128}
             if (opened := feedback(messages, "opened-first")) or feedback(messages, "final-read"):
                 assert not feedback(messages, "archive") and not feedback(messages, "later")
                 quotes = {row.get("result_for"): row["saved_text"] for message in messages
@@ -3933,6 +3949,9 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                     page = json.loads(opened[-1][1])
                     assert page["data"].startswith("original answer 42")
                     assert page["data"].encode() == self.archive_bytes[page["start"]:page["end"]]
+                    if reuse_pages:
+                        self.archived_first = opened[-1][1]
+                        return "pressure", "read_file_lines", {"path": "pressure.txt", "limit": 125}
                     return "opened-second", "read_saved_text", {"ref": quotes["later"], "match": "second answer 81", "limit": 128}
                 return "opened-first", "read_saved_text", {"ref": self.first_ref, "match": "original answer 42", "limit": 128}
             if observed := feedback(messages, "later"):
@@ -4084,6 +4103,8 @@ main()
             original += 'batch_reads=true\n'
             if not managed:
                 original += '\n[wairu.subagents]\nallow_tools=["read_file_lines", "read_file_ranges"]\n'
+                if reuse_pages:
+                    original += 'max_tool_rounds_per_iteration=8\n'
         profile.write_text(original + '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\n'
                            'rolling_threshold_bytes=1850\nrolling_reopen_text_reads=true\n'
                            + ('rolling_reopen_batch_reads=true\n' if batch_read else "")
@@ -4124,7 +4145,7 @@ main()
             old.write_text("changed answer 99\n")
             if batch_read:
                 extra.write_text("changed companion 100\n")
-        profile.write_text(original)
+        profile.write_text(original + ('\n[wairu.swarm_compaction]\nrolling_coalesce_saved_text_pages=false\n' if reuse_pages else ""))
         if successive:
             script.first_ref = source["ref"]
             legacy = successive == "legacy"
@@ -4153,7 +4174,8 @@ main()
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), script.failures)
         result = json.loads(output)
-        assert result["state"] == "completed" and len(script.requests) == (7 if successive else 5 if batch_read else 4)
+        expected_requests = 9 if reuse_pages else 7 if successive else 5 if batch_read else 4
+        assert result["state"] == "completed" and len(script.requests) == expected_requests
         code, expired, output, error = replacement.invoke(
             entry, [*common, "timeline", batch["id"]], env, workspace, 70,
         )
@@ -4187,8 +4209,8 @@ main()
             for link, entry in zip(links, (source, second)):
                 assert entry in rosters[link["context_cut_sequence"]]
             results = [row["body"]["result"]["tool_name"] for row in rows if row["kind"] == "tool.result"]
-            assert results == ["read_file_ranges", "read_file_lines", "read_file_ranges", "read_file_lines",
-                               "read_saved_text", "read_saved_text"]
+            assert results == ["read_file_ranges", "read_file_lines", "read_file_ranges", "read_file_lines", "read_saved_text",
+                               *(["read_file_lines", "read_file_lines"] if reuse_pages else []), "read_saved_text"]
         elif batch_read:
             links = [row["saved_text_page"] for row in events if "saved_text_page" in row]
             assert len(links) == 2
