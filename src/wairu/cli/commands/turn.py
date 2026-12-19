@@ -424,6 +424,30 @@ def turn_compare(
         typer.echo("\n".join(f"{label}: {value}" for label, value in turn_comparison_rows(report)))
 
 
+@app.command("verify-findings")
+def turn_verify_findings(
+    turn_id: str,
+    manifest: Path = typer.Argument(..., metavar="MANIFEST", dir_okay=False),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Check saved findings against source from observed model requests."""
+    from wairu.sessions.swarm_findings import finding_summary
+    from wairu.sessions.swarm_submissions import read_manifest
+    from wairu.sessions.turn_findings import verify_local_turn_findings
+
+    try:
+        contract = read_manifest(manifest, "foreground finding")
+        report = verify_local_turn_findings(turn_id, contract)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        typer.echo(json.dumps(report, ensure_ascii=False))
+    else:
+        typer.echo(f"Findings verified · {report['verified']}/{report['required']}\n{finding_summary(report['report'])}")
+    if report["status"] != "verified":
+        raise typer.Exit(1)
+
+
 @app.command("tools")
 def turn_tools(
     turn_id: str,

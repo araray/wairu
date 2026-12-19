@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from wairu.sessions.saved_search_reads import projected_search_refs
 from wairu.sessions.saved_text_reads import exact_saved_numbered_feedback, format_saved_text_range
 from wairu.sessions.tool_outcomes import compact_search_feedback, feedback_offload_metadata
-from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, _match, _number, format_prepared_source_range
+from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, _match, _number, format_prepared_source_range, numbered_source_span
+from wairu.sessions.worktree_read_context import exact_native_numbered_feedback, native_numbered_pages
 
 _PROJECTIONS = {"feedback.offloaded", "feedback.compacted", "context.retry.prepared"}
 
@@ -61,6 +62,9 @@ def foreground_feedback_probe(receipts, step, options):
         selected.append({"result_sequence": sequence,
                          "projection_sequence": projection if projected_content == message.content else None,
                          "verified_search": verified_search,
+                         **({"exact_native_lines": True} if exact_native_numbered_feedback(
+                             receipts.results[key], message.content, step_scoped=receipts.step_scoped,
+                         ) else {}),
                          **({"exact_saved_lines": True} if exact_saved_numbered_feedback(receipts, key, message.content) else {})})
         probes.append((message.id, parent, call, message.content))
     return FeedbackProbe({"count": len(messages) - 1, "selection": selected}, tuple(probes))
@@ -73,8 +77,10 @@ def validate_feedback_basis(basis, request_sequence):
     seen = set()
     for row in basis["selection"]:
         if (not isinstance(row, dict)
-                or row.keys() - {"exact_saved_lines"} != {"result_sequence", "projection_sequence", "verified_search"}
-                or row.get("exact_saved_lines", True) is not True):
+                or row.keys() - {"exact_saved_lines", "exact_native_lines"} != {
+                    "result_sequence", "projection_sequence", "verified_search",
+                }
+                or any(row.get(flag, True) is not True for flag in ("exact_saved_lines", "exact_native_lines"))):
             raise ValueError("Invalid prepared feedback selection")
         result, projection = row["result_sequence"], row["projection_sequence"]
         if (not _number(result) or not result < request_sequence or result in seen
@@ -142,7 +148,7 @@ def _has_excerpt(row):
     return isinstance(row.get("content"), str) and bool(row["content"])
 
 
-def verify_feedback_basis(basis, entry, entries, receipts):
+def verify_feedback_basis(basis, entry, entries, receipts, *, source_root=None):
     step, before = entry["step"], entry["sequence"]
     if step < 1:
         raise ValueError("Opening model requests have no preceding tool feedback")
@@ -157,6 +163,10 @@ def verify_feedback_basis(basis, entry, entries, receipts):
             raise ValueError("Prepared feedback lacks its preceding tool receipt")
         projection = None
         selected = {"result_sequence": sequence, "tool": result["tool"]}
+        if source_root is not None and row.get("exact_native_lines"):
+            spans = [span for _, page in native_numbered_pages(body) if (span := numbered_source_span(page, source_root))]
+            if spans:
+                selected["submitted_source_ranges"] = spans
         if cursor := row["projection_sequence"]:
             kind, body = receipts.get(cursor, (None, {}))
             mapping = body.get("feedback")
@@ -193,6 +203,9 @@ def feedback_route(attempt, basis, *, saved_sources=None):
     selection = []
     for row, match in zip(basis["selection"], matches, strict=True):
         detail = {**row, **match}
+        submitted = detail.pop("submitted_source_ranges", ())
+        if match["status"] == "matched" and submitted:
+            detail["source_ranges"] = submitted
         if (match["status"] == "matched" and row.get("exact_saved_lines")
                 and saved_sources and (source := saved_sources.get(row["result_sequence"]))):
             detail["source_ranges"] = [source]

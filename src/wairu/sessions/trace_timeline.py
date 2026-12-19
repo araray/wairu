@@ -859,7 +859,9 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                         observation["headless_prompt_unavailable"] = True
                 if "feedback_basis" in mark:
                     try:
-                        basis = verify_feedback_basis(mark["feedback_basis"], entries[sequence], entries, receipts)
+                        basis = verify_feedback_basis(
+                            mark["feedback_basis"], entries[sequence], entries, receipts, source_root=source_root,
+                        )
                     except ValueError:
                         observation["feedback_basis"] = {"status": "unavailable"}
                     else:
@@ -980,7 +982,8 @@ def _inspect_timeline(captures, *, journal, workspace, stream=None, category=Non
         return inspect_darwin_turn_timeline(journal, workspace, stream, captures, describe_http=_timeline_http)
     needed = set().union(*(timeline_sequences(marks) for _, marks in captures))
     entries, receipts, tail, workflow, saved_sources = _journal_timeline(journal, workspace, stream, category, needed)
-    sources = [project_timeline_capture(index, report, marks, entries, receipts, saved_sources=saved_sources)
+    sources = [project_timeline_capture(index, report, marks, entries, receipts, saved_sources=saved_sources,
+                                        source_root=Path(workspace) if category == "coding" else None)
                for index, (report, marks) in enumerate(captures, 1)]
     return {"schema": "wairu.trace.timeline.v1", field: stream, "journal_tail": tail,
             "captures": sources, "events": list(entries.values()),

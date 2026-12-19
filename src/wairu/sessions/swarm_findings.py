@@ -232,8 +232,10 @@ def finding_completion(response, policy):
     return visible[:note.start()].rstrip() if note else None
 
 
-def _report_payload(response, policy):
+def _report_payload(response, policy, *, completion_required=True):
     text = finding_completion(response, policy)
+    if text is None and not completion_required:
+        text = strip_think_blocks(response).strip()
     if text is None or len(text.encode()) > MAX_REPORT_BYTES:
         return None
     allow_prose = (policy or {}).get("allow_surrounding_prose")
@@ -248,10 +250,10 @@ def _report_payload(response, policy):
     return text
 
 
-def _report(response, policy=None):
+def _report(response, policy=None, *, completion_required=True):
     from wairu.sessions.response_schema import _json
 
-    text = _report_payload(response, policy)
+    text = _report_payload(response, policy, completion_required=completion_required)
     if text is None:
         return None
     try:
@@ -431,11 +433,15 @@ def _binding(source_type, finding, check, ranges, available):
 
 
 def check_findings(db, policy, ranges, proofs, response):
+    return check_findings_from_rows(policy, ranges, _read_rows(db, ranges, proofs), response)
+
+
+def check_findings_from_rows(policy, ranges, available, response, *, completion_required=True):
+    """Evaluate the same finding shape against already verified source rows."""
     from wairu.sessions.council_sources import passage_type
 
-    report = _report(response, policy)
+    report = _report(response, policy, completion_required=completion_required)
     checks = policy["checks"]
-    available = _read_rows(db, ranges, proofs)
     if report is None or report.keys() - {check["id"] for check in checks}:
         verified = [{"id": check["id"], "issue": "invalid_report"} for check in checks]
     else:
