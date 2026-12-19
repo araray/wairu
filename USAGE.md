@@ -15458,6 +15458,21 @@ comparison, and JSONL tool results carry its journal coordinates. Set
 `[wairu.protocol].repair_regression_feedback = false` for new repairs
 to disable it.
 
+From the same workspace, preview restoration of the files tracked by a
+recorded repair.
+
+```bash
+wairu turn restore-repair TURN_ID
+wairu turn restore-repair TURN_ID --apply DIGEST
+```
+
+Copy the digest from the preview after reviewing the reverse diff.
+Wairu checks the current bytes and modes and stops when a tracked file
+has changed independently. Reuse the same digest after an interruption.
+The ordinary `/undo` can reverse a completed restoration. Run the exact
+verifier on the restored workspace before drawing conclusions about its
+current test result. Use `--json` for the reference and file states.
+
 In a reserved Lite turn with `--require-edit`, Wairu switches to a
 tools-disabled summary once all required paths have edits and the final
 verifier passes on that work. Wairu saves the decision for the turn, so a
