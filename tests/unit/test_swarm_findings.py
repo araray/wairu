@@ -9,6 +9,7 @@ import pytest
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_findings import (
+    FINDING_PROMPT_VERSION,
     MAX_QUOTE,
     _binding,
     _complete_row,
@@ -52,6 +53,37 @@ def test_finding_prompt_announces_required_citation_and_character_limit():
     assert 'Use only "id", "claim", "citation"' in prompt
     assert '- limit: What is the limit? Allowed citation ranges are 2. Include "value".' in prompt
     assert '"requires_literal"' not in prompt and '"question"' not in prompt
+
+
+def test_admitted_finding_prompt_shows_value_beside_citation():
+    policy = {**_POLICY, "prompt_version": FINDING_PROMPT_VERSION}
+    with pytest.raises(ValueError):
+        validate_member_findings([policy], [_RANGES])
+    assert validate_member_findings([policy], [_RANGES], admitted=True) == [policy]
+    with pytest.raises(ValueError, match="Unsupported saved finding prompt version"):
+        validate_member_findings([{**policy, "prompt_version": True}], [_RANGES], admitted=True)
+
+    prefix = "Example report shape for a check that requires a value: "
+    [shape] = [line.removeprefix(prefix) for line in finding_prompt(policy, _RANGES).splitlines()
+               if line.startswith(prefix)]
+    [finding] = json.loads(shape)["findings"]
+    assert set(finding) == {"id", "claim", "value", "citation"}
+    assert set(finding["citation"]) == {"range", "line", "quote"}
+    assert '"100"' not in finding_prompt(policy, _RANGES)
+    assert prefix not in finding_prompt(_POLICY, _RANGES)
+
+
+def test_admitted_finding_repair_names_the_value_location_without_echoing_rejected_text():
+    policy = {**_POLICY, "prompt_version": FINDING_PROMPT_VERSION}
+    finding = {"id": "limit", "claim": _INJECTED, "citation": {
+        "range": 2, "line": 40, "quote": "limit = 100", "value": _INJECTED,
+    }}
+    rejected = _binding(_unused_source, finding, policy["checks"][0], _RANGES, {})
+    assert rejected["issue"] == "invalid_finding_or_scope"
+    correction = finding_prompt(policy, _RANGES, _review([rejected]))
+    assert 'Place the requested "value" at the finding level.' in correction
+    assert _INJECTED not in correction
+    assert 'Place the requested "value" at the finding level.' not in finding_prompt(_POLICY, _RANGES, _review([rejected]))
 
 
 def test_repairs_project_checked_answers_and_remove_rejected_model_text():

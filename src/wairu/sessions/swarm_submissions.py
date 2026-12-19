@@ -780,7 +780,7 @@ def operator_admission(body, workspace):
         if (marker.get("requires_findings") is not True or marker.get("requires_reads") is not True
                 or "member_worktrees" in body):
             raise ValueError("Required findings need a read-only operator admission")
-        validate_member_findings(body.get("member_required_findings"), body.get("member_required_reads"))
+        validate_member_findings(body.get("member_required_findings"), body.get("member_required_reads"), admitted=True)
     if "key_destination" in marker:
         destination = marker["key_destination"]
         routes = manifest_routes(body)

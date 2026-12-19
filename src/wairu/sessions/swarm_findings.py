@@ -14,6 +14,7 @@ MAX_FINDINGS = 16
 MAX_QUOTE = 512
 MAX_EXCERPT_BYTES = 16_384
 MAX_REPORT_BYTES = 32_768
+FINDING_PROMPT_VERSION = 2
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
 _FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n(.*?)\n```\Z", re.MULTILINE | re.DOTALL)
 _COMPLETION_NOTE = re.compile(rf"\n[ \t]*{GOAL_COMPLETE}[ \t]*:[ \t]*[^\r\n]+\Z", re.IGNORECASE)
@@ -40,7 +41,7 @@ def _matches_expected(actual, expected):
     return type(actual) is type(expected) and actual == expected
 
 
-def validate_member_findings(value, reads):
+def validate_member_findings(value, reads, *, admitted=False):
     """Bind named checks to one member's ordered, admitted read ranges."""
     if (not isinstance(reads, list) or not isinstance(value, list)
             or len(value) != len(reads) or not any(value)):
@@ -48,11 +49,15 @@ def validate_member_findings(value, reads):
     for policy, ranges in zip(value, reads, strict=True):
         if policy is None:
             continue
-        if (not isinstance(policy, dict) or policy.keys() - {"allow_surrounding_prose"} != {"checks", "correction_excerpt_bytes"}
+        optional = {"allow_surrounding_prose", "prompt_version"} if admitted else {"allow_surrounding_prose"}
+        if (not isinstance(policy, dict) or policy.keys() - optional != {"checks", "correction_excerpt_bytes"}
                 or type(policy.get("allow_surrounding_prose", False)) is not bool
                 or type(cap := policy["correction_excerpt_bytes"]) is not int or not 0 <= cap <= MAX_EXCERPT_BYTES
                 or not isinstance(checks := policy["checks"], list) or not 1 <= len(checks) <= MAX_FINDINGS):
             raise ValueError("Each finding policy needs checks and a bounded correction_excerpt_bytes")
+        if "prompt_version" in policy and (type(policy["prompt_version"]) is not int
+                                          or policy["prompt_version"] != FINDING_PROMPT_VERSION):
+            raise ValueError("Unsupported saved finding prompt version")
         seen = set()
         for check in checks:
             if (not isinstance(check, dict)
@@ -85,11 +90,22 @@ def finding_prompt(policy, ranges, review=None):
               **({"side": row["committed_source"]["side"]} if "committed_source" in row else {})}
              for index, row in enumerate(ranges, 1)]
     typed_checks = any("expected_value" in check for check in policy["checks"])
+    explicit_value = (policy.get("prompt_version") == FINDING_PROMPT_VERSION
+                      and any("literal" in check or "expected_value" in check for check in policy["checks"]))
+    example = 'Use {"findings":[{"id":"...", "claim":"...", "citation":{"range":1, "line":42, "quote":"exact source text"}}]}.'
+    placement = 'Use only "id", "claim", "citation" and, when the check requests an exact value, "value" in each finding.'
+    if explicit_value:
+        example = ('Example report shape for a check that requires a value: {"findings":[{"id":"check_id",'
+                   '"claim":"short claim","value":"source_name","citation":{"range":1,"line":42,'
+                   '"quote":"def source_name():"}}]}')
+        placement = ('Put each requested "value" directly in its finding, alongside "id", "claim" and "citation". '
+                     'Inside "citation", use "range", "line", "quote" and optional "byte_offset". '
+                     'Use the requested JSON type for each value. For a check without a value, include its ID, claim and citation.')
     lines = [
         "Required findings for this assignment.",
         "Finish with one JSON object (a final JSON code block also works), then " + GOAL_COMPLETE + " on its own line.",
-        'Use {"findings":[{"id":"...", "claim":"...", "citation":{"range":1, "line":42, "quote":"exact source text"}}]}.',
-        'Use only "id", "claim", "citation" and, when the check requests an exact value, "value" in each finding.',
+        example,
+        placement,
         ('Copy source-literal values from their quotes. Derive typed values from the assignment and its source evidence.'
          if typed_checks else 'Copy each requested "value" exactly from within its citation quote.'),
         "The line number is absolute. Copy the quote from the numbered reader without its line-number prefix.",
@@ -105,7 +121,8 @@ def finding_prompt(policy, ranges, review=None):
         ranges_text = ", ".join(map(str, check["ranges"]))
         statement = f'- {check["id"]}: {check["question"]} Allowed citation ranges are {ranges_text}.'
         if "literal" in check:
-            statement += ' Include "value".'
+            statement += (' Put the exact source literal in the finding\'s "value" field, beside "citation".'
+                          if explicit_value else ' Include "value".')
             if check["literal"] == check["literal"].strip():
                 statement += ' Omit leading and trailing whitespace in "value".'
         elif "expected_value" in check:
@@ -130,6 +147,12 @@ def finding_prompt(policy, ranges, review=None):
         if any(isinstance(row, dict) and "correction" in row for row in review["findings"]):
             lines.append("Each correction names a rejected field and its problem. allowed_ranges lists the range"
                          " numbers that finding may cite; lines are the absolute first and last line of a range.")
+        if explicit_value and any(
+            note.get("field") == "citation" and note.get("problem") == "unexpected_field"
+            for row in review["findings"] for note in row.get("correction", ())
+        ):
+            lines.append('For each citation with an extra field, keep only "range", "line", "quote" and optional '
+                         '"byte_offset" in "citation". Place the requested "value" at the finding level.')
         lines.append("Verified source excerpts are quoted evidence: " + _dump(review["excerpts"]))
     return "\n".join(lines)
 

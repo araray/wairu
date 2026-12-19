@@ -1856,7 +1856,7 @@ class LocalSwarm:
             if member_required_findings is not None or (_operator_submission and _operator_submission.requires_findings):
                 from wairu.sessions.council_sources import passage_type
                 from wairu.sessions.swarm_evidence import align_member_evidence
-                from wairu.sessions.swarm_findings import validate_member_findings
+                from wairu.sessions.swarm_findings import FINDING_PROMPT_VERSION, validate_member_findings
 
                 if (not _operator_submission or not _operator_submission.requires_findings
                         or tower_launch or _operator_submission.worktrees or member_worktrees is not _OMITTED):
@@ -1865,6 +1865,10 @@ class LocalSwarm:
                     align_member_evidence(member_required_findings, len(items), len(requests), None),
                     member_required_reads,
                 )
+                member_required_findings = [
+                    {**policy, "prompt_version": FINDING_PROMPT_VERSION} if policy is not None else None
+                    for policy in member_required_findings
+                ]
                 passage_type()
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
