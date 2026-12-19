@@ -935,8 +935,8 @@ next_main()
 
 @pytest.mark.parametrize(("reader", "mixed"), [
     ("read_file", False), ("read_file_lines", False), ("read_file_ranges", False), ("read_file_ranges", True),
-    ("grep", False),
-], ids=["whole-file", "numbered-page", "batch-pages", "mixed-batch", "grep"])
+    ("grep", False), ("read_file_lines", "absolute-line"),
+], ids=["whole-file", "numbered-page", "batch-pages", "mixed-batch", "grep", "absolute-line"])
 def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch, reader, mixed):
     from benchmarks.chess_observations import report_trial
 
@@ -959,6 +959,14 @@ def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monk
     historical = "Old evidence row. " * 210 + secret_middle + " Retired row." * 210
     batched = reader == "read_file_ranges"
     grep = reader == "grep"
+    numbered = mixed == "absolute-line"
+    mixed = mixed is True
+    original_line = 52
+    if numbered:
+        rows = [f"History {index} " + "old context " * 7 for index in range(1, 95)]
+        rows[original_line - 1] = secret_middle
+        rows[original_line] += "longer context " * 12
+        historical = "\n".join(rows) + "\n"
     if batched:
         historical = "Old evidence row. " * 102 + secret_middle + " Retired row." * 102
         (workspace / "other.txt").write_text("The other saved source page. " * 115)
@@ -1050,6 +1058,9 @@ next_main()
                     }
                 if grep:
                     return "saved-history", "read_saved_text", {"ref": reference["ref"], "match": secret_middle, "limit": 1024}
+                if numbered:
+                    assert cue["lines"][0] <= original_line <= cue["lines"][1]
+                    return "saved-history", "read_saved_text", {"ref": reference["ref"], "line": original_line, "limit": 120}
                 offset = self.archived.encode().index(secret_middle.encode())
                 return "saved-history", "read_saved_text", {"ref": reference["ref"], "offset": offset, "limit": 120}
             if step == 3:
@@ -1062,6 +1073,10 @@ next_main()
                     hit = json.loads(result["data"])
                     assert hit["path"] == str(workspace / "history.txt") and hit["line"] == 14
                     assert secret_middle in hit["content"] and result["scope"] == "historical grep matches"
+                elif numbered:
+                    assert result["lines"] == [f"{original_line}|{secret_middle}"]
+                    assert result["next_line"] == original_line + 1
+                    assert result["scope"] == "historical numbered lines"
                 else:
                     assert result["data"].startswith(secret_middle)
                     assert result["scope"] == f"historical {reader} feedback"
@@ -1140,6 +1155,9 @@ next_main()
             f"interactive_threshold_bytes={watermark}",
             "interactive_threshold_bytes=90000\ninteractive_coalesce_saved_text_pages=false",
         ).replace("keep_recent=1", "keep_recent=12").replace("interactive_reopen_grep=true", "interactive_reopen_grep=false"))
+        if numbered:
+            with profile.open("a") as config:
+                config.write("interactive_reopen_numbered_lines=false\n")
         (workspace / "history.txt").write_text("Current working copy.\n")
         with Peer([str(entry), *command, "--resume-turn", turn_id], env, workspace, 55, tmp_path / "resumed.log") as peer:
             peer.terminal(b"/allow 2")
@@ -1157,6 +1175,18 @@ next_main()
         start, = [row for row in events if row["kind"] == "attempt.started" and row["body"]["step"] == 2]
         assert start["body"]["pressure_sequence"] == cut["seq"] < start["seq"]
         assert start["body"]["rolling_cut_sequence"] == cut["seq"]
+        if numbered:
+            receipts.load()
+            assert receipts.coding_rolling_policy["reopen_numbered_lines"] is True
+            timeline = cli(["trace", "timeline", "--turn", turn_id])
+            [model] = [item for item in timeline["events"] if item["kind"] == "attempt.started" and item["step"] == 3]
+            [feedback] = [item for obs in model["observed_in"] for route in obs["routes"]
+                          for item in route["prepared_feedback"]["selection"]]
+            assert feedback["status"] == "matched"
+            [span] = feedback["source_ranges"]
+            assert span["path"] == "history.txt" and span["lines"] == [original_line, original_line]
+            assert span["saved_text"]["locator"] == "line"
+            assert secret_middle not in json.dumps(timeline)
         assert any(row["kind"] == INTERACTIVE_COMPACTION_SKIPPED for row in events)
         usage = wairu_status(entry, env, tmp_path, workspace, 20, "usage", turn_id, "--json")
         assert usage["required_check"]["status"] == "passed" and usage["interactive_compaction"]
