@@ -158,6 +158,7 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     assert [entry.text for entry in completer.get_completions(Document("/council ask --sw"), None)] == [
         "/council ask --swarm-draft",
         "/council ask --swarm-evidence",
+        "/council ask --swarm-passages-only",
     ]
     assert not list(completer.get_completions(Document("/usage l", 4), None))
     prefix = "/model default sa"
