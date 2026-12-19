@@ -167,6 +167,27 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert details["pytest_case_changes"] == regression["case_changes"]
         assert len(script.requests) == 6
 
+        if not supervised:
+            from wairu.sessions.undo import UndoManager
+
+            output, _ = run(["turn", "restore-repair", partial, "--json"], 0)
+            restore = json.loads(output)
+            assert restore["state"] == "ready" and restore["reference"] == reference
+            assert "answer.txt" in restore["diff"] and (workspace / "answer.txt").read_text() == "intermediate\n"
+            (workspace / "answer.txt").write_text("developer change\n")
+            output, _ = run(["turn", "restore-repair", partial, "--apply", restore["digest"], "--json"], 1)
+            assert json.loads(output)["state"] == "conflict"
+            assert (workspace / "answer.txt").read_text() == "developer change\n"
+            (workspace / "answer.txt").write_text("intermediate\n")
+            output, _ = run(["turn", "restore-repair", partial, "--apply", restore["digest"], "--json"], 0)
+            assert json.loads(output)["state"] == "applied" and (workspace / "answer.txt").read_text() == "old\n"
+            output, _ = run(["turn", "restore-repair", partial, "--apply", restore["digest"], "--json"], 0)
+            assert json.loads(output)["state"] == "applied" and len(script.requests) == 6
+            undo = UndoManager(workspace, journal=journal).undo_last(
+                resolve_patch=lambda path, *, write: Path(path).resolve(),
+            )
+            assert undo.ok and (workspace / "answer.txt").read_text() == "intermediate\n"
+
         output, _ = run(["turn", "repair", partial, "--max-tool-rounds", "6", "--output-format", "jsonl"], 0)
         frames = [json.loads(line) for line in output.splitlines()]
         opened = next(row for row in frames if row["type"] == "turn.opened")

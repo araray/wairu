@@ -388,6 +388,33 @@ def repair_turn(
     raise typer.Exit(code)
 
 
+@app.command("restore-repair")
+def restore_repair(
+    ctx: typer.Context,
+    turn_id: str,
+    expected: str | None = typer.Option(None, "--apply", help="Apply the exact digest from the restoration preview."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Preview or restore tracked files from a stronger exact verifier in the repair ancestry."""
+    from wairu.sessions.journal import CoordinatorBusy
+    from wairu.sessions.repair_restore import format_repair_restore, restore_repair_files
+
+    settings = (ctx.obj or {}).get("early_config") or {}
+    config = settings.get("wairu", {}).get("plugins", {}).get("files", {})
+    try:
+        if not isinstance(config, dict) or config.get("enabled", True) is False:
+            raise ValueError("The current profile has disabled workspace files.")
+        allowed = config.get("allowed_dirs", [])
+        if not isinstance(allowed, list) or any(not isinstance(path, str) or not path for path in allowed):
+            raise ValueError("Workspace allowed_dirs must be a list of paths.")
+        report = restore_repair_files(default_journal(), Path.cwd(), turn_id, allowed_dirs=allowed, expected=expected)
+    except (CoordinatorBusy, OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False) if json_output else format_repair_restore(report))
+    if report["state"] in ("conflict", "stopped"):
+        raise typer.Exit(1)
+
+
 @app.command("usage")
 def turn_usage(
     turn_id: str,

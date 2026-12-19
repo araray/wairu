@@ -77,6 +77,49 @@ def test_patch_without_durable_images_changes_no_files(history, monkeypatch):
     assert path.read_text() == "old" and not store.latest()
 
 
+def test_repair_restoration_resumes_after_source_images_are_removed(history, monkeypatch):
+    from wairu.plugins.patch_files import _Target
+    from wairu.sessions import repair_restore
+
+    store, undo, resolve = history
+    first, second = (undo.workspace / name for name in ("first", "second"))
+    first.write_bytes(b"original\r\n")
+    second.write_bytes(b"other\r\n")
+    untouched = undo.workspace / "untouched"
+    untouched.write_text("developer work")
+    token = uuid4().hex
+    edits = prepare_files([replacement(first, "original", "modified"), replacement(second, "other", "later")], resolve)
+    assert store.apply(edits, token, resolve, Event())["status"] == "applied"
+
+    reference = {"turn_id": "a" * 32, "result_at": 3, "passed": 9, "failed": 1}
+    source = {"turn_id": "b" * 32, "closed_at": 7, "check_result_at": 6}
+    proof = {"token": token, "files": [edit.receipt() for edit in edits]}
+    receipt = {"turn": source["turn_id"], "operation": 1, "effect": 4, "result": 5, "tool": "patch_files"}
+    monkeypatch.setattr(repair_restore, "_recorded_restoration", lambda *args: (source, reference, [(proof, receipt)]))
+    restore = lambda **options: repair_restore.restore_repair_files(store.journal, undo.workspace, source["turn_id"], **options)
+    preview = restore()
+    assert preview["state"] == "ready"
+    install = _Target.install
+
+    def interrupt(self, staged, edit):
+        if self.path == second:
+            raise OSError("interrupted publication")
+        return install(self, staged, edit)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Target, "install", interrupt)
+        result = restore(expected=preview["digest"])
+    assert result["state"] == "stopped" and first.read_bytes() == b"original\r\n"
+    assert second.read_bytes() == b"later\r\n"
+    store.discard(token)
+    assert restore()["state"] == "resume" and restore()["digest"] == preview["digest"]
+    assert restore(expected=preview["digest"])["state"] == "applied"
+    assert second.read_bytes() == b"other\r\n" and untouched.read_text() == "developer work"
+    assert restore(expected=preview["digest"])["state"] == "applied"
+    assert undo.undo_last(resolve_patch=resolve).ok
+    assert first.read_bytes() == b"modified\r\n" and second.read_bytes() == b"later\r\n"
+
+
 def test_native_write_undo_checks_the_installed_creation_mode(history):
     store, undo, resolve = history
     path = undo.workspace / "new"

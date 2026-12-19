@@ -126,6 +126,12 @@ class PatchUndo:
                 WHERE token=? AND workspace=?""", (token, self.workspace)).fetchone()
             return row["tool"] if row is not None else None
 
+    def contains(self, token: str) -> bool:
+        with self.journal.transaction() as db:
+            return (db.execute("SELECT 1 FROM sqlite_master WHERE name='patch_undo_groups'").fetchone() is not None
+                    and db.execute("SELECT 1 FROM patch_undo_groups WHERE token=? AND workspace=?",
+                                   (token, self.workspace)).fetchone() is not None)
+
     @staticmethod
     def darwin_sources(db, workspace: str) -> dict[str, str]:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='patch_undo_darwin'").fetchone():
@@ -160,7 +166,7 @@ class PatchUndo:
             self._check_images(rows, approved)
         move_sources = {row["move_to"]: Path(row["path"]) for row in rows if row["move_to"] is not None}
         inverse = [PreparedFile(Path(row["path"]), row["post_image"], row["pre_image"], row["post_mode"],
-                                installed_mode=row["pre_mode"] if row["post_image"] is None else None,
+                                installed_mode=row["pre_mode"] if row["pre_mode"] != row["post_mode"] else None,
                                 move_to=move_sources.get(row["path"])) for row in rows]
         if applied_paths is not None:
             selected = {Path(path) for path in applied_paths}
@@ -218,10 +224,13 @@ class PatchUndo:
             db.execute("DELETE FROM patch_undo_groups WHERE token=? AND workspace=?", (token, self.workspace))
 
     def apply(self, plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, before_install=None,
-              darwin_turn=None, coding_turn=None) -> dict:
+              darwin_turn=None, coding_turn=None, resume=False) -> dict:
         with self.claim():
             recorded = False
             manifest = [edit.receipt() for edit in plan]
+            if resume and self.contains(token):
+                self.inverse_plan(token, resolve, approved=manifest)
+                return apply_prepared_files(plan, token, resolve, stop, resume=True)
 
             def record(staged):
                 nonlocal recorded

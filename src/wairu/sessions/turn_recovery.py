@@ -685,6 +685,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         if changes := regression.get("case_changes"):
             lines.append(f"Newly reported failed pytest cases: {len(changes['newly_reported'])}. "
                          f"Earlier failures absent from the current summary: {len(changes['no_longer_reported'])}.")
+        if surface == "cli" and phase == "closed" and snapshot.get("repair_source"):
+            lines.append(f"Use wairu turn restore-repair {ident} to preview restoration of tracked files.")
     if surface == "picker" or phase in {"closed", "archived"}:
         return "\n".join(lines)
     if surface == "observer" and phase == "approval":

@@ -82,6 +82,11 @@ def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
     if not 1 <= selected <= len(edits):
         raise ValueError("No edit at that operation number")
     step, call = edits[selected - 1]
+    return recorded_native_patch(turn, step, call, selected, token=token)
+
+
+def recorded_native_patch(turn, step, call, operation, *, token=None):
+    """Bind saved file images to one already-loaded native edit and its settled result."""
     key = turn.call_key(step, call["id"])
     original = turn.effects.get(key, {}).get("proof") or {}
     proof = original.get("patch_files")
@@ -105,7 +110,7 @@ def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
             raise ValueError("The recorded patch has no confirmed file effects")
         proof = {**proof, "applied_paths": [file["path"] for file, state in zip(proof["files"], states, strict=True)
                                            if state == "after"]}
-    return proof, {"turn": turn.id, "operation": selected, "effect": turn.effect_sequences[key],
+    return proof, {"turn": turn.id, "operation": operation, "effect": turn.effect_sequences[key],
                    "result": turn.result_sequences[key], "tool": call["name"]}
 
 
