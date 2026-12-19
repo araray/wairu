@@ -79,6 +79,15 @@ async def test_member_cutoff_allows_admitted_local_close_and_fences_the_next_tur
     assert scheduled[-1] == 14.0
 
 
+async def test_member_local_close_does_not_disarm_the_batch_deadline():
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            async with asyncio.timeout(1.0) as member_limit:
+                _MemberCutoff(member_limit, 0.25).begin_local_close()
+                assert member_limit.when() is None
+                await asyncio.Event().wait()
+
+
 # ---------------------------------------------------------------------------
 # Test doubles
 # ---------------------------------------------------------------------------
