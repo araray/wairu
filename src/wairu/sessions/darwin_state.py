@@ -17,7 +17,9 @@ _LEGACY_ACTIVITY_KEYS = frozenset({
     "parsed_activity_requests",
 })
 _WORKSPACE_READS = frozenset({"read_file", "read_file_lines", "read_file_ranges", "list_dir", "glob", "grep", "search_code"})
-DARWIN_FOREGROUND_OPTIONS = ("markdown_plan_steps", "plan_action_budget", "plan_tool_guidance", "single_native_proposal")
+DARWIN_FOREGROUND_OPTIONS = (
+    "markdown_plan_steps", "plan_action_budget", "plan_tool_guidance", "plan_repair_evidence", "single_native_proposal",
+)
 DARWIN_RECORDED_OPTIONS = ("typed_history_arguments", "preserve_snapshot_history", *DARWIN_FOREGROUND_OPTIONS)
 
 

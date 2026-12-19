@@ -174,6 +174,7 @@ async def run_headless_darwin_turn(
     markdown_plan_steps: bool = False,
     plan_action_budget: bool = False,
     plan_tool_guidance: bool = False,
+    plan_repair_evidence: bool = False,
     single_native_proposal: bool = False,
     interactive: DarwinInteractiveHost | None = None,
     response_contract: DarwinResponse | None = None,
@@ -223,6 +224,7 @@ async def run_headless_darwin_turn(
         markdown_plan_steps: Retain a numbered Markdown plan in an unrecorded run.
         plan_action_budget: Include the remaining action allowance in PLAN for an unrecorded run.
         plan_tool_guidance: Describe admitted grouped tools in PLAN for an unrecorded run.
+        plan_repair_evidence: Give later PLAN phases bounded execution evidence for an unrecorded run.
         single_native_proposal: Ask supporting providers for one native proposal per unrecorded decision.
         inline_images: Required local image snapshots on the selected direct vision route.
         required_check: An exact native verifier to run before publishing a final answer.
@@ -742,6 +744,7 @@ async def run_headless_darwin_turn(
     selected = recording.opening["darwin_config"] if recording is not None else {
         "markdown_plan_steps": markdown_plan_steps, "plan_action_budget": plan_action_budget,
         "plan_tool_guidance": plan_tool_guidance,
+        "plan_repair_evidence": plan_repair_evidence,
         "single_native_proposal": single_native_proposal,
     }
     state_options = {
@@ -829,6 +832,7 @@ async def run_headless_darwin_turn(
 
     async def verify_edits(iteration: int, *, final: bool = False, restoring_guard: bool = False) -> bool:
         candidate = await edit_gate.candidate()
+        candidate_current = candidate is not None
         if restoring_guard and candidate is None:
             raise DarwinStop("approval_changed", "The named edits changed after the saved verifier guard. Inspect the workspace.")
         if candidate is not None and not edit_gate.attempted(candidate):
@@ -838,7 +842,8 @@ async def run_headless_darwin_turn(
                            else getattr(hooks, "has_post_tool", False)),
             )
             state.invalidate_workspace_reads()
-            if not await edit_gate.confirm(candidate):
+            candidate_current = await edit_gate.confirm(candidate)
+            if not candidate_current:
                 feedback += "\nThe named file images changed during verification. The saved result does not cover the current files."
             state.context = "\n\n".join(filter(None, (decision_context, feedback)))
         elif candidate is None and not final and darwin_config.get("headless_named_edit_progress") is True:
@@ -853,6 +858,12 @@ async def run_headless_darwin_turn(
         verdict = edit_gate.verdict.get("report", {}) if candidate is not None and edit_gate.attempted(candidate) else {}
         if verdict.get("status") == "passed":
             verdict = {}  # The byte check failed after the shell exit.
+        if (candidate_current and not final and verdict.get("status") == "failed"
+                and getattr(state, "plan_repair_evidence", False) is True):
+            failed_candidate = edit_gate.verdict["candidate_sha256"]
+            if state.get_working_memory("last_failed_verifier_candidate") != failed_candidate:
+                state.set_working_memory("last_failed_verifier_candidate", failed_candidate)
+                state.set_working_memory("last_action_failed", True)
         if final or verdict.get("status") in ("denied", "blocked"):
             state.final_answer = "The required verifier did not confirm edits to " + ", ".join(edit_gate.paths) + "."
             if interactive is None:

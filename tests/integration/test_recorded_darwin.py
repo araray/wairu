@@ -3036,6 +3036,86 @@ main()
             assert all(attempt["state"] == "settled" for attempt in attempts)
 
 
+@pytest.mark.parametrize("enabled,cut", [(True, True), (True, False), (False, True)])
+def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path, enabled, cut):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "datum.txt"
+    target.write_text("BEFORE\n")
+    (workspace / "contract.txt").write_text("CONTRACT_FROM_ADMITTED_READ\n")
+    (tmp_path / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "value = Path('datum.txt').read_text().strip()\n"
+        "with open('../checks', 'a') as log: print(value, file=log)\n"
+        "assert value == 'READY', 'NAMED_CHECK_REJECTED_VALUE'\n"
+    )
+    provider = Script()
+    phases = []
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            assert enabled and phases == ["read", "edit"]
+            assert "NAMED_CHECK_REJECTED_VALUE" in messages
+            assert "Recent execution evidence" in messages and "CONTRACT_FROM_ADMITTED_READ" in messages
+            phases.append("plan")
+            return "PLAN:\n1. Repair the value to satisfy the contract."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+        if not phases:
+            phases.append("read")
+            return "read", "read_file_lines", {"path": "contract.txt", "limit": 1}
+        if phases == ["read"]:
+            phases.append("edit")
+            return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "WRONG"}
+        assert phases == (["read", "edit", "plan"] if enabled else ["read", "edit"])
+        assert "NAMED_CHECK_REJECTED_VALUE" in messages and "CONTRACT_FROM_ADMITTED_READ" in messages
+        phases.append("repair")
+        return "repair", "patch_file", {"path": target.name, "old_string": "WRONG", "new_string": "READY"}
+
+    provider.answer = answer
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+save = DarwinRecording.checkpoint
+async def stop(self, *, extra, **options):
+    await save(self, extra=extra, **options)
+    if extra.get('edit_verdict', {}).get('report', {}).get('status') == 'failed':
+        os._exit(74)
+
+DarwinRecording.checkpoint = stop
+main()
+"""] if cut else CLI
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = profile.read_text().replace("[agents.reflection]", '[agents.planning]\nmode = "on_failure"\n[agents.reflection]')
+        profile.write_text(config + f"plan_repair_evidence = {str(enabled).lower()}\n")
+        code, expired, output, error = replacement.invoke(launcher[0], [
+            *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
+            "--require-edit", target.name, "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
+            "--allowed-tools", "read_file_lines,patch_file,run_command", "-p", "Repair datum.txt and verify it.",
+        ], env, workspace, 65)
+        assert (code, expired) == (74 if cut else 0, False), (provider.failures, output, error)
+        rows = [json.loads(line) for line in output.splitlines()]
+        if cut:
+            assert phases == ["read", "edit"] and (tmp_path / "checks").read_text() == "WRONG\n"
+            turn = next(row["turn_id"] for row in rows if row["type"] == "turn.opened")
+            profile.write_text(config + f"plan_repair_evidence = {str(not enabled).lower()}\n")
+            resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
+            assert resumed.returncode == 0, (provider.failures, resumed.stdout, resumed.stderr)
+            result = json.loads(resumed.stdout)
+        else:
+            result = next(row["result"] for row in rows if row["type"] == "result")
+        assert not provider.failures
+        assert result["termination_reason"] == "verified_edits"
+        assert phases == ["read", "edit", *(["plan"] if enabled else []), "repair"]
+        assert (tmp_path / "checks").read_text() == "WRONG\nREADY\n"
+
+
 @pytest.mark.parametrize(
     "recorded,preference,schemas,single",
     [(True, None, True, True), (True, False, True, True), (True, True, False, True),

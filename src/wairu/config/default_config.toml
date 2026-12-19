@@ -143,6 +143,8 @@ resource_throttle_wait_seconds = 0.0
 # plan_action_budget = true
 # Give PLAN guidance for the grouped workspace tools available in this turn.
 # plan_tool_guidance = true
+# Give later PLAN phases bounded tool evidence and let failed named edit verifiers trigger an on-failure plan.
+# plan_repair_evidence = true
 # Ask supporting providers for one tool proposal per Darwin decision.
 # single_native_proposal = true
 # Tell headless Darwin which required files still need a confirmed edit.
