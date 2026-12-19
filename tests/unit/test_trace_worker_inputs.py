@@ -31,6 +31,33 @@ def test_query_probe_includes_guidance_without_persisting_its_text():
     assert "private" not in repr(probe)
 
 
+@pytest.mark.parametrize("count,delivered,expected", [
+    (1, True, "confirmed"), (1, False, "unconfirmed"), (0, False, "no_lessons_selected"),
+])
+def test_trained_worker_proof_requires_the_selected_guidance(count, delivered, expected):
+    receipts = SimpleNamespace(steps={}, compact_sequences={})
+    lesson = "owner-only lesson text"
+    guidance = f"earlier guidance\n\n{lesson}\n\nassignment" if delivered else "assignment"
+    probe = worker_input_probe(
+        receipts, 0, "system", "query", {"request_guidance": guidance},
+        private_memory_count=count, private_guidance=lesson if count else "",
+    )
+    assert probe.query == (f"{guidance}\n\nquery" if delivered or not count else None)
+    assert lesson not in repr(probe)
+    entry = {"step": 0, "sequence": 2}
+    origin = {"private_memory_count": count}
+    basis = verify_worker_input_basis(validate_worker_input_basis(probe.basis), entry, {}, {}, origin, 0)
+    route = {"phases": ["resolved", "adapter_entered"]}
+    if probe.query is not None:
+        route["worker_input_matches"] = {
+            "system": {"status": "matched", "position": 1}, "query": {"status": "matched", "position": 2},
+            "feedback": [],
+        }
+    assert worker_route_inputs(route, basis)["private_memory"] == {"selected_count": count, "at_adapter": expected}
+    with pytest.raises(ValueError, match="recorded worker selection"):
+        verify_worker_input_basis(probe.basis, entry, {}, {}, {"private_memory_count": count + 1}, 0)
+
+
 def test_feedback_receipts_follow_the_previous_proposal_order_after_compaction():
     entries = {
         3: {"kind": "tool.result", "step": 0, "proposal_sequence": 2, "invocation": 1},

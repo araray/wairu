@@ -22,12 +22,13 @@ def _number(value, minimum=1):
 class WorkerInputProbe:
     basis: dict
     system: str = field(repr=False)
-    query: str = field(repr=False)
+    query: str | None = field(repr=False)
     feedback: tuple = field(repr=False)
 
 
-def worker_input_probe(receipts, step, system, query, options):
-    if guidance := options.get("request_guidance"):
+def worker_input_probe(receipts, step, system, query, options, *, private_memory_count=None, private_guidance=None):
+    guidance = options.get("request_guidance") or ""
+    if guidance:
         try:
             from llmcore.context.guidance import prepend_request_guidance
         except ImportError:
@@ -51,23 +52,31 @@ def worker_input_probe(receipts, step, system, query, options):
             sequences.append(sequence)
             probes.append((message.id, request, wire, message.content))
             result = receipts.results[key]
-            if (
+            if private_memory_count is None and (
                 exact_saved_numbered_feedback(receipts, key, message.content)
                 or exact_native_numbered_feedback(result, message.content, step_scoped=receipts.step_scoped)
             ):
                 source_reads.append(sequence)
-    return WorkerInputProbe({
+    basis = {
         "query": bool(query), "feedback_count": len(feedback), "feedback_sequences": sequences,
         "projection_sequence": receipts.compact_sequences.get(step),
         **({"source_read_sequences": source_reads} if source_reads else {}),
-    }, system, query, tuple(probes))
+    }
+    if private_memory_count is not None:
+        basis["private_memory_count"] = private_memory_count
+        if private_memory_count and (
+            not private_guidance or f"\n\n{private_guidance}\n\n" not in f"\n\n{guidance}\n\n"
+        ):
+            query = None
+    return WorkerInputProbe(basis, system, query, tuple(probes))
 
 
 def validate_worker_input_basis(basis):
     required = {
         "query", "feedback_count", "feedback_sequences", "projection_sequence",
     }
-    if not isinstance(basis, dict) or set(basis) - {"history_positions", "source_read_sequences"} != required:
+    optional = {"history_positions", "source_read_sequences", "private_memory_count"}
+    if not isinstance(basis, dict) or set(basis) - optional != required:
         raise ValueError("Invalid worker input basis")
     sequences = basis["feedback_sequences"]
     projection = basis["projection_sequence"]
@@ -94,6 +103,10 @@ def validate_worker_input_basis(basis):
             or any(not _number(position) for position in positions) or positions != sorted(set(positions))
         ):
             raise ValueError("Invalid worker history selection")
+    if "private_memory_count" in basis and (
+        not _number(basis["private_memory_count"], 0) or {"history_positions", "source_read_sequences"} & basis.keys()
+    ):
+        raise ValueError("Invalid private worker memory selection")
     return basis
 
 
@@ -189,6 +202,8 @@ def worker_history_positions(total):
 
 
 def verify_worker_input_basis(basis, entry, entries, start, origin, iteration):
+    if basis.get("private_memory_count") != origin.get("private_memory_count"):
+        raise ValueError("Private memory count differs from the recorded worker selection")
     step, sequence = entry["step"], entry["sequence"]
     if count := basis["feedback_count"]:
         feedback = [
@@ -275,11 +290,18 @@ def worker_source_ranges(basis, receipts, root: Path, *, saved_sources=None, inc
 
 def worker_route_inputs(route, basis, *, source_ranges=None):
     matches = route.get("worker_input_matches")
+    private = {}
+    if "private_memory_count" in basis:
+        count = basis["private_memory_count"]
+        status = "no_lessons_selected" if count == 0 else (
+            "confirmed" if matches and matches["query"]["status"] == "matched" else "unconfirmed"
+        )
+        private["private_memory"] = {"selected_count": count, "at_adapter": status}
     if matches is None:
         status = ("refused_before_adapter" if "required_input_tokens" in route
                   else "producer_evidence_unavailable" if "adapter_entered" in route["phases"]
                   else "adapter_entry_unobserved")
-        return {"status": status}
+        return {"status": status, **private}
     expected = basis["feedback_sequences"]
     feedback = matches["feedback"]
     results = None
@@ -290,7 +312,8 @@ def worker_route_inputs(route, basis, *, source_ranges=None):
             if source_ranges and match["status"] == "matched" and sequence in source_ranges:
                 row["source_ranges"] = source_ranges[sequence]
             results.append(row)
-    result = {"status": "observed", "system": matches["system"], "query": matches["query"], "feedback": results}
+    result = {"status": "observed", "system": matches["system"], "query": matches["query"],
+              "feedback": results, **private}
     if prefix := basis.get("prefix"):
         positions = basis.get("history_positions", [])
         rows = matches.get("history")
@@ -366,9 +389,14 @@ def format_prepared_source_range(span):
 
 
 def format_worker_route_inputs(inputs):
-    if inputs["status"] != "observed":
-        return [f"      Prepared inputs · {inputs['status'].replace('_', ' ')}"]
     lines = []
+    if memory := inputs.get("private_memory"):
+        count = memory["selected_count"]
+        status = memory["at_adapter"]
+        detail = status.replace("_", " ") if not count else f"{count} selected · {status} at adapter input"
+        lines.append(f"      Private memory · {detail}")
+    if inputs["status"] != "observed":
+        return [*lines, f"      Prepared inputs · {inputs['status'].replace('_', ' ')}"]
     for slot in ("system", "query"):
         row = inputs[slot]
         position = f" · message {row['position']}" if row["position"] is not None else ""

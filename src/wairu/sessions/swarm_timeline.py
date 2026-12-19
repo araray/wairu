@@ -196,6 +196,7 @@ def _batch_timeline(rows, opening, batch):
 def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures, *, turn_id=None, before_event=None):
     """Resolve worker streams against their original admitted batch positions."""
     from wairu.sessions.swarm_darwin import member_engine
+    from wairu.sessions.swarm_memory import member_memory
     from wairu.sessions.tower_surveys import worker_context
 
     size = len(manifest["items"])
@@ -245,6 +246,8 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
         trace_inputs = worker_input_origin(
             manifest, opening, roles[ordinal - 1], sources[ordinal - 1] if ordinal <= len(sources) else None,
         ) if row["id"] in captures else None
+        if trace_inputs is not None and (memory := member_memory(manifest, ordinal)) is not None:
+            trace_inputs["private_memory_count"] = len(memory["pins"])
         turns.append((ordinal, origin, iteration, row["id"], trace_inputs, worker))
     return sorted(turns, key=lambda turn: turn[:4])
 

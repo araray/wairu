@@ -55,13 +55,16 @@ async def capture_recorded_turn(
 
     stem = (f"swarm-{worker['batch']}-{worker['member']}-g{worker['generation']}-i{worker['iteration']}"
             if worker else receipts.id)
+    private_worker = worker is not None and receipts.worker.owner_memory is not None
     try:
+        if private_worker and (not context or directory.resolve().is_relative_to(Path(receipts.workspace).resolve())):
+            raise ValueError("Private worker capture requires a context trace directory outside the workspace")
         directory = await asyncio.to_thread(prepare_capture_directory, directory)
         path = directory / f"{stem}-{uuid.uuid4().hex}.jsonl"
         recorder = TraceRecorder(
             path, turn_id=receipts.id, provider_attempts=True, trace_context=context,
-            trace_http=http, trace_http_bodies=http_bodies, body_workspace=receipts.workspace,
-            draft_context=draft_context,
+            trace_http=http and not private_worker, trace_http_bodies=None if private_worker else http_bodies,
+            body_workspace=receipts.workspace, draft_context=draft_context, private_worker=private_worker,
             **({"worker": worker} if worker else {}),
         )
     except (OSError, RuntimeError, ValueError) as exc:

@@ -253,7 +253,9 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 peer.terminal(b"configured routes changed after admission")
             assert len(script.requests) == 1 and cli("swarm", "list") == []
         path.write_text(updated)
-        with tty("recovered", *terminal, "--record-turns", "--session", "owner") as peer:
+        trace_dir = tmp_path / "worker-traces"
+        trace = ("--trace-dir", str(trace_dir), "--trace-context", "--trace-worker-http-bodies", "1") if private else ()
+        with tty("recovered", *terminal, "--record-turns", "--session", "owner", *trace) as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/swarm on --preset audit{options}\r".encode())
             peer.terminal(b"Worker preset audit (default recovery).")
@@ -313,5 +315,34 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                     for row in private_members] == [selected, selected]
             stored = journal.events(str(workspace), "coding", turn["id"])
             assert marker not in json.dumps(stored)
+            timeline = cli("swarm", "timeline", batch["id"])
+            assert len(timeline["captures"]) == 3
+            assert marker not in json.dumps(timeline)
+            starts = []
+            for event in timeline["worker_events"]:
+                if event["kind"] != "attempt.started":
+                    continue
+                [observed] = event["observed_in"]
+                [route] = observed["routes"]
+                prepared = route["prepared_inputs"]
+                if event["member"] == 1:
+                    assert "private_memory" not in prepared
+                else:
+                    assert prepared["private_memory"] == {"selected_count": 1, "at_adapter": "confirmed"}
+                starts.append(event["member"])
+            assert sorted(starts) == [1, 1, 2, 2, 3, 3]
+            for ordinal in (2, 3):
+                [capture] = trace_dir.glob(f"swarm-{batch['id']}-{ordinal}-*.jsonl")
+                text = capture.read_text()
+                digest = roster["members"][ordinal - 1]["memory_selection"][0]["sha256"]
+                assert all(secret not in text for secret in (
+                    marker, lesson.id, memory, digest, "context_manifest", "http_bodies", "http_observation",
+                ))
+                rows = [json.loads(line) for line in text.splitlines()]
+                assert not any(row["kind"] == "provider.transport" for row in rows)
+                assert sum("worker_memory_count" in row for row in rows) == 2
+                export = tmp_path / f"worker-{ordinal}.shareable.jsonl"
+                cli("trace", "export", str(capture), "--output", str(export))
+                assert "worker_memory_count" not in export.read_text()
         with tty("attached", "swarm", "attach", batch["id"]) as peer:
             peer.terminal(b"Worker preset audit")

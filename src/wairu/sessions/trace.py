@@ -269,6 +269,7 @@ class TraceRecorder:
         agent_turn: bool = False,
         darwin_timeline: bool = False,
         draft_context=None,
+        private_worker: bool = False,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
@@ -287,6 +288,9 @@ class TraceRecorder:
                 raise ValueError("Worker captures require a recorded worker turn and provider tracing")
             worker = _worker_scope(worker)
         self._worker_bound = worker is not None
+        if private_worker and (not self._worker_bound or not trace_context or trace_http or trace_http_bodies is not None):
+            raise ValueError("Private memory workers require context capture without HTTP retention")
+        self._private_worker = private_worker
         unix_time_ns = time.time_ns()
         retention = None
         if trace_http_bodies is not None:
@@ -396,6 +400,11 @@ class TraceRecorder:
         }
 
     def _event(self, kind, **fields):
+        if self._private_worker and kind not in {
+            "attempt.started", "attempt.returned", "attempt.failed", "attempt.usage",
+            "provider.observation", "provider.unavailable",
+        }:
+            return False
         row = self._record(kind, **fields)
         # Only the host producer can add records. The writer can only lower
         # this count while the producer checks capacity and adds a record.
@@ -475,7 +484,10 @@ class TraceRecorder:
         if foreground_feedback is not None:
             self._context_bindings["feedback_basis"] = foreground_feedback.basis
         if worker_input is not None:
-            self._context_bindings["worker_input_basis"] = worker_input.basis
+            basis = dict(worker_input.basis)
+            if "private_memory_count" in basis:
+                self._context_bindings["worker_memory_count"] = basis.pop("private_memory_count")
+            self._context_bindings["worker_input_basis"] = basis
             if self._worker_history:
                 self._context_bindings["worker_history_positions"] = [position for position, _ in self._worker_history]
         try:
@@ -485,7 +497,7 @@ class TraceRecorder:
 
     @property
     def captures_ancestry(self) -> bool:
-        return self._turn is not None and self._context_key is not None
+        return self._turn is not None and self._context_key is not None and not self._private_worker
 
     @property
     def captures_worker_inputs(self) -> bool:
@@ -496,7 +508,7 @@ class TraceRecorder:
         return self.captures_ancestry and not self._worker_bound
 
     def select_worker_history(self, prefix) -> None:
-        if not self.captures_worker_inputs:
+        if not self.captures_worker_inputs or self._private_worker:
             return
         try:
             from llmcore.routing.context_manifest import prepared_history_selection
@@ -617,6 +629,7 @@ class TraceRecorder:
         )
 
     def _observation_options(self, context, council_inputs, *, context_supported, tool_catalog=None, council_memory=None):
+        private_input = self._private_worker or council_memory is not None
         wire_probe = None
         catalog_probe = None
         finding_count = None
@@ -676,7 +689,7 @@ class TraceRecorder:
         policy = probe = None
         worker_input = self._worker_input_probe if council_memory is None else None
         feedback_count = len(worker_input.feedback) if worker_input is not None else None
-        foreground = self._feedback_probe if council_memory is None else None
+        foreground = self._feedback_probe if not private_input else None
         feedback = worker_input.feedback if worker_input is not None else foreground.feedback if foreground else ()
         foreground_selected = 0
         headless_system_probed = False
@@ -689,7 +702,7 @@ class TraceRecorder:
                 options = {}
                 supported = _trace_parameters(AttemptContextPolicy)
                 brief_probe = None
-                capture_http = council_memory is None and self._http_key is not None
+                capture_http = not private_input and self._http_key is not None
                 inspect_wire = capture_http and "http_body_observer" in supported
                 if (council_memory is None and council_inputs is not None and self._context_key is not None
                         and (inspect_wire or "prepared_query_observer" in supported)):
@@ -751,7 +764,7 @@ class TraceRecorder:
                         foreground_selected = len(feedback)
                 if worker_input is not None and self._worker_history and "history_probes" in supported:
                     options["history_probes"] = tuple(probe for _, probe in self._worker_history)
-                if council_memory is None and "capture_native_input" in supported:
+                if not private_input and "capture_native_input" in supported:
                     options["capture_native_input"] = True
                 if self._context_key is not None or options:
                     policy = AttemptContextPolicy(key, PUBLIC_TOOLS, **options)
@@ -768,7 +781,7 @@ class TraceRecorder:
                 fields = provider_fields(observation)
             except ValueError:
                 return False
-            if council_memory is not None:
+            if private_input:
                 fields.pop("http_observation", None)
             if basis is not None and fields["phase"] == "resolved":
                 fields[f"{input_prefix}_basis"] = basis
@@ -779,7 +792,7 @@ class TraceRecorder:
                 if voter_prior is not None:
                     fields[VOTER_PRIOR_BALLOTS] = voter_prior
             if self._context_key is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
-                if council_memory is None:
+                if not private_input:
                     try:
                         fields["context_manifest"] = manifest_fields(manifest)
                     except (AttributeError, TypeError, ValueError):
@@ -1137,12 +1150,17 @@ class TraceProjection:
             self.turn_id is None or self.worker is not None or not self.context_comparison or kind != "provider.observation"
         ):
             raise ValueError("Headless system observation requires an opted-in foreground trace")
-        if {"worker_input_basis", "worker_history_positions"} & row.keys():
+        if {"worker_input_basis", "worker_history_positions", "worker_memory_count"} & row.keys():
             if self.worker is None or not self.context_comparison or start_link is None:
                 raise ValueError("Worker input basis requires an opted-in worker request start")
             basis = validate_worker_input_basis(row.get("worker_input_basis"))
             if "worker_history_positions" in row:
-                validate_worker_input_basis({**basis, "history_positions": row["worker_history_positions"]})
+                basis = {**basis, "history_positions": row["worker_history_positions"]}
+            if "worker_memory_count" in row:
+                if self.schema == _HTTP_SCHEMA:
+                    raise ValueError("Private worker memory requires a capture without HTTP observations")
+                basis = {**basis, "private_memory_count": row["worker_memory_count"]}
+            validate_worker_input_basis(basis)
         link = effect_link(row, turn_bound=self.turn_id is not None)
         if link and kind != "effect.started":
             at = link["journal_seq"]

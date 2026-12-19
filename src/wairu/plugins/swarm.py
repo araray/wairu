@@ -3605,6 +3605,7 @@ class LocalSwarm:
         tower_completed=None,
     ) -> dict[str, Any]:
         from wairu.sessions.swarm_memory import member_memory, owner_swarm_feedback
+        from wairu.sessions.trace_capture import WorkerCapture
 
         for position, paths in (required_paths or {}).items():
             if checkout := (checkouts or {}).get(int(position)):
@@ -3883,7 +3884,9 @@ class LocalSwarm:
                     checkout=(checkouts or {}).get(ordinal),
                     pin_goal_candidate=receipt.goal_at is not None,
                     tower_context=worker_context(tower_plan, ordinal),
-                    capture=None if ordinal in memories else self.worker_capture,
+                    capture=(self.worker_capture if ordinal not in memories or (
+                        isinstance(self.worker_capture, WorkerCapture) and self.worker_capture.context
+                    ) else None),
                     owner_memory=memories.get(ordinal),
                     compaction=None if member_engines and member_engines[ordinal - 1] else worker_compaction,
                     required_reads=tuple(member_required_reads[ordinal - 1]) if member_required_reads else (),

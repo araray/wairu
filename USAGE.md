@@ -8413,6 +8413,15 @@ journal and worker session store outside it. The run disables peer
 messaging, delegation, and steering. Launch a fresh review when a change to a pinned lesson
 blocks recovery.
 
+To verify delivery, start the recorded session with `--trace-workers
+--trace-context --trace-dir DIRECTORY`, placing the directory outside the
+workspace. Run `wairu swarm timeline BATCH --member N --tree` in the
+workspace or open that member's timeline in AVUI. Each observed request
+shows the selected lesson count and whether its prepared input matched.
+Trained workers publish only bounded input and provider metadata to their
+captures. HTTP events and bodies stay disabled for those workers even
+when enabled for the other members.
+
 ## Council recovery and source audits
 
 ### Resume a recorded council

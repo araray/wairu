@@ -6283,6 +6283,7 @@ class ToolDispatcher:
             feedback_guidance_bytes = 0
             guarded_input = None
             worker_guidance = []
+            private_guidance = None
             if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.steering:
                 guarded_input, attempt_text, worker_guidance = await self._assemble_worker_input(
                     receipts, step, request_text,
@@ -6849,7 +6850,12 @@ class ToolDispatcher:
             if worker_turn and self._recorder and self._recorder.captures_worker_inputs:
                 from wairu.sessions.trace_worker_inputs import worker_input_probe
 
-                traced_inputs = worker_input_probe(receipts, step, system_prompt, attempt_text, prepared_options)
+                memory = receipts.worker.owner_memory
+                traced_inputs = worker_input_probe(
+                    receipts, step, system_prompt, attempt_text, prepared_options,
+                    private_memory_count=len(memory["pins"]) if memory is not None else None,
+                    private_guidance=private_guidance,
+                )
             elif require_findings or trace_foreground:
                 from wairu.sessions.trace_feedback import foreground_feedback_probe
 

@@ -220,10 +220,12 @@ def read_timeline_capture(path, *, binding=None):
             if "feedback_basis" in row:
                 link["feedback_basis"] = row["feedback_basis"]
             if "worker_input_basis" in row:
-                link["worker_input_basis"] = row["worker_input_basis"]
+                basis = dict(row["worker_input_basis"])
                 if "worker_history_positions" in row:
-                    link["worker_input_basis"] = {**row["worker_input_basis"],
-                                                   "history_positions": row["worker_history_positions"]}
+                    basis["history_positions"] = row["worker_history_positions"]
+                if "worker_memory_count" in row:
+                    basis["private_memory_count"] = row["worker_memory_count"]
+                link["worker_input_basis"] = basis
             marks.append({**link, "trace_sequence": row["seq"]})
 
     marks, prepared_handoffs = [], {}
