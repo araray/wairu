@@ -917,6 +917,9 @@ def test_guarded_swarm_records_a_sdk_disconnect_before_headers(tmp_path):
         final_charges = cli("budget", "show", budget, "--attempts")["attempts"]
         assert final_charges[:len(charges)] == charges
         assert sorted(row["state"] for row in final_charges) == ["settled", "settled", "unknown"]
+        cli(*shlex.split(authorized["command"])[1:], expected=2, error="Stale generation 1")
+        assert len(harness.calls) == 3
+        assert cli("budget", "show", budget, "--attempts")["attempts"] == final_charges
         done = cli("swarm", "recovery", batch)
         assert not done["choices"] and all("pending_guarded_reply" not in row for row in done["workers"])
 
