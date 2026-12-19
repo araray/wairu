@@ -207,7 +207,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICIES, TOOL_DIAGNOSIS_POLICIES,
     LIVE_SUMMARY_SOURCE_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY, SUMMARY_SOURCE_HISTORY_POLICIES,
     WORKSPACE_SEARCH_HISTORY_POLICY, foreground_source_validation,
-    TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
+    TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES, TOOL_SCHEMA_STRING_RULES,
     OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
     CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
@@ -944,6 +944,13 @@ class CodingReceipts(JournalWriter):
                 or body["host_tool_validation"] not in HOST_TOOL_VALIDATION_POLICIES
             ):
                 raise ValueError("Unsupported host tool validation policy")
+            if self.stream_category == "coding" and {"native_argument_repair_hint", "native_argument_nested_repair_hint"} & body.keys():
+                if (type(body.get("native_argument_repair_hint")) is not bool or "plan_policy" in body
+                        or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
+                        or ("native_argument_nested_repair_hint" in body and (
+                            body["native_argument_nested_repair_hint"] is not True or body["native_argument_repair_hint"] is not True
+                        ))):
+                    raise ValueError("Invalid foreground argument repair policy")
             version = coding_opening_version(body)
             profile_version = coding_opening_profile_version(body)
             if profile_version == DIRECT_INPUT_WINDOW_TURN_VERSION:
@@ -2587,6 +2594,8 @@ class CodingReceipts(JournalWriter):
                         or ("violations" in issue and policy not in TOOL_SCHEMA_POLICIES)
                         or (policy not in TOOL_SCHEMA_FIELD_POLICIES
                             and any(row["rule"] not in TOOL_SCHEMA_BOUND_RULES for row in issue.get("violations", ())))
+                        or (any(row["rule"] in TOOL_SCHEMA_STRING_RULES for row in issue.get("violations", ()))
+                            and not (self.stream_category == "coding" and self.opened.get("native_argument_repair_hint") is True))
                     ):
                         raise ValueError("Invalid recorded tool proposal diagnosis")
                 if rejected["reason"] == HOST_TOOL_REJECTION:

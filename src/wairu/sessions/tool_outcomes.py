@@ -152,6 +152,7 @@ TOOL_SCHEMA_POLICIES = (SCHEMA_LIMITS_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_FIELD
 MAX_TOOL_PROPOSAL_REPAIRS = 3
 TOOL_DIAGNOSIS_POLICIES = (DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_POLICIES)
 TOOL_SCHEMA_BOUND_RULES = ("minimum", "maximum")
+TOOL_SCHEMA_STRING_RULES = ("minLength", "maxLength", "pattern")
 EXCLUSIVE_TOOL_REPAIR_POLICIES = (EXCLUSIVE_TOOL_REPAIR_POLICY, *TOOL_DIAGNOSIS_POLICIES)
 FLAT_TOOL_REPAIR_POLICIES = (FLAT_TOOL_REPAIR_POLICY, *EXCLUSIVE_TOOL_REPAIR_POLICIES)
 HOST_TOOL_VALIDATION_POLICIES = (LEGACY_HOST_TOOL_VALIDATION_POLICY, TYPED_HOST_TOOL_VALIDATION_POLICY,
@@ -297,6 +298,23 @@ def valid_tool_proposal_issue(issue: object) -> bool:
             and type(issue["call"]) is int and 1 <= issue["call"] <= 128)
 
 
+def foreground_argument_repair_options(section, client=None):
+    """Pin the foreground correction contract before opening a Lite turn."""
+    section = section if isinstance(section, dict) else {}
+    hints = section.get("native_argument_repair_hint", True)
+    nested = section.get("native_argument_nested_repair_hint", True)
+    if type(hints) is not bool or type(nested) is not bool:
+        raise ValueError("Native argument repair settings must be booleans")
+    if client is None:
+        from llmcore.api import LLMCore
+
+        client = LLMCore
+    if getattr(client, "supports_tool_proposal_string_constraints", False) is not True:
+        return {}
+    return {"native_argument_repair_hint": hints,
+            **({"native_argument_nested_repair_hint": True} if hints and nested else {})}
+
+
 def allow_tool_proposal_repair(policy: int | None, rejections: dict[int, dict], step: int, current: dict) -> bool:
     """Fence repair requests using only prior settled rejections and their safe diagnostics."""
     used = sum(offer["repair"] for number, offer in rejections.items() if number < step)
@@ -331,6 +349,11 @@ def format_tool_proposal_issue(issue: dict, *, include_position: bool = True) ->
             if rule in TOOL_SCHEMA_BOUND_RULES:
                 limit = "at least" if rule == "minimum" else "at most"
                 details.append(f"`{path}` must be {limit} {row['bound']}.")
+            elif rule in ("minLength", "maxLength"):
+                limit = "at least" if rule == "minLength" else "at most"
+                details.append(f"`{path}` must contain {limit} {row['bound']} characters.")
+            elif rule == "pattern":
+                details.append(f"`{path}` must match the tool's declared string format.")
             elif rule == "required":
                 details.append(f"`{path}` is required.")
             elif rule == "type":

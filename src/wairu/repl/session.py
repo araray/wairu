@@ -109,7 +109,7 @@ from wairu.sessions.tool_dispatch import (
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_output_tokens_from_config, max_tool_rounds_from_config,
+    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, foreground_argument_repair_options, max_output_tokens_from_config, max_tool_rounds_from_config,
     offload_shell_feedback_from_config, reasoning_tokens_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
@@ -1729,6 +1729,7 @@ class REPLSession:
         frozen_context_retry_limit: bool = False,
         frozen_dialogue_policy: bool = False,
         frozen_dialogue_lookup: bool = False,
+        frozen_argument_repair: bool = False,
         config: dict[str, Any] | None = None,
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
@@ -1771,6 +1772,8 @@ class REPLSession:
                 frozen_keys.add("offload_shell_feedback")
             if not legacy_check_reservation_config:
                 frozen_keys.add(AUTOMATIC_CHECK_RESERVATION_KEY)
+            if frozen_argument_repair:
+                frozen_keys.update({"native_argument_repair_hint", "native_argument_nested_repair_hint"})
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
                 # These policies are bound by the turn or by its individual requests.
                 wairu = dict(settings)
@@ -2446,6 +2449,7 @@ class REPLSession:
             if offload:
                 context_options["offload_shell_feedback"] = offload
             file_offload = not planning and offload_file_feedback_from_config(protocol)
+            argument_options = foreground_argument_repair_options(protocol, self._llmcore) if not planning else {}
             if file_offload:
                 context_options["offload_file_feedback"] = file_offload
             if compaction and compaction.get("reactive"):
@@ -2545,6 +2549,7 @@ class REPLSession:
                     frozen_recent_source_policy=not planning,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
+                    frozen_argument_repair=bool(argument_options),
                     **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
@@ -2558,6 +2563,7 @@ class REPLSession:
                 **({"compaction": compaction} if compaction else {}),
                 **({"interactive_compaction": rolling} if rolling else {}),
                 **context_options,
+                **argument_options,
                 **instruction_options,
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
@@ -2572,6 +2578,7 @@ class REPLSession:
                     frozen_recent_source_policy=not planning,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
+                    frozen_argument_repair=bool(argument_options),
                     **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
@@ -3048,6 +3055,7 @@ class REPLSession:
                            "frozen_recent_source_policy": "retire_recent_sources" in opened,
                            "frozen_dialogue_policy": "prior_dialogue" in opened,
                            "frozen_dialogue_lookup": "dialogue_lookup" in opened,
+                           "frozen_argument_repair": "native_argument_repair_hint" in opened,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
                            "reasoning_tokens": opened.get("reasoning_tokens", 0),

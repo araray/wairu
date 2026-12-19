@@ -26,6 +26,7 @@ from wairu.host.protocol import (
     TURN_TOOL_PROPOSAL_ISSUES,
     TURN_TOOL_PROPOSAL_SCHEMA_FIELDS,
     TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
+    TURN_TOOL_PROPOSAL_STRING_CONSTRAINTS,
     VIEW_CHUNK,
     HostError,
     require_fields,
@@ -109,7 +110,7 @@ from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.swarm_wake_history import read_batch_wakes
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, TRANSFER_CHUNK, artifact_directory
 from wairu.sessions.tool_inventory_receipts import read_tool_inventory
-from wairu.sessions.tool_outcomes import TOOL_SCHEMA_BOUND_RULES
+from wairu.sessions.tool_outcomes import TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_STRING_RULES
 from wairu.sessions.turn_cancellation import (
     cancel_headless_turn, cancel_status, cancel_target, headless_cancel_target, queue_cancel,
 )
@@ -144,6 +145,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          TURN_TOOL_PROPOSAL_ISSUES,
          TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
          TURN_TOOL_PROPOSAL_SCHEMA_FIELDS,
+         TURN_TOOL_PROPOSAL_STRING_CONSTRAINTS,
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
@@ -326,7 +328,7 @@ class HostService:
             case "turn.tools" | "turn.tools.transport":
                 require_fields(params, ("turn_id",), (
                     "attempt", "include_timing", "include_phases", "include_client_timing", "include_issues", "include_schema_limits",
-                    "include_schema_fields", "include_stream_drain",
+                    "include_schema_fields", "include_stream_drain", "include_string_constraints",
                 ))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 attempt = _number(params["attempt"], "attempt", 1) if "attempt" in params else None
@@ -337,15 +339,18 @@ class HostService:
                 include_issues = _boolean(params.get("include_issues", False), "include_issues")
                 include_schema_limits = _boolean(params.get("include_schema_limits", False), "include_schema_limits")
                 include_schema_fields = _boolean(params.get("include_schema_fields", False), "include_schema_fields")
+                include_string_constraints = _boolean(params.get("include_string_constraints", False), "include_string_constraints")
                 self._scope("coding", turn)
                 view = read_tool_inventory(self.journal, self.workspace, turn, attempt, include_timing=include_timing)
                 if (execution := view.get("tool_execution")) and (issue := execution.get("issue")):
                     if not include_issues:
                         execution.pop("issue")
-                    elif not include_schema_fields and "violations" in issue:
-                        bounds = [row for row in issue["violations"] if row["rule"] in TOOL_SCHEMA_BOUND_RULES
-                                  ] if include_schema_limits else []
-                        execution["issue"] = ({**issue, "violations": bounds} if bounds else
+                    elif "violations" in issue:
+                        violations = [row for row in issue["violations"] if (
+                            include_schema_fields and (include_string_constraints or row["rule"] not in TOOL_SCHEMA_STRING_RULES)
+                            or include_schema_limits and row["rule"] in TOOL_SCHEMA_BOUND_RULES
+                        )]
+                        execution["issue"] = ({**issue, "violations": violations} if violations else
                                               {key: issue[key] for key in ("code", "call")})
                 if outcome := view.get("provider_outcome"):
                     for route in outcome["routes"]:

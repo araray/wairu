@@ -194,6 +194,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
     TRUNCATED_TOOL_NOTICE,
+    foreground_argument_repair_options,
     foreground_source_validation,
     max_output_tokens_from_config,
     max_tool_rounds_from_config,
@@ -1224,6 +1225,7 @@ def print_command(
                            if headless_compaction or headless_context or swarm_scope is not None or council_preset is not None else {}),
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                         host_tool_validation=foreground_source_validation(source_history),
+                        **(foreground_argument_repair_options(protocol_section) if run_engine == "lite" else {}),
                         **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),

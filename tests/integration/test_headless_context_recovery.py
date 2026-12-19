@@ -2301,6 +2301,94 @@ def test_required_edit_uses_recoverable_large_file_feedback(tmp_path, mode):
     assert count == (1 if offload else 0)
 
 
+def test_selector_rejection_recovers_original_evidence_after_restart(tmp_path):
+    from benchmarks import replacement as fixture
+    from llmcore import LLMCore
+    from wairu.host.service import HostService
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+
+    if not getattr(LLMCore, "supports_tool_proposal_string_constraints", False):
+        pytest.skip("requires recorded string-constraint diagnostics")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("Current seed is 17.\n")
+    bad_selector = "private-invalid-selector-" * 3
+    expected = {"code": "argument_schema", "call": 1, "tool": "read_saved_text", "violations": [
+        {"path": ["ref"], "rule": "maxLength", "bound": 32}, {"path": ["ref"], "rule": "pattern"},
+    ]}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests)
+            if step == 1:
+                return "read-answer", "read_file_lines", {"path": "answer.txt", "limit": 1}
+            messages = body["messages"]
+            assert "Current seed is 17." in fixture.native_feedback(messages, "read-answer")[-1][1]
+            if step == 2:
+                assert "read_saved_text" in {item["function"]["name"] for item in body["tools"]}
+                return "bad-ref", "read_saved_text", {"ref": bad_selector}
+            assert step == 3 and bad_selector not in json.dumps(body)
+            correction = messages[-1]["content"]
+            assert "`ref` must contain at most 32 characters" in correction
+            assert "`ref` must match the tool's declared string format" in correction
+            assert "If no selector was delivered, answer from the original tool results" in correction
+            return "The current seed is 17."
+
+    crash = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def cut(self, kind, *args, **fields):
+    await original(self, kind, *args, **fields)
+    if kind == 'attempt.settled' and fields.get('tool_rejection'):
+        os._exit(79)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        base = profile.read_text()
+        rolling = "\n[wairu.compaction]\nheadless_threshold_bytes=100000\nheadless_reopen_text_reads=true\n"
+        profile.write_text(base + rolling)
+        args = [*flags[:2], "--output-format", "jsonl", "--engine", "lite",
+                "--allowed-tools", "read_file_lines,read_saved_text"]
+        code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", crash, *args, "--record-turn",
+                                                                     "-p", "Read the current seed."], env, workspace, 45)
+        assert code == 79 and not expired and len(script.requests) == 2, (output, error, script.failures)
+        turn_id = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        profile.write_text(base + "native_argument_repair_hint=false\n" + rolling)
+        launcher = Path(sys.executable).with_name("wairu-next")
+        code, expired, output, error = fixture.invoke(launcher, [*args, "--resume-turn", turn_id], env, workspace, 45)
+        assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+    assert json.loads(output.splitlines()[-1])["result"]["response"] == "The current seed is 17."
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    turn = CodingReceipts(journal, str(workspace), turn_id)
+    turn.load()
+    assert turn.steps[1]["tool_rejection"]["issue"] == expected
+    assert len(turn.results) == 1 and bad_selector not in json.dumps(turn.steps)
+    service = HostService(journal, str(workspace), read_only=True)
+    attempt, = [row["sequence"] for row in read_tool_inventory(journal, str(workspace), turn_id)["attempts"] if row["step"] == 1]
+    scope = {"turn_id": turn_id, "attempt": attempt,
+             "include_issues": True, "include_schema_fields": True}
+    legacy = service.call("turn.tools", scope)
+    latest = service.call("turn.tools", {**scope, "include_string_constraints": True})
+    assert json.loads(b64decode(legacy["data"]))["tool_execution"]["issue"] == {"code": "argument_schema", "call": 1}
+    assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == expected
+
+
 @pytest.mark.parametrize("policy", [True, 2, 3], ids=["legacy-offset", "literal-seek", "repeat-seek"])
 def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, policy):
     from benchmarks import replacement as fixture
