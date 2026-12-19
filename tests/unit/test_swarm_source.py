@@ -1,5 +1,6 @@
 """Review exact Git objects without consulting the live file contents."""
 
+import asyncio
 import json
 import sqlite3
 from contextlib import contextmanager, nullcontext
@@ -109,6 +110,7 @@ async def test_scoped_worker_page_read_rolls_back_both_receipts_and_retries(tmp_
     turn = worker.turn(0)
     turn.opened = {"version": CODING_RECEIPT_VERSION}
     turn.steps[0] = {"calls": [{"name": "read_file_lines", "id": "page", "arguments": {"path": "fixture.txt"}}]}
+    turn.cutoff = SimpleNamespace(admit=asyncio.get_running_loop)
     checked = []
     monkeypatch.setattr(RecordedWorker, "require_current", lambda self, db: checked.append(db.in_transaction))
     body = {"result": {"tool_name": "read_file_lines", "call_id": "page", "success": True,
@@ -129,6 +131,7 @@ async def test_scoped_worker_page_read_rolls_back_both_receipts_and_retries(tmp_
             commits += 1
 
         monkeypatch.setattr(journal, "write_receipts", count_commits)
+        await turn.check_local_page_read()
         with pytest.raises(sqlite3.IntegrityError, match="result rejected"):
             await turn.add_call("tool.result", 0, "page", paired_page_read=True, **body)
         assert turn.tail == commits == 0 and not journal.streams(turn.workspace, "swarm-turn")
@@ -136,7 +139,7 @@ async def test_scoped_worker_page_read_rolls_back_both_receipts_and_retries(tmp_
         with journal.transaction(write=True) as db:
             db.execute("DROP TRIGGER reject_tool_result")
         await turn.add_call("tool.result", 0, "page", paired_page_read=True, **body)
-        assert checked == [True, True] and commits == 1
+        assert checked == [True, True, True] and commits == 1
         assert turn.effect_sequences == {"0/page": 1} and turn.result_sequences == {"0/page": 2}
         rows = journal.events(turn.workspace, "swarm-turn", turn.id)
         assert [row["kind"] for row in rows] == ["effect.started", "tool.result"]

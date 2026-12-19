@@ -9859,7 +9859,7 @@ class ToolDispatcher:
 
             if stage_page_read:
                 try:
-                    await asyncio.to_thread(receipts.check_local_page_read)
+                    await receipts.check_local_page_read()
                 except StopBeforeDispatch:
                     raise asyncio.CancelledError(MEMBER_STOP) from None
                 staged_page_reads.append(call["id"])

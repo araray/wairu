@@ -1568,12 +1568,16 @@ class RecordedWorkerTurn(CodingReceipts):
         if isinstance(self.worker.route, CodingPool) and self.pool is None:
             await self.add("turn.pool_admitted", "", pool=asdict(self.worker.route))
 
-    def check_local_page_read(self) -> None:
+    async def check_local_page_read(self) -> None:
         if self.cutoff is not None:
             self.cutoff.admit()
-        with self.journal.transaction() as db:
-            db.execute("BEGIN")
-            self.worker.require_current(db)
+
+        def check():
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                self.worker.require_current(db)
+
+        await asyncio.to_thread(check)
 
     async def settle_local_page_read(self, step: int, call_id: str, body: dict) -> None:
         """Publish a scoped read's effect and result under one worker fence."""
