@@ -1796,7 +1796,8 @@ class REPLSession:
                 and (frozen_interactive_compaction or frozen_context_retry_limit or frozen_recent_source_policy)):
             wairu = dict(settings)
             admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes", "interactive_reopen_text_reads",
-                        "interactive_reopen_grep", "interactive_coalesce_saved_text_pages", "interactive_saved_text_address_hints",
+                        "interactive_reopen_grep", "interactive_reopen_numbered_lines",
+                        "interactive_coalesce_saved_text_pages", "interactive_saved_text_address_hints",
                         "interactive_reopen_shell_commands", "interactive_tokenizer", "interactive_tokenizer_timeout_ms",
                         "interactive_tokenizer_offload_feedback", "interactive_retire_stale_sources",
                         "keep_recent"} if frozen_interactive_compaction else set()

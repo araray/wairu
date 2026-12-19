@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from wairu.plugins.line_reader import complete_numbered_rows
-from wairu.sessions.saved_text_reads import _saved_feedback
+from wairu.sessions.saved_text_reads import exact_saved_numbered_feedback
 from wairu.sessions.worktree_read_context import exact_native_numbered_feedback, native_numbered_pages
 
 MAX_FEEDBACK = 16
@@ -39,7 +39,6 @@ def worker_input_probe(receipts, step, system, query, options):
     proposal = receipts.steps.get(step - 1, {})
     request = proposal.get("request_id")
     sequences, probes, source_reads = [], [], []
-    saved_pages = getattr(receipts, "saved_text_pages", {})
     for message in feedback[:MAX_FEEDBACK]:
         wire = message.tool_call_id
         if (
@@ -52,9 +51,8 @@ def worker_input_probe(receipts, step, system, query, options):
             sequences.append(sequence)
             probes.append((message.id, request, wire, message.content))
             result = receipts.results[key]
-            page = saved_pages.get(key, {})
             if (
-                ("first_line" in page and message.content == _saved_feedback(result["result"]))
+                exact_saved_numbered_feedback(receipts, key, message.content)
                 or exact_native_numbered_feedback(result, message.content, step_scoped=receipts.step_scoped)
             ):
                 source_reads.append(sequence)

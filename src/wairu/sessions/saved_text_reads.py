@@ -114,6 +114,10 @@ def _saved_text_address_hints(turn):
     return (turn.coding_rolling_policy or {}).get("saved_text_address_hints") is True
 
 
+def _reopens_saved_numbered_lines(turn):
+    return (turn.coding_rolling_policy or {}).get("reopen_numbered_lines") is True
+
+
 def _numbered_address(read_again):
     first = read_again["offset"]
     return {"lines": [first, first + read_again["limit"] - 1]}
@@ -350,6 +354,11 @@ def _saved_feedback(execution):
 
     # Recorded native feedback uses journal key order, even in the live worker.
     return format_tool_result_content(json.loads(contract_bytes(execution)))
+
+
+def exact_saved_numbered_feedback(turn, key, content):
+    page = getattr(turn, "saved_text_pages", {}).get(key, {})
+    return "first_line" in page and content == _saved_feedback(turn.results[key]["result"])
 
 
 def _matches_compacted_page(turn, step, call_id, execution, content):
@@ -1049,7 +1058,7 @@ def _saved_grep_matches(payload, match):
 def _text_page(
     execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False,
     batch_index=None, batch_pages=False, batch_byte_offset=None, batch_bytes=False, withheld_search_ranks=frozenset(),
-    match_source_pages=None,
+    match_source_pages=None, numbered_lines=False,
 ):
     if "search_index_spans" in execution or "search_coordinates" in execution:
         if "search_index" in execution:
@@ -1095,7 +1104,8 @@ def _text_page(
                     **saved_text_page(payload, batch_byte_offset, limit)}
         selected = _numbered_window(page, page["offset"] if line is None else line, limit, match, batch_bytes=batch_bytes)
         return {"ref": entry["ref"], "scope": "historical numbered lines", "batch_index": batch_index, **selected}
-    if worker and execution["tool_name"] == "read_file_lines" and (line is not None or match is not None):
+    if (execution["tool_name"] == "read_file_lines"
+            and ((numbered_lines and line is not None) or (worker and (line is not None or match is not None)))):
         if offset != 0 or (line is not None and match is not None):
             raise _numbered_address_error(line, match)
         return {"ref": entry["ref"], "scope": "historical numbered lines",
@@ -1154,7 +1164,8 @@ def observe_saved_text_page(turn, body, sequence):
                           batch_index=arguments.get("batch_index"), batch_pages=saved_batch_pages_enabled(turn),
                           batch_byte_offset=arguments.get("batch_byte_offset"), batch_bytes=saved_batch_bytes_enabled(turn),
                           withheld_search_ranks=frozenset(withheld),
-                          match_source_pages=_match_source_pages(turn, source, arguments.get("match"), arguments.get("batch_index")))
+                          match_source_pages=_match_source_pages(turn, source, arguments.get("match"), arguments.get("batch_index")),
+                          numbered_lines=_reopens_saved_numbered_lines(turn))
     except ValueError:
         return None
     if page.get("error") or execution.get("result") != page:
@@ -1204,7 +1215,7 @@ def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
 
 def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False,
                                worker=False, batch_pages=False, partial_batches=False, batch_bytes=False, grep=False,
-                               address_hints=False):
+                               address_hints=False, numbered_lines=False):
     if worker:
         source = "read_file_lines or read_file_ranges" if batches else "read_file_lines"
     elif batches:
@@ -1237,7 +1248,7 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
             "type": "string", "minLength": 1, "maxLength": MAX_SAVED_TEXT_MATCH_CHARS,
             "pattern": "^[^\\u0000-\\u001f]*$",
         }
-    if worker:
+    if worker or numbered_lines:
         numbered_example = "an absolute file line in a saved single-file page" if batches else "an absolute file line"
         description += f" Pass line for {numbered_example}. Limit is an encoded byte count."
         properties["line"] = {"type": "integer", "minimum": 1, "description": "Absolute file line inside the saved page."}
@@ -1265,6 +1276,8 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
         description += " Failed ranges keep their positions. Byte paging requires a fully verified batch."
     if address_hints and (worker or batch_pages):
         description += " For numbered rows choose line or match and omit offset. Continue with next_line as line."
+    if numbered_lines:
+        description += " For a single-file page pass line without offset or match. Continue with next_line as line."
     return ToolDefinition(
         name=SAVED_TEXT_READ_TOOL,
         description=description,
@@ -1304,6 +1317,7 @@ class SavedTextReader:
             batch_pages=saved_batch_pages_enabled(self.turn), partial_batches=partial_saved_batches_enabled(self.turn),
             batch_bytes=saved_batch_bytes_enabled(self.turn),
             address_hints=_saved_text_address_hints(self.turn),
+            numbered_lines=_reopens_saved_numbered_lines(self.turn),
         )
 
     def continuation_cue(self, cut, limit):
@@ -1344,7 +1358,8 @@ class SavedTextReader:
                 if not paths or not all(self.allowed(name, path) for path in paths):
                     continue
                 row["paths"] = paths
-                if (address_hints and name == "read_file_lines" and worker_saved_text_enabled(self.turn)
+                if (address_hints and name == "read_file_lines"
+                        and (worker_saved_text_enabled(self.turn) or _reopens_saved_numbered_lines(self.turn))
                         and (proof := numbered_page_handoff(execution["result"]))):
                     row.update(_numbered_address(proof["read_again"]))
             if not row.get("indexed_only") and (quoted := already_quoted.get(item["receipt"])):
@@ -1381,7 +1396,8 @@ class SavedTextReader:
                                   batch_index=batch_index, batch_pages=saved_batch_pages_enabled(self.turn),
                                   batch_byte_offset=batch_byte_offset, batch_bytes=saved_batch_bytes_enabled(self.turn),
                                   withheld_search_ranks=withheld,
-                                  match_source_pages=_match_source_pages(self.turn, execution, match, batch_index))
+                                  match_source_pages=_match_source_pages(self.turn, execution, match, batch_index),
+                                  numbered_lines=_reopens_saved_numbered_lines(self.turn))
             except _SavedTextAddressError as exc:
                 if not _saved_text_address_hints(self.turn):
                     raise

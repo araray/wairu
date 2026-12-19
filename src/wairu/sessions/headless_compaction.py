@@ -33,6 +33,7 @@ from wairu.sessions.saved_text_reads import (
     retained_numbered_feedback,
     rendered_saved_text_refs,
     retained_saved_text_pages,
+    saved_numbered_reads_enabled,
     saved_text_prefix,
     saved_text_reads_enabled,
     saved_text_request_guidance,
@@ -146,6 +147,10 @@ def _coding_compaction_policy(settings, scope):
     address_hints = settings.get(hints_setting, reopen)
     if type(address_hints) is not bool or (address_hints and not reopen):
         raise ValueError(f"{hints_setting} requires a boolean and {reopen_setting}")
+    lines_setting = f"{scope}_reopen_numbered_lines"
+    numbered_lines = settings.get(lines_setting, reopen)
+    if type(numbered_lines) is not bool or (numbered_lines and not reopen):
+        raise ValueError(f"{lines_setting} requires a boolean and {reopen_setting}")
     shell_setting = f"{scope}_reopen_shell_commands"
     shell = settings.get(shell_setting, False)
     if type(shell) is not bool or (shell and not thresholds):
@@ -169,6 +174,7 @@ def _coding_compaction_policy(settings, scope):
               **({"saved_text_guidance_bytes": guidance_bytes} if guidance_bytes else {}),
               **({"coalesce_saved_text_pages": True} if coalesce_saved_text else {}),
               **({"saved_text_address_hints": True} if address_hints else {}),
+              **({"reopen_numbered_lines": True} if numbered_lines else {}),
               **({"reopen_batch_match_sources": True} if match_sources else {}),
               **({"retire_stale_sources": True} if retire else {}),
               **({"reopen_shell_commands": True} if shell else {})}
@@ -199,6 +205,10 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, intera
         return False
     if "saved_text_address_hints" in base and (
         base.pop("saved_text_address_hints") is not True or not saved_text_reads_enabled(policy)
+    ):
+        return False
+    if "reopen_numbered_lines" in base and (
+        base.pop("reopen_numbered_lines") is not True or not saved_numbered_reads_enabled(policy)
     ):
         return False
     if "reopen_grep" in base and (

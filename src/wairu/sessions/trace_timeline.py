@@ -63,7 +63,7 @@ from wairu.sessions.recorded_provider import (
     provider_summary,
 )
 from wairu.sessions.saved_commands import MAX_SAVED_COMMANDS
-from wairu.sessions.saved_text_reads import MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, format_saved_text_range, saved_text_pages_in
+from wairu.sessions.saved_text_reads import MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, format_saved_text_range
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     TOOL_CYCLE_STALL_REASONS,
@@ -284,12 +284,12 @@ def _journal_timeline(journal, workspace, stream, category, needed):
                 entries, receipts, tail = project_coding_timeline(
                     journal.replay_in(db, workspace, category, stream), needed,
                 )
-                if category == "coding":
-                    _project_saved_text_ranges(db, journal, workspace, stream, entries)
+                saved_sources = (_project_saved_text_ranges(db, journal, workspace, stream, entries, tail)
+                                 if category == "coding" else {})
                 for sequence, result in provider_outcomes_for_turn_in(db, stream).items():
                     if sequence in entries:
                         entries[sequence]["provider_diagnostics"] = provider_summary(result)
-            return entries, receipts, tail, None
+            return entries, receipts, tail, None, saved_sources
         from wairu.sessions.council_review import (
             WORKFLOW_COUNCIL_VERSION,
             WORKFLOW_POOL_COUNCIL_VERSION,
@@ -329,23 +329,34 @@ def _journal_timeline(journal, workspace, stream, category, needed):
             review = CouncilReview(stream, review_rows)
             for sequence, links in review.prior_finding_links.items():
                 council.entries[sequence]["prior_findings"] = links
-        return council.entries, {}, tail, workflow
+        return council.entries, {}, tail, workflow, {}
     except (FileNotFoundError, sqlite3.Error) as exc:
         raise ValueError(f"Recorded {category} journal unavailable in this workspace") from exc
 
 
-def _project_saved_text_ranges(db, journal, workspace, stream, entries):
+def _project_saved_text_ranges(db, journal, workspace, stream, entries, tail):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.trace_worker_handoff import saved_numbered_quote_sources
+
     targets = {sequence: entry for sequence, entry in entries.items()
                if entry["kind"] == "tool.result" and entry.get("tool") == SAVED_TEXT_READ_TOOL
                and entry.get("outcome") == "succeeded"}
     if not targets:
-        return
-    pages = saved_text_pages_in(db, journal, workspace, stream)
+        return {}
+    turn = CodingReceipts(journal, workspace, stream)
+    try:
+        turn.load_in(db, through=tail)
+    except ValueError:
+        pages, quotes = {}, {}
+    else:
+        pages = {page["result_sequence"]: page for page in turn.saved_text_pages.values()}
+        quotes = saved_numbered_quote_sources(turn, Path(workspace))
     for sequence, entry in targets.items():
         if page := pages.get(sequence):
             entry["saved_text_page"] = page
         else:
             entry["saved_text_page_unavailable"] = True
+    return {span["saved_text"]["receipt"]: span for _, span in quotes.values()}
 
 
 def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
@@ -854,7 +865,9 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                     else:
                         observation["feedback_basis"] = basis
                         for route in observation["routes"]:
-                            route["prepared_feedback"] = feedback_route(attempts[route["number"] - 1], basis)
+                            route["prepared_feedback"] = feedback_route(
+                                attempts[route["number"] - 1], basis, saved_sources=saved_sources,
+                            )
                 if worker and input_origin is not None and "worker_input_basis" in mark:
                     try:
                         start = event(sequence)[1]
@@ -966,8 +979,8 @@ def _inspect_timeline(captures, *, journal, workspace, stream=None, category=Non
     if category == DARWIN_RECORDING:
         return inspect_darwin_turn_timeline(journal, workspace, stream, captures, describe_http=_timeline_http)
     needed = set().union(*(timeline_sequences(marks) for _, marks in captures))
-    entries, receipts, tail, workflow = _journal_timeline(journal, workspace, stream, category, needed)
-    sources = [project_timeline_capture(index, report, marks, entries, receipts)
+    entries, receipts, tail, workflow, saved_sources = _journal_timeline(journal, workspace, stream, category, needed)
+    sources = [project_timeline_capture(index, report, marks, entries, receipts, saved_sources=saved_sources)
                for index, (report, marks) in enumerate(captures, 1)]
     return {"schema": "wairu.trace.timeline.v1", field: stream, "journal_tail": tail,
             "captures": sources, "events": list(entries.values()),

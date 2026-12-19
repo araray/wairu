@@ -3114,10 +3114,10 @@ async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind)
     (True, "read_file_ranges", False), (True, "read_file_ranges", True), (True, "read_file_ranges", "mixed"),
     (True, "read_file_ranges", "legacy"), (True, "read_file_ranges", "mixed-v8"),
     (True, "read_file_ranges", "raw-match-source"), (True, "read_file_ranges", "legacy-raw-match"),
-    (True, "grep", False), (True, "grep", "grouped-match"),
+    (True, "grep", False), (True, "grep", "grouped-match"), (True, "read_file_lines", "single-line"),
 ], ids=["live-only", "whole-file", "numbered-page", "batch-pages", "indexed-batch-page", "mixed-batch-page",
         "legacy-indexed-batch-page", "version-eight-mixed-batch", "raw-match-source", "legacy-raw-match",
-        "grep-flat", "grep-grouped-match"])
+        "grep-flat", "grep-grouped-match", "single-numbered-line"])
 def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader, indexed):
     from benchmarks import replacement as fixture
     from benchmarks.chess_observations import report_trial
@@ -3137,12 +3137,20 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
     batched = reader == "read_file_ranges"
     grep = reader == "grep"
     grep_match = indexed == "grouped-match"
+    single_line = indexed == "single-line"
     raw_match = indexed in ("raw-match-source", "legacy-raw-match")
     match_source = indexed == "raw-match-source"
-    indexed = False if raw_match or grep else indexed
+    indexed = False if raw_match or grep or single_line else indexed
     mixed = indexed in ("mixed", "mixed-v8")
     notes_index = 3 if mixed else 2
     archived_row = "3|Original second α field."
+    target_line = 52
+    target_row = f"{target_line}|Original declaration {middle}-κ"
+    if single_line:
+        rows = [f"Historical line {number} " + "old evidence " * 7 for number in range(1, 96)]
+        rows[target_line - 1] = target_row.split("|", 1)[1]
+        rows[target_line] += "more old evidence " * 20
+        original = "\n".join(rows) + "\n"
     notes_range = {"path": "notes.txt", "limit": 1}
     if batched:
         original = "archived page " * 130 + middle + "-κ" + " archived page" * 130
@@ -3195,7 +3203,12 @@ main()
                 return "Compared the recorded and current evidence."
             if historic := fixture.native_feedback(messages, "historical-range"):
                 page = json.loads(historic[-1][1])
-                if indexed:
+                if single_line:
+                    assert page["lines"] == [target_row] and page["next_line"] == target_line + 1
+                    assert page["path"] == str(workspace / "evidence.txt")
+                    assert page["scope"] == "historical numbered lines"
+                    assert page["revision"] == json.loads(self.archived)["revision"]
+                elif indexed:
                     assert page["lines"] == [archived_row] and page["next_line"] == 4
                     assert page["path"] == str(workspace / "notes.txt")
                     assert page["batch_index"] == notes_index and page["scope"] == "historical numbered lines"
@@ -3231,6 +3244,8 @@ main()
                 assert invalid[-1][1].startswith("Error:") and middle not in invalid[-1][1]
                 if indexed:
                     selection = {"batch_index": notes_index, "match": "SECOND Α"}
+                elif single_line:
+                    selection = {"line": target_line}
                 elif raw_match or grep_match:
                     selection = {"match": middle}
                 else:
@@ -3268,7 +3283,14 @@ main()
                         assert ("batch_byte_offset" in definition["properties"]) is (indexed not in ("legacy", "mixed-v8"))
                     if reader == "read_file_lines":
                         original_page = json.loads(self.archived)
-                        assert original_page["lines"] == [f"1|{original}"]
+                        if single_line:
+                            assert original_page["lines"][target_line - 1] == target_row
+                            assert cue["lines"] == [1, len(original_page["lines"])]
+                            [definition] = [tool["function"]["parameters"] for tool in body["tools"]
+                                            if tool["function"]["name"] == "read_saved_text"]
+                            assert "line" in definition["properties"] and "batch_index" not in definition["properties"]
+                        else:
+                            assert original_page["lines"] == [f"1|{original}"]
                         if live_read := quote.get("read_again"):
                             assert live_read["expected_revision"] == original_page["revision"]
                     return "foreign-ref", "read_saved_text", {"ref": "0" * 32, "limit": 160}
@@ -3305,6 +3327,7 @@ main()
                            + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
                            f'headless_reopen_text_reads={str(reopen).lower()}\n'
                            + ('headless_reopen_grep=true\n' if grep else '')
+                           + ('headless_reopen_numbered_lines=true\nheadless_reopen_batch_pages=false\n' if single_line else '')
                            + ('headless_reopen_partial_batches=false\n' if indexed == "legacy" else '')
                            + ('headless_reopen_batch_bytes=false\n' if indexed == "mixed-v8" else '')
                            + ('headless_reopen_batch_match_sources=false\nheadless_saved_text_guidance_bytes=0\n'
@@ -3339,6 +3362,9 @@ main()
         if indexed:
             profile.write_text(profile.read_text().replace("headless_reopen_text_reads=true\n",
                                                            "headless_reopen_text_reads=true\nheadless_reopen_batch_pages=false\n"))
+        if single_line:
+            profile.write_text(profile.read_text().replace("headless_reopen_numbered_lines=true",
+                                                           "headless_reopen_numbered_lines=false"))
         if match_source:
             profile.write_text(profile.read_text().replace(
                 "headless_reopen_text_reads=true\n",
@@ -3347,7 +3373,8 @@ main()
         if reopen:
             interrupted = run(resume, mode="range", expected=74)
             assert sum(row["type"] == "tool.settled" and row["name"] == "read_saved_text" for row in interrupted) == 2
-        frames = run(resume)
+        trace = tmp_path / "resumed-trace.jsonl"
+        frames = run([*resume, "--trace-file", str(trace), "--trace-context"] if single_line else resume)
     assert frames[-1]["status"] == "ok" and not script.failures
     assert frames[-1]["result"]["response"] == "Compared the recorded and current evidence."
     assert len(script.requests) == (6 if reopen else 4)
@@ -3365,7 +3392,12 @@ main()
         reads = [saved for saved in turn.results.values() if saved["result"]["call_id"] == "historical-range"]
         assert len(reads) == 1 and reads[0]["executed"]
         [page] = turn.saved_text_pages.values()
-        if indexed:
+        if single_line:
+            saved_page = json.loads(script.archived)
+            widths = [len(row.encode()) + 1 for row in saved_page["lines"]]
+            offset, size, available = sum(widths[:target_line - 1]), widths[target_line - 1], sum(widths)
+            numbered = {"first_line": target_line, "last_line": target_line}
+        elif indexed:
             saved_page = json.loads(script.archived)["results"][notes_index - 1]
             recovered_size = len(archived_row.encode()) + 1
             offset, size = 0, recovered_size
@@ -3408,9 +3440,27 @@ main()
             return len(calls) < len(expected_calls)
 
         with pytest.raises(ValueError, match="access was withdrawn"):
-            kwargs = {"batch_index": notes_index, "line": 3} if indexed else {"match": middle} if grep_match else {}
-            asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, offset, 160, **kwargs))
+            kwargs = ({"batch_index": notes_index, "line": 3} if indexed else {"match": middle} if grep_match else
+                      {"line": target_line} if single_line else {})
+            asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, 0 if single_line else offset, 160, **kwargs))
         assert calls == expected_calls
+        if single_line:
+            assert turn.coding_rolling_policy["reopen_numbered_lines"] is True
+            from wairu.sessions.trace_timeline import inspect_timeline
+
+            timeline = inspect_timeline([trace], journal=journal, workspace=str(workspace))
+            [model] = [event for event in timeline["events"] if event["kind"] == "attempt.started" and event["step"] == 4]
+            [feedback] = [item for observation in model["observed_in"] for route in observation["routes"]
+                          for item in route["prepared_feedback"]["selection"]]
+            assert feedback["status"] == "matched"
+            assert feedback["source_ranges"] == [{
+                "path": "evidence.txt", "revision": saved_page["revision"], "lines": [target_line, target_line],
+                "saved_text": {"receipt": page["result_sequence"], "source_receipt": page["source_result_sequence"],
+                               "locator": "line"},
+            }]
+            assert middle not in json.dumps(timeline) and script.selector not in json.dumps(timeline)
+            error = asyncio.run(SavedTextReader(turn, lambda *_: True).read(script.selector, offset=1, line=target_line))
+            assert error["error_code"] == "invalid_args"
         if mixed:
             saved_reader = SavedTextReader(turn, lambda name, path: path in (None, "notes.txt"))
             cue = saved_reader.continuation_cue(turn.rolling_cut, 1024)

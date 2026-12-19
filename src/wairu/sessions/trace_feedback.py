@@ -6,9 +6,9 @@ import json
 from dataclasses import dataclass, field
 
 from wairu.sessions.saved_search_reads import projected_search_refs
-from wairu.sessions.saved_text_reads import format_saved_text_range
+from wairu.sessions.saved_text_reads import exact_saved_numbered_feedback, format_saved_text_range
 from wairu.sessions.tool_outcomes import compact_search_feedback, feedback_offload_metadata
-from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, _match, _number
+from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, _match, _number, format_prepared_source_range
 
 _PROJECTIONS = {"feedback.offloaded", "feedback.compacted", "context.retry.prepared"}
 
@@ -60,7 +60,8 @@ def foreground_feedback_probe(receipts, step, options):
                     pass
         selected.append({"result_sequence": sequence,
                          "projection_sequence": projection if projected_content == message.content else None,
-                         "verified_search": verified_search})
+                         "verified_search": verified_search,
+                         **({"exact_saved_lines": True} if exact_saved_numbered_feedback(receipts, key, message.content) else {})})
         probes.append((message.id, parent, call, message.content))
     return FeedbackProbe({"count": len(messages) - 1, "selection": selected}, tuple(probes))
 
@@ -71,7 +72,9 @@ def validate_feedback_basis(basis, request_sequence):
         raise ValueError("Invalid prepared feedback basis")
     seen = set()
     for row in basis["selection"]:
-        if not isinstance(row, dict) or row.keys() != {"result_sequence", "projection_sequence", "verified_search"}:
+        if (not isinstance(row, dict)
+                or row.keys() - {"exact_saved_lines"} != {"result_sequence", "projection_sequence", "verified_search"}
+                or row.get("exact_saved_lines", True) is not True):
             raise ValueError("Invalid prepared feedback selection")
         result, projection = row["result_sequence"], row["projection_sequence"]
         if (not _number(result) or not result < request_sequence or result in seen
@@ -172,13 +175,15 @@ def verify_feedback_basis(basis, entry, entries, receipts):
                     selected["projection_bytes"] = len(projection.encode())
         if page := result.get("saved_text_page"):
             selected["saved_text_page"] = page
+            if row.get("exact_saved_lines") and "first_line" in page:
+                selected["exact_saved_lines"] = True
         if search := _search_basis(saved, projection, row["verified_search"]):
             selected["search"] = search
         verified.append(selected)
     return {"status": "verified", "count": basis["count"], "selection": verified}
 
 
-def feedback_route(attempt, basis):
+def feedback_route(attempt, basis, *, saved_sources=None):
     matches = attempt.get("feedback_matches")
     if matches is None or len(matches) != len(basis["selection"]):
         status = ("refused_before_adapter" if "required_input_tokens" in attempt
@@ -188,6 +193,9 @@ def feedback_route(attempt, basis):
     selection = []
     for row, match in zip(basis["selection"], matches, strict=True):
         detail = {**row, **match}
+        if (match["status"] == "matched" and row.get("exact_saved_lines")
+                and saved_sources and (source := saved_sources.get(row["result_sequence"]))):
+            detail["source_ranges"] = [source]
         if search := detail.get("search"):
             if match["status"] == "matched" and "submitted_excerpts" in search:
                 detail["search"] = {**search, "prepared_excerpts": search["submitted_excerpts"],
@@ -216,6 +224,8 @@ def format_feedback_route(feedback):
         lines.append(line)
         if row["status"] == "matched" and (page := row.get("saved_text_page")):
             lines.append(f"        {format_saved_text_range(page)}")
+        for span in row.get("source_ranges", ()):
+            lines.extend(format_prepared_source_range(span))
         if "prepared_excerpts" in search:
             for hit in search["hits"]:
                 span = f" · lines {hit['lines'][0]}–{hit['lines'][1]}" if "lines" in hit else ""
