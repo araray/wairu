@@ -98,19 +98,21 @@ _DARWIN_MARKDOWN_PLAN_OFFSET = 131072
 _DARWIN_PLAN_ACTION_BUDGET_OFFSET = 262144
 _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET = 524288
 _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET = 1048576
+_DARWIN_SNAPSHOT_HISTORY_OFFSET = 2097152
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
     "plan_action_budget": _DARWIN_PLAN_ACTION_BUDGET_OFFSET,
     "single_native_proposal": _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET,
     "plan_tool_guidance": _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET,
+    "preserve_snapshot_history": _DARWIN_SNAPSHOT_HISTORY_OFFSET,
 }
 _DARWIN_RECORDING_FEATURE_BITS = (
     _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET | _DARWIN_LIVE_SOURCE_OFFSET
     | _DARWIN_UNVERIFIED_HISTORY_OFFSET | _DARWIN_TYPED_HISTORY_OFFSET | _DARWIN_HEADLESS_PROMPT_OFFSET
     | _DARWIN_HEADLESS_EDIT_GATE_OFFSET | _DARWIN_EDIT_PROGRESS_OFFSET | _DARWIN_MARKDOWN_PLAN_OFFSET
     | _DARWIN_PLAN_ACTION_BUDGET_OFFSET | _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET
-    | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET
+    | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -668,6 +670,12 @@ class DarwinRecording:
                     for name in _DARWIN_STATE_FEATURES:
                         if snapshot.get(name, False) is not self.opening["darwin_config"].get(name, False):
                             raise ValueError(f"The Darwin snapshot and its {name} policy disagree.")
+                    if snapshot.get("preserve_snapshot_history") is True:
+                        limits = snapshot_limits(self.opening["darwin_config"])
+                        expected = {name: limits[name] for name in ("max_iterations", "max_observation_chars", "max_items")}
+                        saved = snapshot.get("history_bounds")
+                        if not isinstance(saved, dict) or saved != expected or any(type(value) is not int for value in saved.values()):
+                            raise ValueError("The Darwin snapshot history bounds differ from the admitted checkpoint limits.")
                 observation = body.get(READ_OBSERVATION)
                 plain_read = isinstance(observation, dict) and "plain" in observation
                 if SOURCE_HISTORY in body or plain_read:

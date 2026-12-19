@@ -15323,6 +15323,13 @@ shows when a confirmed reply supplied multiple proposals. Its JSON output
 includes `native_proposal_count` for verified native tool replies under
 this policy. Each iteration can consider one proposal.
 
+Compatible recorded Darwin turns restore source excerpts using the
+limits admitted at turn creation. Set `[wairu.darwin].headless_resume_snapshot`
+to tune the checkpoint window and excerpt size for new turns. Set
+`[wairu.darwin].preserve_snapshot_history = false` to select the earlier
+restore policy for new recordings. The active phase can still apply its
+own context limit before sending a request.
+
 `turn recovery` reads the journal and prints the next
 available action. Use `--json` for the action kind and argument list. If a
 provider attempt has no confirmed outcome, its action uses the attempt

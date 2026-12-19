@@ -2052,7 +2052,7 @@ async def _run_headless(
                     source_history_enabled,
                     withhold_unverified_history,
                 )
-                from wairu.sessions.darwin_state import DARWIN_FOREGROUND_OPTIONS, darwin_state_option
+                from wairu.sessions.darwin_state import DARWIN_RECORDED_OPTIONS, darwin_state_option
                 from wairu.sessions.darwin_stream import (
                     HEADLESS_NATIVE_PROMPT,
                     headless_native_prompt,
@@ -2107,7 +2107,7 @@ async def _run_headless(
                     recorded_config[LIVE_SOURCE_LIMITS] = source_limits
                 if not withhold_unverified_history(recorded_config, live_checks=bool(source_limits)):
                     recorded_config.pop(UNVERIFIED_HISTORY_POLICY, None)
-                for name in ("typed_history_arguments", *DARWIN_FOREGROUND_OPTIONS):
+                for name in DARWIN_RECORDED_OPTIONS:
                     if darwin_state_option(recorded_config, name):
                         recorded_config[name] = True
                     else:

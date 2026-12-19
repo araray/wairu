@@ -2526,16 +2526,18 @@ def test_headless_darwin_plans_a_grouped_edit_with_recovered_source(tmp_path):
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
-    names = ("first.py", "second.py")
-    original = b"VALUE = 1\n"
-    for name in names:
+    names = ("first.py", "second.py", "third.py")
+    lines = {name: f"{Path(name).stem.upper()}_VALUE = 1" for name in names}
+    originals = {name: f"# {'source content ' * 16}\n{line}\n".encode() for name, line in lines.items()}
+    for name, original in originals.items():
         (workspace / name).write_bytes(original)
     verifier = tmp_path / "verify.py"
+    expected = {name: old.replace(b"VALUE = 1", b"VALUE = 2") for name, old in originals.items()}
     verifier.write_text("from pathlib import Path\n"
-                        f"assert all(Path(name).read_bytes() == b'VALUE = 2\\n' for name in {names!r})\n")
+                        f"assert all(Path(name).read_bytes() == value for name, value in {expected!r}.items())\n")
     provider = Script()
     planned = []
-    revision = byte_revision(original)
+    revisions = {name: byte_revision(original) for name, original in originals.items()}
 
     def answer(body):
         messages = "\n".join(str(item.get("content") or "") for item in body["messages"])
@@ -2545,15 +2547,17 @@ def test_headless_darwin_plans_a_grouped_edit_with_recovered_source(tmp_path):
             planned.append(messages)
             if len(planned) == 2:
                 return "PLAN:\n1. Use patch_files with the revisions from the saved batch."
-            return "PLAN:\n1. Read both definitions with read_file_ranges.\n\n2. Use patch_files for both exact edits."
+            return "PLAN:\n1. Read the definitions with read_file_ranges.\n\n2. Use patch_files for the exact edits."
         catalog = {item["function"]["name"] for item in body.get("tools", ())}
         assert {"read_file_ranges", "patch_files"} <= catalog
         if len(planned) == 1:
             return "batch", "read_file_ranges", {"ranges": [{"path": name, "offset": 1, "limit": 2} for name in names]}
-        assert messages.count(revision) >= 2 and "Current plan step: Use patch_files" in messages
+        assert "Current plan step: Use patch_files" in messages
+        for name, line in lines.items():
+            assert line in messages and revisions[name] in messages
         return "patch", "patch_files", {"files": [
-            {"path": name, "expected_revision": revision, "edits": [{"old": "VALUE = 1", "new": "VALUE = 2"}]}
-            for name in names
+            {"path": name, "expected_revision": revisions[name], "edits": [{"old": line, "new": line.replace("1", "2")}]}
+            for name, line in lines.items()
         ]}
 
     launcher = [sys.executable, "-B", "-c", """
@@ -2581,16 +2585,18 @@ main()
         files = "\n[wairu.plugins.files]\nbatch_reads = true\n"
         profile.write_text(config + files)
         flags = ["--engine", "darwin", "--output-format", "jsonl", "--allowed-tools",
-                 "read_file_ranges,patch_files,patch_file,run_command", "--require-edit", names[0],
-                 "--require-edit", names[1], "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
-                 "-p", "Update the constants in first.py and second.py from one to two, then verify."]
+                 "read_file_ranges,patch_files,patch_file,run_command",
+                 *(part for name in names for part in ("--require-edit", name)),
+                 "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
+                 "-p", "Update the constants in first.py, second.py and third.py from one to two, then verify."]
         code, expired, stdout, stderr = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), *flags,
         ], env, workspace, 65)
         assert (code, expired) == (74, False), (provider.failures, stdout, stderr)
-        assert len(planned) == 1 and all((workspace / name).read_bytes() == original for name in names)
+        assert len(planned) == 1 and all((workspace / name).read_bytes() == old for name, old in originals.items())
         turn = next(row["turn_id"] for line in stdout.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
-        profile.write_text(config + "plan_tool_guidance = false\n" + files)
+        profile.write_text(config + "plan_tool_guidance = false\npreserve_snapshot_history = false\n"
+                           "headless_resume_snapshot = {max_observation_chars = 600}\n" + files)
         resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
     assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
     assert len(planned) == 2

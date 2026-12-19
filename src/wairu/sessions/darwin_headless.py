@@ -737,7 +737,7 @@ async def run_headless_darwin_turn(
         )
         logger.info("Headless Darwin: bridged %d tool(s)", count)
 
-    from wairu.sessions.darwin_state import DARWIN_FOREGROUND_OPTIONS, WairuDarwinState, bind_darwin_state, darwin_state_option
+    from wairu.sessions.darwin_state import DARWIN_RECORDED_OPTIONS, WairuDarwinState, bind_darwin_state, darwin_state_option
 
     selected = recording.opening["darwin_config"] if recording is not None else {
         "markdown_plan_steps": markdown_plan_steps, "plan_action_budget": plan_action_budget,
@@ -745,7 +745,7 @@ async def run_headless_darwin_turn(
         "single_native_proposal": single_native_proposal,
     }
     state_options = {
-        name: darwin_state_option(selected, name) for name in ("typed_history_arguments", *DARWIN_FOREGROUND_OPTIONS)
+        name: darwin_state_option(selected, name) for name in DARWIN_RECORDED_OPTIONS
         if selected.get(name) is True
     }
 

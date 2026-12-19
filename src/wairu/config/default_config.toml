@@ -151,6 +151,8 @@ resource_throttle_wait_seconds = 0.0
 # headless_native_decision_prompt = true
 # Preserve JSON types in recorded decision history on compatible llmcore versions.
 # typed_history_arguments = true
+# Restore the admitted history bounds of new recorded Darwin turns.
+# preserve_snapshot_history = true
 # Store prepared HTTP input counts alongside settled recorded Darwin phases.
 native_context_receipts = true
 # Estimated serialized input ceiling per standalone REPL or headless Darwin phase. Zero disables.
