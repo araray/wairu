@@ -413,6 +413,9 @@ def main_callback(
         None, "--require-findings", metavar="MANIFEST",
         help="Require cited findings from observed source feedback in a recorded headless Lite turn.",
     ),
+    findings_repairs: int | None = typer.Option(
+        None, "--findings-repairs", min=0, help="Maximum answer corrections for --require-findings. Use 0 to grade once.",
+    ),
     reserve_check_round: bool = typer.Option(
         False, "--reserve-check-round", help="Keep the final tool round for --require-check in a new Lite turn.",
     ),
@@ -529,6 +532,9 @@ def main_callback(
         if ctx.invoked_subcommand is not None or (print_prompt is None and resume_turn is None):
             raise typer.BadParameter("Use --require-findings with --print or --resume-turn.")
         record_turn |= print_prompt is not None
+    if findings_repairs is not None and (ctx.invoked_subcommand is not None
+            or (resume_turn is None and (require_findings is None or print_prompt is None))):
+        raise typer.BadParameter("Use --findings-repairs with --require-findings or --resume-turn.")
     # On --resume-turn these three become assertions of the exact values saved
     # in the recorded turn opening; print_command compares them after load.
     if reserve_check_round and (preview_context or (resume_turn is None and require_check is None)):
@@ -678,6 +684,7 @@ def main_callback(
                 **({"require_check": require_check} if require_check is not None else {}),
                 **({"require_edit": require_edit} if require_edit else {}),
                 **({"require_findings_path": require_findings} if require_findings is not None else {}),
+                **({"findings_repairs": findings_repairs} if findings_repairs is not None else {}),
                 **({"reserve_check_round": True} if reserve_check_round else {}),
                 **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
                 **({"check_timeout": check_timeout} if check_timeout is not None else {}),

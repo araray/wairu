@@ -38,6 +38,7 @@ def recorded_answer_attempt(turn, *, category="coding", allow_closed=False):
     if (not attempt.get("completion")
             or step in turn.checkpoints or step == turn.check_reminder_step
             or (turn.response_repair and step < turn.response_repair["step"])
+            or any(step < repair for repair in turn.findings_repairs)
             or (turn.final_redraft and step < turn.final_redraft[0])
             or check_follows_rejected_proposal(turn, turn.check_reminder_step)):
         return None

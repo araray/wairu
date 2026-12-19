@@ -1,5 +1,6 @@
 """Exercise findings enforcement using the actual native provider request path."""
 
+import asyncio
 import json
 import os
 import sys
@@ -10,8 +11,11 @@ from threading import Lock
 import pytest
 
 
-@pytest.mark.parametrize(("output_format", "expected", "exit_code"), [("json", 2, 0), ("jsonl", 3, 12)])
-def test_headless_findings_publish_from_returned_source_and_replay(tmp_path, output_format, expected, exit_code):
+@pytest.mark.parametrize(("output_format", "expected", "repairs", "blank", "exit_code"), [
+    ("json", 2, 0, False, 0), ("jsonl", 3, 0, False, 12),
+    ("jsonl", 2, 1, False, 0), ("jsonl", 2, 1, True, 0),
+], ids=["buffered", "wrong-value", "corrected", "empty-redraft"])
+def test_headless_findings_publish_from_returned_source_and_replay(tmp_path, output_format, expected, repairs, blank, exit_code):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
 
@@ -37,9 +41,22 @@ def test_headless_findings_publish_from_returned_source_and_replay(tmp_path, out
             assert "What line defines answer?" in body["messages"][0]["content"]
             if len(self.requests) == 1:
                 return "numbered", "read_file_lines", {"path": "source.py", "offset": 2, "limit": 1}
-            assert len(self.requests) == 2
-            _, feedback = fixture.native_feedback(body["messages"], "numbered")
-            assert json.loads(feedback[1])["lines"] == ["2|answer = 42"]
+            if len(self.requests) == 2:
+                _, feedback = fixture.native_feedback(body["messages"], "numbered")
+                assert json.loads(feedback[1])["lines"] == ["2|answer = 42"]
+                if repairs:
+                    return json.dumps(response).replace('"value": 2', '"value": 7')
+            prompt = body["messages"][-1]["content"]
+            if len(self.requests) == 3:
+                assert repairs and not body.get("tools")
+                assert "expected_value_mismatch" in prompt and "Recompute" in prompt
+                assert '"text":"answer = 42"' in prompt
+                assert '"value":2' not in prompt and '"value": 2' not in prompt
+                if blank:
+                    return ""
+            elif len(self.requests) > 3:
+                assert len(self.requests) == 4 and blank and not body.get("tools")
+                assert "findings correction returned no complete answer" in prompt
             return json.dumps(response)
 
     entry = ["-c", "from wairu.cli.main import main; main()"]
@@ -51,12 +68,12 @@ from wairu.sessions.coding_receipts import CodingReceipts
 add = CodingReceipts.add
 async def stop(self, kind, *args, **body):
     await add(self, kind, *args, **body)
-    if kind == 'attempt.settled' and body['step'] == 1:
+    if (kind == 'findings.repair_requested' if REPAIRS else kind == 'attempt.settled' and body['step'] == 1):
         os._exit(74)
 
 CodingReceipts.add = stop
 main()
-"""
+""".replace("REPAIRS", str(repairs))
     script = Script()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -66,15 +83,34 @@ main()
         config.write_text(config.read_text().replace('[providers.deepseek]', '[providers.openrouter]')
                           .replace('default_provider="deepseek"', 'default_provider="openrouter"'))
         common = [*flags[:2], "--model", f"openrouter:{fixture.MODEL}", "--allowed-tools", "read_file_lines",
+                  "--max-tool-rounds", "1",
                   "--output-format", output_format]
+        repair_options = [] if repairs else ["--findings-repairs", "0"]
         code, expired, output, error = fixture.invoke(
-            sys.executable, ["-c", crash, *common, "--require-findings", str(manifest), "-p", "Audit the source."],
+            sys.executable, ["-c", crash, *common, "--require-findings", str(manifest),
+                             *repair_options, "-p", "Audit the source."],
             env, workspace, 40,
         )
         assert code == 74 and not expired and not script.failures, (output, error, script.failures)
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [stream] = journal.streams(str(workspace), "coding")
         resume = ["--resume-turn", stream["id"]]
+        assert len(script.requests) == 2
+        if output_format == "json":
+            from wairu.sessions.coding_receipts import CodingReceipts
+            from wairu.sessions.tool_outcomes import TOOL_SYNTHESIS_EMPTY
+            from wairu.sessions.turn_findings import read_required_turn_findings
+
+            turn = CodingReceipts(journal, str(workspace), stream["id"])
+            turn.load()
+            tail = turn.tail
+            payload = {"response": json.dumps(response), "tool_stop": TOOL_SYNTHESIS_EMPTY,
+                       "findings_repair_attempts": 0}
+            payload["required_findings"] = read_required_turn_findings(turn, payload)
+            with pytest.raises(ValueError, match="differs from the tool failure receipt"):
+                asyncio.run(turn.add("turn.closed", "", **payload))
+            turn.load()
+            assert turn.tail == tail and turn.closed is None
         contract["checks"][0]["expected_value"] = 99
         manifest.write_text(json.dumps(contract))
         code, expired, output, error = fixture.invoke(
@@ -88,12 +124,14 @@ main()
             assert code == exit_code and not expired, (output, error)
             result = json.loads(output.splitlines()[-1])
             if output_format == "jsonl":
-                assert result["replayed"] is replayed and result["status"] == "required_findings_missing"
+                assert result["replayed"] is replayed
+                assert result["status"] == ("required_findings_missing" if exit_code else "ok")
                 result = result["result"]
             assert json.loads(result["response"]) == response
+            assert result["findings_repair_attempts"] == repairs
             verdict = result["required_findings"]
             assert verdict["observed_lines"] == 1
             assert verdict["status"] == ("verified" if not exit_code else "incomplete")
             assert verdict["issue_counts"] == ({"expected_value_mismatch": 1} if exit_code else {})
             verdicts.append(verdict)
-        assert len(script.requests) == 2 and verdicts[0] == verdicts[1]
+        assert not script.failures and len(script.requests) == 2 + repairs + blank and verdicts[0] == verdicts[1]

@@ -3834,6 +3834,7 @@ class ToolDispatcher:
         if max_tool_rounds is None:
             max_tool_rounds = self.max_tool_rounds
         ordinary_round_limit = max_tool_rounds
+        findings_limit = receipts.opened.get("findings_repair_limit", 0) if receipts else 0
         if check_reminder_enabled and receipts.ordinary_tool_round_limit < receipts.tool_round_limit:
             ordinary_round_limit = receipts.ordinary_tool_round_limit
         reserves_check = ordinary_round_limit < max_tool_rounds
@@ -4574,6 +4575,7 @@ class ToolDispatcher:
                 if (cached["calls"] or cached.get("tool_rejection") or worker_turn or follow_input
                         or (edit_paths and cached.get("history") is not None)
                         or (check_reminder_enabled and cached.get("history") is not None)
+                        or (findings_limit and cached.get("history") is not None)
                         or cut_off or empty_tool_synthesis(cached, receipts.empty_synthesis_limit,
                                                          recognize_cutoff=recognize_cutoff)) and not recovered:
                     if await self._history_digest() != cached["history"]:
@@ -4697,7 +4699,7 @@ class ToolDispatcher:
         if response_schema:
             round_limit += 1
         redraft_step = redraft_instruction = None
-        if output_redraft or repair_empty or checked_summary_policy:
+        if output_redraft or repair_empty or checked_summary_policy or (findings_limit and response_schema is None):
             round_limit += 1
             if receipts and (redraft := receipts.final_redraft) and redraft[0] <= start:
                 redraft_step, redraft_instruction = redraft
@@ -4724,7 +4726,7 @@ class ToolDispatcher:
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
         check_summary_inputs = None
         saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
-        for _round in range(start, round_limit):
+        for _round in range(start, round_limit + findings_limit):
             input_changed = False
             if focused_range_reader is not None and llmcore_tools:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name != "read_file_ranges"]
@@ -4758,6 +4760,9 @@ class ToolDispatcher:
                     request_text, request_options = response_repair_instruction, {}
                     if repair_reason == OUTPUT_LIMIT_REASON:
                         request_text += f"\n\n{OUTPUT_LIMIT_REPAIR_GUIDANCE}"
+            if findings_limit and (findings_repair := receipts.findings_repairs.get(_round)):
+                llmcore_tools = None
+                request_text, request_options = findings_repair["prompt"], {}
             if redraft_step is not None and _round >= redraft_step:
                 llmcore_tools = None
                 if _round == redraft_step:
@@ -4895,7 +4900,8 @@ class ToolDispatcher:
                 provisional_edit = (edit_paths and bool(llmcore_tools) and not verifier_round and not tool_stall
                                     and _round + 1 < ordinary_round_limit and receipts.edit_reminder_step is None
                                     and required_edits_report(receipts)["status"] == "missing")
-                hidden_preview = tool_stall is not None or response_schema is not None or _round == redraft_step
+                hidden_preview = (tool_stall is not None or response_schema is not None or _round == redraft_step
+                                  or findings_limit > 0)
                 # A verifier can supersede early answers. Release tool text after the group settles.
                 deferred_check_text = (checkpoint_round or provisional_check or provisional_edit) and not hidden_preview
                 self._suppress_model_text = hidden_preview or deferred_check_text
@@ -5206,9 +5212,11 @@ class ToolDispatcher:
                          "buffered_finish_reason": buffered_finish,
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
             empty_limit = (check_finish_step or limit_reached) if repair_empty else None
+            if findings_limit and response_schema is None and receipts.findings_repairs and empty_limit is None:
+                empty_limit = min(receipts.findings_repairs)
             redraft = final_redraft_prompt(
                 candidate, output_redraft_policy=output_redraft_policy, empty_limit=empty_limit, worker_signal=worker_signal,
-                recognize_cutoff=recognize_cutoff,
+                recognize_cutoff=recognize_cutoff, findings=bool(findings_limit and _round in receipts.findings_repairs),
             )
             checked_summary = cached.get("checked_draft_summary") if cached else None
             if (not cached and checked_summary_policy
@@ -5326,7 +5334,7 @@ class ToolDispatcher:
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif (tool_calls or tool_rejection or follow_input or response_schema or redraft or edit_repair or needs_check
-                      or checkpoint_round) and reply is None:
+                      or findings_limit or checkpoint_round) and reply is None:
                     history = await self._history_digest()
                 if receipts.interactive and not tool_calls and not rejected_round and not checkpoint_round and not edit_repair:
                     from wairu.sessions.session_forks import capture_fork_boundary
@@ -5353,7 +5361,8 @@ class ToolDispatcher:
                             )} if worker_turn else {}),
                             runtime=runtime_digest,
                             history=history if (tool_calls or tool_rejection or worker_turn or follow_input
-                                                or response_schema or redraft or edit_repair or needs_check or checkpoint_round) else None,
+                                                or response_schema or redraft or edit_repair or needs_check
+                                                or findings_limit or checkpoint_round) else None,
                             **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
                             **({"tool_rejection": tool_rejection} if tool_rejection else {}),
                             **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
@@ -5498,7 +5507,8 @@ class ToolDispatcher:
                     output_truncated = check.reason == OUTPUT_LIMIT_REASON
                 else:
                     saw_output_limit |= report_output_limit and output_limited_answer(candidate)
-                    if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit:
+                    correction_rounds = len(receipts.findings_repairs) if findings_limit else 0
+                    if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit + correction_rounds:
                         redraft_step, redraft_instruction = _round + 1, redraft
                         continue
                 next_step = _round + 1
@@ -5525,6 +5535,19 @@ class ToolDispatcher:
                     if _round + 1 >= ordinary_round_limit:
                         llmcore_tools = None
                     continue
+                if (findings_limit and next_step < round_limit + findings_limit and not tool_stall
+                        and not (saw_output_limit and finish_reason != "stop") and not output_truncated
+                        and not (structured_output or {}).get("response_validation", {}).get("reason")):
+                    if next_step in receipts.findings_repairs:
+                        continue
+                    if len(receipts.findings_repairs) < findings_limit:
+                        from wairu.sessions.turn_findings import read_findings_repair
+
+                        if draft := await asyncio.to_thread(read_findings_repair, receipts):
+                            if saved_answer_only:
+                                raise SavedAnswerNeedsReview
+                            await receipts.add("findings.repair_requested", str(next_step), **draft)
+                            continue
                 if response_schema:
                     break
                 empty_synthesis = not tool_stall and empty_tool_synthesis(
@@ -6701,6 +6724,8 @@ class ToolDispatcher:
                 await receipts.add(
                     "attempt.started", attempt, step=step,
                     **({"check_summary_inputs": check_summary_inputs} if check_summary_inputs is not None else {}),
+                    **({"findings_repair_sequence": receipts.findings_repairs[step]["sequence"]}
+                       if step in receipts.findings_repairs else {}),
                     **({"tool_schema_sequence": schema_recovery["sequence"]} if schema_recovery else {}),
                     **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
                     **({"headless_prompt_sequence": receipts.headless_prompt_sequence}
@@ -7422,6 +7447,7 @@ class ToolDispatcher:
         previous = receipts.steps.get(step - 1)
         continuation = bool(previous and not previous["calls"] and (
             receipts.steering_enabled or has_live_advice or receipts.is_response_repair(step) or receipts.is_final_redraft(step)
+            or step in receipts.findings_repairs
             or step == receipts.check_reminder_step
             or step == receipts.before_completion
             or step - 1 in receipts.checkpoints

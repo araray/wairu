@@ -437,7 +437,7 @@ def check_findings(db, policy, ranges, proofs, response):
     return check_findings_from_rows(policy, ranges, _read_rows(db, ranges, proofs), response)
 
 
-def check_findings_from_rows(policy, ranges, available, response, *, completion_required=True):
+def check_findings_from_rows(policy, ranges, available, response, *, completion_required=True, prioritize_cited=False):
     """Evaluate the same finding shape against already verified source rows."""
     from wairu.sessions.council_sources import passage_type
 
@@ -451,8 +451,11 @@ def check_findings_from_rows(policy, ranges, available, response, *, completion_
     failed_ranges = {index for result, check in zip(verified, checks, strict=True) if "issue" in result
                      for index in check["ranges"]}
     remaining, excerpts = policy["correction_excerpt_bytes"], []
-    for (index, line), (receipts, source) in sorted(available.items()):
+    cited = {(row["citation"]["range"], row["citation"]["line"]) for row in verified
+             if prioritize_cited and "issue" in row and "citation" in row}
+    for index, line in sorted(available, key=lambda location: (location not in cited, location)):
         if index in failed_ranges:
+            receipts, source = available[index, line]
             excerpt = {"range": index, "line": line, "text": source, "read_receipts": receipts}
             size = len(contract_bytes(excerpt))
             if size <= remaining:

@@ -9,16 +9,24 @@ from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_evidence import validate_required_reads
 from wairu.sessions.swarm_findings import (
     FINDING_PROMPT_VERSION,
+    MAX_EXCERPT_BYTES,
     check_findings_from_rows,
     finding_progress,
     finding_prompt,
     findings_pass,
+    literal_repair_guidance,
     valid_finding_report,
     validate_member_findings,
 )
+from wairu.sessions.tool_outcomes import output_limited_answer
 from wairu.sessions.worktree_read_context import native_numbered_pages
 
 EXIT_REQUIRED_FINDINGS_MISSING = 12
+DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES = 4096
+
+
+def valid_findings_repair_excerpt_bytes(value):
+    return type(value) is int and 0 <= value <= MAX_EXCERPT_BYTES
 
 
 def finding_contract(manifest):
@@ -124,8 +132,7 @@ def _report_header(turn, manifest, through, report):
     }
 
 
-def required_turn_findings(db, turn, payload):
-    """Verify native feedback from completed routes preceding this turn's close."""
+def _recorded_source_ranges(db, turn):
     from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
     from wairu.sessions.trace_worker_handoff import saved_numbered_quote_sources
     from wairu.sessions.trace_worker_inputs import worker_source_ranges
@@ -140,14 +147,61 @@ def required_turn_findings(db, turn, payload):
                             and sequence in results and results[sequence][1]["step"] == outcome["step"] - 1)
     root = Path(turn.workspace)
     archived = {span["saved_text"]["receipt"]: span for _, span in saved_numbered_quote_sources(turn, root).values()}
-    source_ranges = worker_source_ranges({"source_read_sequences": sorted(observed)}, results, root, saved_sources=archived)
-    return _verdict(turn, turn.opened["required_findings"], source_ranges, payload, turn.tail)
+    return worker_source_ranges({"source_read_sequences": sorted(observed)}, results, root, saved_sources=archived)
+
+
+def required_turn_findings(db, turn, payload):
+    """Verify native feedback from completed routes preceding this turn's close."""
+    return _verdict(turn, turn.opened["required_findings"], _recorded_source_ranges(db, turn), payload, turn.tail)
 
 
 def read_required_turn_findings(turn, payload):
     with turn.journal.transaction() as db:
         db.execute("BEGIN")
         return required_turn_findings(db, turn, payload)
+
+
+def findings_repair_candidate(db, turn):
+    """Build the next answer-only request from the settled draft and source receipts."""
+    if (len(turn.findings_repairs) >= turn.opened.get("findings_repair_limit", 0)
+            or turn.inflight is not None or turn.closed or turn.cancelled or turn.paused or turn.tool_stall
+            or turn.truncated_tool_stream):
+        return None
+    step = max(turn.steps, default=-1)
+    prior = turn.steps.get(step)
+    if (prior is None or step + 1 in turn.findings_repairs or not prior.get("history") or prior["calls"]
+            or prior.get("tool_round_rejected") or prior.get("tool_rejection")
+            or prior.get("unexpected_response_tool_call") or output_limited_answer(prior)):
+        return None
+    if turn.response_schema:
+        check = turn.check_structured_answer(prior)
+        if check.reason is not None:
+            return None
+        payload = turn.response_schema.result(check, turn.response_repair is not None)
+    else:
+        from wairu.repl.session import clean_assistant_text
+
+        payload = {"response": clean_assistant_text(prior["text"].strip())}
+    policy, ranges = finding_contract(turn.opened["required_findings"])
+    available = _available_rows(turn, _recorded_source_ranges(db, turn), ranges)
+    if not available:
+        return None
+    policy = {**policy, "prompt_version": FINDING_PROMPT_VERSION,
+              "correction_excerpt_bytes": turn.opened.get("findings_repair_excerpt_bytes", 0)}
+    review = check_findings_from_rows(policy, ranges, available, _answer(payload),
+                                     completion_required=False, prioritize_cited=True)
+    if findings_pass(review):
+        return None
+    prompt = finding_prompt(policy, ranges, review, completion_required=False)
+    prompt += literal_repair_guidance(policy, review)
+    return {"step": step + 1, "draft_sequence": turn.step_sequences[step],
+            "issues": finding_progress(review)["issue_counts"], "prompt": prompt}
+
+
+def read_findings_repair(turn):
+    with turn.journal.transaction() as db:
+        db.execute("BEGIN")
+        return findings_repair_candidate(db, turn)
 
 
 def valid_closed_findings(turn, payload, through):

@@ -725,6 +725,7 @@ class CodingReceipts(JournalWriter):
         self.paused: dict[str, Any] | None = None
         self.response_schema: ResponseSchema | None = None
         self.response_repair: dict[str, Any] | None = None
+        self.findings_repairs: dict[int, dict] = {}
         self.check_reminder_step: int | None = None
         self.edit_reminder_step: int | None = None
         self.checkpoints: dict[int, int] = {}
@@ -891,6 +892,15 @@ class CodingReceipts(JournalWriter):
                         or body.get("headless_prompt_version") not in HEADLESS_PROMPT_VERSIONS):
                     raise ValueError("Required findings need a recorded headless Lite turn")
                 finding_contract(body["required_findings"])
+            if "findings_repair_limit" in body and ("required_findings" not in body
+                    or type(limit := body["findings_repair_limit"]) is not int or not 0 <= limit < 2**63):
+                raise ValueError("Invalid required findings repair allowance")
+            if "findings_repair_excerpt_bytes" in body:
+                from wairu.sessions.turn_findings import valid_findings_repair_excerpt_bytes
+
+                if ("findings_repair_limit" not in body
+                        or not valid_findings_repair_excerpt_bytes(body["findings_repair_excerpt_bytes"])):
+                    raise ValueError("Invalid required findings repair excerpt budget")
             if "observe_required_check_edits" in body and (
                 body["observe_required_check_edits"] is not True or self.stream_category != "coding"
                 or not body.get("required_check")
@@ -1835,6 +1845,20 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("The native response format differs from the recorded repair policy or schema")
             self.response_repair = body
+        elif kind == "findings.repair_requested":
+            step = body.get("step")
+            previous = self.steps.get(max(self.steps, default=-1))
+            if (set(body) != {"step", "draft_sequence", "issues", "prompt"} or type(step) is not int
+                    or previous is None or step != previous["step"] + 1 or previous["calls"]
+                    or previous.get("tool_round_rejected") or not previous.get("history")
+                    or type(body["draft_sequence"]) is not int or body["draft_sequence"] != self.step_sequences[step - 1]
+                    or step in self.findings_repairs or len(self.findings_repairs) >= self.opened.get("findings_repair_limit", 0)
+                    or self.inflight is not None or self.closed or self.cancelled or self.paused or self.archived
+                    or not isinstance(body["prompt"], str) or not body["prompt"].strip()
+                    or not isinstance(body["issues"], dict) or not body["issues"]
+                    or any(type(count) is not int or count < 1 for count in body["issues"].values())):
+                raise ValueError("Invalid recorded findings repair")
+            self.findings_repairs[step] = {**body, "sequence": sequence}
         elif kind == "edit.reminder":
             step = body.get("step")
             previous = self.steps.get(max(self.steps, default=-1))
@@ -1900,6 +1924,10 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded required-check reminder")
             self.check_reminder_step = step
         elif kind == "attempt.started":
+            repair_sequence = body.get("findings_repair_sequence")
+            expected_repair = self.findings_repairs.get(body["step"], {}).get("sequence")
+            if (repair_sequence is not None and type(repair_sequence) is not int) or repair_sequence != expected_repair:
+                raise ValueError("The attempt changed its findings repair binding")
             if body.get("tool_schema_sequence") != (self.tool_schema_recovery or {}).get("sequence"):
                 raise ValueError("The model request changed its tool schema recovery binding")
             if self.check_checkpoint_candidate(body["step"]) is not None:
@@ -2585,6 +2613,8 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid settled conversation fork boundary")
             if self.is_response_repair(body["step"]) and body["calls"]:
                 raise ValueError("A structured response repair cannot admit tools")
+            if body["step"] in self.findings_repairs and body["calls"]:
+                raise ValueError("A findings repair cannot admit tools")
             if "unexpected_response_tool_call" in body and (
                 not self.is_response_repair(body["step"]) or body["unexpected_response_tool_call"] is not True
             ):
@@ -3482,95 +3512,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid repeated tool round receipt")
             self.tool_stall = {**body, "sequence": sequence}
         elif kind == "turn.closed":
-            if self.cancelled:
-                raise ValueError("A cancelled turn cannot settle a final response")
-            if self.check_reminder_step is not None and self.check_reminder_step not in self.steps:
-                raise ValueError("The required-check reminder has no settled reply")
-            if self.edit_reminder_step is not None and self.edit_reminder_step not in self.steps:
-                raise ValueError("The required-edit reminder has no settled reply")
-            if self.checkpoints.keys() - self.steps.keys():
-                raise ValueError("The early verification checkpoint has no settled reply")
-            if self.check_finish is not None and self.check_finish["step"] not in self.steps:
-                raise ValueError("Verification synthesis has no settled reply")
-            self._check_question_boundary(body)
-            if self.response_schema:
-                self._check_structured_result(body)
-            observations = body.get("required_check_final_inputs")
-            if "required_check_final_inputs" in body and not isinstance(observations, list):
-                raise ValueError("Closing verifier observations must be a list")
-            check = validate_final_check_edits(self, required_check_report(self), observations)
-            if body.get("required_check") != check:
-                raise ValueError("The required check outcome differs from its shell receipt")
-            if not valid_required_edit_completion(self, body):
-                raise ValueError("The required edits differ from the settled file receipts or closing observations")
-            if "spec_workflow_scope" in self.opened or "spec_verification" in body:
-                from wairu.spec_verification import valid_spec_completion
-
-                if not valid_spec_completion(self, body.get("required_check"), body.get("spec_verification")):
-                    raise ValueError("The spec completion verdict differs from its input evidence")
-            final_step = self.steps.get(max(self.steps, default=-1), {})
-            last = final_step.get("tool_rejection")
-            post_rejection_check = check_follows_rejected_proposal(self, self.check_reminder_step)
-            expected_stop = (
-                self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
-                else TOOL_REJECTED if last or post_rejection_check else None
-            )
-            if self.workflow_review_source_changed():
-                expected_stop = WORKFLOW_REVIEW_REVISION_CHANGED
-                if body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE:
-                    raise ValueError("The closed response differs from the approved source diagnostic")
-            empty = empty_tool_synthesis(final_step, self.empty_synthesis_limit, recognize_cutoff=self.recognizes_empty_cutoff)
-            if not expected_stop and empty:
-                redraft = self.final_redraft
-                if not redraft or redraft[0] > final_step["step"] or body.get("response") != EMPTY_SYNTHESIS_NOTICE:
-                    raise ValueError("The closing synthesis lacks its recorded redraft or empty-answer diagnostic")
-                expected_stop = TOOL_SYNTHESIS_EMPTY
-            if body.get("tool_stop") != expected_stop or (last and last["repair"]):
-                raise ValueError("The closed result differs from the tool failure receipt")
-            if "local_tool_stop_at" in body and (
-                type(body["local_tool_stop_at"]) is not int or body["local_tool_stop_at"] != self.local_stall_at
-            ):
-                raise ValueError("A local closure requires the exact repeated failure receipt and no later model attempt")
-            if self.local_stall_at is not None and "local_tool_stop_at" not in body:
-                raise ValueError("Missing local tool stop closure evidence")
-            final = final_step.get("stream_finish_reason") or final_step.get("buffered_finish_reason")
-            truncated_tools = self.truncated_tool_stream
-            if body.get("truncated_tool_stream") is not (True if truncated_tools else None):
-                raise ValueError("The closed result differs from the recorded tool cutoff")
-            report_output_limit = not expected_stop or (
-                post_rejection_check and last is None and not empty
-            )
-            structured_cutoff = (self.structured_reports_output_limit
-                                 and (body.get("response_validation") or {}).get("reason") == OUTPUT_LIMIT_REASON)
-            truncated = truncated_tools or structured_cutoff or (
-                self.reports_output_limit and report_output_limit and final != "stop"
-                and any(map(output_limited_answer, self.steps.values()))
-            )
-            if body.get("output_truncated") is not (True if truncated else None):
-                raise ValueError("The closed result differs from the saved output limit")
-            reached = body.get("tool_round_limit_reached")
-            if (reached is not None and type(reached) is not int) or reached != self.tool_round_limit_reached:
-                raise ValueError("The closed result differs from the recorded tool round limit")
-            marker = verified_completion_evidence(self) if check and check["status"] == "passed" else None
-            saved_marker = body.get("verified_completion")
-            if saved_marker is not None and (truncated
-                    or (body.get("response_validation") or {}).get("reason") is not None):
-                raise ValueError("A verified recovery marker requires a valid untruncated outcome")
-            if saved_marker is not None and saved_marker != marker:
-                raise ValueError("The verified recovery marker differs from its recomputed evidence")
-            if self.tool_stall and not self.response_schema:
-                expose = saved_marker is not None and marker is not None
-                expected = stalled_tool_response(expected_stop, final_step.get("text", ""), expose_text=expose)
-                if expose:
-                    from wairu.repl.session import clean_assistant_text
-                    expected = clean_assistant_text(expected)
-                if body.get("response") != expected:
-                    raise ValueError("The closed response differs from the tool stall outcome")
-            if "required_findings" in self.opened or "required_findings" in body:
-                from wairu.sessions.turn_findings import valid_closed_findings
-
-                if not valid_closed_findings(self, body, sequence - 1):
-                    raise ValueError("The findings verdict differs from the recorded contract and response")
+            self._validate_close(body, sequence)
             self.closed = body
         elif kind == "turn.paused" and self.opened.get("headless_pause"):
             if (self.closed or self.cancelled or self.paused or set(body) != {"command_id", "at"}
@@ -3781,6 +3723,103 @@ class CodingReceipts(JournalWriter):
             return AnswerCheck(OUTPUT_LIMIT_REASON)
         return self.response_schema.check(step["text"])
 
+    def _validate_close(self, body, sequence):
+        if self.cancelled:
+            raise ValueError("A cancelled turn cannot settle a final response")
+        if self.check_reminder_step is not None and self.check_reminder_step not in self.steps:
+            raise ValueError("The required-check reminder has no settled reply")
+        if self.edit_reminder_step is not None and self.edit_reminder_step not in self.steps:
+            raise ValueError("The required-edit reminder has no settled reply")
+        if self.checkpoints.keys() - self.steps.keys():
+            raise ValueError("The early verification checkpoint has no settled reply")
+        if self.check_finish is not None and self.check_finish["step"] not in self.steps:
+            raise ValueError("Verification synthesis has no settled reply")
+        self._check_question_boundary(body)
+        if self.response_schema:
+            self._check_structured_result(body)
+        observations = body.get("required_check_final_inputs")
+        if "required_check_final_inputs" in body and not isinstance(observations, list):
+            raise ValueError("Closing verifier observations must be a list")
+        check = validate_final_check_edits(self, required_check_report(self), observations)
+        if body.get("required_check") != check:
+            raise ValueError("The required check outcome differs from its shell receipt")
+        if not valid_required_edit_completion(self, body):
+            raise ValueError("The required edits differ from the settled file receipts or closing observations")
+        if "spec_workflow_scope" in self.opened or "spec_verification" in body:
+            from wairu.spec_verification import valid_spec_completion
+
+            if not valid_spec_completion(self, body.get("required_check"), body.get("spec_verification")):
+                raise ValueError("The spec completion verdict differs from its input evidence")
+        final_step = self.steps.get(max(self.steps, default=-1), {})
+        last = final_step.get("tool_rejection")
+        post_rejection_check = check_follows_rejected_proposal(self, self.check_reminder_step)
+        expected_stop = (
+            self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
+            else TOOL_REJECTED if last or post_rejection_check else None
+        )
+        if self.workflow_review_source_changed():
+            expected_stop = WORKFLOW_REVIEW_REVISION_CHANGED
+            if body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE:
+                raise ValueError("The closed response differs from the approved source diagnostic")
+        empty = empty_tool_synthesis(final_step, self.empty_synthesis_limit, recognize_cutoff=self.recognizes_empty_cutoff)
+        if not expected_stop and empty:
+            redraft = self.final_redraft
+            if not redraft or redraft[0] > final_step["step"] or body.get("response") != EMPTY_SYNTHESIS_NOTICE:
+                raise ValueError("The closing synthesis lacks its recorded redraft or empty-answer diagnostic")
+            expected_stop = TOOL_SYNTHESIS_EMPTY
+        if body.get("tool_stop") != expected_stop or (last and last["repair"]):
+            raise ValueError("The closed result differs from the tool failure receipt")
+        if "local_tool_stop_at" in body and (
+            type(body["local_tool_stop_at"]) is not int or body["local_tool_stop_at"] != self.local_stall_at
+        ):
+            raise ValueError("A local closure requires the exact repeated failure receipt and no later model attempt")
+        if self.local_stall_at is not None and "local_tool_stop_at" not in body:
+            raise ValueError("Missing local tool stop closure evidence")
+        final = final_step.get("stream_finish_reason") or final_step.get("buffered_finish_reason")
+        truncated_tools = self.truncated_tool_stream
+        if body.get("truncated_tool_stream") is not (True if truncated_tools else None):
+            raise ValueError("The closed result differs from the recorded tool cutoff")
+        report_output_limit = not expected_stop or (
+            post_rejection_check and last is None and not empty
+        )
+        structured_cutoff = (self.structured_reports_output_limit
+                             and (body.get("response_validation") or {}).get("reason") == OUTPUT_LIMIT_REASON)
+        truncated = truncated_tools or structured_cutoff or (
+            self.reports_output_limit and report_output_limit and final != "stop"
+            and any(map(output_limited_answer, self.steps.values()))
+        )
+        if body.get("output_truncated") is not (True if truncated else None):
+            raise ValueError("The closed result differs from the saved output limit")
+        reached = body.get("tool_round_limit_reached")
+        if (reached is not None and type(reached) is not int) or reached != self.tool_round_limit_reached:
+            raise ValueError("The closed result differs from the recorded tool round limit")
+        marker = verified_completion_evidence(self) if check and check["status"] == "passed" else None
+        saved_marker = body.get("verified_completion")
+        if saved_marker is not None and (truncated
+                or (body.get("response_validation") or {}).get("reason") is not None):
+            raise ValueError("A verified recovery marker requires a valid untruncated outcome")
+        if saved_marker is not None and saved_marker != marker:
+            raise ValueError("The verified recovery marker differs from its recomputed evidence")
+        if self.tool_stall and not self.response_schema:
+            expose = saved_marker is not None and marker is not None
+            expected = stalled_tool_response(expected_stop, final_step.get("text", ""), expose_text=expose)
+            if expose:
+                from wairu.repl.session import clean_assistant_text
+                expected = clean_assistant_text(expected)
+            if body.get("response") != expected:
+                raise ValueError("The closed response differs from the tool stall outcome")
+        if "required_findings" in self.opened or "required_findings" in body:
+            from wairu.sessions.turn_findings import valid_closed_findings
+
+            if not valid_closed_findings(self, body, sequence - 1):
+                raise ValueError("The findings verdict differs from the recorded contract and response")
+        if "findings_repair_limit" in self.opened:
+            count = body.get("findings_repair_attempts")
+            if type(count) is not int or count != len(self.findings_repairs) or self.findings_repairs.keys() - self.steps.keys():
+                raise ValueError("The terminal answer has unfinished findings corrections")
+        elif "findings_repair_attempts" in body:
+            raise ValueError("Unexpected findings repair attempts")
+
     def _check_structured_result(self, body):
         previous = self.steps[max(self.steps)] if self.steps else {}
         metadata = body.get("response_validation")
@@ -3791,7 +3830,8 @@ class CodingReceipts(JournalWriter):
         if self.response_repair:
             repair_step = self.response_repair["step"]
             if repair_step not in self.steps or any(
-                not self.has_step_input(step) for step in range(repair_step + 1, previous["step"] + 1)
+                not self.has_step_input(step) and step not in self.findings_repairs
+                for step in range(repair_step + 1, previous["step"] + 1)
             ):
                 raise ValueError("The structured output has an unfinished model step")
         if any(self.call_key(step, call["id"]) not in self.results
@@ -4037,6 +4077,17 @@ class CodingReceipts(JournalWriter):
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
+        if kind == "findings.repair_requested":
+            from wairu.sessions.turn_findings import findings_repair_candidate
+
+            prior_findings = before_insert
+
+            def before_insert(db):
+                if prior_findings is not None:
+                    prior_findings(db)
+                if contract_digest(body) != contract_digest(findings_repair_candidate(db, self)):
+                    raise ValueError("The findings repair differs from the settled answer and source evidence")
+
         if kind == HEADLESS_PROMPT_EVENT and "required_findings" in self.opened:
             from wairu.sessions.turn_findings import required_findings_prompt
 
@@ -4044,16 +4095,21 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Findings instructions differ from the admitted manifest")
 
         if kind == "turn.closed" and "required_findings" in self.opened:
-            from wairu.sessions.turn_findings import required_turn_findings
+            from wairu.sessions.turn_findings import findings_repair_candidate, required_turn_findings
 
             prior_close = before_insert
 
             def before_insert(db):
                 if prior_close is not None:
                     prior_close(db)
-                if (contract_digest(body.get("required_findings"))
-                        != contract_digest(required_turn_findings(db, self, body))):
+                verdict = required_turn_findings(db, self, body)
+                if contract_digest(body.get("required_findings")) != contract_digest(verdict):
                     raise ValueError("The findings verdict differs from the recorded source evidence")
+                if (verdict["status"] == "incomplete" and verdict["observed_lines"]
+                        and not body.get("tool_stop") and not body.get("output_truncated")
+                        and not body.get("response_validation", {}).get("reason")
+                        and findings_repair_candidate(db, self) is not None):
+                    raise ValueError("The findings verdict still has an available correction")
 
         if kind == "attempt.started" and {"summary_source_retirement", "summary_source_snapshot"} & body.keys():
             from wairu.sessions.summary_source_retirement import verify_summary_receipts
@@ -4144,8 +4200,8 @@ class CodingReceipts(JournalWriter):
         if kind == "feedback.offloaded" and "serving" in body:
             self._feedback_offload_record(body)
 
-        if kind == "turn.closed" and self.response_schema is not None:
-            self._check_structured_result(body)
+        if kind == "turn.closed":
+            self._validate_close(body, self.tail + 1)
         if self.opened.get("editor_buffer_guard") and kind in {"attempt.started", "effect.started", "turn.closed"}:
             body["editor_buffer_guard"] = True
         if self.opened.get("editor_edit_handoff") and kind in _EDITOR_HANDOFF_EVENTS:
@@ -4817,11 +4873,14 @@ class CodingReceipts(JournalWriter):
     @property
     def empty_synthesis_limit(self) -> int | None:
         policy = self.opened.get("tool_limit_synthesis")
-        if self.response_schema is None and policy in (TOOL_LIMIT_SYNTHESIS_POLICY, *WORKER_SYNTHESIS_POLICIES):
+        if self.response_schema is not None:
+            return None
+        if policy in (TOOL_LIMIT_SYNTHESIS_POLICY, *WORKER_SYNTHESIS_POLICIES):
             if self.check_finish is not None:
                 return self.check_finish["step"]
-            return self.tool_round_limit_reached
-        return None
+            if (limit := self.tool_round_limit_reached) is not None:
+                return limit
+        return min(self.findings_repairs, default=None)
 
     @property
     def truncated_tool_stream(self) -> bool:
@@ -4875,6 +4934,7 @@ class CodingReceipts(JournalWriter):
                 step, output_redraft_policy=output_redraft_policy, empty_limit=empty_limit,
                 worker_signal=worker_synthesis_signal(self.opened.get("tool_limit_synthesis")),
                 recognize_cutoff=self.recognizes_empty_cutoff,
+                findings=number in self.findings_repairs,
             ):
                 return number + 1, prompt
         return None
@@ -5420,6 +5480,7 @@ class CodingReceipts(JournalWriter):
             return bool(self.initial_input and not self.steps)
         if previous and not previous["calls"]:
             return bool((self.is_response_repair(self.inflight) or self.is_final_redraft(self.inflight)
+                         or self.inflight in self.findings_repairs
                          or self.inflight == self.check_reminder_step
                          or self.inflight == self.before_completion
                          or self.inflight - 1 in self.checkpoints
@@ -5906,6 +5967,9 @@ class CodingReceipts(JournalWriter):
             )} if self.response_schema else {}),
             **({"response_repair_format": "json_schema"}
                if self.response_repair and "response_format" in self.response_repair else {}),
+            **({"findings_repair_limit": self.opened["findings_repair_limit"],
+                "findings_repair_steps": sorted(self.findings_repairs)}
+               if "findings_repair_limit" in self.opened else {}),
             **({
                 "budget_id": self.budget_id,
                 "settled_spend_attempts": [item["spend"]["attempt"] for item in self.steps.values()],

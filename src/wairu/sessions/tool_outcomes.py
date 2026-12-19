@@ -236,6 +236,11 @@ CONTINUABLE_WORKER_SYNTHESIS_SIGNAL = (
     f"Use {NEEDS_ESCALATION}: <reason> only for a blocker that another iteration cannot resolve."
 )
 EMPTY_SYNTHESIS_NOTICE = "The model returned no final text after the tool round limit. Saved tool results are available."
+FINDINGS_SYNTHESIS_REDRAFT = (
+    "The findings correction returned no complete answer. Output the full findings JSON object directly. "
+    "Reuse the source excerpts, check IDs and issue information in the previous correction request. "
+    "Retain the verified findings and repair the failed findings."
+)
 LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY = 1
 OUTPUT_LIMIT_REDRAFT_POLICY = 2
 OUTPUT_LIMIT_REDRAFT_POLICIES = (LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_REDRAFT_POLICY)
@@ -588,7 +593,10 @@ def worker_synthesis_signal(policy: int | None) -> str | None:
 
 
 def final_redraft_prompt(step: dict, *, output_redraft_policy: int | None, empty_limit: int | None,
-                         worker_signal: str | None = None, recognize_cutoff: bool = False) -> str | None:
+                         worker_signal: str | None = None, recognize_cutoff: bool = False,
+                         findings: bool = False) -> str | None:
+    if findings and (output_limited_answer(step) or empty_tool_synthesis(step, empty_limit)):
+        return FINDINGS_SYNTHESIS_REDRAFT
     if output_limited_answer(step):
         if output_redraft_policy == OUTPUT_LIMIT_REDRAFT_POLICY:
             return OUTPUT_LIMIT_REDRAFT

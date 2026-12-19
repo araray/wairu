@@ -186,6 +186,18 @@ The verdict survives a restart and requires no trace file. Resume with
 `--resume-turn TURN_ID` to use the pinned manifest. Passing
 `--require-findings` again asserts that the manifest matches.
 
+When the draft has check failures and Wairu has usable source feedback,
+Wairu can ask the model to correct the answer with tools disabled. The default
+is one correction. Set `--findings-repairs N` on a request or
+`[wairu.protocol].headless_findings_repairs` in the profile. Use zero to grade
+the first draft. The profile's `headless_findings_repair_excerpt_bytes` limits
+the source excerpts in each correction and defaults to 4096. Both settings
+are pinned at admission. JSONL emits `findings.repair_requested` with the
+draft receipt and issue counts. `model.started.findings_repair_sequence` links
+the request to that event. `findings_repair_attempts` counts the settled
+corrections in the final result. The empty-answer recovery can redraft a blank
+correction using the same evidence and with tools still disabled.
+
 ## Recorded turn ID
 
 With recording enabled (`--record-turn`, or any flag that implies it such as

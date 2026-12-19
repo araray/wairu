@@ -445,7 +445,7 @@ def _observations(body, context_field):
 def _context_links(body):
     return {field: body[field] for field in ("pressure_sequence", "rolling_cut_sequence", "instruction_sequence", "context_retry_sequence",
                                             "context_handoff_sequence",
-                                            "headless_prompt_sequence", "worker_synthesis")
+                                            "headless_prompt_sequence", "findings_repair_sequence", "worker_synthesis")
             if body.get(field) is not None}
 
 
@@ -492,6 +492,8 @@ class CodingFrames:
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin,
                       **({"format": "json_schema"} if "response_format" in body else {}))
+        elif kind == "findings.repair_requested":
+            self.emit(kind, step=body["step"], draft_sequence=body["draft_sequence"], issues=body["issues"], **origin)
         elif kind in {"check.checkpoint", "check.reminder"}:
             if kind == "check.reminder" and "tool_stall_at" in body:
                 self._tool_stall.verification(body["step"], body["tool_stall_at"])

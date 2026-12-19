@@ -272,6 +272,7 @@ def print_command(
     require_check: str | None = None,
     require_edit: list[str] | None = None,
     require_findings_path: Path | None = None,
+    findings_repairs: int | None = None,
     reserve_check_round: bool = False,
     check_tail_lines: int | None = None,
     check_timeout: int | None = None,
@@ -572,6 +573,25 @@ def print_command(
         round_settings = {"max_tool_rounds": tool_round_limit}
     check_fields = {}
     try:
+        findings_repair_limit = None
+        findings_repair_excerpt_bytes = None
+        if required_findings is not None and resume_turn is None:
+            from wairu.sessions.turn_findings import (
+                DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES, valid_findings_repair_excerpt_bytes,
+            )
+
+            configured = protocol_section if isinstance(protocol_section, dict) else {}
+            findings_repair_limit = (configured.get("headless_findings_repairs", 1)
+                                     if findings_repairs is None else findings_repairs)
+            if type(findings_repair_limit) is not int or not 0 <= findings_repair_limit < 2**63:
+                raise ValueError("headless_findings_repairs must be a nonnegative whole number")
+            findings_repair_excerpt_bytes = configured.get(
+                "headless_findings_repair_excerpt_bytes", DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES,
+            )
+            if not valid_findings_repair_excerpt_bytes(findings_repair_excerpt_bytes):
+                raise ValueError("headless_findings_repair_excerpt_bytes must be a bounded nonnegative byte count")
+        if darwin_recording is not None and findings_repairs is not None:
+            raise ValueError("--findings-repairs requires a recorded headless Lite findings turn")
         keep_coding_journal_open = keep_coding_journal_open_from_config(protocol_section)
         stream_text = stream_text_from_config(protocol_section)
         offload_policy = offload_shell_feedback_from_config(protocol_section)
@@ -963,6 +983,10 @@ def print_command(
                 if required_findings is not None and contract_digest(required_findings) != contract_digest(pinned_findings):
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded findings manifest")
                 required_findings = pinned_findings
+                findings_repair_limit = receipts.opened.get("findings_repair_limit")
+                findings_repair_excerpt_bytes = receipts.opened.get("findings_repair_excerpt_bytes")
+                if findings_repairs is not None and (pinned_findings is None or findings_repairs != (findings_repair_limit or 0)):
+                    raise UnsettledTurn("contract_changed", "Resume with the originally recorded findings repair limit")
                 headless_cancellation = receipts.cancellation_enabled
                 headless_pause = receipts.opened.get("headless_pause") is True
                 if review_tools and receipts.opened.get("headless_review") is not True:
@@ -1153,6 +1177,9 @@ def print_command(
                     **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
                     **({"required_findings": required_findings} if required_findings is not None else {}),
+                    **({"findings_repair_limit": findings_repair_limit} if findings_repair_limit is not None else {}),
+                    **({"findings_repair_excerpt_bytes": findings_repair_excerpt_bytes}
+                       if findings_repair_excerpt_bytes is not None else {}),
                     **({"reserve_check_round": True} if reserve_check_round else {}),
                     **check_fields,
                     **tool_limits,
@@ -1264,6 +1291,9 @@ def print_command(
                         **({"native_response_repair": True} if native_response_repair else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"required_findings": required_findings} if required_findings is not None else {}),
+                        **({"findings_repair_limit": findings_repair_limit} if findings_repair_limit is not None else {}),
+                        **({"findings_repair_excerpt_bytes": findings_repair_excerpt_bytes}
+                           if findings_repair_excerpt_bytes is not None else {}),
                         **({"required_edit_paths": required_edit_paths,
                             "required_edit_version": REQUIRED_EDIT_CHECK_GUIDANCE_VERSION if require_check else REQUIRED_EDIT_VERSION}
                            if required_edit_paths else {}),
@@ -2382,6 +2412,15 @@ async def _recover_headless_locally(
 
     if (attempt := recorded_answer_attempt(receipts)) is None:
         return None
+    if (len(receipts.findings_repairs) < receipts.opened.get("findings_repair_limit", 0)
+            and attempt["step"] not in receipts.steps):
+        # An unclassified draft may still need a correction. Adopt it through the loop.
+        return None
+    if attempt["step"] in receipts.steps and receipts.opened.get("findings_repair_limit"):
+        from wairu.sessions.turn_findings import read_findings_repair
+
+        if await asyncio.to_thread(read_findings_repair, receipts):
+            return None
 
     from llmcore.api import LLMCore
 
@@ -2571,6 +2610,8 @@ async def _record_headless_result(receipts, payload, *, check_charge=None):
         from wairu.sessions.turn_findings import read_required_turn_findings
 
         payload["required_findings"] = await asyncio.to_thread(read_required_turn_findings, receipts, payload)
+    if "findings_repair_limit" in receipts.opened:
+        payload["findings_repair_attempts"] = len(receipts.findings_repairs)
 
     def verify(db):
         if receipts.steering_enabled:
