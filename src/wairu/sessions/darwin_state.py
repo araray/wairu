@@ -25,7 +25,7 @@ DARWIN_RECORDED_OPTIONS = ("typed_history_arguments", "preserve_snapshot_history
 
 def darwin_state_option(config: dict, name: str) -> bool:
     supported = name in EnhancedAgentState.model_fields
-    enabled = config.get(name, supported)
+    enabled = config.get(name, supported and name != "plan_repair_evidence")
     if type(enabled) is not bool:
         raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
     if enabled and not supported:

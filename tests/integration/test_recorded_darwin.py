@@ -3036,7 +3036,7 @@ main()
             assert all(attempt["state"] == "settled" for attempt in attempts)
 
 
-@pytest.mark.parametrize("enabled,cut,attempts", [(True, True, 12), (True, False, 12), (False, True, 12), (True, True, 3)])
+@pytest.mark.parametrize("enabled,cut,attempts", [(True, True, 12), (True, False, 12), (None, True, 12), (True, True, 3)])
 def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path, enabled, cut, attempts):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -3051,7 +3051,7 @@ def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path
     )
     provider = Script()
     phases = []
-    expect_plan = enabled and attempts >= 4
+    expect_plan = enabled is True and attempts >= 4
 
     def answer(body):
         messages = json.dumps(body["messages"])
@@ -3095,7 +3095,11 @@ main()
             env["PYTHONPATH"] = pythonpath
         config = profile.read_text().replace("[agents.reflection]", '[agents.planning]\nmode = "on_failure"\n[agents.reflection]')
         config = config.replace("headless_max_model_attempts = 12", f"headless_max_model_attempts = {attempts}")
-        profile.write_text(config + f"plan_repair_evidence = {str(enabled).lower()}\n")
+        if enabled is not None:
+            config_enabled = f"plan_repair_evidence = {str(enabled).lower()}\n"
+            profile.write_text(config + config_enabled)
+        else:
+            profile.write_text(config)
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
             "--require-edit", target.name, "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
