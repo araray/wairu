@@ -16,7 +16,8 @@ from pathlib import Path
 from wairu.config.resolver import resolve_config
 from wairu.plugins.code_index import CodeIndexUnavailable, WorkspaceCodeIndex, keyword_snapshot_api
 from wairu.plugins.registry import workspace_plugin_config, workspace_semantiscan_config
-from wairu.sessions.journal import contract_bytes, contract_digest, default_journal
+from wairu.sessions.job_profile import job_profile_stamp, valid_job_profile_stamp
+from wairu.sessions.journal import contract_bytes, default_journal
 from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
 
 
@@ -39,6 +40,8 @@ class IndexRequest:
     def __post_init__(self):
         if type(self.keyword_only) is not bool or (self.keyword_only and self.backend_stamp is not None):
             raise IndexRequestError("Invalid keyword-only index request.")
+        if not valid_job_profile_stamp(self.profile_stamp):
+            raise IndexRequestError("Invalid indexing profile stamp.")
 
 
 @dataclass(frozen=True)
@@ -101,37 +104,7 @@ def _profile(config: str | Path | None, scope="runtime"):
     return path, effective, settings
 
 
-def _configuration_stamp(effective) -> str:
-    paths = [layer.path for layer in effective.layers]
-    paths.append(Path.home() / ".config/llmcore/config.toml")
-    try:
-        from dotenv import find_dotenv
-    except ImportError:
-        pass
-    else:
-        if dotenv_file := find_dotenv(usecwd=True):
-            paths.append(Path(dotenv_file))
-    identities = []
-    for path in paths:
-        try:
-            revision = path.stat()
-        except FileNotFoundError:
-            identities.append([str(path), None])
-        else:
-            identities.append(
-                [
-                    str(path),
-                    revision.st_dev,
-                    revision.st_ino,
-                    revision.st_size,
-                    revision.st_mtime_ns,
-                    revision.st_ctime_ns,
-                ]
-            )
-    return contract_digest({"layers": identities})
-
-
-def _prepare(config, target, collection, scope="runtime", *, keyword_only=False):
+def _prepare(config, target, collection, scope="runtime", *, keyword_only=False, expected_profile=None):
     path, effective, settings = _profile(config, scope)
     root, cwd, allowed_dirs = settings["_workspace_scope"]
     index = WorkspaceCodeIndex(root, cwd, allowed_dirs)
@@ -145,7 +118,7 @@ def _prepare(config, target, collection, scope="runtime", *, keyword_only=False)
         str(target_path),
         collection,
         str(path) if path else None,
-        _configuration_stamp(effective),
+        job_profile_stamp(effective, expected=expected_profile),
         scope,
         keyword_only=keyword_only,
     )
@@ -196,7 +169,7 @@ def _backend_stamp(client, settings: dict, *, create_key: bool = False) -> str:
 
 
 def prepare_session_index(
-    client, bound_settings: dict, arguments: dict, *, scope: str
+    client, bound_settings: dict, arguments: dict, *, scope: str, expected_review: dict | None = None,
 ) -> IndexLaunch:
     from wairu.sessions.tool_routes import provider_tool_budgeted
 
@@ -208,7 +181,7 @@ def prepare_session_index(
         raise IndexRequestError("Set keyword_only to true or false.")
     if provider_tool_budgeted() and not keyword_only:
         raise IndexRequestError("Budgeted turns can only start local index builds. Set keyword_only=true.")
-    request, _, settings = _prepare(
+    request, effective, settings = _prepare(
         client.get_config_file_path(),
         arguments.get("target_path", ""),
         arguments.get("collection", ""),
@@ -221,7 +194,13 @@ def prepare_session_index(
         )
     if not keyword_only:
         request = replace(request, backend_stamp=_backend_stamp(client, settings, create_key=True))
-    return IndexLaunch(request, timeout)
+    launch = IndexLaunch(request, timeout)
+    if expected_review is not None and launch.review != expected_review:
+        # Older index approvals retained the command digest, not the profile stamp.
+        legacy = IndexLaunch(replace(request, profile_stamp=job_profile_stamp(effective, legacy=True)), timeout)
+        if legacy.review == expected_review:
+            return legacy
+    return launch
 
 
 async def _client(config: str | Path | None, effective: dict):
@@ -255,6 +234,7 @@ async def run_index_build(
         request.collection,
         request.config_scope,
         keyword_only=request.keyword_only,
+        expected_profile=request.profile_stamp,
     )
     if actual != replace(request, backend_stamp=None):
         raise IndexRequestError(
@@ -266,7 +246,9 @@ async def run_index_build(
     try:
         if not request.keyword_only:
             client = await _client(request.config, effective.values)
-            if await asyncio.to_thread(_configuration_stamp, effective) != request.profile_stamp:
+            config = Path(request.config) if request.config else None
+            current = await asyncio.to_thread(resolve_config, config, scope=request.config_scope)
+            if await asyncio.to_thread(job_profile_stamp, current, expected=request.profile_stamp) != request.profile_stamp:
                 raise IndexRequestError("The indexing profile changed while opening the backend.")
             if request.backend_stamp is not None and not hmac.compare_digest(
                 request.backend_stamp,

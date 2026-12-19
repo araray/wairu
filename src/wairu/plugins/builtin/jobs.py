@@ -93,14 +93,14 @@ class ProcessJobsPlugin(WairuPlugin):
             and callable(getattr(self._llmcore, "get_config_file_path", None))
         )
 
-    def prepare_index_launch(self, arguments):
+    def prepare_index_launch(self, arguments, *, expected_review=None):
         from wairu.sessions.code_index_job import IndexRequestError, prepare_session_index
 
         if not self._index_available() or not self.enabled or self.jobs is None:
             raise IndexRequestError("This session has no bound background code index.")
         launch = prepare_session_index(
             self._llmcore, self.config["_index_settings"], arguments,
-            scope=self.config.get("_index_config_scope", "runtime"),
+            scope=self.config.get("_index_config_scope", "runtime"), expected_review=expected_review,
         )
         if launch.request.cwd != self.jobs.workspace:
             raise IndexRequestError("The code index request left the job workspace.")

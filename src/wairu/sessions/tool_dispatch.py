@@ -9431,10 +9431,13 @@ class ToolDispatcher:
             if tool_source is None and call["name"] == START_CODE_INDEX:
                 plugin = _native_job_plugin(tool_def, START_CODE_INDEX)
                 if plugin is not None:
+                    key = receipts.call_key(step, call["id"]) if receipts else None
+                    expected_index = receipts.requests.get(key, {}).get("index_job") if receipts else None
                     try:
-                        index_launch = await asyncio.to_thread(plugin.prepare_index_launch, execution_arguments)
+                        index_launch = await asyncio.to_thread(
+                            plugin.prepare_index_launch, execution_arguments, expected_review=expected_index,
+                        )
                     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                        key = receipts.call_key(step, call["id"]) if receipts else None
                         if receipts and (key in receipts.requests or key in receipts.approvals):
                             raise UnsettledTurn("approval_changed", "The approved indexing profile changed") from exc
                         if recorder:

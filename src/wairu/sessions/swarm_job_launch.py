@@ -11,6 +11,7 @@ from pathlib import Path
 from wairu.config.resolver import resolve_config
 from wairu.exceptions import ConfigurationError
 from wairu.sessions.coding_pool import checked_destination
+from wairu.sessions.job_profile import job_profile_stamp, valid_job_profile_stamp
 from wairu.sessions.journal import contract_bytes, contract_digest, default_journal
 from wairu.sessions.process_jobs import (
     FOLLOW_SWARM_REVIEW,
@@ -206,7 +207,7 @@ def read_review_launch(turn, step, call, review):
             or (args["config"] is not None and (
                 not isinstance(args["config"], str) or not Path(args["config"]).is_absolute()
             ))
-            or not isinstance(args["profile"], str) or not re.fullmatch(r"[0-9a-f]{64}", args["profile"])
+            or not valid_job_profile_stamp(args["profile"])
             or not isinstance(args["manifest"], dict) or not isinstance(args["routes"], dict)):
         raise ValueError("Invalid recorded background swarm grant")
     manifest = _manifest(call, args["manifest"].get("model"))
@@ -256,13 +257,11 @@ def _reader_grants(workspace, entries, config):
     return readers
 
 
-def _configuration(path):
-    from wairu.sessions.code_index_job import _configuration_stamp
-
+def _configuration(path, *, expected=None):
     effective = resolve_config(Path(path) if path else None, scope="runtime")
     if path is not None and not any(layer.source == "cli" and layer.state == "loaded" for layer in effective.layers):
         raise ValueError("The background review profile could not be loaded")
-    return effective.values, _configuration_stamp(effective)
+    return effective.values, job_profile_stamp(effective, expected=expected)
 
 
 def prepare_review_launch(turn, step, call, client, service, readers, jobs, *, credential_check=None):
@@ -279,7 +278,7 @@ def prepare_review_launch(turn, step, call, client, service, readers, jobs, *, c
     manifest = _manifest(call, default)
     config = client.get_config_file_path()
     config = str(Path(config).resolve(strict=True)) if config else None
-    effective, stamp = _configuration(config)
+    effective, stamp = _configuration(config, expected=request["arguments"]["profile"] if request else None)
     budget = effective_review_budget(turn)
     roots = _reader_grants(turn.workspace, readers, effective)
     follow = None
@@ -369,7 +368,7 @@ async def run_approved_launch(journal, launch):
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     submission, prepared = launch.submission, launch.arguments
-    config, stamp = await asyncio.to_thread(_configuration, prepared["config"])
+    config, stamp = await asyncio.to_thread(_configuration, prepared["config"], expected=prepared["profile"])
     if stamp != prepared["profile"]:
         raise ValueError("The background review profile changed after approval")
     if operator_manifest(journal, launch.workspace, submission.batch, submission=submission):
@@ -382,7 +381,7 @@ async def run_approved_launch(journal, launch):
     provider, model, _ = split_worker_route(default)
     client = await _create_llmcore(prepared["config"], provider, model, grimoire_instance=runtime.grimoire)
     try:
-        _, current_stamp = await asyncio.to_thread(_configuration, prepared["config"])
+        _, current_stamp = await asyncio.to_thread(_configuration, prepared["config"], expected=stamp)
         if current_stamp != stamp:
             raise ValueError("The background review profile changed during startup")
         swarm = await operator_swarm(

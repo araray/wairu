@@ -7,6 +7,7 @@ import logging
 import re
 import tomllib
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
@@ -36,6 +37,7 @@ class ConfigLayer:
     source: str
     path: Path
     state: str
+    bundled_sha256: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -146,8 +148,13 @@ def resolve_config(
     contributions = []
     mcp: dict[str, Any] | None = {} if include_mcp else None
     for source, filename in _layers(path, scope):
+        content = None
         try:
-            incoming = read_toml(filename)
+            if source == "default":
+                content = filename.read_bytes()
+                incoming = tomllib.loads(content.decode("utf-8"))
+            else:
+                incoming = read_toml(filename)
             if scope == "mcp":
                 incoming = _mcp_section(incoming)
                 values = _merge_mcp(values, incoming)
@@ -167,7 +174,8 @@ def resolve_config(
         else:
             state = "loaded"
             contributions.append((source, incoming))
-        layers.append(ConfigLayer(source, filename, state))
+        layers.append(ConfigLayer(source, filename, state, sha256(content).hexdigest()
+                                  if content is not None and state == "loaded" else None))
     workspace_rejections = ()
     wairu = values.get("wairu")
     project = wairu.get("project") if isinstance(wairu, dict) else None
