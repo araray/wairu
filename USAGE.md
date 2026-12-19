@@ -2890,6 +2890,16 @@ inspector. Repeat `--cite-read` to choose each recipient. This works
 for a recorded foreground Swarm and a background review owned by the
 conversation. The Council cites the original file line and read ID.
 
+In recorded Lite chat, you can also ask the agent to propose an archived
+read for named seats of a private Council. For an owned background review,
+the agent uses `read_swarm_result` with `council_read_id` and `council_seats`
+after locating the read. When its turn settles, review the proposal with
+`/council tool proposal PRESET --budget ID`. The preview lists the exact
+read and recipients. Press Enter in AVUI to enable the reviewed grant, or
+submit the printed command in the Rich REPL. Approve the subsequent
+`agent_council` request to run the consultation. Add `--archive-proposal SEQ`
+to the preview command to select an earlier proposal by its displayed number.
+
 Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use
 normal model steps. If a notice will not fit, Wairu defers it to a later step.

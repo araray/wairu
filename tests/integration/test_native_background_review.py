@@ -1,6 +1,7 @@
 """Exercise approval and independent reviewer execution in the installed terminal."""
 
 import json
+import re
 import sys
 import threading
 import time
@@ -10,9 +11,10 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
+from wairu.sessions.council_archive_proposals import saved_archive_proposal
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, SWARM_REVIEW_TOOLS, ProcessJobs
-from wairu.sessions.spending import format_usd
+from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_job_results import read_job_swarm_result
 from wairu.sessions.swarm_submissions import operator_manifest
 from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
@@ -76,6 +78,9 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
     settled_parent = "The parent received the first review."
     next_prompt = "Is the other review available now?"
     next_response = "The other review is ready."
+    council_prompt = "Consult the Council about the archived source."
+    council_response = "The Council reviewed the archived source."
+    briefs = []
     slow_finding = "Reviewer two checked the fixture.\n" + "review context " * 160 + "FINAL-SLOW-CHECK."
     notice = "Wairu observed these background reviewer completions."
     own_source = "The parent examined this file while the other reviewer worked."
@@ -89,6 +94,24 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
             messages = body["messages"]
             request = messages[-1]["content"]
             names = {row["function"]["name"] for row in body.get("tools", ())}
+            if decision == "allow" and request == council_prompt:
+                assert "agent_council" in names
+                return "consult-archive", "agent_council", {
+                    "question": "What must reconnecting preserve?", "deliverables": ["Constraint"],
+                }
+            if feedback := replacement.native_feedback(messages, "consult-archive"):
+                assert len(feedback) == 2 and json.loads(feedback[1][1])["source_coverage"]["ranges"]
+                return council_response
+            if isinstance(request, str) and request.startswith("{") and "finding_reply_format" in request:
+                passages = json.loads(request)["source_passages"]
+                briefs.append(passages)
+                citation = {"entry_id": passages[0]["entry_id"], "line": 1} if passages else None
+                assert (slow_source in request) == bool(citation)
+                return json.dumps({"findings": {"Constraint": {
+                    "finding": "Preserve pending reservations." if citation else "No source was granted.",
+                    "uncertainty": "The current file may differ.", "objection": "Check the worker receipt.",
+                    "verification": "Verify the numbered archive.", "brief_quote": "", "source_citation": citation,
+                }}})
             if isinstance(request, str) and request.endswith(next_prompt):
                 [launch] = launches
                 assert f"Job {launch['job_id']}, member 2, generation 1: completed" in request
@@ -108,6 +131,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert page["receipt"] == first["receipt"] and page["next_page"] is None
                 assert first["text"] + page["text"] == slow_finding
                 assert "historical_sources" not in page
+                assert page["council_archive_proposal"]["seats"] == ["reader"]
                 return next_response
             if len(first := replacement.native_feedback(messages, "slow-page-one")) == 2:
                 page = json.loads(first[1][1])
@@ -117,9 +141,11 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 [quote] = sources["quotes"]
                 assert sources["next_cursor"] is None
                 assert f"> 1|{slow_source}" in quote and "Source \"slow.txt\"" in quote and "Read ID " in quote
+                read_id = re.search(r"Read ID ([a-f0-9]{64})", quote)[1]
                 return "slow-page-two", "read_swarm_result", {
                     "job_id": page["job_id"], "member": page["member"], "generation": page["generation"],
                     "receipt": page["receipt"], "page": page["next_page"],
+                    "council_read_id": read_id, "council_seats": ["reader"],
                 }
             if request == parent_prompt:
                 assert SWARM_REVIEW_TOOLS <= names
@@ -204,6 +230,21 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
             if not default_profile:
                 settings.write('\n[wairu.plugins.jobs]\nenabled=true\n')
             settings.write('\n[wairu.subagents]\nallow_tools=["list_dir","read_file_lines"]\n')
+            if default_profile:
+                cards = tmp_path / "cards"
+                card = cards / "deepseek" / f"{replacement.MODEL}.json"
+                card.parent.mkdir(parents=True)
+                card.write_text(json.dumps({
+                    "provider": "deepseek", "model_id": replacement.MODEL, "model_type": "chat",
+                    "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+                    "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+                }))
+                settings.write(
+                    f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+                    '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
+                    '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
+                    f'seats=["reader=deepseek:{replacement.MODEL}","observer=deepseek:{replacement.MODEL}"]\n',
+                )
         (tmp_path / "independent.txt").write_text(own_source + "\n")
         (tmp_path / "slow.txt").write_text(slow_source + "\n")
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
@@ -338,7 +379,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     small = read_job_swarm_result(journal, jobs, launch["job_id"], 2, 1, read_bytes=10)
                     assert small["historical_sources"] == {"quotes": [], "budget_limited": True, "page_limited": False}
                     other = ProcessJobs(journal, workspace, "other")
-                    with pytest.raises(ValueError, match="scope|owned by this conversation"):
+                    with pytest.raises(ValueError, match=r"scope|owned by this conversation"):
                         read_job_swarm_result(journal, other, launch["job_id"], 2, 1, read_bytes=4096)
                     (tmp_path / "slow.txt").write_text("Current contents changed after the review.\n")
                     with Peer(command, env, tmp_path, 40, tmp_path / "reopen.log") as peer:
@@ -352,4 +393,32 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     latest = journal.streams(workspace, "coding", limit=1)[0]["id"]
                     assert latest != turn["id"]
                     assert read_conversation_swarm_usage(journal, workspace, "owner", turn_id=latest) is None
+                    seq, [selector] = saved_archive_proposal(journal, workspace, "owner")
+                    assert selector.startswith(f"reader={launch['batch_id']}/")
+                    with pytest.raises(ValueError, match="No matching worker read"):
+                        read_job_swarm_result(journal, jobs, launch["job_id"], 1, 1,
+                                              council_read_id=selector.split("/")[1], council_seats=["reader"])
+                    with pytest.raises(ValueError, match="No settled"):
+                        saved_archive_proposal(journal, workspace, "other", seq)
+                    council_budget = BudgetLedger(journal, workspace).create(1_000_000, 1024)
+                    with Peer(command, env, tmp_path, 45, tmp_path / "council-proposal.log") as peer:
+                        peer.terminal(b"Enter sends")
+                        stale = f"/council tool on release --budget {council_budget} --archive-proposal {seq}@{'0' * 64}"
+                        peer.send((stale + "\r").encode())
+                        peer.terminal(b"Review it again")
+                        peer.send(f"/council tool proposal release --budget {council_budget}\r".encode())
+                        assert peer.terminal(b"Archived Council grant ready", b"Council command failed") == b"Archived Council grant ready"
+                        assert not briefs and not journal.streams(workspace, "council") and len(script.requests) == 10
+                        peer.send(b"\r")
+                        peer.terminal(b"Private Council tool enabled")
+                        peer.send((council_prompt + "\r").encode())
+                        assert peer.terminal(b"/allow 2", b"The request to the model failed") == b"/allow 2", script.failures
+                        assert not briefs and not journal.streams(workspace, "council")
+                        peer.send(b"/allow 2\r")
+                        assert peer.terminal(council_response.encode(), b"The request to the model failed") == council_response.encode(), script.failures
+                        peer.terminal(b"turn 3")
+                        peer.send(b"/quit\r")
+                        assert peer.process.wait(timeout=10) == 0
+                    assert sorted(map(len, briefs)) == [0, 1]
+                    assert len(script.requests) == 14
     assert not script.failures
