@@ -2082,6 +2082,11 @@ def test_headless_tool_scope_survives_restart_and_blocks_an_approved_out_of_scop
     turn = interrupted(workspace, "attempt.settled", launch_options=("--tool-scope", "read_file_lines"))
     assert turn.status()["headless_tool_scope"] == ["read_file_lines"]
     assert "patch_file" in turn.opened["headless_approval_policy"]["allowed_tools"]
+    [started] = [event["body"] for event in turn.journal.events(turn.workspace, "coding", turn.id)
+                 if event["kind"] == "attempt.started"]
+    inventory = started["tool_inventory"]
+    assert [tool["name"] for tool in inventory["requested"]] == ["read_file_lines"]
+    assert next(tool["exposure"] for tool in inventory["catalog"] if tool["name"] == "patch_file") == "outside task scope"
     assert not turn.effects and not turn.approvals
     assert turn.steps[0]["tool_rejection"]["reason"] == "host_validation"
     sequence = turn.tail
