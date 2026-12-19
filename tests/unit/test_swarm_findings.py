@@ -15,6 +15,7 @@ from wairu.sessions.swarm_findings import (
     _binding,
     _complete_row,
     _report,
+    accepted_findings,
     check_findings_from_rows,
     finding_completion,
     finding_counts,
@@ -23,6 +24,8 @@ from wairu.sessions.swarm_findings import (
     finding_summary,
     findings_pass,
     literal_repair_guidance,
+    merge_accepted_findings,
+    valid_accepted_findings,
     valid_finding_report,
     validate_member_findings,
 )
@@ -158,6 +161,55 @@ def test_finding_prompt_preserves_the_admitted_value_whitespace():
     indented = {**_POLICY, "checks": [{**_POLICY["checks"][0], "literal": "    100"}]}
     assert 'Omit leading and trailing whitespace in "value".' not in finding_prompt(indented, _RANGES)
     assert "    100" not in finding_prompt(indented, _RANGES)
+
+
+def test_citation_literal_derives_utf8_value_and_preserves_carry_shape():
+    check = {"id": "symbol", "question": "Cite the assigned identifier.", "ranges": [2], "citation_literal": "café"}
+    other = {"id": "limit", "question": "Compute the value.", "ranges": [2], "expected_value": 5}
+    policy = {**_POLICY, "prompt_version": FINDING_PROMPT_VERSION, "checks": [check, other]}
+    assert validate_member_findings([policy], [_RANGES], admitted=True) == [policy]
+    prompt = finding_prompt(policy, _RANGES)
+    assert "café" not in prompt and "Citation-only check" in prompt and '"value" as a JSON integer' in prompt
+
+    sources = {(2, 40): (["read"], "π = bind(café)")}
+    citation = {"range": 2, "line": 40, "quote": "bind(café)"}
+    finding = {"id": "symbol", "claim": "Identifier used by the binding.", "citation": citation}
+    response = json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+    report = check_findings_from_rows(policy, _RANGES, sources, response)
+    first, missing = report["findings"]
+    start = len("π = bind(".encode())
+    assert first["value"] == "café" and first["read_receipts"] == ["read"]
+    assert first["literal_extraction"] == {"line_byte_offset": start, "line_byte_end": start + len("café".encode())}
+    assert missing["issue"] == "missing_finding" and valid_finding_report(report, policy, response)
+    invalid = {**first, "literal_extraction": {**first["literal_extraction"], "line_byte_offset": start - 1}}
+    assert not valid_finding_report({**report, "findings": [invalid, missing]}, policy, response)
+
+    carry = accepted_findings(report)
+    assert carry == [finding] and valid_accepted_findings(carry, policy, _RANGES)
+    correction = json.dumps({"findings": [{**finding, "id": "limit", "value": 5}]}) + "\nGOAL_COMPLETE"
+    merged = merge_accepted_findings(correction, carry, policy["checks"], policy=policy, completion_required=True)
+    final = check_findings_from_rows(policy, _RANGES, sources, merged)
+    assert findings_pass(final) and valid_finding_report(final, policy, merged)
+
+
+@pytest.mark.parametrize("quote, text, offset, value, issue", [
+    ("log", "log(safe)", None, None, "citation_literal_missing"),
+    ("safe", "unsafe", None, None, "citation_literal_missing"),
+    ("safe + safe", "safe + safe", None, None, "citation_literal_ambiguous"),
+    ("safe", "safe + safe", None, None, "quote_not_verified"),
+    ("safe", "safe + safe", 7, None, None),
+    ("safe", "safe", None, "safe", "invalid_finding_or_scope"),
+])
+def test_citation_literal_requires_one_occurrence_in_the_model_quote(quote, text, offset, value, issue):
+    check = {"id": "symbol", "question": "Cite the requested text.", "ranges": [2], "citation_literal": "safe"}
+    policy = {**_POLICY, "checks": [check], "expand_literal_citations": True}
+    cite = {"range": 2, "line": 40, "quote": quote, **({"byte_offset": offset} if offset is not None else {})}
+    finding = {"id": "symbol", "claim": "Cited source.", "citation": cite, **({"value": value} if value else {})}
+    response = json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+    report = check_findings_from_rows(policy, _RANGES, {(2, 40): (["read"], text)}, response)
+    [result] = report["findings"]
+    assert result.get("issue") == issue and valid_finding_report(report, policy, response)
+    assert ("literal_extraction" in result) == (issue is None)
 
 
 def test_literal_repair_supplies_only_a_value_inside_the_verified_source_span():

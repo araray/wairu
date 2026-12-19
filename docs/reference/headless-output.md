@@ -177,8 +177,12 @@ The manifest contains `ranges` and `checks`. Each range gives a
 workspace-relative `path`, a `sha256:…` source `revision`, and inclusive
 `start` and `end` line numbers. Each check gives an `id`, a `question`,
 and allowed one-based `ranges`. Use `literal` to require a value from the
-quoted source or `expected_value` for an exact JSON string, integer or boolean.
-Wairu supplies the answer format and the check questions to the model.
+quoted source, `citation_literal` to extract one exact occurrence from
+the model's verified quote, or `expected_value` for an exact JSON string,
+integer or boolean. Choose one mode per check. Wairu supplies the answer
+format and the check questions to the model. With `citation_literal`, the
+model supplies the claim and citation, and Wairu reports the extracted
+value and its UTF-8 byte range under `literal_extraction`.
 
 The final payload includes `required_findings` and the model's answer. Each
 citation must match a complete numbered line delivered in the turn. A new

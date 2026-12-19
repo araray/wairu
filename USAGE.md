@@ -4168,6 +4168,14 @@ Wairu still verifies the reported source against the worker's confirmed
 reads. The result contains the checked findings. The full reply remains
 in its turn receipt.
 
+Set `citation_literal` on a check when the answer is an exact piece of
+the cited source and Wairu should extract it. The worker supplies the
+claim and quote. Wairu finds one whole occurrence of the admitted text
+inside the verified quote and records its UTF-8 byte range as
+`literal_extraction` in the finding evidence. Use `literal` to also
+require the worker to submit the exact value, or `expected_value` when
+the worker must compute an answer. Choose one mode per check.
+
 From the REPL, use `/swarm launch --task "Check the default limit" --require-workspace-read config.py:18-24 --findings checks.json`.
 Replace `--task` with `--draft` to write assignments in AVUI, then use
 **F2** and **F8** to inspect the selected worker's required ranges and
