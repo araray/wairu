@@ -599,6 +599,42 @@ def inspect_read_evidence(journal, workspace, batch, identifier, *, member=None)
             "status": "verified" if lines is not None else "unavailable" if receipt["confirmation"] else "unconfirmed"}
 
 
+def read_swarm_brief_sources(journal, workspace, batch, positions):
+    """Read archived pages confirmed in the selected worker generations."""
+    if not positions:
+        return [], False
+    with journal.transaction() as db:
+        _read_scope(db, workspace, batch)
+        if not _read_table(db, "swarm_read_feedback"):
+            return [], False
+        rows = db.execute(
+            """WITH selected AS (
+                   SELECT key AS rank, json_extract(value,'$[0]') AS member,
+                          json_extract(value,'$[1]') AS generation FROM json_each(?)
+               ), delivered AS (
+                   SELECT r.seq, s.rank,
+                          row_number() OVER (PARTITION BY s.rank ORDER BY r.seq) AS position
+                   FROM swarm_file_reads r JOIN selected s ON r.member=s.member
+                   AND coalesce(json_extract(r.confirmation,'$.confirmed_generation'),r.generation)=s.generation
+                   JOIN swarm_read_feedback f ON f.id=r.id
+                   WHERE r.batch=? AND json_extract(r.confirmation,'$.boundary')=?
+               )
+               SELECT r.seq,r.id,r.member,r.generation,r.body,r.confirmation,f.content
+               FROM delivered d JOIN swarm_file_reads r ON r.seq=d.seq
+               JOIN swarm_read_feedback f ON f.id=r.id
+               ORDER BY d.position,d.rank LIMIT ?""",
+            (json.dumps(positions), batch, _PAIR_BOUNDARY, READ_PAGE_SIZE + 1),
+        ).fetchall()
+    reports = []
+    for row in rows[:READ_PAGE_SIZE]:
+        receipt = _verified_row(row, workspace, batch)
+        lines = _verify_feedback(receipt, row["content"])
+        if lines:
+            reports.append({"schema": WORKER_READ_SCHEMA, "batch_id": batch, "receipt": receipt,
+                            "lines": lines, "status": "verified"})
+    return reports, len(rows) > READ_PAGE_SIZE
+
+
 def _verify_feedback(receipt, content):
     if (not isinstance(content, bytes) or len(content) > MAX_ARCHIVED_READ_BYTES
             or hashlib.sha256(content).hexdigest() != receipt["feedback_sha256"]):

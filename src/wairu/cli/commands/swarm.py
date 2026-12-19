@@ -987,12 +987,13 @@ def brief(
     member: list[str] = typer.Option([], "--member", metavar="N[@GENERATION]",
                                      help="Choose a worker generation. Repeat to compare reports."),
     focus: str | None = typer.Option(None, "--focus", help="Add a question to the synthesis prompt."),
+    read_bytes: int = typer.Option(0, "--read-bytes", min=0, help="Include archived source excerpts within a byte budget."),
 ) -> None:
     """Print a synthesis prompt with saved reports and their exact receipts."""
     from wairu.sessions.swarm_brief import workspace_swarm_brief
 
     try:
-        typer.echo(workspace_swarm_brief(batch_id, member, focus))
+        typer.echo(workspace_swarm_brief(batch_id, member, focus, read_bytes=read_bytes))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

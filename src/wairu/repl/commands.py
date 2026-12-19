@@ -2687,7 +2687,7 @@ class REPLCommandHandler:
             "/swarm recovery BATCH [--member N ...]    Inspect recovery options and exact commands\n"
             "/swarm settle BATCH --generation G --at SEQ    Close your background swarm from its saved results\n"
             "/swarm assignment BATCH MEMBER [--page N] [--sha256 DIGEST]\n"
-            "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION]    Prepare a synthesis draft\n"
+            "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION] [--read-bytes N]    Prepare a synthesis draft\n"
             "/swarm find QUERY [--batch BATCH] [--before CURSOR]    Search saved worker findings\n"
             "/swarm research-findings BATCH [--member N] [--json]    Find archived research receipts\n"
             "/swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N]\n"
