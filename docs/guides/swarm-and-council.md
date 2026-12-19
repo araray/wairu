@@ -236,6 +236,12 @@ For a historical synthesis, `wairu swarm brief BATCH_ID --member 2@2
 numbered reads and their revision and receipt. `/swarm brief` accepts
 the same options and stages an editable draft in AVUI.
 
+In the AVUI roster, `Shift+A` includes archived sources for the marked or
+focused worker results. `a` stages a brief with worker reports. Configure the
+source budget with `wairu.interactive.swarm_brief_read_bytes` (default 4096).
+A zero value hides `Shift+A`. Worker reads labeled **Owner only** remain
+available to inspect locally.
+
 Usage shows recorded tool results and any rejected native tool proposals.
 An inline repair admission means the worker opened a correction in the
 same turn. Read the worker timeline to see how that correction ended.

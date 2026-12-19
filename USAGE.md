@@ -2855,6 +2855,13 @@ file revision, and the read receipt. Use `--member 2@2` to select a recovered
 result explicitly. Check the current file revision before applying a change
 based on the historical excerpt.
 
+In the AVUI roster, press `a` for a brief or `Shift+A` for a brief with source
+rows. The second action uses `wairu.interactive.swarm_brief_read_bytes` from
+your active profile. Set it to zero to hide the action. For workers that used
+private persona lessons, inspect archived reads locally with `l` in the roster
+or `wairu swarm read BATCH READ_ID`. Wairu keeps their quotes out of chat drafts
+and Council source grants.
+
 In recorded Lite chat with `wait_swarm` available, Wairu also includes recent
 reviewer notices in the next model request. The notice identifies the job,
 member and worker generation.
