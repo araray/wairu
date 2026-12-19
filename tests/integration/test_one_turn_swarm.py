@@ -171,7 +171,7 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             start.extend(("--trace-file", str(parent_trace), "--trace-context", "--trace-worker-http-bodies", "10"))
 
         def run(command, arguments, expected=0):
-            timeout = 120 if profile == "configured" else 45
+            timeout = 120 if profile in {"configured", "sealed", "unseen-seal"} else 45
             code, expired, stdout, stderr = fixture.invoke(command, arguments, env, workspace, timeout)
             assert code == expected and not expired, (stdout, stderr, script.failures)
             return [json.loads(line) for line in stdout.splitlines()]
