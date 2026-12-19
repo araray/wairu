@@ -901,7 +901,9 @@ async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_c
         limit = before["routes"][0]
         assert limit["throttled"] == 1 and limit["capacity"] == 1 and limit["active"] == 0
         assert "retry in" in await slow.status_text()
-        assert limit["queued_members"] == [1]
+        # A worker that never sent may queue before the throttled member
+        # re-enters the scheduler. Both must stay behind the cooldown.
+        assert len(calls) == 1 and calls[0][1]["messages"][-1]["content"].endswith("pressure-first")
         peer = asyncio.create_task(
             competitor.run("review", "Check {{item}}", ["peer-one", "peer-two"])
         )
