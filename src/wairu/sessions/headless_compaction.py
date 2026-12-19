@@ -141,6 +141,10 @@ def _coding_compaction_policy(settings, scope):
     coalesce_saved_text = settings.get(coalesce_setting, reopen)
     if type(coalesce_saved_text) is not bool or (coalesce_saved_text and not reopen):
         raise ValueError(f"{coalesce_setting} requires a boolean and {reopen_setting}")
+    hints_setting = f"{scope}_saved_text_address_hints"
+    address_hints = settings.get(hints_setting, reopen)
+    if type(address_hints) is not bool or (address_hints and not reopen):
+        raise ValueError(f"{hints_setting} requires a boolean and {reopen_setting}")
     shell_setting = f"{scope}_reopen_shell_commands"
     shell = settings.get(shell_setting, False)
     if type(shell) is not bool or (shell and not thresholds):
@@ -163,6 +167,7 @@ def _coding_compaction_policy(settings, scope):
               **({"reopen_grep": True} if grep else {}),
               **({"saved_text_guidance_bytes": guidance_bytes} if guidance_bytes else {}),
               **({"coalesce_saved_text_pages": True} if coalesce_saved_text else {}),
+              **({"saved_text_address_hints": True} if address_hints else {}),
               **({"reopen_batch_match_sources": True} if match_sources else {}),
               **({"retire_stale_sources": True} if retire else {}),
               **({"reopen_shell_commands": True} if shell else {})}
@@ -189,6 +194,10 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, intera
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
     if "coalesce_saved_text_pages" in base and (
         base.pop("coalesce_saved_text_pages") is not True or not saved_text_reads_enabled(policy)
+    ):
+        return False
+    if "saved_text_address_hints" in base and (
+        base.pop("saved_text_address_hints") is not True or not saved_text_reads_enabled(policy)
     ):
         return False
     if "reopen_grep" in base and (

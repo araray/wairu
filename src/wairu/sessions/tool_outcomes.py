@@ -636,6 +636,8 @@ def tool_error_summary(result: dict) -> dict[str, str]:
             return {"error_code": code}
         if code == WORKSPACE_PATH_PREFIX and name in ("list_dir", "grep", "glob", "read_file", "read_file_lines"):
             return {"error_code": WORKSPACE_PATH_PREFIX}
+        if code == "invalid_args" and name == "read_saved_text":
+            return {"error_code": code}
         if (code == WORKFLOW_REVIEW_REVISION_CHANGED and name == "read_file_lines"
                 and payload["error"] == WORKFLOW_REVIEW_REVISION_NOTICE):
             return {"error_code": code}

@@ -3884,8 +3884,9 @@ main()
     (False, False, True, False, None), (False, False, False, True, None), (True, False, False, True, None),
     (False, False, False, True, "current"), (False, False, False, True, "legacy"),
     (False, False, False, "indexed", None), (False, False, False, "mixed", None), (False, False, False, True, "quoted"),
+    (False, False, False, "address-repair", None),
 ], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch", "successive-batches",
-        "legacy-successive-batches", "indexed-batch", "mixed-batch", "quote-after-resume"])
+        "legacy-successive-batches", "indexed-batch", "mixed-batch", "quote-after-resume", "address-repair"])
 def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected, batch_read, successive):
     from benchmarks import replacement
 
@@ -3899,7 +3900,8 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
     (workspace / "current.txt").write_text("current evidence\n")
     extra = workspace / "extra.txt"
     mixed = batch_read == "mixed"
-    indexed = batch_read in ("indexed", "mixed")
+    address_repair = batch_read == "address-repair"
+    indexed = batch_read in ("indexed", "mixed", "address-repair")
     companion_index = 3 if mixed else 2
     if batch_read:
         extra.write_text("companion answer 17\n")
@@ -3916,6 +3918,7 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
 
     class Review(DirectReviews):
         awaiting_continuation = False
+        address_retried = False
         archive_bytes = b""
         later_bytes = b""
 
@@ -3974,6 +3977,15 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 assert '"required_read_excerpts"' in text and '"71|original answer 42"' in text
                 assert "changed answer 99" not in text
                 return "Verified the required line in the next iteration. GOAL_COMPLETE"
+            if not self.address_retried and (rejected := replacement.native_feedback(messages, "invalid-address")):
+                assert json.loads(rejected[-1][1]) == {
+                    "error": "Retry with the same ref, batch_index and match. Omit offset for numbered rows.",
+                    "error_code": "invalid_args",
+                }
+                self.address_retried = True
+                return "opened-archive", "read_saved_text", {
+                    "ref": self.saved_ref, "batch_index": 1, "match": "ORIGINAL ANSWER", "limit": 27,
+                }
             if feedback := replacement.native_feedback(messages, "opened-archive"):
                 page = json.loads(feedback[-1][1])
                 if indexed:
@@ -4022,8 +4034,8 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 if batch_read:
                     [cue] = [json.loads(line) for line in messages[-1]["content"].splitlines() if line.startswith('{"ref":')]
                     assert cue["ref"] == archive["saved_text"] and cue["from"] == "read_file_ranges"
-                    assert cue["ranges"] == [{"batch_index": 1, "path": "archive.txt"},
-                                             {"batch_index": companion_index, "path": "extra.txt"}]
+                    assert cue["ranges"] == [{"batch_index": 1, "path": "archive.txt", "lines": [1, 141]},
+                                             {"batch_index": companion_index, "path": "extra.txt", "lines": [1, 1]}]
                 if protected:
                     [excerpt] = archive["required_read_excerpts"]
                     assert excerpt["lines"] == ["71|original answer 42"]
@@ -4032,9 +4044,11 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                     self.awaiting_continuation = True
                     return "The required line survived the cut. Continue to verify the saved evidence."
                 if indexed:
-                    return "opened-archive", "read_saved_text", {
-                        "ref": archive["saved_text"], "batch_index": 1, "match": "ORIGINAL ANSWER", "limit": 27,
-                    }
+                    self.saved_ref = archive["saved_text"]
+                    selection = {"ref": self.saved_ref, "batch_index": 1, "match": "ORIGINAL ANSWER", "limit": 27}
+                    if address_repair:
+                        return "invalid-address", "read_saved_text", {**selection, "offset": 1926}
+                    return "opened-archive", "read_saved_text", selection
                 match = "original answer 42" if batch_read else "ORIGINAL ANSWER"
                 return "opened-archive", "read_saved_text", {"ref": archive["saved_text"], "match": match, "limit": 128 if batch_read else 27}
             if feedback := replacement.native_feedback(messages, "archive"):
@@ -4145,7 +4159,10 @@ main()
             old.write_text("changed answer 99\n")
             if batch_read:
                 extra.write_text("changed companion 100\n")
-        profile.write_text(original + ('\n[wairu.swarm_compaction]\nrolling_coalesce_saved_text_pages=false\n' if reuse_pages else ""))
+        profile.write_text(original + (
+            '\n[wairu.swarm_compaction]\nrolling_coalesce_saved_text_pages=false\n' if reuse_pages else
+            '\n[wairu.swarm_compaction]\nrolling_saved_text_address_hints=false\n' if address_repair else ""
+        ))
         if successive:
             script.first_ref = source["ref"]
             legacy = successive == "legacy"
@@ -4174,7 +4191,7 @@ main()
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), script.failures)
         result = json.loads(output)
-        expected_requests = 9 if reuse_pages else 7 if successive else 5 if batch_read else 4
+        expected_requests = 9 if reuse_pages else 7 if successive else 6 if address_repair else 5 if batch_read else 4
         assert result["state"] == "completed" and len(script.requests) == expected_requests
         code, expired, output, error = replacement.invoke(
             entry, [*common, "timeline", batch["id"]], env, workspace, 70,
@@ -4232,7 +4249,11 @@ main()
             assert projection["watermark_bytes"] <= projection["before_bytes"]
             results = [row["body"]["result"]["tool_name"]
                        for row in journal.replay(str(workspace), "swarm-turn", turn["id"]) if row["kind"] == "tool.result"]
-            assert results == ["read_file_ranges", "read_file_lines", "read_saved_text", "read_saved_text"]
+            assert results == ["read_file_ranges", "read_file_lines",
+                               *(["read_saved_text"] if address_repair else []), "read_saved_text", "read_saved_text"]
+            if address_repair:
+                [rejected] = [row for row in events if row.get("error_code") == "invalid_args"]
+                assert rejected["step"] == 2
         else:
             [link] = [row["saved_text_page"] for row in events if "saved_text_page" in row]
             assert link["first_line"] == link["last_line"] == 71

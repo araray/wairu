@@ -86,6 +86,11 @@ def _base_policy(settings):
         raise ValueError("rolling_coalesce_saved_text_pages requires a boolean and rolling_reopen_text_reads")
     if coalesce_saved_text:
         policy["rolling_coalesce_saved_text_pages"] = True
+    address_hints = settings.get("rolling_saved_text_address_hints", False)
+    if type(address_hints) is not bool or (address_hints and not reopen):
+        raise ValueError("rolling_saved_text_address_hints requires a boolean and rolling_reopen_text_reads")
+    if address_hints:
+        policy["rolling_saved_text_address_hints"] = True
     if {"rolling_numbered_read_bytes", "rolling_numbered_page_bytes"} & settings.keys():
         from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
@@ -248,6 +253,8 @@ def worker_compaction_policy(settings):
         settings = {**settings, "rolling_saved_text_guidance_bytes": DEFAULT_SAVED_TEXT_GUIDANCE_BYTES}
     if settings.get("rolling_reopen_text_reads") is True and "rolling_coalesce_saved_text_pages" not in settings:
         settings = {**settings, "rolling_coalesce_saved_text_pages": True}
+    if settings.get("rolling_reopen_text_reads") is True and "rolling_saved_text_address_hints" not in settings:
+        settings = {**settings, "rolling_saved_text_address_hints": True}
     if settings.get("rolling_reopen_text_reads") is True and "rolling_numbered_read_bytes" not in settings:
         settings = {**settings, "rolling_numbered_read_bytes": DEFAULT_ROLLING_NUMBERED_READ_BYTES}
     policy = _base_policy(settings)

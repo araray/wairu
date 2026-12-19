@@ -2192,6 +2192,44 @@ def test_saved_numbered_windows_use_absolute_lines_and_byte_limits():
     assert "error" in _numbered_window(evidence, 40, 8, None)
 
 
+@pytest.mark.asyncio
+async def test_saved_address_feedback_requires_an_intact_source_and_active_path_grant(monkeypatch):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from wairu.sessions import saved_text_reads as archive
+    from wairu.sessions.tool_dispatch import execute_tool
+    from wairu.sessions.tool_outcomes import tool_error_summary, tool_outcome_ok
+
+    execution = {"tool_name": "read_file_lines", "local_text_source": "engine.cpp",
+                 "result": {"offset": 4, "lines": ["4|earlier", "5|marker"], "truncated": False,
+                            "path": "/checkout/engine.cpp", "revision": "sha256:" + "a" * 64, "total_lines": 5}}
+    ref = "a" * 32
+    entry = {"ref": ref, "sha256": sha256(archive._saved_feedback(execution).encode()).hexdigest()}
+    policy = {"rolling_reopen_text_reads": True, "rolling_saved_text_address_hints": True}
+    turn = SimpleNamespace(opened={"worker": {}, "compaction": policy}, coding_rolling_policy=None)
+    permitted = True
+    reader = archive.SavedTextReader(turn, lambda _, path: path is None or permitted)
+    monkeypatch.setattr(archive, "_saved_text_source", lambda _, value: (entry, execution, {}) if value == ref else None)
+    tool = reader.definition()
+    invalid = {"ref": ref, "match": "marker", "offset": 2}
+
+    feedback = await execute_tool(tool, invalid)
+    assert not tool_outcome_ok(tool.name, feedback)
+    assert tool_error_summary({**feedback, "tool_name": tool.name}) == {"error_code": "invalid_args"}
+    assert feedback["result"]["error"] == "Retry with the same ref and match. Omit offset for numbered rows."
+    repaired = await execute_tool(tool, {"ref": ref, "match": "marker"})
+    assert tool_outcome_ok(tool.name, repaired) and repaired["result"]["lines"] == ["5|marker"]
+
+    permitted = False
+    denied = await execute_tool(tool, invalid)
+    assert denied["error_code"] == "execution_failed" and "offset" not in denied["error"]
+    permitted = True
+    entry["sha256"] = "0" * 64
+    damaged = await execute_tool(tool, invalid)
+    assert damaged["error_code"] == "execution_failed" and "offset" not in damaged["error"]
+
+
 def test_raw_saved_match_source_requires_a_match_inside_a_numbered_row():
     from wairu.sessions.saved_text_reads import _batch_match_source, _feedback_json
 
@@ -3218,8 +3256,8 @@ main()
                         assert cue["ref"] == self.selector and cue["from"] == reader
                         assert "Use complete archived pages already returned" in continuation
                         if match_source:
-                            assert cue["ranges"] == [{"batch_index": 1, "path": "evidence.txt"},
-                                                    {"batch_index": 2, "path": "notes.txt"}]
+                            assert cue["ranges"] == [{"batch_index": 1, "path": "evidence.txt", "lines": [1, 1]},
+                                                    {"batch_index": 2, "path": "notes.txt", "lines": [1, 1]}]
                             assert middle not in continuation
                         if grep:
                             assert cue["paths"] == ["evidence.txt", "notes.txt"]
