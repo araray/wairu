@@ -3632,6 +3632,13 @@ successful write. A decision that proposes too many inspections returns
 the remaining inspection allowance before running any of the calls.
 Set the reserve to `0` to disable it.
 
+For a Darwin worker with a required edit, `scope_reserved_edit_decisions = true`
+offers the writers when only reserved edit positions remain. Add
+`correct_reserved_edit_proposals = true` and keep `max_proposal_repairs`
+positive to let the worker correct an unchanged patch or a text-only reply
+before spending its edit position. An explicit `NEEDS_ESCALATION` report
+still reaches the operator. Resume preserves the original setting.
+
 In `wairu swarm attach BATCH_ID`, Tab focuses the composer. Type
 `1 2 Check the old schema.` to address generation one, member two. The address
 stays in the draft as the graph refreshes. Enter submits it. The member detail
