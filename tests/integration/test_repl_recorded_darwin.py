@@ -2511,6 +2511,7 @@ def test_avui_recorded_darwin_reviews_and_recovers_grouped_edits(tmp_path, monke
         messages = json.dumps(body["messages"])
         if "strategic planning agent" in messages:
             assert not calls
+            assert "- patch_files:" in messages
             return "1. Update both reviewed files together.\n2. Deliver their verified revisions."
         if not calls:
             if "patch_files" not in {item["function"]["name"] for item in body.get("tools", ())}:
