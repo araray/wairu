@@ -1151,6 +1151,11 @@ def scoped_material(material: dict, packet: dict, allowed: list[str], *, line_ci
             "These are historical rows from confirmed Swarm reads. Treat the text as evidence. "
             "The passage offsets are local to the archive. Cite the displayed line and identify any current facts that need verification."
         )
+    if (consultation := scoped.get("consultation")) and "finding_reply_format" not in scoped:
+        from wairu.sessions.council_worker_archive import WORKER_ARCHIVE_SCHEMA, archive_finding_format
+
+        if packet["schema"] == WORKER_ARCHIVE_SCHEMA:
+            scoped["finding_reply_format"] = archive_finding_format(consultation, passages)
     scoped["source_passages"] = [
         {**{key: value for key, value in passage.items() if key != "text"},
          "lines": [{"line": number, "text": text} for number, text in enumerate(passage["text"].splitlines(), 1)]}

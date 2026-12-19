@@ -10,7 +10,7 @@ from wairu.sessions.council_research import (
     research_passage_reference,
     research_protocol,
 )
-from wairu.sessions.council_worker_archive import WORKER_ARCHIVE_SCHEMA, worker_archive_reference
+from wairu.sessions.council_worker_archive import WORKER_ARCHIVE_SCHEMAS, worker_archive_reference
 from wairu.sessions.session_redaction import redact_known_secrets
 
 CONSULTATION_SPELL = "wairu/council/explore"
@@ -58,7 +58,7 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
         fields.add("draft")
     if isinstance(packet, dict) and packet.get("research") is True:
         fields.add("research")
-    if (schema not in (GIT_SCHEMA, WORKSPACE_SCHEMA, RESEARCH_SCHEMA, DIALOGUE_SCHEMA, WORKER_ARCHIVE_SCHEMA, *DRAFT_SCHEMAS)
+    if (schema not in (GIT_SCHEMA, WORKSPACE_SCHEMA, RESEARCH_SCHEMA, DIALOGUE_SCHEMA, *WORKER_ARCHIVE_SCHEMAS, *DRAFT_SCHEMAS)
             or packet.keys() != fields or digest != packet["sha256"]
             or digest != contract_digest({key: value for key, value in packet.items() if key != "sha256"})):
         raise ValueError("The private Council source packet changed or has an unsupported scope")
@@ -97,7 +97,7 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
         if len(dialogue) != len(entries) or packet["commit"] is not None:
             raise ValueError("Invalid private Council dialogue revision scope.")
         verify_dialogue_entries(dialogue, conversation)
-    elif schema == WORKER_ARCHIVE_SCHEMA:
+    elif schema in WORKER_ARCHIVE_SCHEMAS:
         verify_worker_archive(packet, conversation)
     else:
         if dialogue:
@@ -613,7 +613,7 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
     draft = packet["draft"] if packet.get("schema") in DRAFT_SCHEMAS else None
     mixed_draft = packet["schema"] == MIXED_DRAFT_SCHEMA
     dialogue = packet["schema"] == DIALOGUE_SCHEMA
-    worker_archive = packet["schema"] == WORKER_ARCHIVE_SCHEMA
+    worker_archive = packet["schema"] in WORKER_ARCHIVE_SCHEMAS
     mixed_dialogue = DIALOGUE_BASE_SHA256 in packet
     if dialogue:
         basis = {"basis": "selected_conversation_exchanges"}

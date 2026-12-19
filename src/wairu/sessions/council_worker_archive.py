@@ -4,7 +4,8 @@ import re
 
 from wairu.sessions.journal import contract_digest
 
-WORKER_ARCHIVE_SCHEMA = "wairu.council.worker-archive.v1"
+WORKER_ARCHIVE_SCHEMA = "wairu.council.worker-archive.v2"
+WORKER_ARCHIVE_SCHEMAS = ("wairu.council.worker-archive.v1", WORKER_ARCHIVE_SCHEMA)
 _SELECTOR = re.compile(r"([\w.-]+)=([a-f0-9]{32})/([a-f0-9]{64}|#[1-9][0-9]{0,18})")
 
 
@@ -16,6 +17,29 @@ def worker_archive_reference(entry):
         "confirmed_generation": receipt["confirmation"].get("confirmed_generation", receipt["generation"]),
         **{key: receipt[key] for key in ("first_column", "end_column")},
         "byte_scope": "archived_passage",
+    }
+
+
+def archive_finding_format(contract, passages):
+    citable = any(row["text"].strip() for row in passages)
+    shape = {"entry_id": "<full entry_id from source_passages>", "line": 1}
+    if not citable:
+        citation = "Set source_citation to null when your seat has no citable source."
+    else:
+        citation = "Use the shown JSON object with a supporting integer line."
+        if not contract.get("require_source_citations"):
+            citation += " Use null when the available evidence cannot support a citation."
+    return {
+        "instruction": (
+            "Return only this JSON structure. Replace the example label with each requested deliverable. "
+            f"Keep each explanation to one short sentence within {contract['field_chars']} characters. "
+            f"Leave brief_quote empty. {citation}"
+        ),
+        "example": {"findings": {"<deliverable>": {
+            "finding": "<an observation>", "uncertainty": "<what remains unknown>",
+            "objection": "<an alternative>", "verification": "<a concrete check>",
+            "brief_quote": "", "source_citation": shape if citable else None,
+        }}},
     }
 
 
