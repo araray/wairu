@@ -101,6 +101,7 @@ from wairu.sessions.trace_follow import open_capture
 from wairu.sessions.trace_links import effect_link, model_start_link, verify_effect_link
 from wairu.sessions.trace_worker_inputs import (
     format_worker_input_basis,
+    format_prepared_source_range,
     format_worker_route_inputs,
     verify_worker_input_basis,
     worker_route_inputs,
@@ -774,7 +775,7 @@ def _project_tool_hook(entry, body, entries):
 
 
 def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None, source_root=None,
-                             handoff_sources=None):
+                             handoff_sources=None, saved_sources=None):
     def event(sequence):
         if sequence not in receipts:
             raise ValueError("Receipt outside the captured journal snapshot")
@@ -866,7 +867,8 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                         if basis["inbox_sequences"]:
                             basis["inbox_delivery"] = entries[sequence].get("inbox_delivery", {"status": "unavailable"})
                         observation["input_basis"] = basis
-                        sources = worker_source_ranges(basis, receipts, source_root) if source_root is not None else None
+                        sources = (worker_source_ranges(basis, receipts, source_root, saved_sources=saved_sources)
+                                   if source_root is not None else None)
                         for route in observation["routes"]:
                             route["prepared_inputs"] = worker_route_inputs(
                                 attempts[route["number"] - 1], basis, source_ranges=sources,
@@ -1111,13 +1113,7 @@ def _format_route(route):
         if "position" in handoff:
             text += f" · message {handoff['position']}"
         for span in handoff.get("source_ranges", ()):
-            first, last = span["lines"]
-            text += f"\n        Source {span['path']!r} · lines {first}–{last} · {span['revision']}"
-            if saved := span.get("saved_text"):
-                text += (f"\n          Archive receipt #{saved['receipt']} · {saved['locator'].replace('_', ' ')} · "
-                         f"original read #{saved['source_receipt']}")
-                if "batch_index" in saved:
-                    text += f" · range {saved['batch_index']}"
+            text += "\n" + "\n".join(format_prepared_source_range(span))
         if omitted := handoff.get("omitted_ranges"):
             text += f"\n        Additional source ranges · {omitted}"
     if feedback := route.get("prepared_feedback"):

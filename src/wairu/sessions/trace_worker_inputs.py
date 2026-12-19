@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from wairu.plugins.line_reader import complete_numbered_rows
+from wairu.sessions.saved_text_reads import _saved_feedback
 from wairu.sessions.worktree_read_context import exact_native_numbered_feedback, native_numbered_pages
 
 MAX_FEEDBACK = 16
@@ -38,6 +39,7 @@ def worker_input_probe(receipts, step, system, query, options):
     proposal = receipts.steps.get(step - 1, {})
     request = proposal.get("request_id")
     sequences, probes, source_reads = [], [], []
+    saved_pages = getattr(receipts, "saved_text_pages", {})
     for message in feedback[:MAX_FEEDBACK]:
         wire = message.tool_call_id
         if (
@@ -49,7 +51,12 @@ def worker_input_probe(receipts, step, system, query, options):
             key = receipts.call_key(step - 1, wire)
             sequences.append(sequence)
             probes.append((message.id, request, wire, message.content))
-            if exact_native_numbered_feedback(receipts.results[key], message.content, step_scoped=receipts.step_scoped):
+            result = receipts.results[key]
+            page = saved_pages.get(key, {})
+            if (
+                ("first_line" in page and message.content == _saved_feedback(result["result"]))
+                or exact_native_numbered_feedback(result, message.content, step_scoped=receipts.step_scoped)
+            ):
                 source_reads.append(sequence)
     return WorkerInputProbe({
         "query": bool(query), "feedback_count": len(feedback), "feedback_sequences": sequences,
@@ -249,13 +256,15 @@ def numbered_source_span(page, root: Path):
     return None
 
 
-def worker_source_ranges(basis, receipts, root: Path) -> dict[int, list[dict]]:
+def worker_source_ranges(basis, receipts, root: Path, *, saved_sources=None) -> dict[int, list[dict]]:
     ranges = {}
     for sequence in basis.get("source_read_sequences", ()):
         kind, body = receipts.get(sequence, (None, {}))
-        if kind == "tool.result" and (
-            spans := [span for _, page in native_numbered_pages(body) if (span := numbered_source_span(page, root))]
-        ):
+        if kind != "tool.result":
+            continue
+        if saved_sources and (span := saved_sources.get(sequence)):
+            ranges[sequence] = [span]
+        elif spans := [span for _, page in native_numbered_pages(body) if (span := numbered_source_span(page, root))]:
             ranges[sequence] = spans
     return ranges
 
@@ -340,6 +349,18 @@ def format_worker_input_basis(basis):
     return lines
 
 
+def format_prepared_source_range(span):
+    first, last = span["lines"]
+    lines = [f"        Source {span['path']!r} · lines {first}–{last} · {span['revision']}"]
+    if saved := span.get("saved_text"):
+        archive = (f"          Archive receipt #{saved['receipt']} · {saved['locator'].replace('_', ' ')} · "
+                   f"original read #{saved['source_receipt']}")
+        if "batch_index" in saved:
+            archive += f" · range {saved['batch_index']}"
+        lines.append(archive)
+    return lines
+
+
 def format_worker_route_inputs(inputs):
     if inputs["status"] != "observed":
         return [f"      Prepared inputs · {inputs['status'].replace('_', ' ')}"]
@@ -356,8 +377,7 @@ def format_worker_route_inputs(inputs):
                     if row["position"] is not None else "")
             lines.append(f"      Feedback journal #{row['result_sequence']} · {row['status']}{pair}")
             for span in row.get("source_ranges", ()):
-                first, last = span["lines"]
-                lines.append(f"        Source {span['path']!r} · lines {first}–{last} · {span['revision']}")
+                lines.extend(format_prepared_source_range(span))
     if "history" in inputs:
         if inputs["history"] is None:
             lines.append("      Prepared prefix observations unavailable")

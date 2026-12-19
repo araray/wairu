@@ -274,6 +274,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
             opening["copied_inputs"] = copied
         root = Path(worktrees[ordinal - 1]["path"] if worktrees[ordinal - 1] else receipt.workspace)
         quotes = saved_numbered_quote_sources(verified_worker, root) if selected and verified_worker is not None else None
+        saved_sources = {span["saved_text"]["receipt"]: span for _, span in quotes.values()} if quotes else None
         sources = partial(prepared_handoff_sources, db, worker, root, receipts, cache={}, turn_id=stream, saved_quotes=quotes)
         for number, report, marks in selected:
             scope = report["worker"]
@@ -285,7 +286,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
                 raise ValueError("Worker capture differs from the admitted turn or generation")
             summary = project_timeline_capture(
                 number, report, marks, entries, receipts, input_origin=trace_inputs,
-                source_root=root, handoff_sources=sources,
+                source_root=root, handoff_sources=sources, saved_sources=saved_sources,
             )
             summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
         events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration, "turn_id": stream}

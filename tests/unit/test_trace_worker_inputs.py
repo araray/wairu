@@ -10,6 +10,7 @@ from wairu.sessions.trace_ancestry import projection_digest
 from wairu.sessions.saved_text_reads import _saved_feedback
 from wairu.sessions.trace_worker_handoff import prepared_handoff_sources, saved_numbered_quote_sources
 from wairu.sessions.trace_worker_inputs import (
+    format_worker_route_inputs,
     validate_worker_input_basis,
     validate_worker_input_matches,
     verify_worker_input_basis,
@@ -226,6 +227,33 @@ def test_prepared_archive_quote_uses_the_exact_reopen_and_complete_original_rows
     assert inspect(text=feedback[:-10])["source_ranges"] == []
     assert inspect(sequence=8)["source_ranges"] == []
     assert inspect(provider_seen=False)["status"] == "adapter_evidence_unavailable"
+
+    turn.call_key = lambda step, wire: "reopen"
+    turn.compact_sequences = {}
+    turn.step_scoped = True
+    feedback_message = SimpleNamespace(role="tool", tool_call_id="reused-id", id="native-feedback", content=feedback)
+    options = {"extra_messages": [SimpleNamespace(role="assistant"), feedback_message]}
+    basis = validate_worker_input_basis(worker_input_probe(turn, 2, "", "", options).basis)
+    assert basis["source_read_sequences"] == [9]
+    sources = {9: observed["source_ranges"][0]}
+    result_receipts = {9: ("tool.result", turn.results["reopen"])}
+    assert worker_source_ranges(basis, result_receipts, tmp_path) == {}
+    ranges = worker_source_ranges(basis, result_receipts, tmp_path, saved_sources=sources)
+    assert ranges == {9: observed["source_ranges"]}
+    match = {"status": "matched", "position": 4, "request_position": 3}
+    route = {"worker_input_matches": {
+        "system": {"status": "matched", "position": 1}, "query": {"status": "matched", "position": 5},
+        "feedback": [match],
+    }}
+    native_input = worker_route_inputs(route, basis, source_ranges=ranges)
+    assert native_input["feedback"] == [{"result_sequence": 9, **match, "source_ranges": observed["source_ranges"]}]
+    assert "Archive receipt #9 · match · original read #5 · range 2" in "\n".join(format_worker_route_inputs(native_input))
+    route["worker_input_matches"]["feedback"] = [{**match, "status": "changed"}]
+    assert "source_ranges" not in worker_route_inputs(route, basis, source_ranges=ranges)["feedback"][0]
+    feedback_message.content = feedback[:-10]
+    clipped = worker_input_probe(turn, 2, "", "", options).basis
+    assert clipped["feedback_sequences"] == [9] and "source_read_sequences" not in clipped
+    assert worker_source_ranges(clipped, result_receipts, tmp_path, saved_sources=sources) == {}
 
 
 def test_prefix_selection_is_bound_to_admission_and_replacement_to_the_observed_handoff():
