@@ -1036,6 +1036,7 @@ next_main()
                 assert self.cut["text"] in [m["content"] for m in messages]
                 assert secret_middle not in self.cut["text"]
                 [reference] = self.cut["saved_text_reads"]
+                assert "Use complete archived pages already returned" in messages[-1]["content"]
                 [cue] = [json.loads(line) for line in messages[-1]["content"].splitlines() if line.startswith('{"ref":')]
                 assert cue["ref"] == reference["ref"] and cue["from"] == reader
                 assert secret_middle not in messages[-1]["content"]
@@ -1136,7 +1137,8 @@ next_main()
         profile.write_text(profile.read_text().replace(
             "[wairu.protocol]\n", "[wairu.protocol]\nsaved_text_requires_selector=false\n",
         ).replace(
-            f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=90000",
+            f"interactive_threshold_bytes={watermark}",
+            "interactive_threshold_bytes=90000\ninteractive_coalesce_saved_text_pages=false",
         ).replace("keep_recent=1", "keep_recent=12").replace("interactive_reopen_grep=true", "interactive_reopen_grep=false"))
         (workspace / "history.txt").write_text("Current working copy.\n")
         with Peer([str(entry), *command, "--resume-turn", turn_id], env, workspace, 55, tmp_path / "resumed.log") as peer:

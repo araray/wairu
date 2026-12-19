@@ -135,6 +135,10 @@ def _coding_compaction_policy(settings, scope):
         guidance_bytes and not reopen
     ):
         raise ValueError(f"{guidance_setting} requires a byte limit from 0 to {MAX_SAVED_TEXT_GUIDANCE_BYTES} and {reopen_setting}")
+    coalesce_setting = f"{scope}_coalesce_saved_text_pages"
+    coalesce_saved_text = settings.get(coalesce_setting, reopen)
+    if type(coalesce_saved_text) is not bool or (coalesce_saved_text and not reopen):
+        raise ValueError(f"{coalesce_setting} requires a boolean and {reopen_setting}")
     shell_setting = f"{scope}_reopen_shell_commands"
     shell = settings.get(shell_setting, False)
     if type(shell) is not bool or (shell and not thresholds):
@@ -156,6 +160,7 @@ def _coding_compaction_policy(settings, scope):
               "rolling_read_evidence": read_evidence,
               **({"reopen_grep": True} if grep else {}),
               **({"saved_text_guidance_bytes": guidance_bytes} if guidance_bytes else {}),
+              **({"coalesce_saved_text_pages": True} if coalesce_saved_text else {}),
               **({"reopen_batch_match_sources": True} if match_sources else {}),
               **({"retire_stale_sources": True} if retire else {}),
               **({"reopen_shell_commands": True} if shell else {})}
@@ -180,6 +185,10 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, intera
             if not interactive or not isinstance(destination, str) or not _DIGEST.fullmatch(destination):
                 return False
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
+    if "coalesce_saved_text_pages" in base and (
+        base.pop("coalesce_saved_text_pages") is not True or not saved_text_reads_enabled(policy)
+    ):
+        return False
     if "reopen_grep" in base and (
         base.pop("reopen_grep") is not True or not saved_text_reads_enabled(policy)
     ):
@@ -1007,7 +1016,9 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     earlier_reads = {}
     retained_pages = frozenset()
     if text_policy and receipts is not None:
-        retained_pages = await asyncio.to_thread(retained_saved_text_pages, receipts, sources)
+        retained_pages = await asyncio.to_thread(
+            retained_saved_text_pages, receipts, sources, prefix_sources=prior_sources, prefix_text=prefix,
+        )
         if any(tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()):
             matched_reads = await asyncio.to_thread(match_saved_text_reads, receipts, sources)
             earlier_reads = {entry["source"]: entry for entry in (current or {}).get("saved_text_reads", ())}
@@ -1032,6 +1043,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     alias_repeats = not worker and byte_policy
     candidate_measurements = {}
     footer_bytes = len(research_footer.encode())
+    rebuilt_retained_pages = None
 
     def fits_prompt(decision):
         return prompt_limit is None or decision["after_tokens"] <= prompt_limit
@@ -1046,10 +1058,16 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
 
     async def attempt(alias_repeated_user_text, omit_tool_roles=False, archive=False, sizes=None, budget=None,
                       refresh_prefix=False):
+        nonlocal rebuilt_retained_pages
         declined = "compaction_unavailable"
         fallback = None
+        retained = retained_pages
         if refresh_prefix:
             candidate_prefix, inherited, selected, earlier_sources, pages = "", [], covered, (), covered_pages
+            if policy.get("coalesce_saved_text_pages") and receipts is not None:
+                if rebuilt_retained_pages is None:
+                    rebuilt_retained_pages = await asyncio.to_thread(retained_saved_text_pages, receipts, covered)
+                retained = rebuilt_retained_pages
         else:
             candidate_prefix, inherited, selected, earlier_sources, pages = prefix, prefix_reads, sources, prior_sources, exact_pages
         if archive and worker and pages and protected_reads:
@@ -1079,8 +1097,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     alias_repeated_user_text=alias_repeated_user_text or (archive and worker and coalesce),
                     omit_tool_roles=omit_tool_roles,
                     saved_text_refs=text_refs,
-                    exact_tool_feedback=(retained_pages | frozenset(protected_reads or ())
-                                         if archive and worker else retained_pages),
+                    exact_tool_feedback=(retained | frozenset(protected_reads or ()) if archive and worker else retained),
                     saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
                     required_check=check_annotation,
                     **({"archive_notice": WORKTREE_ARCHIVE_NOTICE} if archive and worker else {}),

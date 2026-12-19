@@ -2108,11 +2108,12 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
         batch = ({"batch_index": 1 if step == 0 else 2, "first_line": 1, "last_line": 1} if indexed else {})
         if indexed and step < 3:
             offset = 0
-        args = {"ref": "a" * 32, "offset": offset}
+        args = {"ref": ("b" if step == 2 else "a") * 32, "offset": offset}
         call = {"id": "reused", "name": name, "arguments": args}
         declaration = {"id": call["id"], "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
         assistant = Message(role="assistant", content="", tool_calls=[declaration])
-        execution = {"tool_name": name, "success": True, "result": {"data": data, "start": offset}}
+        execution = {"tool_name": name, "success": True,
+                     "result": {"data": data, "start": offset, "ref": args["ref"], **batch}}
         feedback = format_tool_result_content(json.loads(contract_bytes(execution)))
         result = Message(role="tool", tool_call_id=call["id"], content=feedback)
         messages.extend((assistant, result))
@@ -2132,6 +2133,15 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
     by_source = {row["source"]: row for row in rows}
     for result in (results[0], results[2]):
         assert by_source[result.id]["text"] == result.content
+    turn.coding_rolling_policy["coalesce_saved_text_pages"] = True
+    prefix, _ = _literal_extract(messages[:4], 2400, native_calls=True, head_chars=10, tail_chars=10,
+                                  exact_tool_feedback={results[0].id, results[1].id})
+    assert not retained_saved_text_pages(turn, messages[4:], prefix_sources=messages[:4], prefix_text=prefix)
+    clipped, _ = _literal_extract(messages[:4], 2400, native_calls=True, head_chars=10, tail_chars=10,
+                                   exact_tool_feedback={results[0].id})
+    assert retained_saved_text_pages(turn, messages[4:], prefix_sources=messages[:4], prefix_text=clipped) == {results[2].id}
+    turn.saved_text_pages[2, "reused"]["source_result_sequence"] = 9
+    assert retained_saved_text_pages(turn, messages[4:], prefix_sources=messages[:4], prefix_text=prefix) == {results[2].id}
     turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_BATCH_READ_POLICY
     assert not retained_saved_text_pages(turn, messages)
 
@@ -3195,6 +3205,7 @@ main()
                     else:
                         cue, = [json.loads(line) for line in continuation.splitlines() if line.startswith('{"ref":')]
                         assert cue["ref"] == self.selector and cue["from"] == reader
+                        assert "Use complete archived pages already returned" in continuation
                         if match_source:
                             assert cue["ranges"] == [{"batch_index": 1, "path": "evidence.txt"},
                                                     {"batch_index": 2, "path": "notes.txt"}]
@@ -3271,7 +3282,9 @@ main()
         if batched or grep:
             (workspace / "notes.txt").write_text("The second file also changed.\n")
         if grep:
-            profile.write_text(profile.read_text().replace("headless_reopen_grep=true", "headless_reopen_grep=false"))
+            profile.write_text(profile.read_text().replace(
+                "headless_reopen_grep=true", "headless_reopen_grep=false\nheadless_coalesce_saved_text_pages=false",
+            ))
         if mixed:
             (workspace / "missing.txt").write_text("This file appeared after the original read.\n")
         if indexed:

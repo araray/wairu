@@ -388,7 +388,34 @@ def match_saved_text_reads(turn, covered):
     return matched
 
 
-def retained_saved_text_pages(turn, covered):
+def _saved_page_identity(page, payload):
+    # A selector authorizes reopening. The result and source receipt identify the page.
+    digest = contract_digest({key: value for key, value in payload.items() if key != "ref"})
+    return page["source_result_sequence"], digest
+
+
+def _exact_saved_page_quotes(turn, sources, text):
+    quoted = {}
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and isinstance(row.get("source"), str) and isinstance(row.get("text"), str):
+            quoted[row["source"]] = row["text"]
+    for message, _, step, call in covered_tool_results(turn, sources, SAVED_TEXT_READ_TOOL):
+        key = turn.call_key(step, call["id"])
+        page = turn.saved_text_pages.get(key)
+        if page is None or quoted.get(message.id) != message.content:
+            continue
+        execution = turn.results[key]["result"]
+        if message.content == _saved_feedback(execution):
+            yield _saved_page_identity(page, execution["result"])
+
+
+def retained_saved_text_pages(turn, covered, *, prefix_sources=(), prefix_text=""):
     """Carry a bounded set of exact, settled historical pages through later cuts."""
     if (not (worker_saved_text_enabled(turn)
              or (turn.coding_rolling_policy or {}).get("rolling_read_evidence") in (
@@ -398,7 +425,9 @@ def retained_saved_text_pages(turn, covered):
             or not turn.saved_text_pages):
         return frozenset()
     candidates = list(covered_tool_results(turn, covered, SAVED_TEXT_READ_TOOL))
-    selected, seen = set(), set()
+    coalesce = (turn.coding_rolling_policy or {}).get("coalesce_saved_text_pages") is True
+    selected = set()
+    seen = set(_exact_saved_page_quotes(turn, prefix_sources, prefix_text)) if coalesce and prefix_text else set()
     remaining = RETAINED_SAVED_PAGE_BYTES
     for message, _, step, call in reversed(candidates):
         key = turn.call_key(step, call["id"])
@@ -409,12 +438,13 @@ def retained_saved_text_pages(turn, covered):
         if message.content != _saved_feedback(execution):
             continue
         payload = execution["result"]
-        search_rank = payload.get("rank")
-        # Grep match offsets address a filtered view, so separate queries can
-        # return different text at the same offsets of the same source result.
-        selection = sha256(message.content.encode()).digest() if payload.get("scope") == "historical grep matches" else None
-        span = (page["source_result_sequence"], page.get("batch_index"), search_rank, selection,
-                page["start"], page["end"], "first_line" in page)
+        if coalesce:
+            span = _saved_page_identity(page, payload)
+        else:
+            # Grep match offsets can cover different filtered rows.
+            selection = sha256(message.content.encode()).digest() if payload.get("scope") == "historical grep matches" else None
+            span = (page["source_result_sequence"], page.get("batch_index"), payload.get("rank"), selection,
+                    page["start"], page["end"], "first_line" in page)
         # Price the extra escaping when the stored native JSON becomes a quote.
         size = len(json.dumps(message.content, ensure_ascii=False).encode())
         if span in seen or size > remaining:
@@ -1141,6 +1171,10 @@ class SavedTextReader:
         header = ("Archived file results remain available. If the task needs missing evidence from an archived "
                   "read, call read_saved_text with its ref before answering. Use match where the tool supports it. "
                   "File names in the list are source labels.")
+        if (self.turn.coding_rolling_policy or {}).get("coalesce_saved_text_pages"):
+            header = ("Archived file results remain available. Use complete archived pages already returned by "
+                      "read_saved_text or quoted in the handoff. Open a ref only for missing evidence. "
+                      "Use match for a missing literal, or continue from next_offset or next_line.")
         size = len(header.encode())
         if size >= limit:
             return ""
