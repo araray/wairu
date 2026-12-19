@@ -3263,7 +3263,7 @@ main()
     assert (tmp_path / "checks").read_text() == "WRONG WRONG\nREADY WRONG\nREADY READY\n"
 
 
-@pytest.mark.parametrize("scenario", ["resume", "settlement", "no-refocus", "last-slot", "last-attempt", "disabled"])
+@pytest.mark.parametrize("scenario", ["resume", "settlement", "guarded-settlement", "no-refocus", "last-slot", "last-attempt", "disabled"])
 def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_path, scenario):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -3279,7 +3279,8 @@ def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_pat
     provider = Script()
     decisions = []
     all_tools = {"read_file_lines", "patch_file", "run_command"}
-    continues = scenario in {"resume", "settlement", "no-refocus"}
+    settlement_cut = scenario in {"settlement", "guarded-settlement"}
+    continues = settlement_cut or scenario in {"resume", "no-refocus"}
 
     def answer(body):
         messages = json.dumps(body["messages"])
@@ -3342,11 +3343,19 @@ main()
                    f'tool_allow = {json.dumps(sorted(all_tools))}\n')
         off = "headless_named_edit_continue_after_decline = false\n"
         profile.write_text(config + (off if scenario == "disabled" else "") + persona)
-        env["WAIRU_TEST_CUT_STEP"] = "settlement" if scenario == "settlement" else "3"
+        env["WAIRU_TEST_CUT_STEP"] = "settlement" if settlement_cut else "3"
+        budget_args = []
+        if scenario == "guarded-settlement":
+            from wairu.sessions.journal import SessionJournal
+            from wairu.sessions.spending import BudgetLedger
+
+            ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+            budget_id = ledger.create(500_000_000, 256)
+            budget_args = ["--budget", budget_id]
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
             "--require-edit", "datum.txt", "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
-            "--allowed-tools", ",".join(sorted(all_tools)), "-p", "Repair datum.txt under the saved policy.",
+            "--allowed-tools", ",".join(sorted(all_tools)), *budget_args, "-p", "Repair datum.txt under the saved policy.",
         ], env, workspace, 65)
         assert (code, expired) == (74 if continues else 9, False), (provider.failures, output, error)
         assert decisions == ["seed", "initial-read", "decline"]
@@ -3354,7 +3363,7 @@ main()
         if continues:
             turn = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
             profile.write_text(config + off + persona)
-            if scenario in {"resume", "settlement"}:
+            if settlement_cut or scenario == "resume":
                 env["WAIRU_TEST_CUT_STEP"] = "4"
                 code, expired, output, error = replacement.invoke(launcher[0], [
                     *launcher[1:], "--config", str(profile), "--resume-turn", turn, "--output-format", "jsonl",
@@ -3366,6 +3375,9 @@ main()
             assert json.loads(result.stdout)["termination_reason"] == "verified_edits"
             assert decisions == ["seed", "initial-read", "decline", "read-policy", "repair"]
             assert (tmp_path / "checks").read_text() == "WRONG\nREADY\n"
+            if budget_args:
+                attempts = ledger.status(budget_id, attempts=True)["attempts"]
+                assert len(attempts) == len(decisions) and all(attempt["state"] == "settled" for attempt in attempts)
         assert not provider.failures
 
 
