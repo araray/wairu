@@ -382,27 +382,49 @@ def numbered_page_handoff(page: object) -> dict | None:
     return result
 
 
-def complete_numbered_rows(page):
-    """Return the first line and complete rows from a validated numbered page."""
-    if (checked := numbered_page_handoff(page)) is None:
-        return None
+def _numbered_page_end(page, checked):
+    """Return the last displayed line and its continuation column, or reject the cursor."""
     read = checked["read_again"]
-    first = read["offset"]
-    rows = page["lines"]
-    last = first + len(rows) - 1
+    first, count = read["offset"], len(page["lines"])
+    last = first + count - 1
     if cursor := checked.get("next_read"):
         position = cursor["offset"], cursor["column_offset"]
         tail = page.get("tail_lines")
         tail_prefix = (
-            type(tail) is int and tail > len(rows) and last == page["total_lines"]
+            type(tail) is int and tail > count and last == page["total_lines"]
             and cursor["offset"] == max(1, last - tail + 1)
             and cursor["offset"] + cursor["limit"] == first and cursor["column_offset"] == 0
         )
         if position[0] == last and position[1] > 0:
-            rows = rows[:-1]
-        elif position != (last + 1, 0) and not tail_prefix:
+            return last, position[1]
+        if position != (last + 1, 0) and not tail_prefix:
             return None
+    return last, 0
+
+
+def complete_numbered_rows(page):
+    """Return the first line and complete rows from a validated numbered page."""
+    if (checked := numbered_page_handoff(page)) is None or (end := _numbered_page_end(page, checked)) is None:
+        return None
+    read = checked["read_again"]
+    first = read["offset"]
+    rows = page["lines"][:-1] if end[1] else page["lines"]
     if read["column_offset"]:
         first += 1
         rows = rows[1:]
     return (first, rows) if rows else None
+
+
+def numbered_row_fragments(page):
+    """Yield display coordinates and exact line fragments from one validated native page."""
+    if (checked := numbered_page_handoff(page)) is None or (end := _numbered_page_end(page, checked)) is None:
+        return
+    read = checked["read_again"]
+    first, column = read["offset"], read["column_offset"]
+    last, continuation = end
+    if continuation:
+        tail = page["lines"][-1].partition("|")[2]
+        if continuation != (column if first == last else 0) + len(tail):
+            return
+    for line, row in enumerate(page["lines"], first):
+        yield line, column if line == first else 0, row.partition("|")[2], not (line == last and continuation)

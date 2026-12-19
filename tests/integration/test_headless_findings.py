@@ -161,3 +161,99 @@ main()
             tail = turn.tail
             asyncio.run(turn.add("turn.closed", "", **turn.closed))
             assert turn.tail == tail
+
+
+def test_headless_findings_recover_a_citation_across_observed_pages(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    path = checkout / "settings.txt"
+    literal = "enabled=true"
+    line = f"café; mode=x; {literal}; retained"
+    source = f"{line}\n".encode()
+    path.write_bytes(source)
+    revision = "sha256:" + sha256(source).hexdigest()
+    manifest = tmp_path / "findings.json"
+    checks = [{"id": "enabled", "question": "What is the exact enable setting?", "ranges": [1], "literal": literal}]
+    contract = {"ranges": [{"path": path.name, "revision": revision, "start": 1, "end": 1}], "checks": checks}
+    manifest.write_text(json.dumps(contract))
+    response = {"findings": [{"id": "enabled", "claim": "Enabled is true.", "value": literal,
+                              "citation": {"range": 1, "line": 1, "quote": literal,
+                                           "byte_offset": len(line[:line.index(literal)].encode())}}]}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests)
+            if step == 1:
+                return "prefix", "read_file_lines", {"path": path.name, "limit": 1, "max_chars": 22}
+            if step == 2:
+                _, feedback = fixture.native_feedback(body["messages"], "prefix")
+                page = json.loads(feedback[1])
+                assert page["lines"] == ["1|" + line[:20]] and page["revision"] == revision
+                return "suffix", "read_file_lines", page["next_read"]
+            assert step == 3
+            _, feedback = fixture.native_feedback(body["messages"], "suffix")
+            page = json.loads(feedback[1])
+            assert page["lines"] == ["1|" + line[20:]] and not page.get("next_read")
+            return json.dumps(response)
+
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add
+async def stop(self, kind, *args, **body):
+    await add(self, kind, *args, **body)
+    if kind == "attempt.settled" and body["step"] == 2:
+        os._exit(74)
+CodingReceipts.add = stop
+main()
+"""
+    entry = Path(sys.executable).with_name("wairu")
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        config = Path(flags[1])
+        config.write_text(config.read_text().replace('[providers.deepseek]', '[providers.openrouter]')
+                          .replace('default_provider="deepseek"', 'default_provider="openrouter"'))
+        common = [*flags[:2], "--model", f"openrouter:{fixture.MODEL}", "--allowed-tools", "read_file_lines",
+                  "--max-tool-rounds", "2", "--findings-repairs", "0", "--output-format", "json"]
+        launch = [*common, "--require-findings", str(manifest), "-p", "Audit the recorded source."]
+        code, expired, output, error = fixture.invoke(sys.executable, ["-c", crash, *launch], env, checkout, 45)
+        assert code == 74 and not expired and not script.failures, (output, error, script.failures)
+        assert len(script.requests) == 3
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(checkout), "coding")
+        path.write_text("unrelated live content\n")
+        resumed = [*common, "--resume-turn", stream["id"]]
+        manifest.write_text(json.dumps({**contract, "join_numbered_fragments": False}))
+        code, expired, output, error = fixture.invoke(entry, [*resumed, "--require-findings", str(manifest)],
+                                                      env, checkout, 45)
+        assert code == 1 and not expired and b"originally recorded findings manifest" in output + error
+        for _ in range(2):
+            code, expired, output, error = fixture.invoke(entry, resumed, env, checkout, 45)
+            assert code == 0 and not expired, (output, error)
+            result = json.loads(output)
+            verified = result["required_findings"]
+            assert verified["verified"] == verified["observed_lines"] == 1
+            [finding] = verified["report"]["findings"]
+            assert len(finding["read_receipts"]) == 2
+            assert finding["line_byte_offset"] == response["findings"][0]["citation"]["byte_offset"]
+        assert len(script.requests) == 3 and not script.failures
+
+    inspect = [*flags[:2], "turn", "verify-findings", stream["id"], str(manifest), "--json"]
+    for settings, expected_code in (({"join_numbered_fragments": True}, 0), ({"join_numbered_fragments": False}, 1)):
+        manifest.write_text(json.dumps({**contract, **settings}))
+        code, expired, output, error = fixture.invoke(entry, inspect, env, checkout, 45)
+        assert code == expected_code and not expired, (output, error)
+        verdict = json.loads(output)
+        assert verdict["verified"] == verdict["observed_lines"] == int(expected_code == 0)

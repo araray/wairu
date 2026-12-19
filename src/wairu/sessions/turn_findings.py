@@ -3,13 +3,14 @@
 from collections import defaultdict
 from pathlib import Path
 
-from wairu.plugins.line_reader import complete_numbered_rows
+from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_evidence import validate_required_reads
 from wairu.sessions.swarm_findings import (
     EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
     MAX_EXCERPT_BYTES,
+    _complete_row,
     accepted_findings,
     check_findings_from_rows,
     finding_progress,
@@ -32,8 +33,11 @@ def valid_findings_repair_excerpt_bytes(value):
 
 
 def finding_contract(manifest):
-    if not isinstance(manifest, dict) or manifest.keys() - {"expand_literal_citations"} != {"ranges", "checks"}:
+    optional = {"expand_literal_citations", "join_numbered_fragments"}
+    if not isinstance(manifest, dict) or manifest.keys() - optional != {"ranges", "checks"}:
         raise ValueError("A foreground findings manifest needs ranges and checks.")
+    if type(manifest.get("join_numbered_fragments", True)) is not bool:
+        raise ValueError("join_numbered_fragments must be a boolean.")
     ranges = manifest["ranges"]
     policy = {"checks": manifest["checks"], "correction_excerpt_bytes": 0}
     if "expand_literal_citations" in manifest:
@@ -63,7 +67,7 @@ def _observed_ranges(timeline):
     return ranges
 
 
-def _complete_lines(root, result, span):
+def _source_parts(root, result, span, *, join_fragments):
     body = result["result"]
     archived = "saved_text" in span and body["tool_name"] == "read_saved_text"
     pages = ((None, body["result"]),) if archived else native_numbered_pages(result)
@@ -71,13 +75,16 @@ def _complete_lines(root, result, span):
     for _, page in pages:
         if not isinstance(page, dict) or page.get("revision") != span["revision"] or page.get("path") != str(root / span["path"]):
             continue
+        if join_fragments and not archived:
+            yield from (part for part in numbered_row_fragments(page) if first <= part[0] <= last)
+            continue
         complete = (page["first_line"], page["lines"]) if archived else complete_numbered_rows(page)
         if complete is None:
             continue
         start, rows = complete
         for line, row in enumerate(rows, start):
             if first <= line <= last:
-                yield line, row.partition("|")[2]
+                yield line, 0, row.partition("|")[2], True
 
 
 def required_findings_prompt(manifest):
@@ -86,13 +93,35 @@ def required_findings_prompt(manifest):
                           completion_required=False)
 
 
-def _available_rows(turn, source_ranges, ranges):
+def _joined_line(parts):
+    whole = [(receipt, text) for column, text, final, receipt in parts if column == 0 and final]
+    if not whole:
+        try:
+            joined = _complete_row(parts)
+        except ValueError:
+            return None
+        if joined is None:
+            return None
+        receipts, text = joined
+    else:
+        text = whole[0][1]
+        receipts = [receipt for receipt, _ in whole]
+    # The coverage helper can finish before seeing duplicate or overlapping
+    # fragments. Require those additional observations to agree as well.
+    for column, fragment, final, _ in parts:
+        end = column + len(fragment)
+        if end > len(text) or (final and end != len(text)) or text[column:end] != fragment:
+            return None
+    return list(dict.fromkeys(receipts)), text
+
+
+def _available_rows(turn, source_ranges, ranges, *, join_fragments=False):
     results = {sequence: turn.results[key] for key, sequence in turn.result_sequences.items()}
     root = Path(turn.workspace)
     scopes = defaultdict(list)
     for index, scope in enumerate(ranges, 1):
         scopes[scope["path"], scope["revision"]].append((index, scope["start"], scope["end"]))
-    lines, conflicts = {}, set()
+    parts = defaultdict(list)
     for receipt, spans in source_ranges.items():
         if not spans or (result := results.get(receipt)) is None:
             continue
@@ -100,22 +129,16 @@ def _available_rows(turn, source_ranges, ranges):
             matching = scopes.get((span["path"], span["revision"]))
             if not matching:
                 continue
-            for line, text in _complete_lines(root, result, span):
+            for line, column, text, final in _source_parts(root, result, span, join_fragments=join_fragments):
                 for index, first, last in matching:
-                    if not first <= line <= last:
-                        continue
-                    key = index, line
-                    evidence, previous = lines.setdefault(key, ([], text))
-                    if previous != text:
-                        conflicts.add(key)
-                    elif receipt not in evidence:
-                        evidence.append(receipt)
-    return {location: row for location, row in lines.items() if location not in conflicts}
+                    if first <= line <= last:
+                        parts[index, line].append((column, text, final, receipt))
+    return {location: row for location, pieces in parts.items() if (row := _joined_line(pieces)) is not None}
 
 
-def _verdict(turn, manifest, source_ranges, payload, through):
+def _verdict(turn, manifest, source_ranges, payload, through, *, join_fragments=False):
     policy, ranges = finding_contract(manifest)
-    available = _available_rows(turn, source_ranges, ranges)
+    available = _available_rows(turn, source_ranges, ranges, join_fragments=join_fragments)
     answer = _answer(payload)
     locations = {(ranges[index - 1]["path"], ranges[index - 1]["revision"], line) for index, line in available}
     report = check_findings_from_rows(policy, ranges, available, answer, completion_required=False)
@@ -137,7 +160,7 @@ def _report_header(turn, manifest, through, report):
     }
 
 
-def _recorded_source_ranges(db, turn):
+def _recorded_source_ranges(db, turn, *, join_fragments=False):
     from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
     from wairu.sessions.trace_worker_handoff import saved_numbered_quote_sources
     from wairu.sessions.trace_worker_inputs import worker_source_ranges
@@ -152,12 +175,15 @@ def _recorded_source_ranges(db, turn):
                             and sequence in results and results[sequence][1]["step"] == outcome["step"] - 1)
     root = Path(turn.workspace)
     archived = {span["saved_text"]["receipt"]: span for _, span in saved_numbered_quote_sources(turn, root).values()}
-    return worker_source_ranges({"source_read_sequences": sorted(observed)}, results, root, saved_sources=archived)
+    return worker_source_ranges({"source_read_sequences": sorted(observed)}, results, root,
+                                saved_sources=archived, include_fragments=join_fragments)
 
 
 def required_turn_findings(db, turn, payload):
     """Verify native feedback from completed routes preceding this turn's close."""
-    return _verdict(turn, turn.opened["required_findings"], _recorded_source_ranges(db, turn), payload, turn.tail)
+    join_fragments = turn.opened.get("findings_join_numbered_fragments") is True
+    sources = _recorded_source_ranges(db, turn, join_fragments=join_fragments)
+    return _verdict(turn, turn.opened["required_findings"], sources, payload, turn.tail, join_fragments=join_fragments)
 
 
 def read_required_turn_findings(turn, payload):
@@ -196,7 +222,9 @@ def findings_repair_candidate(db, turn):
 
         payload = {"response": corrected_findings_answer(turn, step, clean_assistant_text(prior["text"].strip()))}
     policy, ranges = finding_contract(turn.opened["required_findings"])
-    available = _available_rows(turn, _recorded_source_ranges(db, turn), ranges)
+    join_fragments = turn.opened.get("findings_join_numbered_fragments") is True
+    sources = _recorded_source_ranges(db, turn, join_fragments=join_fragments)
+    available = _available_rows(turn, sources, ranges, join_fragments=join_fragments)
     if not available:
         return None
     policy = {**policy, "prompt_version": EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
@@ -247,9 +275,13 @@ def verify_local_turn_findings(turn_id, manifest):
     with journal.transaction() as db:
         db.execute("BEGIN")
         turn.load_in(db, through=timeline["journal_tail"])
-    if not turn.closed or not turn.steps:
-        raise ValueError("Choose a completed, recorded Lite turn to verify findings.")
-    verdict = turn.closed.get("required_findings")
-    if verdict and verdict["manifest_sha256"] == contract_digest(manifest):
-        return verdict
-    return _verdict(turn, manifest, _observed_ranges(timeline), turn.closed, timeline["journal_tail"])
+        if not turn.closed or not turn.steps:
+            raise ValueError("Choose a completed, recorded Lite turn to verify findings.")
+        verdict = turn.closed.get("required_findings")
+        if verdict and verdict["manifest_sha256"] == contract_digest(manifest):
+            return verdict
+        sources = _observed_ranges(timeline)
+        join_fragments = manifest.get("join_numbered_fragments", True)
+        for receipt, spans in _recorded_source_ranges(db, turn, join_fragments=join_fragments).items():
+            sources[receipt].extend(span for span in spans if span not in sources[receipt])
+        return _verdict(turn, manifest, sources, turn.closed, timeline["journal_tail"], join_fragments=join_fragments)

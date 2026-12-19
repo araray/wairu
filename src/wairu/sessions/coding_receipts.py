@@ -892,6 +892,11 @@ class CodingReceipts(JournalWriter):
                         or body.get("headless_prompt_version") not in HEADLESS_PROMPT_VERSIONS):
                     raise ValueError("Required findings need a recorded headless Lite turn")
                 finding_contract(body["required_findings"])
+            if "findings_join_numbered_fragments" in body and (
+                body["findings_join_numbered_fragments"] is not True or "required_findings" not in body
+                or not body["required_findings"].get("join_numbered_fragments", True)
+            ):
+                raise ValueError("Invalid findings source fragment policy")
             if "findings_repair_limit" in body and ("required_findings" not in body
                     or type(limit := body["findings_repair_limit"]) is not int or not 0 <= limit < 2**63):
                 raise ValueError("Invalid required findings repair allowance")

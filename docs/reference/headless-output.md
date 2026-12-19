@@ -181,9 +181,13 @@ quoted source or `expected_value` for an exact JSON string, integer or boolean.
 Wairu supplies the answer format and the check questions to the model.
 
 The final payload includes `required_findings` and the model's answer. Each
-citation must match complete numbered source feedback delivered in the turn.
-The verdict survives a restart and requires no trace file. Resume with
-`--resume-turn TURN_ID` to use the pinned manifest. Passing
+citation must match a complete numbered line delivered in the turn. A new
+turn can reconstruct that line from multiple observed pages of the same
+revision. Gaps and conflicting fragments leave the source unavailable.
+The report records the receipts used for the citation. Set
+`"join_numbered_fragments": false` in the manifest to require whole lines
+from a single page. The verdict survives a restart and requires no trace
+file. Resume with `--resume-turn TURN_ID` to use the pinned policy. Passing
 `--require-findings` again asserts that the manifest matches.
 
 When the draft has check failures and Wairu has usable source feedback,

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from wairu.plugins.line_reader import numbered_row_fragments, snapshot_line_page
 from wairu.sessions.swarm_findings import check_findings_from_rows, findings_pass
 from wairu.sessions.turn_findings import _available_rows, _observed_ranges, finding_contract
 
@@ -57,3 +58,40 @@ def test_foreground_findings_use_complete_rows_from_returned_requests(tmp_path):
     assert finding["issue"] == "source_unavailable"
     timeline["events"].insert(1, event("returned", feedback(3)))
     assert _available_rows(turn, _observed_ranges(timeline), ranges) == {(1, 7): ([3, 9], "def solve():")}
+
+
+def test_join_only_consistent_observed_pages_with_complete_line_coverage(tmp_path):
+    path = tmp_path / "source.py"
+    revision = "sha256:" + "b" * 64
+    text = "é prefix enable()"
+    prefix = snapshot_line_page(path, [text], revision, 1, 1, 0, 14)
+    column = prefix["next_read"]["column_offset"]
+    suffix = snapshot_line_page(path, [text], revision, 1, 1, column, 14)
+    span = {"path": path.name, "revision": revision, "lines": [1, 1]}
+    ranges = [{"path": path.name, "revision": revision, "start": 1, "end": 1}]
+
+    def execution(page):
+        return {"executed": True, "result": {"tool_name": "read_file_lines", "file_page": True,
+                                             "success": True, "result": page}}
+
+    turn = SimpleNamespace(workspace=str(tmp_path), results={"start": execution(prefix), "end": execution(suffix)},
+                           result_sequences={"start": 2, "end": 6})
+    observed = {2: [span], 6: [span]}
+    assert not _available_rows(turn, observed, ranges)
+    assert not _available_rows(turn, {6: [span]}, ranges, join_fragments=True)
+    assert _available_rows(turn, observed, ranges, join_fragments=True) == {(1, 1): ([2, 6], text)}
+    batch = {"executed": True, "result": {"tool_name": "read_file_ranges", "classify_source_ranges": True,
+                                          "success": True, "result": {"results": [prefix, suffix]}}}
+    turn.results["batch"], turn.result_sequences["batch"] = batch, 7
+    assert _available_rows(turn, {7: [span]}, ranges, join_fragments=True) == {(1, 1): ([7], text)}
+    bad_cursor = {**prefix, "next_read": {**prefix["next_read"], "column_offset": column + 1}}
+    assert not list(numbered_row_fragments(bad_cursor))
+    gap = snapshot_line_page(path, [text], revision, 1, 1, column + 1, 14)
+    turn.results["end"] = execution(gap)
+    assert not _available_rows(turn, observed, ranges, join_fragments=True)
+    turn.results["end"] = execution({**suffix, "revision": "sha256:" + "c" * 64})
+    assert not _available_rows(turn, observed, ranges, join_fragments=True)
+    turn.results["end"] = execution(suffix)
+    turn.results["conflict"] = execution(snapshot_line_page(path, [text[:-1] + "!"], revision, 1, 1, column, 14))
+    turn.result_sequences["conflict"] = 8
+    assert not _available_rows(turn, {**observed, 8: [span]}, ranges, join_fragments=True)

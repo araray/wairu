@@ -1291,6 +1291,8 @@ def print_command(
                         **({"native_response_repair": True} if native_response_repair else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"required_findings": required_findings} if required_findings is not None else {}),
+                        **({"findings_join_numbered_fragments": True} if required_findings is not None
+                           and required_findings.get("join_numbered_fragments", True) else {}),
                         **({"findings_repair_limit": findings_repair_limit} if findings_repair_limit is not None else {}),
                         **({"findings_repair_excerpt_bytes": findings_repair_excerpt_bytes}
                            if findings_repair_excerpt_bytes is not None else {}),

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from wairu.plugins.line_reader import complete_numbered_rows
+from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
 from wairu.sessions.saved_text_reads import exact_saved_numbered_feedback
 from wairu.sessions.worktree_read_context import exact_native_numbered_feedback, native_numbered_pages
 
@@ -246,15 +246,20 @@ def source_span(path, root: Path, revision, first, last):
     return {"path": relative.as_posix(), "revision": revision, "lines": [first, last]}
 
 
-def numbered_source_span(page, root: Path):
-    """Project only complete rows of a revision-bound native file page."""
+def numbered_source_span(page, root: Path, *, include_fragments=False):
+    """Project a revision-bound native page, with partial rows only when requested."""
+    if include_fragments:
+        fragments = list(numbered_row_fragments(page))
+        if not fragments:
+            return None
+        return source_span(page["path"], root, page["revision"], fragments[0][0], fragments[-1][0])
     if complete := complete_numbered_rows(page):
         first, rows = complete
         return source_span(page["path"], root, page["revision"], first, first + len(rows) - 1)
     return None
 
 
-def worker_source_ranges(basis, receipts, root: Path, *, saved_sources=None) -> dict[int, list[dict]]:
+def worker_source_ranges(basis, receipts, root: Path, *, saved_sources=None, include_fragments=False) -> dict[int, list[dict]]:
     ranges = {}
     for sequence in basis.get("source_read_sequences", ()):
         kind, body = receipts.get(sequence, (None, {}))
@@ -262,7 +267,8 @@ def worker_source_ranges(basis, receipts, root: Path, *, saved_sources=None) -> 
             continue
         if saved_sources and (span := saved_sources.get(sequence)):
             ranges[sequence] = [span]
-        elif spans := [span for _, page in native_numbered_pages(body) if (span := numbered_source_span(page, root))]:
+        elif spans := [span for _, page in native_numbered_pages(body)
+                       if (span := numbered_source_span(page, root, include_fragments=include_fragments))]:
             ranges[sequence] = spans
     return ranges
 
