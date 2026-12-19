@@ -6667,15 +6667,17 @@ class ToolDispatcher:
                         active_ancestry, prepared_options["active_history_handoff"], retired_active,
                     )
             traced_inputs = None
-            traced_feedback = None
+            foreground_feedback = None
+            require_findings = "required_findings" in receipts.opened
+            trace_foreground = self._recorder and self._recorder.captures_foreground_inputs
             if worker_turn and self._recorder and self._recorder.captures_worker_inputs:
                 from wairu.sessions.trace_worker_inputs import worker_input_probe
 
                 traced_inputs = worker_input_probe(receipts, step, system_prompt, attempt_text, prepared_options)
-            elif self._recorder and self._recorder.captures_foreground_inputs:
+            elif require_findings or trace_foreground:
                 from wairu.sessions.trace_feedback import foreground_feedback_probe
 
-                traced_feedback = foreground_feedback_probe(receipts, step, prepared_options)
+                foreground_feedback = foreground_feedback_probe(receipts, step, prepared_options)
             traced_system = None
             if self._recorder and self._recorder.captures_foreground_inputs and receipts.headless_prompt is not None:
                 from wairu.sessions.headless_prompt import headless_prompt_text
@@ -6746,7 +6748,7 @@ class ToolDispatcher:
                         ancestry=ancestry, active_ancestry=active_ancestry, local_ancestry=local_ancestry,
                         model_start=(step, receipts.tail),
                         **({"worker_input": traced_inputs} if traced_inputs is not None else {}),
-                        **({"foreground_feedback": traced_feedback} if traced_feedback is not None else {}),
+                        **({"foreground_feedback": foreground_feedback} if trace_foreground and foreground_feedback else {}),
                         **({"headless_prompt": traced_system} if traced_system is not None else {}),
                     ) if self._recorder else nullcontext()
                 ):
@@ -6811,6 +6813,7 @@ class ToolDispatcher:
                     with tracked_capacity, throttle.tracking() if throttle else nullcontext(), accounting:
                         async with live, record_provider_outcomes(
                             receipts, step, receipts.tail, on_stream_drain=cutoff.received if cutoff is not None else None,
+                            feedback_probe=foreground_feedback if require_findings else None,
                         ):
                             dispatch_options = prepared_options
                             if verifier_cache:

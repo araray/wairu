@@ -29,7 +29,7 @@ REPAIR_SPELL = "wairu/headless/response_repair"
 
 
 def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None, checkpoint=False, check_tail_lines=None,
-                            check_timeout=None, check_guidance=None, scoped_verifier=False):
+                            check_timeout=None, check_guidance=None, scoped_verifier=False, required_findings=None):
     spells = {
         "base": runtime.capture_spell(BASE_SPELL, system=True),
         "continuation": runtime.capture_spell(CONTINUATION_SPELL),
@@ -46,6 +46,10 @@ def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None
         spells["schema"] = runtime.capture_spell(SCHEMA_SPELL, schema=schema.text)
         spells["repair"] = runtime.capture_spell(REPAIR_SPELL)
     body = {"version": HEADLESS_PROMPT_VERSION, "spells": spells, "tools_text": tools_text}
+    if required_findings is not None:
+        from wairu.sessions.turn_findings import required_findings_prompt
+
+        body["findings_text"] = required_findings_prompt(required_findings)
     return with_headless_recall(body, recall) if recall is not None else body
 
 
@@ -60,13 +64,17 @@ def with_headless_recall(body, recall):
     return body
 
 
-def validate_headless_prompt(body, *, version, query, required_check, structured):
+def validate_headless_prompt(body, *, version, query, required_check, structured, required_findings=None):
     expected = {"base", "continuation"}
     if required_check:
         expected.add("check")
     if structured:
         expected.update(("schema", "repair"))
     fields = {"version", "spells", "tools_text"}
+    if required_findings is not None:
+        fields.add("findings_text")
+        if not isinstance(body.get("findings_text"), str) or not body["findings_text"].strip():
+            raise ValueError("Missing recorded findings instructions")
     if version in HEADLESS_RECALL_PROMPT_VERSIONS:
         fields.update(("memory_text", "memory_recall"))
     if version in HEADLESS_TASK_PROMPT_VERSIONS:
@@ -112,6 +120,8 @@ def headless_prompt_text(body):
     if body["tools_text"]:
         sections.append(body["tools_text"])
     sections.extend(spells[key]["text"] for key in ("check", "schema") if key in spells)
+    if "findings_text" in body:
+        sections.append(body["findings_text"])
     if block := body.get("memory_text"):
         sections.append(block)
     return "\n\n".join(sections)

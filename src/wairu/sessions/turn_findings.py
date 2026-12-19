@@ -7,8 +7,18 @@ from wairu.plugins.line_reader import complete_numbered_rows
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_evidence import validate_required_reads
-from wairu.sessions.swarm_findings import check_findings_from_rows, finding_progress, findings_pass, validate_member_findings
+from wairu.sessions.swarm_findings import (
+    FINDING_PROMPT_VERSION,
+    check_findings_from_rows,
+    finding_progress,
+    finding_prompt,
+    findings_pass,
+    valid_finding_report,
+    validate_member_findings,
+)
 from wairu.sessions.worktree_read_context import native_numbered_pages
+
+EXIT_REQUIRED_FINDINGS_MISSING = 12
 
 
 def finding_contract(manifest):
@@ -58,14 +68,19 @@ def _complete_lines(root, result, span):
                 yield line, row.partition("|")[2]
 
 
-def _available_rows(turn, timeline, ranges):
+def required_findings_prompt(manifest):
+    policy, ranges = finding_contract(manifest)
+    return finding_prompt({**policy, "prompt_version": FINDING_PROMPT_VERSION}, ranges, completion_required=False)
+
+
+def _available_rows(turn, source_ranges, ranges):
     results = {sequence: turn.results[key] for key, sequence in turn.result_sequences.items()}
     root = Path(turn.workspace)
     scopes = defaultdict(list)
     for index, scope in enumerate(ranges, 1):
         scopes[scope["path"], scope["revision"]].append((index, scope["start"], scope["end"]))
     lines, conflicts = {}, set()
-    for receipt, spans in _observed_ranges(timeline).items():
+    for receipt, spans in source_ranges.items():
         if not spans or (result := results.get(receipt)) is None:
             continue
         for span in spans:
@@ -85,11 +100,77 @@ def _available_rows(turn, timeline, ranges):
     return {location: row for location, row in lines.items() if location not in conflicts}
 
 
+def _verdict(turn, manifest, source_ranges, payload, through):
+    policy, ranges = finding_contract(manifest)
+    available = _available_rows(turn, source_ranges, ranges)
+    answer = _answer(payload)
+    locations = {(ranges[index - 1]["path"], ranges[index - 1]["revision"], line) for index, line in available}
+    report = check_findings_from_rows(policy, ranges, available, answer, completion_required=False)
+    return {**_report_header(turn, manifest, through, report), "observed_lines": len(locations)}
+
+
+def _answer(payload):
+    if payload.get("output_truncated") or payload.get("response_validation", {}).get("reason"):
+        return ""
+    return payload.get("response", "")
+
+
+def _report_header(turn, manifest, through, report):
+    return {
+        "schema": "wairu.turn.findings.v1", "turn_id": turn.id, "through": through,
+        "status": "verified" if findings_pass(report) else "incomplete",
+        "manifest_sha256": contract_digest(manifest), "ranges": manifest["ranges"],
+        **finding_progress(report), "report": report,
+    }
+
+
+def required_turn_findings(db, turn, payload):
+    """Verify native feedback from completed routes preceding this turn's close."""
+    from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
+    from wairu.sessions.trace_worker_handoff import saved_numbered_quote_sources
+    from wairu.sessions.trace_worker_inputs import worker_source_ranges
+
+    results = {sequence: ("tool.result", turn.results[key]) for key, sequence in turn.result_sequences.items()}
+    observed = set()
+    for attempt, outcome in provider_outcomes_for_turn_in(db, turn.id).items():
+        if attempt > turn.tail:
+            continue
+        for route in outcome["routes"]:
+            observed.update(sequence for sequence in route.get("numbered_feedback", ()) if sequence < attempt
+                            and sequence in results and results[sequence][1]["step"] == outcome["step"] - 1)
+    root = Path(turn.workspace)
+    archived = {span["saved_text"]["receipt"]: span for _, span in saved_numbered_quote_sources(turn, root).values()}
+    source_ranges = worker_source_ranges({"source_read_sequences": sorted(observed)}, results, root, saved_sources=archived)
+    return _verdict(turn, turn.opened["required_findings"], source_ranges, payload, turn.tail)
+
+
+def read_required_turn_findings(turn, payload):
+    with turn.journal.transaction() as db:
+        db.execute("BEGIN")
+        return required_turn_findings(db, turn, payload)
+
+
+def valid_closed_findings(turn, payload, through):
+    manifest = turn.opened.get("required_findings")
+    if manifest is None:
+        return "required_findings" not in payload
+    verdict = payload.get("required_findings")
+    if not isinstance(verdict, dict) or not valid_finding_report(
+        verdict.get("report"), finding_contract(manifest)[0], _answer(payload),
+    ):
+        return False
+    lines = verdict.get("observed_lines")
+    return (type(lines) is int and lines >= 0
+            and contract_digest(verdict) == contract_digest({
+                **_report_header(turn, manifest, through, verdict["report"]), "observed_lines": lines,
+            }))
+
+
 def verify_local_turn_findings(turn_id, manifest):
     """Evaluate one closed Lite turn in the journal snapshot covered by its timeline."""
     from wairu.sessions.trace_timeline import inspect_local_timeline
 
-    policy, ranges = finding_contract(manifest)
+    finding_contract(manifest)
     journal, workspace = default_journal(), str(Path.cwd().resolve())
     timeline = inspect_local_timeline([], turn_id=turn_id)
     turn = CodingReceipts(journal, workspace, timeline["turn_id"])
@@ -98,13 +179,7 @@ def verify_local_turn_findings(turn_id, manifest):
         turn.load_in(db, through=timeline["journal_tail"])
     if not turn.closed or not turn.steps:
         raise ValueError("Choose a completed, recorded Lite turn to verify findings.")
-    answer = "" if turn.closed.get("output_truncated") else turn.closed.get("response", "")
-    available = _available_rows(turn, timeline, ranges)
-    locations = {(ranges[index - 1]["path"], ranges[index - 1]["revision"], line) for index, line in available}
-    report = check_findings_from_rows(policy, ranges, available, answer, completion_required=False)
-    return {
-        "schema": "wairu.turn.findings.v1", "turn_id": turn.id, "through": timeline["journal_tail"],
-        "status": "verified" if findings_pass(report) else "incomplete",
-        "manifest_sha256": contract_digest(manifest), "ranges": ranges, "observed_lines": len(locations),
-        **finding_progress(report), "report": report,
-    }
+    verdict = turn.closed.get("required_findings")
+    if verdict and verdict["manifest_sha256"] == contract_digest(manifest):
+        return verdict
+    return _verdict(turn, manifest, _observed_ranges(timeline), turn.closed, timeline["journal_tail"])

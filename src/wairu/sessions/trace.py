@@ -734,15 +734,9 @@ class TraceRecorder:
                         if brief_probe is not None and "prepared_query_observer" in supported:
                             options["prepared_query_observer"] = observe_query
                 if feedback and "feedback_probes" in supported:
-                    from llmcore.routing.context_manifest import (
-                        PreparedFeedbackProbe,
-                        prepared_text_identity,
-                    )
+                    from wairu.sessions.trace_feedback import prepared_feedback_probes
 
-                    options["feedback_probes"] = tuple(
-                        PreparedFeedbackProbe(message, request, call, prepared_text_identity(key, content))
-                        for message, request, call, content in feedback
-                    )
+                    options["feedback_probes"] = prepared_feedback_probes(feedback, key)
                     if foreground is not None:
                         foreground_selected = len(feedback)
                 if worker_input is not None and self._worker_history and "history_probes" in supported:

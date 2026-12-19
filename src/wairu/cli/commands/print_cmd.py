@@ -271,6 +271,7 @@ def print_command(
     tool_schema_budget_override: int | None = None,
     require_check: str | None = None,
     require_edit: list[str] | None = None,
+    require_findings_path: Path | None = None,
     reserve_check_round: bool = False,
     check_tail_lines: int | None = None,
     check_timeout: int | None = None,
@@ -352,6 +353,22 @@ def print_command(
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
+    required_findings = None
+    if require_findings_path is not None:
+        from wairu.sessions.swarm_submissions import read_manifest
+        from wairu.sessions.turn_findings import finding_contract
+
+        if darwin_recording is not None or preview_context or engine not in (None, "lite"):
+            print("Error: --require-findings requires a recorded headless Lite turn.", file=sys.stderr)
+            return EXIT_FATAL
+        try:
+            required_findings = read_manifest(require_findings_path, "foreground finding")
+            finding_contract(required_findings)
+        except (OSError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_FATAL
+        if resume_turn is None:
+            engine, record_turn = "lite", True
     if darwin_recording is not None:
         if darwin_recording.writer.category == INTERACTIVE_DARWIN_RECORDING:
             print("Error: Reopen this interactive turn with wairu run --resume-turn ID.", file=sys.stderr)
@@ -942,6 +959,10 @@ def print_command(
                 spec_workflow_scope = receipts.opened.get("spec_workflow_scope")
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                pinned_findings = receipts.opened.get("required_findings")
+                if required_findings is not None and contract_digest(required_findings) != contract_digest(pinned_findings):
+                    raise UnsettledTurn("contract_changed", "Resume with the originally recorded findings manifest")
+                required_findings = pinned_findings
                 headless_cancellation = receipts.cancellation_enabled
                 headless_pause = receipts.opened.get("headless_pause") is True
                 if review_tools and receipts.opened.get("headless_review") is not True:
@@ -1131,6 +1152,7 @@ def print_command(
                     **({"compact_tool_annotations": True} if compact_tool_annotations else {}),
                     **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
+                    **({"required_findings": required_findings} if required_findings is not None else {}),
                     **({"reserve_check_round": True} if reserve_check_round else {}),
                     **check_fields,
                     **tool_limits,
@@ -1241,6 +1263,7 @@ def print_command(
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"native_response_repair": True} if native_response_repair else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
+                        **({"required_findings": required_findings} if required_findings is not None else {}),
                         **({"required_edit_paths": required_edit_paths,
                             "required_edit_version": REQUIRED_EDIT_CHECK_GUIDANCE_VERSION if require_check else REQUIRED_EDIT_VERSION}
                            if required_edit_paths else {}),
@@ -2169,6 +2192,7 @@ async def _run_headless(
                 checkpoint=("check_after_rounds" in receipts.opened and "check_checkpoint_command" not in receipts.opened),
                 check_tail_lines=check_tail_lines, check_timeout=check_timeout,
                 check_guidance=check_guidance, scoped_verifier=scoped_verifier,
+                required_findings=receipts.opened.get("required_findings"),
             )
         continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(
@@ -2543,6 +2567,11 @@ async def _record_headless_result(receipts, payload, *, check_charge=None):
             payload["spec_verification"] = await asyncio.to_thread(observe_spec_completion, receipts, check)
     if "required_edit_paths" in receipts.opened:
         payload.update(await asyncio.to_thread(required_edit_completion, receipts))
+    if "required_findings" in receipts.opened:
+        from wairu.sessions.turn_findings import read_required_turn_findings
+
+        payload["required_findings"] = await asyncio.to_thread(read_required_turn_findings, receipts, payload)
+
     def verify(db):
         if receipts.steering_enabled:
             require_steering_drained(db, receipts)
@@ -2586,6 +2615,7 @@ def _emit_headless(
 ) -> int:
     from wairu.spec_verification import spec_completion_failed, spec_completion_notices
     from wairu.sessions.required_edits import EXIT_REQUIRED_EDIT_MISSING, required_edit_notice
+    from wairu.sessions.turn_findings import EXIT_REQUIRED_FINDINGS_MISSING
 
     validation = payload.get("response_validation", {})
     invalid = validation.get("status") == "invalid_response"
@@ -2596,6 +2626,10 @@ def _emit_headless(
     missing_edits = edits and edits["status"] == "missing"
     if missing_edits:
         print(required_edit_notice(edits), file=sys.stderr)
+    findings = payload.get("required_findings")
+    missing_findings = findings and findings["status"] != "verified"
+    if missing_findings:
+        print(f"Required findings incomplete ({findings['verified']}/{findings['required']} verified).", file=sys.stderr)
     spec_check = payload.get("spec_verification")
     if check and (check["status"] != "passed" or check.get("reconfirmed_edit_inputs")):
         detail = (required_check_summary(check) if check.get("unconfirmed_edit_inputs") or check.get("reconfirmed_edit_inputs")
@@ -2645,6 +2679,8 @@ def _emit_headless(
         return EXIT_REQUIRED_CHECK_FAILED
     if empty_response:
         return EXIT_OUTPUT_TRUNCATED
+    if stop_code == EXIT_OK and missing_findings:
+        return EXIT_REQUIRED_FINDINGS_MISSING
     return stop_code
 
 

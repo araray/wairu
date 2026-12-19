@@ -2,7 +2,7 @@ import json
 from types import SimpleNamespace
 
 from wairu.sessions.swarm_findings import check_findings_from_rows, findings_pass
-from wairu.sessions.turn_findings import _available_rows, finding_contract
+from wairu.sessions.turn_findings import _available_rows, _observed_ranges, finding_contract
 
 
 def test_foreground_findings_use_complete_rows_from_returned_requests(tmp_path):
@@ -38,7 +38,7 @@ def test_foreground_findings_use_complete_rows_from_returned_requests(tmp_path):
         {"kind": "turn.closed"},
         event("returned", feedback(3)),
     ]}
-    available = _available_rows(turn, timeline, ranges)
+    available = _available_rows(turn, _observed_ranges(timeline), ranges)
     assert available == {(1, 7): ([9], "def solve():")}
     response = json.dumps({"findings": [{"id": "definition", "claim": "Definition", "value": "def solve():",
                                         "citation": {"range": 1, "line": 7, "quote": "def solve():"}}]})
@@ -47,4 +47,4 @@ def test_foreground_findings_use_complete_rows_from_returned_requests(tmp_path):
     [finding] = check_findings_from_rows(policy, ranges, available, bad, completion_required=False)["findings"]
     assert finding["issue"] == "source_unavailable"
     timeline["events"].insert(1, event("returned", feedback(3)))
-    assert _available_rows(turn, timeline, ranges) == {(1, 7): ([3, 9], "def solve():")}
+    assert _available_rows(turn, _observed_ranges(timeline), ranges) == {(1, 7): ([3, 9], "def solve():")}

@@ -20,6 +20,25 @@ class FeedbackProbe:
     feedback: tuple = field(repr=False)
 
 
+def prepared_feedback_probes(feedback, key):
+    from llmcore.routing.context_manifest import PreparedFeedbackProbe, prepared_text_identity
+
+    return tuple(PreparedFeedbackProbe(message, request, call, prepared_text_identity(key, content))
+                 for message, request, call, content in feedback)
+
+
+def matched_numbered_feedback(manifest, count, probe):
+    selected = probe.basis["selection"]
+    try:
+        matches = adapter_feedback_matches(manifest, count, len(selected))
+    except (AttributeError, TypeError, ValueError):
+        return []
+    if matches is None:
+        return []
+    return sorted(row["result_sequence"] for row, match in zip(selected, matches, strict=True)
+                  if match["status"] == "matched" and (row.get("exact_native_lines") or row.get("exact_saved_lines")))
+
+
 def foreground_feedback_probe(receipts, step, options):
     messages = options.get("extra_messages") or ()
     if step < 1 or len(messages) < 2 or messages[0].role != "assistant":

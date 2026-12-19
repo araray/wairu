@@ -115,6 +115,7 @@ last visible tool succeeded.
 9   required_check_failed  → read required_check; fix and run a new turn
 10  paused                 → an operator paused it; resume only when told
 11  required_edit_missing  → examine required_edits.missing, recorded diff and live files before retrying
+12  required_findings_missing → read result.required_findings.report and review the failed citation or value checks
 130 interrupted/cancelled  → an operator stopped it; do not restart unprompted
 ```
 

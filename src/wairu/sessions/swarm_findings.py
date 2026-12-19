@@ -84,7 +84,7 @@ def _dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def finding_prompt(policy, ranges, review=None):
+def finding_prompt(policy, ranges, review=None, *, completion_required=True):
     """Render a reproducible instruction from the original policy and sealed correction."""
     scope = [{"range": index, "path": row["path"], "revision": row["revision"], "lines": [row["start"], row["end"]],
               **({"side": row["committed_source"]["side"]} if "committed_source" in row else {})}
@@ -103,7 +103,8 @@ def finding_prompt(policy, ranges, review=None):
                      'Use the requested JSON type for each value. For a check without a value, include its ID, claim and citation.')
     lines = [
         "Required findings for this assignment.",
-        "Finish with one JSON object (a final JSON code block also works), then " + GOAL_COMPLETE + " on its own line.",
+        "Finish with one JSON object (a final JSON code block also works)"
+        + (f", then {GOAL_COMPLETE} on its own line." if completion_required else "."),
         example,
         placement,
         ('Copy source-literal values from their quotes. Derive typed values from the assignment and its source evidence.'

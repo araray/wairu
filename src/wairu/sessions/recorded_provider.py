@@ -48,6 +48,7 @@ from wairu.sessions.trace_context import (
 )
 from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _PHASE_ORDER, provider_fields, valid_native_input
+from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK
 
 logger = logging.getLogger(__name__)
 DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE = 8
@@ -73,6 +74,7 @@ _ROUTE_ATTACHMENTS = {
     "stream_drain": "stream_drain",
     "native_input": "native_input",
     "route_transport_failures": "transport_failure",
+    "numbered_feedback": "numbered_feedback",
 }
 _ATTACHED_FIELDS = frozenset(_ROUTE_ATTACHMENTS.values())
 _STREAM_PAYLOAD_FIELDS = {"reasoning": "reasoning_chunks", "text": "text_chunks", "tool_call": "tool_call_chunks"}
@@ -106,20 +108,23 @@ class RecordedProviderAttempt:
 class ProviderObservation:
     """Collect bounded observations for one dispatched model request."""
 
-    def __init__(self, checkpoint, *, first_text=None, on_stream_drain=None, prepared_counts=False, started_ns=None):
+    def __init__(self, checkpoint, *, first_text=None, on_stream_drain=None, prepared_counts=False, started_ns=None,
+                 feedback_probe=None):
         self.resolved = None
         self._current = None
+        self._numbered_feedback = None
         self._checkpoint = checkpoint
         self.first_text = first_text
         self._on_stream_drain = on_stream_drain
         self.prepared_counts = prepared_counts
         self.started_ns = started_ns
+        self.feedback_probe = feedback_probe
         self.routes = deque(maxlen=_LIMIT)
         self.count = 0
         self._wire = HttpProjection()
         self._wire_capability = None
 
-    def observe(self, event):
+    def observe(self, event, *, feedback_probe=None):
         try:
             fields = provider_fields(event)
         except ValueError:
@@ -129,6 +134,7 @@ class ProviderObservation:
         phase = fields["phase"]
         if phase == "resolved":
             self.resolved = identity, stamp
+            self._numbered_feedback = None
             self._wire.attempts.clear()
             self._wire_capability = None
             self._current = {
@@ -152,6 +158,12 @@ class ProviderObservation:
                 if phase == "adapter_entered":
                     self._wire_capability = fields.get("http_observation")
                     messages = fields.get("messages")
+                    if feedback_probe is not None:
+                        from wairu.sessions.trace_feedback import matched_numbered_feedback
+
+                        self._numbered_feedback = matched_numbered_feedback(
+                            getattr(event, "context_manifest", None), messages, feedback_probe,
+                        )
                     packing = observed_packing_fields(getattr(event, "context_packing", None), messages)
                     if not packing:
                         packing = context_packing_fields(getattr(event, "context_manifest", None), messages)
@@ -185,12 +197,15 @@ class ProviderObservation:
                 route["dispatch_timing"] = self._current["dispatch_timing"]
             if "phases" in route and "client_timing" in self._current:
                 route["client_timing"] = self._current["client_timing"]
+            if self._numbered_feedback and route["outcome"] == "returned" and "phases" in route:
+                route["numbered_feedback"] = self._numbered_feedback
         for key in ("status_code", "status_source", "transport_failure"):
             if key in fields:
                 route[key] = fields[key]
         if active:
             self._attach_wire(route, self._wire.attempts.pop(identity[1], None))
             self._current = self.resolved = None
+            self._numbered_feedback = None
         if _valid_route(route):
             self.count += 1
             self.routes.append(route)
@@ -435,12 +450,21 @@ def _valid_route(route):
         and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
         and ("native_input" not in route or valid_native_input(route["native_input"]))
         and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
+        and ("numbered_feedback" not in route or _valid_numbered_feedback(route["numbered_feedback"], route))
         and ("dispatch_timing" not in route or _valid_dispatch_timing(route["dispatch_timing"], route.get("phases")))
         and ("context_packing" not in route or _valid_route_packing(route["context_packing"], route))
         and ("stream_activity" not in route or _valid_stream_activity(route["stream_activity"]))
         and ("stream_drain" not in route or _valid_stream_drain(route["stream_drain"], route))
         and ("client_timing" not in route or _valid_client_timing(route["client_timing"], route))
     )
+
+
+def _valid_numbered_feedback(values, route):
+    return (route["outcome"] == "returned"
+            and any(row["phase"] == "adapter_entered" for row in route.get("phases", ()))
+            and isinstance(values, list) and 0 < len(values) <= MAX_FEEDBACK
+            and all(type(value) is int and 0 < value < 2**63 for value in values)
+            and values == sorted(set(values)))
 
 
 def _valid_phases(phases, duration, outcome):
@@ -500,6 +524,7 @@ def observe_provider_options(method, options, observation: ProviderObservation):
     prior_progress = getattr(policy, "http_progress_observer", None)
     prior_stream = getattr(policy, "stream_activity_observer", None)
     attached = False
+    feedback_probe = None
     if "attempt_context" in parameters:
         try:
             from llmcore.routing.context_manifest import AttemptContextPolicy
@@ -536,9 +561,16 @@ def observe_provider_options(method, options, observation: ProviderObservation):
                               capture_manifest=policy.capture_manifest or legacy_manifest, **preparation, **progress,
                           ))
                 attached = True
+                if observation.feedback_probe is not None and hasattr(policy, "feedback_probes"):
+                    from wairu.sessions.trace_feedback import prepared_feedback_probes
+
+                    probes = prepared_feedback_probes(observation.feedback_probe.feedback, policy.key)
+                    if not policy.feedback_probes or policy.feedback_probes == probes:
+                        policy = replace(policy, capture_manifest=True, feedback_probes=probes)
+                        feedback_probe = observation.feedback_probe
 
     def observe(event):
-        observation.observe(event)
+        observation.observe(event, feedback_probe=feedback_probe)
         if prior is not None and attached and prior_http is None and getattr(event, "http_observation", None) is not None:
             event = replace(event, http_observation=None)
         return prior(event) if prior is not None else None
@@ -651,6 +683,7 @@ async def batch_provider_checkpoints(journal: SessionJournal, limit: int):
 @asynccontextmanager
 async def record_provider_outcomes(
     writer, step, sequence, *, start_kind="attempt.started", on_stream_drain=None, prepared_counts=False,
+    feedback_probe=None,
 ):
     """Persist the latest boundary without making the provider callback wait for disk."""
     pending = task = first_text_ns = None
@@ -735,7 +768,7 @@ async def record_provider_outcomes(
 
     observation = ProviderObservation(checkpoint, first_text=first_text if start_kind == "attempt.started" else None,
                                       on_stream_drain=on_stream_drain, prepared_counts=prepared_counts,
-                                      started_ns=started_ns)
+                                      started_ns=started_ns, feedback_probe=feedback_probe)
     token = _active.set(observation)
     failure = None
     live_wait = getattr(activity, "route_wait", None)
@@ -1031,6 +1064,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["native_input"]):
                 if valid_native_input(values):
                     route["native_input"] = values
+        if "numbered_feedback" in columns:
+            for route, values in _evidence_items(result, raw, row["numbered_feedback"]):
+                if _valid_numbered_feedback(values, route):
+                    route["numbered_feedback"] = values
         if "route_transport_failures" in columns:
             for route, values in _evidence_items(result, raw, row["route_transport_failures"]):
                 if valid_route_transport_failure(values, route["outcome"], route.get("status_code")):

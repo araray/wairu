@@ -160,15 +160,36 @@ Notes:
 | 9 | `required_check_failed` | `--require-check` lacks a qualifying successful exit. | Read `required_check`. |
 | 10 | `paused` | A recorded headless turn paused (`wairu turn pause`). | `wairu --resume-turn TURN_ID`. |
 | 11 | `required_edit_missing` | A named file lacks a confirmed native change. | Compare `required_edits.missing` with `turn diff` and the live file. A reverted change or a shell-only write cannot satisfy the requirement. |
+| 12 | `required_findings_missing` | The answer missed one or more checks in `--require-findings`. | Inspect `result.required_findings.report.findings` for missing citations, unavailable source lines, and value mismatches. |
 | 130 | `interrupted` or `cancelled` | Ctrl-C or `wairu turn cancel`. | Effects already settled stay in the workspace. |
 
 A broken stdout pipe while writing JSONL turns an otherwise successful run
 into exit 1.
 
+## Required findings
+
+```sh
+wairu --require-findings findings.json --output-format jsonl \
+  -p 'Audit the source and answer the checks using numbered file reads.'
+```
+
+The manifest contains `ranges` and `checks`. Each range gives a
+workspace-relative `path`, a `sha256:…` source `revision`, and inclusive
+`start` and `end` line numbers. Each check gives an `id`, a `question`,
+and allowed one-based `ranges`. Use `literal` to require a value from the
+quoted source or `expected_value` for an exact JSON string, integer or boolean.
+Wairu supplies the answer format and the check questions to the model.
+
+The final payload includes `required_findings` and the model's answer. Each
+citation must match complete numbered source feedback delivered in the turn.
+The verdict survives a restart and requires no trace file. Resume with
+`--resume-turn TURN_ID` to use the pinned manifest. Passing
+`--require-findings` again asserts that the manifest matches.
+
 ## Recorded turn ID
 
 With recording enabled (`--record-turn`, or any flag that implies it such as
-`--require-check`, `--swarm`, `--review-tools`, `--allow-questions`,
+`--require-check`, `--require-findings`, `--swarm`, `--review-tools`, `--allow-questions`,
 `--allow-steering`, `--pin-task`, `--council-preset`), Wairu writes
 
 ```text

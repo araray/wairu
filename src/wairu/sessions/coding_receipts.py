@@ -884,6 +884,13 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "required_findings" in body:
+                from wairu.sessions.turn_findings import finding_contract
+
+                if (self.stream_category != "coding" or self.parent or body.get("parent_session")
+                        or body.get("headless_prompt_version") not in HEADLESS_PROMPT_VERSIONS):
+                    raise ValueError("Required findings need a recorded headless Lite turn")
+                finding_contract(body["required_findings"])
             if "observe_required_check_edits" in body and (
                 body["observe_required_check_edits"] is not True or self.stream_category != "coding"
                 or not body.get("required_check")
@@ -1742,6 +1749,7 @@ class CodingReceipts(JournalWriter):
             validate_headless_prompt(
                 body, version=self.opened["headless_prompt_version"], query=self.opened["prompt"],
                 required_check=self.opened.get("required_check") is not None, structured=self.response_schema is not None,
+                required_findings=self.opened.get("required_findings"),
             )
             self.headless_prompt = body
             self.headless_prompt_sequence = sequence
@@ -3558,6 +3566,11 @@ class CodingReceipts(JournalWriter):
                     expected = clean_assistant_text(expected)
                 if body.get("response") != expected:
                     raise ValueError("The closed response differs from the tool stall outcome")
+            if "required_findings" in self.opened or "required_findings" in body:
+                from wairu.sessions.turn_findings import valid_closed_findings
+
+                if not valid_closed_findings(self, body, sequence - 1):
+                    raise ValueError("The findings verdict differs from the recorded contract and response")
             self.closed = body
         elif kind == "turn.paused" and self.opened.get("headless_pause"):
             if (self.closed or self.cancelled or self.paused or set(body) != {"command_id", "at"}
@@ -4023,6 +4036,24 @@ class CodingReceipts(JournalWriter):
 
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
+
+        if kind == HEADLESS_PROMPT_EVENT and "required_findings" in self.opened:
+            from wairu.sessions.turn_findings import required_findings_prompt
+
+            if body.get("findings_text") != required_findings_prompt(self.opened["required_findings"]):
+                raise ValueError("Findings instructions differ from the admitted manifest")
+
+        if kind == "turn.closed" and "required_findings" in self.opened:
+            from wairu.sessions.turn_findings import required_turn_findings
+
+            prior_close = before_insert
+
+            def before_insert(db):
+                if prior_close is not None:
+                    prior_close(db)
+                if (contract_digest(body.get("required_findings"))
+                        != contract_digest(required_turn_findings(db, self, body))):
+                    raise ValueError("The findings verdict differs from the recorded source evidence")
 
         if kind == "attempt.started" and {"summary_source_retirement", "summary_source_snapshot"} & body.keys():
             from wairu.sessions.summary_source_retirement import verify_summary_receipts
