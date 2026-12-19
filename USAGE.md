@@ -5221,9 +5221,10 @@ armed, queued job reports `supervisor_start_deadline` as a Unix timestamp
 in `wairu jobs show`. A recorded foreground turn can reopen while its
 first supervisor is starting and continue waiting on the same job ID.
 
-For an approved recorded foreground command, Wairu can retry a supervisor
-that exits before starting the command. Set `foreground_start_retries`
-in `[wairu.plugins.jobs]` to control the allowance. The default is `1`.
+For an approved recorded foreground command, Wairu can retry when the
+supervisor exits or its launch expires before the command starts. Set
+`foreground_start_retries` in `[wairu.plugins.jobs]` to control the
+allowance. The default is `1`.
 Set it to `0` for manual recovery. Each job keeps its admitted limit and
 used count across restarts. The retry uses the original command and job ID
 after checking the approval again.
