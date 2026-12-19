@@ -769,8 +769,6 @@ class TraceRecorder:
             except ValueError:
                 return False
             if council_memory is not None:
-                if "native_input" in fields:
-                    return False
                 fields.pop("http_observation", None)
             if basis is not None and fields["phase"] == "resolved":
                 fields[f"{input_prefix}_basis"] = basis
