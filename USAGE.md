@@ -14889,9 +14889,15 @@ wairu turn dialogue SESSION_ID "release decision" --before CURSOR
 
 Recorded Lite and Darwin can also use `recall_conversation` during an
 ordinary coding turn. It reads the earlier history admitted to that
-turn. The `[wairu.history]` settings `lookup`, `lookup_candidates`,
+turn. A search result gives its turn ID, line count and the line of a
+literal match. If an exchange is clipped, the assistant can read a
+specific inclusive range with `turn_id` and `lines`, such as `30-32`.
+The range returns numbered text and the corresponding source selector.
+Use `/history read TURN_ID --lines 30-32` to inspect the same source.
+
+The `[wairu.history]` settings `lookup`, `lookup_candidates`,
 `lookup_limit` and `lookup_bytes` control availability, scan size,
-page length and encoded exchange bytes. The owner's `/history` commands
+page length and encoded bytes, including for exact ranges. The owner's `/history` commands
 remain available when the model tool is disabled.
 
 With `/swarm on --fork`, a recorded Lite turn can also share the

@@ -3,6 +3,8 @@ import json
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from wairu.sessions.darwin_dialogue import dialogue_cursor
 from wairu.sessions.dialogue_lookup import DialogueLookupPolicy, dialogue_lookup_definition, lookup_dialogue
 from wairu.sessions.journal import SessionJournal
@@ -58,6 +60,19 @@ def test_lookup_is_scoped_and_pageable_with_an_admission_boundary(tmp_path, monk
     earlier_result = asyncio.run(earlier_reader.handler(query="CAFÉ"))
     assert "navigation" not in earlier_result
     assert earlier_result["exchanges"] == first["exchanges"]
+    reader = dialogue_lookup_definition(
+        journal, workspace, parent, before_turn=active, client=scope["client"], admission=admission,
+    )
+    assert asyncio.run(reader.handler(turn_id=lite, lines="5-5"))["lines"] == [
+        {"number": 5, "text": "Café forward."},
+    ]
+    for hidden in (foreign, replaced, later, active):
+        with pytest.raises(ValueError, match="settled exchange"):
+            asyncio.run(reader.handler(turn_id=hidden, lines="1-1"))
+    with pytest.raises(ValueError, match="recognized credential"):
+        asyncio.run(reader.handler(turn_id=private, lines="1-1"))
+    with pytest.raises(ValueError, match="no search query or earlier cursor"):
+        asyncio.run(reader.handler(query="CAFÉ", turn_id=lite, lines="5-5"))
 
 
 def test_large_matches_are_clipped_near_the_literal_and_page_budget(tmp_path):
@@ -68,6 +83,35 @@ def test_large_matches_are_clipped_near_the_literal_and_page_budget(tmp_path):
     [entry] = result["exchanges"]
     assert entry["clipped"] and "NAMED-ENTRY 831" in entry["assistant"]
     assert len(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode()) <= 1024
+
+
+def test_native_lookup_recovers_exact_lines_behind_a_clipped_exchange(tmp_path):
+    journal = SessionJournal(tmp_path)
+    workspace, parent = "/checkout", "operator-thread"
+    filler = ["Café archive. " * 30] * 12
+    reference = "The approved value was 831 ms."
+    reply = "\n".join([*filler, "NAMED-ENTRY", *filler, reference, *filler])
+    anchor = _turn(journal, workspace, parent, "Check old setting", reply)
+    active = _turn(journal, workspace, parent, "What value did we approve?")
+    admission = DialogueLookupPolicy(bytes=1024).record(parent)
+    reader = dialogue_lookup_definition(journal, workspace, parent, before_turn=active, client=None, admission=admission)
+    [entry] = asyncio.run(reader.handler(query="NAMED-ENTRY"))["exchanges"]
+    assert entry["clipped"] and reference not in entry["assistant"]
+    assert entry["match_line"] == 17 and entry["line_count"] == 42
+    [reopened] = asyncio.run(reader.handler(turn_id=anchor))["exchanges"]
+    assert reopened["clipped"] and reference not in reopened["assistant"]
+    page = asyncio.run(reader.handler(turn_id=anchor, lines="30-30"))
+    assert page["lines"] == [{"number": 30, "text": reference}]
+    assert page["council_source"] == f"{anchor}@2:30-30"
+    with pytest.raises(ValueError, match="display byte allowance"):
+        asyncio.run(reader.handler(turn_id=anchor, lines="5-16"))
+    for version in (1, 2):
+        previous = dialogue_lookup_definition(
+            journal, workspace, parent, before_turn=active, client=None, admission={**admission, "version": version},
+        )
+        assert "lines" not in previous.parameters
+        [previous_entry] = asyncio.run(previous.handler(query="NAMED-ENTRY"))["exchanges"]
+        assert "line_count" not in previous_entry and "match_line" not in previous_entry
 
 
 def test_admission_cursor_changes_only_for_settled_dialogue_in_scope(tmp_path):

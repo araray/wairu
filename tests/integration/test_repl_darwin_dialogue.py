@@ -928,7 +928,8 @@ def test_native_conversation_lookup_and_owner_commands(tmp_path, monkeypatch):
             seen.add(stage)
             assert "recall_conversation" in text and "turn_id" in text
             if stage == later:
-                assert first in json.dumps(replacement.native_feedback(messages, "recall-lite"))
+                feedback = json.dumps(replacement.native_feedback(messages, "recall-lite"))
+                assert first in feedback and f"{source_turn}@" in feedback and ":5-5" in feedback
                 return lite_answer
             if "You are a reflective AI agent" in text:
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
@@ -937,6 +938,10 @@ def test_native_conversation_lookup_and_owner_commands(tmp_path, monkeypatch):
         assert any(tool["function"]["name"] == "recall_conversation" for tool in body.get("tools", ()))
         ident = "recall-lite" if stage == later else "recall-darwin"
         proposals.append(ident)
+        if stage == later:
+            schema = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "recall_conversation")
+            assert "lines" in schema["parameters"]["properties"]
+            return ident, "recall_conversation", {"turn_id": source_turn, "lines": "5-5"}
         return ident, "recall_conversation", {"query": "release references"}
 
     provider.answer = answer

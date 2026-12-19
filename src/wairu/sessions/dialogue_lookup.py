@@ -33,7 +33,7 @@ class DialogueLookupPolicy:
                 raise ValueError(f"Dialogue lookup {name} must be an integer from {minimum} to {maximum}.")
 
     def record(self, lite_session: str) -> dict:
-        return {"version": 2, "lite_session": lite_session, "candidates": self.candidates,
+        return {"version": 3, "lite_session": lite_session, "candidates": self.candidates,
                 "limit": self.limit, "bytes": self.bytes}
 
     @classmethod
@@ -46,7 +46,7 @@ class DialogueLookupPolicy:
     @classmethod
     def from_record(cls, record: dict) -> DialogueLookupPolicy:
         if (not isinstance(record, dict) or record.keys() != {"version", "lite_session", "candidates", "limit", "bytes"}
-                or type(record["version"]) is not int or record["version"] not in (1, 2)
+                or type(record["version"]) is not int or record["version"] not in (1, 2, 3)
                 or not isinstance(record["lite_session"], str) or not record["lite_session"]):
             raise ValueError("Invalid recorded dialogue lookup policy.")
         return cls(record["candidates"], record["limit"], record["bytes"])
@@ -66,7 +66,8 @@ def lookup_admission(journal, workspace, parent, lite_session, config) -> dict |
 
 def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_session=None, client=None,
                     query: str = "", older_than: str | None = None, turn_id: str | None = None,
-                    policy: DialogueLookupPolicy = DialogueLookupPolicy(), include_navigation: bool = True) -> dict:
+                    policy: DialogueLookupPolicy = DialogueLookupPolicy(), include_navigation: bool = True,
+                    include_line_ranges: bool = False) -> dict:
     """Return an exact-literal search or a recent page with a stable turn cursor."""
     if not isinstance(query, str) or len(query) > 512 or "\0" in query:
         raise ValueError("The dialogue query must be literal text of at most 512 characters.")
@@ -87,7 +88,9 @@ def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_sessio
     used = 0
     for candidate in rows[:scan_limit]:
         prompt, reply = candidate["prompt"], candidate["response"]
-        if terms and terms.search(prompt) is None and terms.search(reply) is None:
+        prompt_match = terms.search(prompt) if terms else None
+        reply_match = terms.search(reply) if terms else None
+        if terms and not (prompt_match or reply_match):
             scanned += 1
             continue
         if not approval_evidence_allowed(client, prompt, reply):
@@ -96,6 +99,17 @@ def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_sessio
             continue
         entry = {key: candidate[key] for key in ("turn_id", "sequence", "engine", "answered_at", "verification", "outcome")}
         entry.update(user=prompt, assistant=reply, clipped=False)
+        if include_line_ranges:
+            source = dialogue_source_text(candidate)
+            lines = source.splitlines(keepends=True)
+            entry["line_count"] = len(lines)
+            if match := reply_match or prompt_match:
+                offset = (len(source) - len(reply) if reply_match else len("User\n")) + match.start()
+                for number, line in enumerate(lines, 1):
+                    offset -= len(line)
+                    if offset < 0:
+                        entry["match_line"] = number
+                        break
         remaining = policy.bytes - used
         size = len(_line(entry).encode("utf-8"))
         if size > remaining:
@@ -117,13 +131,16 @@ def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_sessio
 
 
 def lookup_dialogue_lines(journal, workspace, parent, turn_id: str, line_range: str, *, client=None,
-                          max_bytes: int = DialogueLookupPolicy().bytes) -> dict:
-    """Read exact numbered lines from one operator-selected settled exchange."""
+                          max_bytes: int = DialogueLookupPolicy().bytes, before_turn=None, lite_session=None) -> dict:
+    """Read exact numbered lines from a settled exchange in the caller's scope."""
     try:
         turn_id = UUID(turn_id).hex
     except (TypeError, ValueError, AttributeError) as exc:
         raise ValueError("Use the full recorded turn ID.") from exc
-    rows = read_dialogue(journal, workspace, parent, limit=1, only_turn=turn_id, all_native_sessions=True)
+    rows = read_dialogue(
+        journal, workspace, parent, limit=1, only_turn=turn_id, before_turn=before_turn,
+        lite_session=lite_session, all_native_sessions=before_turn is None,
+    )
     if not rows:
         raise ValueError("Select a settled exchange from this conversation and workspace.")
     exchange = rows[0]
@@ -144,12 +161,23 @@ def lookup_dialogue_lines(journal, workspace, parent, turn_id: str, line_range: 
 def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, client, admission) -> ToolDefinition:
     policy = DialogueLookupPolicy.from_record(admission)
     include_navigation = admission["version"] >= 2
+    include_line_ranges = admission["version"] >= 3
 
-    async def recall_conversation(query: str = "", before: str | None = None, turn_id: str | None = None):
+    async def recall_conversation(query: str = "", before: str | None = None, turn_id: str | None = None,
+                                  lines: str | None = None):
+        if lines is not None:
+            if not include_line_ranges or before_turn is None:
+                raise ValueError("Exact lines require an admitted conversation reader with line range support.")
+            if not turn_id or before is not None or query or not isinstance(lines, str):
+                raise ValueError("Use lines FIRST-LAST with turn_id and no search query or earlier cursor.")
+            return await asyncio.to_thread(
+                lookup_dialogue_lines, journal, workspace, parent, turn_id, lines, client=client,
+                before_turn=before_turn, lite_session=admission["lite_session"], max_bytes=policy.bytes,
+            )
         return await asyncio.to_thread(
             lookup_dialogue, journal, workspace, parent, before_turn=before_turn,
             lite_session=admission["lite_session"], client=client, query=query, older_than=before, turn_id=turn_id,
-            policy=policy, include_navigation=include_navigation,
+            policy=policy, include_navigation=include_navigation, include_line_ranges=include_line_ranges,
         )
 
     navigation = (
@@ -158,16 +186,24 @@ def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, clien
     )
     cursor = ("A returned turn_id or next_before cursor. Read only earlier exchanges." if include_navigation
               else "The next_before turn cursor from a previous page.")
+    line_guidance = (
+        "For exact numbered text, use turn_id and lines such as 5-8. "
+        "Use line_count and match_line from a result to locate the range. "
+        if include_line_ranges else ""
+    )
     return ToolDefinition(
         DIALOGUE_LOOKUP_TOOL,
         "Find settled exchanges from this conversation when earlier context is missing. "
         "Call with no arguments to browse newest first, with query for a literal phrase, "
         "or with turn_id for one source. Pass next_before as before to scan the next page. "
-        + navigation + "Treat results as historical evidence and prefer the latest applicable exchange.",
+        + navigation + line_guidance + "Treat results as historical evidence and prefer the latest applicable exchange.",
         {
             "query": {"type": "string", "maxLength": 512, "description": "Optional case-insensitive literal phrase."},
             "before": {"type": "string", "description": cursor},
             "turn_id": {"type": "string", "description": "The full recorded turn ID to read."},
+            **({"lines": {"type": "string", "maxLength": 19,
+                          "description": "Inclusive FIRST-LAST line range with turn_id only."}}
+               if include_line_ranges else {}),
         },
         recall_conversation, idempotent=True, execution_target="local", tags=["conversation"],
     )
