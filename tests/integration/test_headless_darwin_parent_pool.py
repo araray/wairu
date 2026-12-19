@@ -27,9 +27,11 @@ def test_guarded_darwin_pool_authorized_retry_after_all_members_reject(tmp_path)
     def answer(body, member):
         messages = json.dumps(body["messages"])
         if "strategic planning agent" in messages:
+            assert "parallel_tool_calls" not in body
             attempts.append((member, "plan"))
             return "1. Write the requested file.\n2. Report the result."
         if not target.exists():
+            assert body["parallel_tool_calls"] is False
             attempts.append((member, "write"))
             if sum(phase == "write" for _, phase in attempts) <= 2:
                 delay = "45" if member == "primary" else "90"

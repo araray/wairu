@@ -69,6 +69,9 @@ def _attempt_fields(record: dict) -> dict:
                 "cache_write_12h_tokens", "reasoning_tokens"):
         if type(value := record.get(key)) is int and 0 <= value < 2**63:
             fields[key] = value
+    if fields.get("phase") == "think" and fields.get("outcome") == "completed":
+        if type(count := record.get("native_proposal_count")) is int and 0 < count < 2**63:
+            fields["native_proposal_count"] = count
     if "cache_write_in_prompt" in record and ((scope := record["cache_write_in_prompt"]) is None or type(scope) is bool):
         fields["cache_write_in_prompt"] = scope
     if (cost := nonnegative_usd(record.get("cost"))) is not None:

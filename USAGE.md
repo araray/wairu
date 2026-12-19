@@ -15309,6 +15309,14 @@ verifier. Set `[wairu.darwin].plan_action_budget = false` to omit this
 guidance on new turns. Recorded turns retain their setting on resume and
 calculate the allowance from the remaining segment.
 
+On compatible llmcore versions, foreground Darwin asks supporting
+providers for one native proposal per decision. Set
+`[wairu.darwin].single_native_proposal = false` to opt out on new turns.
+Recorded turns keep the setting on resume. `turn usage TURN_ID --attempts`
+shows when a confirmed reply supplied multiple proposals. Its JSON output
+includes `native_proposal_count` for verified native tool replies under
+this policy. Each iteration can consider one proposal.
+
 `turn recovery` reads the journal and prints the next
 available action. Use `--json` for the action kind and argument list. If a
 provider attempt has no confirmed outcome, its action uses the attempt

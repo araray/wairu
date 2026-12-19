@@ -31,6 +31,28 @@ from wairu.sessions.darwin_stream import (
 from wairu.sessions.manager import AutonomousSession, SessionManager
 
 
+@pytest.mark.parametrize("supported, anchor", [(True, {}), (False, {"parallel_tool_calls": False})])
+def test_guarded_pool_uses_the_selected_models_native_width(supported, anchor):
+    from wairu.sessions.darwin_parent_spending import DarwinParentSpending
+
+    selected = MagicMock()
+    selected.get_supported_parameters.return_value = {"parallel_tool_calls": {}} if supported else {}
+    spending = DarwinParentSpending.__new__(DarwinParentSpending)
+    spending._recording = SimpleNamespace(opening={"darwin_config": {"single_native_proposal": True}})
+    spending._client = SimpleNamespace(get_provider=lambda instance: {"selected": selected}[instance])
+    spending.route = lambda binding: ("adapter", "selected", "actual-model")
+    selected.stream_receipt_options.return_value = {"stream_options": {"include_usage": True}}
+
+    wire = {"tools": ["patch_file"], "stream": True, **anchor}
+    resolved = spending.offer_wire(1, wire, {"temperature": 0.3}, phase="think")
+    selected.get_supported_parameters.assert_called_once_with("actual-model")
+    assert resolved == {
+        "tools": ["patch_file"], "stream": True, "temperature": 0.3, "stream_options": {"include_usage": True},
+        **({"parallel_tool_calls": False} if supported else {}),
+    }
+    assert wire == {"tools": ["patch_file"], "stream": True, **anchor}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conflicting_trailer", [False, True])
 async def test_native_decision_verifies_fragments_and_drains_the_usage_trailer(conflicting_trailer):

@@ -547,19 +547,26 @@ class DarwinParentSpending:
                   "phase": phase, "input": digest, "iteration": iteration}
         if offer is not None:
             provider, selected_instance, selected_model = self.route({"offer": offer})
-            provider_wire = self.offer_wire(offer, wire, options)
+            provider_wire = self.offer_wire(offer, wire, options, phase=phase)
             exact = provider_request_digest(provider, selected_instance, selected_model, phase, provider_wire)
             if exact is None:
                 raise DarwinStop("guarded_parent_changed", "The selected pool member's native phase cannot be fingerprinted.")
             result.update(offer=offer, options=options, phase_input=digest, input=exact)
         return result
 
-    def offer_wire(self, offer, wire, options):
-        _, instance, _ = self.route({"offer": offer})
+    def offer_wire(self, offer, wire, options, *, phase):
+        _, instance, model = self.route({"offer": offer})
         adapter = self._client.get_provider(instance)
         if wire.get("stream") and callable(receipt := getattr(adapter, "stream_receipt_options", None)):
             wire = {**receipt(), **wire}
-        return {**options, **wire}
+        resolved = {**options, **wire}
+        if (phase == "think" and resolved.get("tools")
+                and self._recording.opening["darwin_config"].get("single_native_proposal") is True):
+            from llmcore.agents.cognitive.phases.think import single_native_proposal_options
+
+            resolved.pop("parallel_tool_calls", None)
+            resolved.update(single_native_proposal_options(adapter, model))
+        return resolved
 
     def check_pool_retry(self):
         from wairu.sessions.darwin_stream import DarwinStop

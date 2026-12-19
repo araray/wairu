@@ -1579,6 +1579,8 @@ def _format_darwin_observation(record) -> str:
     if phase := _text(record.get("phase")):
         parts.append(_display(phase.upper()))
     parts.append(record.get("outcome") or "phase usage")
+    if (proposals := record.get("native_proposal_count", 0)) > 1:
+        parts.append(f"{proposals:,} native proposals, one considered")
     if (elapsed := record.get("elapsed_ns")) is not None:
         parts.append(format_elapsed_us(elapsed // 1000))
     if stream := record.get("native_stream_timing") or record.get(NATIVE_STREAM_TIMING):

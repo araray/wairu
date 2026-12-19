@@ -352,7 +352,7 @@ async def start_recorded_darwin(
         source_history_enabled,
         withhold_unverified_history,
     )
-    from wairu.sessions.darwin_state import DARWIN_PLANNING_OPTIONS, darwin_state_option
+    from wairu.sessions.darwin_state import DARWIN_FOREGROUND_OPTIONS, darwin_state_option
     from wairu.sessions.darwin_workspace_search import SEARCH_POLICY, search_history_enabled
 
     darwin_config["retire_stale_tool_sources"] = source_history_enabled(cfg, cycle, observe_edits=observe_edits)
@@ -362,7 +362,7 @@ async def start_recorded_darwin(
         darwin_config[LIVE_SOURCE_LIMITS] = source_limits
     if withhold_unverified_history(cfg, live_checks=bool(source_limits)):
         darwin_config[UNVERIFIED_HISTORY_POLICY] = True
-    for name in ("typed_history_arguments", *DARWIN_PLANNING_OPTIONS):
+    for name in ("typed_history_arguments", *DARWIN_FOREGROUND_OPTIONS):
         if darwin_state_option(cfg, name):
             darwin_config[name] = True
     darwin_config[SEARCH_POLICY] = search_history_enabled(cfg, bool(source_limits))

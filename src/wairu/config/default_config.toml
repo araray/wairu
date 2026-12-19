@@ -141,6 +141,8 @@ resource_throttle_wait_seconds = 0.0
 # markdown_plan_steps = true
 # Include the remaining action iterations when Darwin makes or revises a plan.
 # plan_action_budget = true
+# Ask supporting providers for one tool proposal per Darwin decision.
+# single_native_proposal = true
 # Tell headless Darwin which required files still need a confirmed edit.
 # headless_named_edit_progress = true
 # Use the native decision prompt when headless Darwin sends function schemas.

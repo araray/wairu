@@ -2616,6 +2616,8 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
     workspace.mkdir()
     target = workspace / "candidate.txt"
     target.write_text("BEFORE\n")
+    untouched = workspace / "untouched.txt"
+    untouched.write_text("BEFORE\n")
     provider = Script()
     completion = replacement.completion
     failed_body = None
@@ -2639,8 +2641,13 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
 
     def cut_stream(body, selected):
         nonlocal failed_body
-        mime, payload = completion(body, selected)
-        if failed_body is None and body.get("stream") and isinstance(selected, tuple) and selected[1] == "patch_file":
+        edit = isinstance(selected, tuple) and selected[1] == "patch_file"
+        if edit:
+            selected = [selected, ("unused-edit", "patch_file", {
+                "path": untouched.name, "old_string": "BEFORE", "new_string": "EXTRA_PROPOSAL_MARKER",
+            })]
+        mime, payload = completion(body, selected, fragment_tools=edit)
+        if failed_body is None and body.get("stream") and edit:
             failed_body = body
             return mime, payload.split("\n\n", 1)[0] + "\n\n"
         return mime, payload
@@ -2661,6 +2668,7 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
         attempt = len(provider.requests)
         assert run.returncode != 0 and failed_body is not None and not provider.failures
         assert target.read_text() == "BEFORE\n" and provider.requests[-1]["body"] == failed_body
+        assert failed_body["parallel_tool_calls"] is False
 
         journal = Path(env["XDG_DATA_HOME"]) / "wairu/journal/sessions.sqlite3"
         with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True)) as database:
@@ -2670,6 +2678,7 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
             else:
                 assert not database.execute("SELECT 1 FROM sqlite_schema WHERE name='darwin_headless_stream_requests'").fetchone()
 
+        profile.write_text(profile.read_text() + "single_native_proposal = false\n")
         resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--retry-provider-at", str(attempt),
                          "--output-format", "json", timeout=100)
         if not retain_request:
@@ -2680,9 +2689,17 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
         assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
         assert provider.requests[attempt]["body"] == failed_body
         assert planning_calls == 1 and target.read_text() == "AFTER\n"
+        assert untouched.read_text() == "BEFORE\n"
         outcome = json.loads(resumed.stdout)
         assert [effect["tool"] for effect in outcome["native_effects"]] == ["patch_file"]
+        usage = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--json")
+        assert usage.returncode == 0, usage.stderr
+        attempts = {row["number"]: row for row in json.loads(usage.stdout)["requests"]}
+        assert "native_proposal_count" not in attempts[attempt]
+        assert attempts[attempt + 1]["native_proposal_count"] == 2
         with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True)) as database:
+            assert not database.execute("SELECT 1 FROM events WHERE stream=? AND body LIKE ?",
+                                        (turn, "%EXTRA_PROPOSAL_MARKER%")).fetchall()
             assert database.execute("SELECT COUNT(*) FROM darwin_headless_stream_requests").fetchone() == (0,)
             assert database.execute("""
                 SELECT json_extract(body, '$.darwin_provider_resend_of') FROM events
@@ -2933,11 +2950,12 @@ main()
 
 
 @pytest.mark.parametrize(
-    "recorded,preference,schemas",
-    [(True, None, True), (True, False, True), (True, True, False), (False, None, True)],
-    ids=["recorded-native-default", "recorded-react", "recorded-no-schemas", "unrecorded-native-default"],
+    "recorded,preference,schemas,single",
+    [(True, None, True, True), (True, False, True, True), (True, True, False, True),
+     (False, None, True, True), (True, None, True, False)],
+    ids=["recorded-native-default", "recorded-react", "recorded-no-schemas", "unrecorded-native-default", "opt-out"],
 )
-def test_headless_darwin_matches_its_decision_prompt_to_the_wire_catalog(tmp_path, recorded, preference, schemas):
+def test_headless_darwin_matches_its_decision_prompt_to_the_wire_catalog(tmp_path, recorded, preference, schemas, single):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     (workspace / "datum.txt").write_text("checked file contents\n")
@@ -2949,11 +2967,13 @@ def test_headless_darwin_matches_its_decision_prompt_to_the_wire_catalog(tmp_pat
         nonlocal catalog
         messages = json.dumps(body["messages"])
         if "strategic planning agent" in messages:
+            assert "parallel_tool_calls" not in body
             return "1. Read the requested file.\n2. Answer from its contents."
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: no\nPROGRESS: 0.5"
         native = schemas and preference is not False
         assert bool(body.get("tools")) is schemas
+        assert body.get("parallel_tool_calls") is (False if schemas and single else None)
         assert ("send one native function call" in messages) is native
         assert ("Use the ReAct format" in messages) is not native
         decisions.append(native)
@@ -2962,7 +2982,8 @@ def test_headless_darwin_matches_its_decision_prompt_to_the_wire_catalog(tmp_pat
             arguments = {"path": "datum.txt", "offset": 1, "limit": 1}
             if schemas:
                 assert any(tool["function"]["name"] == "read_file_lines" for tool in catalog)
-                return "read-datum", "read_file_lines", arguments
+                return [("read-datum", "read_file_lines", arguments),
+                        ("extra-read", "read_file_lines", {**arguments, "path": "extra.txt"})]
             return "Thought: Read the file\nAction: read_file_lines\nAction Input: " + json.dumps(arguments)
         assert body.get("tools") == catalog
         assert "checked file contents" in messages
@@ -2990,7 +3011,7 @@ main()
         config = profile.read_text()
         inventory = "" if schemas else "\n[agents.tool_inventory]\nmax_native_tool_schemas = 0\n"
         policy = "" if preference is None else f"headless_native_decision_prompt = {str(preference).lower()}\n"
-        profile.write_text(config + policy + inventory)
+        profile.write_text(config + policy + ("" if single else "single_native_proposal = false\n") + inventory)
         prompt = ["--engine", "darwin", "--allowed-tools", "read_file_lines", "-p", "Read datum.txt and quote it."]
         if recorded:
             code, expired, output, error = replacement.invoke(launcher[0], [
@@ -3000,12 +3021,20 @@ main()
             turn = next(row["turn_id"] for line in output.splitlines()
                         if (row := json.loads(line))["type"] == "turn.opened")
             flipped = str(preference is False).lower()
-            profile.write_text(config + f"headless_native_decision_prompt = {flipped}\n" + inventory)
+            profile.write_text(config + f"headless_native_decision_prompt = {flipped}\n"
+                               f"single_native_proposal = {str(not single).lower()}\n" + inventory)
             prompt = ["--resume-turn", turn]
         outcome = invoke(workspace, env, profile, *prompt, "--output-format", "json", timeout=60)
         assert outcome.returncode == 0 and not provider.failures, (provider.failures, outcome.stdout, outcome.stderr)
-        assert json.loads(outcome.stdout)["response"] == "checked file contents"
+        payload = json.loads(outcome.stdout)
+        assert payload["response"] == "checked file contents"
         assert decisions == [schemas and preference is not False] * 2
+        if recorded:
+            usage = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--json")
+            assert usage.returncode == 0, usage.stderr
+            counts = [row["native_proposal_count"] for row in json.loads(usage.stdout)["requests"]
+                      if "native_proposal_count" in row]
+            assert counts == ([2] if schemas and single else [])
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy-history", "typed-history"])

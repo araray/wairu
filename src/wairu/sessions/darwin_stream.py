@@ -447,6 +447,7 @@ class _MeteredDarwinProvider:
                 try:
                     record = self._usage.observe(provider_name, model, response, instance=self._instance,
                                                  phase=self._phase.replace(".", "_"), elapsed_ns=monotonic_ns() - started, failure=failure,
+                                                 has_tool_schemas=bool(kwargs.get("tools")),
                                                  usage_currency=getattr(self._provider, "usage_cost_currency", None))
                     if timing is not None:
                         record[NATIVE_STREAM_TIMING] = timing.receipt(confirmed=response is not None and failure is None)
@@ -508,7 +509,7 @@ class _MeteredDarwinProvider:
 
         async def dispatch(offer=None, options=None):
             member = spend.binding(checkpoint.started + 1, *coordinate, offer=offer, options=options)
-            selected_wire = spend.offer_wire(offer, wire, options) if offer is not None else wire
+            selected_wire = spend.offer_wire(offer, wire, options, phase=self._phase) if offer is not None else wire
             return await self._dispatch_guarded(
                 member, checkpoint, kwargs, selected_wire, native_budget, steering=prepared,
                 bind_queued=checkpoint.started == started,
@@ -639,7 +640,8 @@ class _MeteredDarwinProvider:
             guard = spend.settlement_check(binding, response)
         provider, instance, model = spend.route(binding)
         record = self._usage.observe(provider, model, response, instance=instance,
-                                     phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure)
+                                     phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure,
+                                     has_tool_schemas=bool(kwargs.get("tools")))
         if timing is not None:
             record[NATIVE_STREAM_TIMING] = timing.receipt(confirmed=response is not None and failure is None)
         if "input_refusal" in record:
@@ -1052,7 +1054,7 @@ class DarwinUsage:
 
     def observe(self, provider: str, model: str, response: Any, *, instance: str | None = None,
                 phase: str = "", elapsed_ns: int = 0, failure: BaseException | None = None,
-                usage_currency: str | None = None) -> dict[str, Any]:
+                usage_currency: str | None = None, has_tool_schemas: bool = False) -> dict[str, Any]:
         # An exhausted retry or a cancelled request can lack usage evidence.
         from wairu.sessions.provider_failure import provider_failure_metadata
 
@@ -1066,6 +1068,13 @@ class DarwinUsage:
             "outcome": outcome, "failure": self.failure,
             **({"input_refusal": refusal} if refusal is not None else {}),
         }
+        if (phase == "think" and has_tool_schemas and outcome == "completed"
+                and getattr(_workspace_state.get(), "single_native_proposal", False) is True
+                and isinstance(response, dict) and reply_choice(response).get("finish_reason") == "tool_calls"):
+            from llmcore.context.tool_feedback import response_tool_calls
+
+            if calls := response_tool_calls(response):
+                record["native_proposal_count"] = len(calls)
         try:
             from llmcore.sessions import usage_observation
         except ImportError:
