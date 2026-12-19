@@ -23,6 +23,56 @@ def wire_probe(brief, passage_count, *, finding_count=None):
     return make_wire_probe(compare, finding_count=finding_count)
 
 
+def test_private_council_seat_uses_only_prepared_text_observation_even_with_body_retention(tmp_path):
+    from wairu.sessions.trace import TraceRecorder
+    from wairu.sessions.trace_council_inputs import council_input_basis, council_memory_brief_matches
+
+    def chat(*, attempt_observer, attempt_context):
+        raise AssertionError("The observer fixture never sends a provider request")
+
+    memory = {"private_owner_taught_lessons": [{"id": "private-id", "revision": 3, "text": "private lesson"}]}
+    assert council_memory_brief_matches(memory, [{"id": "private-id", "revision": 3}])
+    assert not council_memory_brief_matches(memory, [{"id": "private-id", "revision": 2}])
+    brief = json.dumps({"question": "Proceed?", **memory})
+    path = tmp_path / "council.jsonl"
+    recorder = TraceRecorder(path, council_id="a" * 32, provider_attempts=True, trace_context=True,
+                             trace_http=True, trace_http_bodies=1, body_workspace=tmp_path)
+    try:
+        options = recorder.provider_options(
+            chat, council_inputs=(council_input_basis(4, False, None, None, []), "Review independently.", brief),
+            council_memory_count=1, participant="seat", seat=1, round=1, brief_revision=1, attempt=1,
+        )
+        policy = options["attempt_context"]
+        assert policy.text_probe.query is not None
+        assert policy.http_observer is None and policy.http_body_observer is None
+        assert policy.prepared_query_observer is None and not policy.capture_native_input
+    finally:
+        recorder.close(0)
+    assert "private lesson" not in path.read_text() and "private-id" not in path.read_text()
+
+
+@pytest.mark.parametrize(("count", "status", "expected"), [
+    (0, "matched", "none_selected"),
+    (2, "matched", "confirmed"),
+    (2, "changed", "unconfirmed"),
+    (2, None, "unconfirmed"),
+])
+def test_private_council_memory_confirmation_requires_a_matching_prepared_query(count, status, expected):
+    from wairu.sessions.trace_council_inputs import COUNCIL_MEMORY_INPUT, council_input_basis, inspect_council_inputs
+
+    attempt = {
+        "provider_attempt": "b" * 32, "participant": "seat", "seat": 1, "round": 1, "brief_revision": 1,
+        "attempt": 1, "route_ordinal": 1, "phases": ["adapter_entered"] if status else ["resolved"],
+        "council_input_basis": council_input_basis(4, True, None, None, []),
+        COUNCIL_MEMORY_INPUT: {"selected_count": count},
+    }
+    if status:
+        attempt["council_input_matches"] = {"system": {"status": "matched", "position": 1},
+                                           "query": {"status": status, "position": 2}}
+    result = inspect_council_inputs({"provider_attempts": [attempt]}, "1")
+    assert result["private_memory"] == {"selected_count": count, "at_adapter": expected}
+
+
 def test_wire_passages_refuse_ambiguous_slots_and_distinguish_missing_grants():
     passage = {"entry_id": "first", "source": "evidence.md", "text": "original", "start": 0, "end": 8}
     brief = {"question": "Proceed?", "options": ["yes", "no"], "source_passages": [passage]}

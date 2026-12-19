@@ -1,6 +1,7 @@
 """Resume private Council effects through the installed headless CLI."""
 
 import json
+import os
 import re
 import signal
 import stat
@@ -68,7 +69,7 @@ main()
 
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
                                                ("effect.started", "retired-role"),
-                                               (None, "sourced"), (None, "ranked"),
+                                               (None, "sourced"), (None, "ranked"), (None, "owner-memory"),
                                                ("verified.reply", "decision"),
                                                ("verified.tamper", "decision"),
                                                ("seat.returned", "decision"), ("seat.returned", "consultation"),
@@ -193,8 +194,9 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     else:
                         assert second_round or not memory_withdrawn
                         [lesson] = brief["private_owner_taught_lessons"]
-                        assert lesson["revision"] == (2 if second_round and not memory_withdrawn else 1)
-                        statement = revised if second_round else affected
+                        revised_round = second_round and cut_at_seat_return and not memory_withdrawn
+                        assert lesson["revision"] == (2 if revised_round else 1)
+                        statement = revised if revised_round else affected
                         assert statement in lesson["text"]
                 elif sourced:
                     index = (self.ballots - 1) % 2
@@ -260,6 +262,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             original_revision = byte_revision(source.read_bytes())
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
         config = Path(flags[1])
         cards = tmp_path / "cards"
         seat_provider = "vllm" if cut_at_settlement else "deepseek"
@@ -411,6 +415,33 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     assert wire["passages"] == expected and wire["grant_scope"]["unadmitted_count"] == 0
                     if ranked:
                         assert report["code_search_ranks"] == [{"ordinal": 1, "rank_count": 1, "ranks": [1]}]
+            if memory:
+                from wairu.sessions.trace import inspect_trace
+                from wairu.sessions.trace_council_inputs import COUNCIL_MEMORY_INPUT, inspect_local_council_inputs
+                from wairu.sessions.trace_export import export_shareable_trace
+
+                captured = inspect_trace(capture, include_context=True)
+                assert len(captured["provider_attempts"]) == 2 * rounds
+                trained = [attempt for attempt in captured["provider_attempts"] if COUNCIL_MEMORY_INPUT in attempt]
+                assert len(trained) == rounds
+                for attempt in trained:
+                    report = inspect_local_council_inputs(
+                        captured, attempt["provider_attempt"], journal=journal, workspace=project,
+                    )
+                    assert report["private_memory"] == {"selected_count": 1, "at_adapter": "confirmed"}
+                    assert report["adapter_slots"]["query"]["status"] == "matched"
+                    assert "context_manifest" not in attempt and "wire_exchanges" not in report
+                    assert not any(row["kind"] == "provider.transport"
+                                   and row.get("provider_attempt") == attempt["provider_attempt"] for row in rows)
+                assert all(secret not in capture.read_text()
+                           for secret in (affected, revised, space, taught.id, taught.sha256))
+                trained[0][COUNCIL_MEMORY_INPUT] = {"selected_count": 2}
+                with pytest.raises(ValueError, match="memory count differs"):
+                    inspect_local_council_inputs(captured, trained[0]["provider_attempt"], journal=journal, workspace=project)
+                shareable = tmp_path / "shareable.jsonl"
+                export_shareable_trace(capture, shareable)
+                assert all(secret not in shareable.read_text()
+                           for secret in (COUNCIL_MEMORY_INPUT, affected, revised, space, taught.id, taught.sha256))
             assert rows[-1]["kind"] == "run.closed" and rows[-1]["exit_code"] == 0
             timeline = invoke(cli, [*flags[:2], "council", "timeline", child, "--recorded-captures"])
             [indexed] = timeline["captures"]

@@ -1339,6 +1339,7 @@ async def _ask(
     trace: TraceRecorder | None = None,
     trace_scope: dict | None = None,
     trace_inputs: dict | None = None,
+    trace_memory_count: int | None = None,
     guarded_stream: bool = False,
     schedule: MemberSchedule | None = None,
     provider_capture=None,
@@ -1365,6 +1366,7 @@ async def _ask(
         chat = llm.chat_with_usage
         observation = trace.provider_options(
             chat, council_inputs=(trace_inputs, system, brief) if trace_inputs is not None else None,
+            **({"council_memory_count": trace_memory_count} if trace_memory_count is not None else {}),
             **(trace_scope or {}),
         ) if trace else {}
         async with deadline, provider_capture or nullcontext() as diagnostics:
@@ -3222,14 +3224,17 @@ async def deliberate(
                                          catalogs=catalog_identities if catalog_policy == VLLM_IDENTITY_POLICY else None)
                 seat_system = system + "\n\n" + role["instructions"] if role else system
                 trace_inputs = None
-                if trace and not memory and trace.captures_council_inputs and type(started) is int:
+                if trace and trace.captures_council_inputs and type(started) is int and not (hosted and memory):
                     from wairu.sessions.trace_council_inputs import (
                         CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS, blind_finding_basis, council_code_search_ranks,
-                        council_input_basis, voter_prior_ballot_basis,
+                        council_input_basis, council_memory_brief_matches, voter_prior_ballot_basis,
                     )
 
                     try:
-                        findings = blind_finding_basis(json.loads(brief), blind_swarm) if blind_swarm else None
+                        material = json.loads(brief) if memory or blind_swarm else None
+                        if memory and not council_memory_brief_matches(material, pins):
+                            raise ValueError("The private brief differs from the recorded memory selection")
+                        findings = blind_finding_basis(material, blind_swarm) if blind_swarm else None
                         trace_inputs = council_input_basis(
                             started, role is not None, source_packet, seat.name, source_ids, findings=findings,
                         )
@@ -3336,10 +3341,12 @@ async def deliberate(
                                     request_schedule = replace(schedule, request_start_seq=source)
                         if reply is None:
                             reply = await _ask(
-                                llm, seat, prompt, instructions, seat_seconds, request_guard, trace=None if memory else trace,
+                                llm, seat, prompt, instructions, seat_seconds, request_guard,
+                                trace=trace if not memory or trace_inputs is not None else None,
                                 guarded_stream=guarded_stream, output_limit=output_limit or _LEGACY_OUTPUT_TOKENS,
                                 generation_policy=generation_policy, schedule=request_schedule,
                                 trace_inputs=None if hosted else trace_inputs,
+                                trace_memory_count=len(pins) if memory and trace_inputs is not None else None,
                                 provider_capture=(record_provider_outcomes(
                                     writer, number - 1, source, start_kind=start_kind,
                                 ) if writer else None),

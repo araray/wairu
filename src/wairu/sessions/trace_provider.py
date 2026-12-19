@@ -12,11 +12,13 @@ from wairu.sessions.trace_context import (
     validate_manifest,
 )
 from wairu.sessions.trace_council_inputs import (
+    COUNCIL_MEMORY_INPUT,
     CODE_SEARCH_RANKS,
     VOTER_PRIOR_BALLOTS,
     validate_code_search_ranks,
     validate_council_input_basis,
     validate_council_input_matches,
+    validate_council_memory_input,
     validate_facilitator_input_basis,
     validate_voter_prior_ballots,
 )
@@ -283,6 +285,12 @@ class ProviderProjection:
             participant != "seat" or phase != "resolved" or "council_input_basis" not in row
         ):
             raise ValueError("Code search ranks require a recorded Council seat grant")
+        if COUNCIL_MEMORY_INPUT in row:
+            if participant != "seat" or phase != "resolved" or "council_input_basis" not in row:
+                raise ValueError("Private memory requires a recorded Council seat admission")
+            memory = validate_council_memory_input(row[COUNCIL_MEMORY_INPUT])
+            if self.include_context:
+                item[COUNCIL_MEMORY_INPUT] = memory
         if VOTER_PRIOR_BALLOTS in row and (
             participant != "seat" or phase != "resolved" or "council_input_basis" not in row
         ):

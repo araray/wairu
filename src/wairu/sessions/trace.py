@@ -51,7 +51,7 @@ from wairu.sessions.trace_context import (
     format_preparation_changes,
     manifest_fields,
 )
-from wairu.sessions.trace_council_inputs import CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS
+from wairu.sessions.trace_council_inputs import COUNCIL_MEMORY_INPUT, CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS
 from wairu.sessions.trace_council_wire import (
     MAX_WIRE_REQUEST,
     PREPARED_BALLOTS,
@@ -587,10 +587,17 @@ class TraceRecorder:
     def captures_council_inputs(self) -> bool:
         return self.council_id is not None and self._context_key is not None
 
-    def provider_options(self, method, *, council_inputs=None, tool_catalog=None, **scope):
+    def provider_options(self, method, *, council_inputs=None, tool_catalog=None, council_memory_count=None, **scope):
         if self._schema not in _ATTEMPT_SCHEMAS:
             return {}
         context = validate_scope(scope or {"attempt": self._attempt})
+        memory = None
+        if council_memory_count is not None:
+            from wairu.sessions.trace_council_inputs import validate_council_memory_input
+
+            if not self.captures_council_inputs or context.get("participant") != "seat" or council_inputs is None:
+                raise ValueError("Private memory coverage requires a traced Council seat and its input basis")
+            memory = validate_council_memory_input({"selected_count": council_memory_count})
         try:
             # A class method's function identity stays stable across instances.
             # A callable with a custom signature still needs bound inspection.
@@ -606,9 +613,10 @@ class TraceRecorder:
             return {}
         return self._observation_options(
             context, council_inputs, context_supported="attempt_context" in parameters, tool_catalog=tool_catalog,
+            council_memory=memory,
         )
 
-    def _observation_options(self, context, council_inputs, *, context_supported, tool_catalog=None):
+    def _observation_options(self, context, council_inputs, *, context_supported, tool_catalog=None, council_memory=None):
         wire_probe = None
         catalog_probe = None
         finding_count = None
@@ -666,9 +674,9 @@ class TraceRecorder:
             return self._event(HTTP_KIND, **context, **fields)
 
         policy = probe = None
-        worker_input = self._worker_input_probe
+        worker_input = self._worker_input_probe if council_memory is None else None
         feedback_count = len(worker_input.feedback) if worker_input is not None else None
-        foreground = self._feedback_probe
+        foreground = self._feedback_probe if council_memory is None else None
         feedback = worker_input.feedback if worker_input is not None else foreground.feedback if foreground else ()
         foreground_selected = 0
         headless_system_probed = False
@@ -681,8 +689,9 @@ class TraceRecorder:
                 options = {}
                 supported = _trace_parameters(AttemptContextPolicy)
                 brief_probe = None
-                inspect_wire = self._http_key is not None and "http_body_observer" in supported
-                if (council_inputs is not None and self._context_key is not None
+                capture_http = council_memory is None and self._http_key is not None
+                inspect_wire = capture_http and "http_body_observer" in supported
+                if (council_memory is None and council_inputs is not None and self._context_key is not None
                         and (inspect_wire or "prepared_query_observer" in supported)):
                     _, _, brief = council_inputs
                     try:
@@ -694,7 +703,7 @@ class TraceRecorder:
                         )
                     except (KeyError, TypeError, ValueError, RecursionError):
                         pass  # Unrecognized layouts still get whole-slot evidence.
-                if self._http_key is not None and "http_observer" in supported:
+                if capture_http and "http_observer" in supported:
                     options = {"capture_manifest": self._context_key is not None, "http_observer": observe_http}
                     if "http_body_observer" in supported:
                         if brief_probe is not None:
@@ -742,7 +751,7 @@ class TraceRecorder:
                         foreground_selected = len(feedback)
                 if worker_input is not None and self._worker_history and "history_probes" in supported:
                     options["history_probes"] = tuple(probe for _, probe in self._worker_history)
-                if "capture_native_input" in supported:
+                if council_memory is None and "capture_native_input" in supported:
                     options["capture_native_input"] = True
                 if self._context_key is not None or options:
                     policy = AttemptContextPolicy(key, PUBLIC_TOOLS, **options)
@@ -752,24 +761,31 @@ class TraceRecorder:
         if basis is not None:
             basis = {key: value for key, value in basis.items() if key not in {CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS}}
         input_prefix = "facilitator_input" if context.get("participant") == "facilitator" else "council_input"
-        draft = self._draft_context if self._context_bindings.get("step") == 0 else None
+        draft = self._draft_context if council_memory is None and self._context_bindings.get("step") == 0 else None
 
         def observe(observation):
             try:
                 fields = provider_fields(observation)
             except ValueError:
                 return False
+            if council_memory is not None:
+                if "native_input" in fields:
+                    return False
+                fields.pop("http_observation", None)
             if basis is not None and fields["phase"] == "resolved":
                 fields[f"{input_prefix}_basis"] = basis
+                if council_memory is not None:
+                    fields[COUNCIL_MEMORY_INPUT] = council_memory
                 if code_ranks is not None:
                     fields[CODE_SEARCH_RANKS] = code_ranks
                 if voter_prior is not None:
                     fields[VOTER_PRIOR_BALLOTS] = voter_prior
             if self._context_key is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
-                try:
-                    fields["context_manifest"] = manifest_fields(manifest)
-                except (AttributeError, TypeError, ValueError):
-                    pass  # Preserve attempt metadata even if optional evidence is malformed.
+                if council_memory is None:
+                    try:
+                        fields["context_manifest"] = manifest_fields(manifest)
+                    except (AttributeError, TypeError, ValueError):
+                        pass  # Preserve attempt metadata even if optional evidence is malformed.
                 if foreground_selected and fields["phase"] == "adapter_entered":
                     try:
                         matches = adapter_feedback_matches(manifest, fields.get("messages"), foreground_selected)
@@ -1179,7 +1195,8 @@ class TraceProjection:
                 raise ValueError("HTTP observation requires an opted-in provider trace")
             input_fields = {"council_input_basis", "council_input_matches",
                             "facilitator_input_basis", "facilitator_input_matches", PREPARED_PASSAGES, PREPARED_BALLOTS,
-                            CODE_SEARCH_RANKS, VOTER_PRIOR_BALLOTS, PREPARED_VOTER_BALLOTS, PREPARED_FINDINGS}
+                            CODE_SEARCH_RANKS, COUNCIL_MEMORY_INPUT, VOTER_PRIOR_BALLOTS,
+                            PREPARED_VOTER_BALLOTS, PREPARED_FINDINGS}
             if (input_fields & row.keys()) and (
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):

@@ -23,6 +23,7 @@ MAX_BALLOTS = 24
 MAX_FINDINGS = 24
 CODE_SEARCH_RANKS = "code_search_ranks"
 VOTER_PRIOR_BALLOTS = "council_prior_ballots"
+COUNCIL_MEMORY_INPUT = "council_memory_input"
 _BALLOT_STATES = ("included", "withheld", "no_ballot")
 _SLOTS = ("system", "query")
 _ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index", "research")
@@ -31,6 +32,22 @@ _STATUSES = ("matched", "changed", "absent", "unavailable")
 
 def _count(value, minimum=0):
     return type(value) is int and minimum <= value <= 2**63 - 1
+
+
+def validate_council_memory_input(value):
+    if not isinstance(value, dict) or value.keys() != {"selected_count"} or not _count(value["selected_count"]):
+        raise ValueError("Invalid private Council memory coverage")
+    return value
+
+
+def council_memory_brief_matches(brief, pins):
+    """Check that the assembled lesson order agrees with the pinned revisions."""
+    lessons = brief.get("private_owner_taught_lessons", [])
+    if not isinstance(lessons, list) or len(lessons) != len(pins):
+        return False
+    return all(isinstance(lesson, dict) and lesson.get("id") == pin["id"]
+               and lesson.get("revision") == pin["revision"] and isinstance(lesson.get("text"), str)
+               for lesson, pin in zip(lessons, pins, strict=True))
 
 
 def blind_finding_basis(material, private):
@@ -396,11 +413,18 @@ def inspect_council_inputs(trace, selector: str) -> dict:
                 raise ValueError("HTTP grant coverage leaves unaccounted wire passages")
             evidence = {**evidence, "grant_scope": grant_scope}
         wire.append({"exchange": exchange["exchange"], **evidence})
+    memory = attempt.get(COUNCIL_MEMORY_INPUT)
+    if memory is not None:
+        memory = {**validate_council_memory_input(memory),
+                  "at_adapter": ("none_selected" if memory["selected_count"] == 0
+                                 else "confirmed" if matches and matches["query"]["status"] == "matched"
+                                 else "unconfirmed")}
     return {
         "provider_attempt_number": number,
         **{key: attempt[key] for key in ("round", "brief_revision", "attempt", "route_ordinal")},
         **({"participant": "facilitator"} if participant == "facilitator" else {"seat": attempt["seat"]}),
         "status": status, "basis": basis, "adapter_slots": matches,
+        **({"private_memory": memory} if memory is not None else {}),
         **({CODE_SEARCH_RANKS: attempt[CODE_SEARCH_RANKS]} if CODE_SEARCH_RANKS in attempt else {}),
         **({VOTER_PRIOR_BALLOTS: prior} if prior is not None else {}),
         **({"adapter_passages": prepared} if prepared is not None else {}),
@@ -481,6 +505,12 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
     code_ranks = []
     if role == "seat":
         name = admission["seat"]
+        memory = report.get("private_memory")
+        if "memory_selection" in admission:
+            if memory is None or memory["selected_count"] != len(admission["memory_selection"]):
+                raise ValueError("The trace memory count differs from the recorded seat selection")
+        elif memory is not None:
+            raise ValueError("The recorded seat has no private memory selection")
         grants = packet["seats"][name] if packet else []
         expected = council_input_basis(sequence, name in opening.get("voter_roles", {}), packet, name, grants)
         if admission.get("source_entries", []) != grants or expected != {
@@ -579,6 +609,11 @@ def format_council_inputs(report: dict) -> str:
             row = slots[slot]
             position = f" · message {row['position']}" if row['position'] is not None else ""
             lines.append(f"{slot.capitalize()} at adapter input · {row['status']}{position}")
+    if memory := report.get("private_memory"):
+        if memory["selected_count"]:
+            lines.append(f"Private memory · {memory['selected_count']} selected · {memory['at_adapter']} at adapter input")
+        else:
+            lines.append("Private memory · no lessons selected")
     local = report.get("local_sources")
     local_grants = {row["ordinal"]: row for row in local["grants"]} if local else {}
     code_ranks = {row["ordinal"]: row for row in (local or report).get(CODE_SEARCH_RANKS, ())}

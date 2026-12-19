@@ -8370,6 +8370,14 @@ Each memory-enabled seat sees its own relevant lessons. Other seats can
 discuss ordinary earlier findings. The report shows which revisions each
 memory-enabled seat used.
 
+To verify what the trained seat's Lite adapter received, capture the
+Council with context tracing. For a headless consultation, use
+`--trace-file FILE --trace-council --trace-context`. Run
+`wairu trace inputs CHILD_CAPTURE ATTEMPT --sources --tree` in the
+original workspace. The report shows the selected lesson count and
+whether the exact prepared query matched. The trained-seat capture
+omits lesson text, lesson IDs, and HTTP bodies.
+
 #### Recall lessons in a Swarm worker
 
 Teach a persona with a published `swarm_worker` mode. In the same
