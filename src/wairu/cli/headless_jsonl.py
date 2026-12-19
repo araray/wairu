@@ -20,6 +20,7 @@ from wairu.sessions.headless_compaction import (
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
+from wairu.sessions.process_jobs import FOREGROUND_STARTUP_FIELDS
 from wairu.sessions.process_usage import recorded_shell_usage
 from wairu.sessions.recorded_provider import live_model_activity, provider_activity_fields
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
@@ -291,7 +292,8 @@ class HeadlessJsonl:
         self._shell_progress(step, call_id, effect_at, output_basis="retained", job_id=job["id"],
                              state=job["state"], attachment=job["attachment"], elapsed_ms=elapsed_ms,
                              stdout_bytes=job["stdout_bytes"], stderr_bytes=job["stderr_bytes"],
-                             **{field: job[field] for field in ("resource_usage", "process_sample") if field in job})
+                             **{field: job[field] for field in ("resource_usage", "process_sample", *FOREGROUND_STARTUP_FIELDS)
+                                if field in job})
 
     def _model_activity_emitter(self, kind, receipts, step, attempt_at):
         if receipts.category not in ("coding", "swarm-turn"):

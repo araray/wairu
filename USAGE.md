@@ -5216,10 +5216,13 @@ including a UTF-8 character split across pages, use `--base64`.
 
 Set `startup_timeout_seconds` in `[wairu.plugins.jobs]` to give the local
 supervisor up to that many seconds to claim a new job. The default is
-10 seconds. The job keeps its admitted allowance across restarts. An
-armed, queued job reports `supervisor_start_deadline` as a Unix timestamp
-in `wairu jobs show`. A recorded foreground turn can reopen while its
-first supervisor is starting and continue waiting on the same job ID.
+10 seconds. For a foreground job the clock starts when Wairu dispatches
+the supervisor, after the authorization writes. The job keeps its
+admitted allowance across restarts. `wairu jobs show` and foreground
+JSONL progress include the active startup deadline and, when observed,
+milliseconds from request to dispatch and from dispatch to claim. A
+recorded turn can reopen while its supervisor starts and wait on the
+same job ID.
 
 For an approved recorded foreground command, Wairu can retry when the
 supervisor exits or its launch expires before the command starts. Set

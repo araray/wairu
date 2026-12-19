@@ -203,15 +203,19 @@ async def supervise(jobs, job_id, row, output_connection):
 def main():
     directory, *scope, job_id = sys.argv[1:]
     jobs = ProcessJobs.for_worker(Path(directory))
-    foreground_launch_at, wait_seconds = None, 0
+    foreground_launch_at, dispatched_at, claim_deadline, wait_seconds = None, None, None, 0
     if scope:
-        launch_at, = scope
-        foreground_launch_at = float(launch_at)
-        wait_seconds = jobs.foreground_start_wait(job_id, foreground_launch_at)
+        if len(scope) == 2:
+            dispatched_at, foreground_launch_at = map(float, scope)
+        else:
+            foreground_launch_at, = map(float, scope)
+        wait_seconds = jobs.foreground_start_wait(job_id, foreground_launch_at, dispatched_at=dispatched_at)
         if wait_seconds is None or wait_seconds <= 0:
             return
+        claim_deadline = time.monotonic() + wait_seconds
     with suppress(CoordinatorBusy), jobs.worker_lease(job_id, wait_seconds=wait_seconds):
-        if row := jobs.begin(job_id, foreground_launch_at=foreground_launch_at):
+        if row := jobs.begin(job_id, foreground_launch_at=foreground_launch_at,
+                             dispatched_at=dispatched_at, claim_deadline=claim_deadline):
             with jobs.output_connection() as connection:
                 asyncio.run(supervise(jobs, job_id, row, connection))
 

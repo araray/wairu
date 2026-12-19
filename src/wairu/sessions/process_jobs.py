@@ -43,6 +43,10 @@ READ_SWARM_RESULT = "read_swarm_result"
 SWARM_REVIEW_TOOLS = SWARM_JOB_APPROVAL_TOOLS | {WAIT_SWARM, READ_SWARM_RESULT}
 JOB_WAIT_TOOLS = frozenset({WAIT_JOBS, WAIT_SWARM})
 FOREGROUND_TOOL = "run_command"
+FOREGROUND_STARTUP_FIELDS = (
+    "supervisor_start_deadline", "supervisor_exit_code", "startup_retries_used", "startup_retries_remaining",
+    "supervisor_dispatch_ms", "supervisor_claim_ms",
+)
 STREAMS = {"stdout": 1, "stderr": 2}
 RETAIN_BYTES = 512 * 1024
 PAGE_BYTES = 32 * 1024
@@ -77,8 +81,8 @@ class JobCursorError(JobError):
 
 def foreground_job_observation(view):
     """Project supervisor evidence without commands, labels, or output content."""
-    fields = ("attachment", "attachment_required", "detach_reason", "supervisor_start_deadline", "supervisor_exit_code",
-              "startup_retries_used", "startup_retries_remaining", "stdout_bytes", "stderr_bytes", "resource_usage", "process_sample")
+    fields = ("attachment", "attachment_required", "detach_reason", "stdout_bytes", "stderr_bytes",
+              "resource_usage", "process_sample", *FOREGROUND_STARTUP_FIELDS)
     return {
         "job_state": view["state"], "output_basis": "retained",
         **{field: view[field] for field in fields if field in view},
@@ -159,8 +163,8 @@ class ProcessJobs:
         return jobs
 
     @contextmanager
-    def _db(self, *, write=False):
-        with self.journal.transaction(write=write) as db:
+    def _db(self, *, write=False, timeout=None):
+        with self.journal.transaction(write=write, timeout=timeout) as db:
             if write:
                 db.execute("""
                     CREATE TABLE IF NOT EXISTS local_jobs (
@@ -298,6 +302,12 @@ class ProcessJobs:
                 data["detach_reason"] = row["detach_reason"]
             if "startup_retries_used" in row.keys() and row["startup_retries_used"]:
                 data["startup_retries_used"] = row["startup_retries_used"]
+            dispatched = row["launch_confirmed_at"] if "launch_confirmed_at" in row.keys() else None
+            requested = self._launch_requested_at(row)
+            if dispatched is not None and dispatched > requested:
+                data["supervisor_dispatch_ms"] = int((dispatched - requested) * 1000)
+                if row["started"] is not None and row["started"] >= dispatched:
+                    data["supervisor_claim_ms"] = int((row["started"] - dispatched) * 1000)
         state = row["state"]
         startup_exit = self._supervisor_startup_exit(row)
         if state in _ACTIVE:
@@ -316,7 +326,7 @@ class ProcessJobs:
             elif row["cancel_requested"]:
                 data["state"] = "stopping"
             elif state == "queued" and self._has_startup_policy(row) and row["launch_retry_at"] is not None:
-                data["supervisor_start_deadline"] = launch_requested + row["startup_timeout_seconds"]
+                data["supervisor_start_deadline"] = self._startup_deadline(row)
         if data["state"] == "unknown" and startup_exit is not None:
             data["detail"] = "The supervisor exited before the foreground command started. Resume the turn to recover it."
             data["supervisor_exit_code"] = startup_exit
@@ -356,9 +366,10 @@ class ProcessJobs:
     def _startup_expired(self, row):
         return time.time() >= self._startup_deadline(row)
 
-    def _startup_deadline(self, row):
+    def _startup_deadline(self, row, dispatched_at=None):
         allowance = row["startup_timeout_seconds"] if self._has_startup_policy(row) else START_GRACE
-        return self._launch_requested_at(row) + allowance
+        confirmed = row["launch_confirmed_at"] if "launch_confirmed_at" in row.keys() else None
+        return (confirmed or dispatched_at or self._launch_requested_at(row)) + allowance
 
     @staticmethod
     def _unstarted(row):
@@ -530,7 +541,10 @@ class ProcessJobs:
                          "startupinfo": startup}
         else:
             isolation = {"start_new_session": True}
-        launch_scope = [str(foreground_launch_at)] if foreground_launch_at is not None else []
+        # The request timestamp fences stale supervisors. Authorization commits
+        # before this dispatch and must not consume the worker's startup window.
+        dispatched_at = time.time() if foreground_launch_at is not None else None
+        launch_scope = [str(dispatched_at), str(foreground_launch_at)] if dispatched_at is not None else []
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), *launch_scope, job_id],
@@ -549,7 +563,7 @@ class ProcessJobs:
                         db.execute(
                             """UPDATE local_jobs SET launch_confirmed_at=?
                                WHERE id=? AND state='queued' AND launch_retry_at=?""",
-                            (foreground_launch_at, job_id, foreground_launch_at),
+                            (dispatched_at, job_id, foreground_launch_at),
                         )
             Thread(target=self._wait_supervisor, args=(proc, job_id, foreground_launch_at), daemon=True).start()
 
@@ -582,8 +596,7 @@ class ProcessJobs:
         if not self._unstarted_foreground(row):
             return False
         confirmed = row["launch_confirmed_at"] if "launch_confirmed_at" in row.keys() else None
-        if (confirmed is not None and confirmed == row["launch_retry_at"]
-                and self._supervisor_startup_exit(row) is None and not self._startup_expired(row)):
+        if confirmed is not None and self._supervisor_startup_exit(row) is None and not self._startup_expired(row):
             return False
         return not self._alive(row["id"])
 
@@ -972,28 +985,33 @@ class ProcessJobs:
                 db.execute("UPDATE local_jobs SET cancel_requested=1 WHERE id=?", (job_id,))
             return self._view(self._row(db, job_id), refresh=False)
 
-    def foreground_start_wait(self, job_id, launch_at):
+    def foreground_start_wait(self, job_id, launch_at, *, dispatched_at=None):
         """Bound lease contention by the remaining time for this admitted launch."""
         with self._db() as db:
             row = self._row(db, job_id)
             if not self._unstarted_foreground(row) or row["launch_retry_at"] != launch_at:
                 return None
-            return max(0, self._startup_deadline(row) - time.time())
+            return max(0, self._startup_deadline(row, dispatched_at) - time.time())
 
-    def begin(self, job_id, *, foreground_launch_at=None):
-        with self._db(write=True) as db:
+    def begin(self, job_id, *, foreground_launch_at=None, dispatched_at=None, claim_deadline=None):
+        timeout = max(0.0, claim_deadline - time.monotonic()) if claim_deadline is not None else None
+        with self._db(write=True, timeout=timeout) as db:
             row = self._row(db, job_id)
             if (row["state"] != "queued"
                     or foreground_launch_at is not None and row["launch_retry_at"] != foreground_launch_at):
                 return None
             now = time.time()
-            if self._startup_expired(row):
+            if now >= self._startup_deadline(row, dispatched_at):
                 if self._unstarted_foreground(row):
                     return None
                 db.execute("UPDATE local_jobs SET state='failed', finished=?, detail=? WHERE id=?",
                            (now, "The local job supervisor started too late.", job_id))
                 return None
-            db.execute("UPDATE local_jobs SET state='running', started=? WHERE id=?", (now, job_id))
+            db.execute(
+                """UPDATE local_jobs SET state='running', started=?,
+                   launch_confirmed_at=coalesce(launch_confirmed_at, ?) WHERE id=?""",
+                (now, dispatched_at, job_id),
+            )
             return dict(row)
 
     def cancelled(self, job_id):

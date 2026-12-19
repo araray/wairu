@@ -871,6 +871,39 @@ def test_reopening_a_foreground_job_waits_for_its_first_supervisor(tmp_path, sup
     assert not jobs.foreground_needs_launch(job, turn)
 
 
+def test_supervisor_startup_window_begins_at_dispatch_even_before_launcher_acknowledges(tmp_path, monkeypatch):
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owned", startup_timeout_seconds=10)
+    turn, command = "a" * 32, "printf 'once\\n' >> runs"
+    job = jobs.start_shell(command, foreground_turn=turn, defer_supervisor=True)["job_id"]
+    launch = jobs._launch_supervisor
+    spawn = subprocess.Popen
+
+    def delayed_dispatch(job_id, *, env=None, foreground_launch_at=None):
+        old_request = foreground_launch_at - 60
+        with jobs.journal.transaction(write=True) as db:
+            db.execute("UPDATE local_jobs SET launch_retry_at=? WHERE id=?", (old_request, job_id))
+        launch(job_id, env=env, foreground_launch_at=old_request)
+
+    def wait_before_acknowledging(argv, **options):
+        worker = spawn(argv, **options)
+        assert worker.wait(timeout=15) == 0
+        assert (tmp_path / "runs").read_text() == "once\n"
+        return worker
+
+    monkeypatch.setattr(jobs, "_launch_supervisor", delayed_dispatch)
+    monkeypatch.setattr("wairu.sessions.process_jobs.subprocess.Popen", wait_before_acknowledging)
+    jobs.resume_foreground(job, turn, command, allow_launch=True)
+    state = settled(jobs, job)
+    assert state["state"] == "exited" and state["returncode"] == 0
+    with jobs.journal.transaction() as db:
+        requested, dispatched, started = db.execute(
+            "SELECT launch_retry_at, launch_confirmed_at, started FROM local_jobs WHERE id=?", (job,),
+        ).fetchone()
+    assert 60 <= dispatched - requested and 0 <= started - dispatched < 10
+    assert state["supervisor_dispatch_ms"] >= 60_000
+    assert 0 <= state["supervisor_claim_ms"] < 10_000
+
+
 @pytest.mark.parametrize("worker_arrives", [True, False])
 def test_supervisor_startup_timeout_survives_a_new_profile(tmp_path, supervisor_launches, worker_arrives):
     journal = SessionJournal(tmp_path / "journal")
