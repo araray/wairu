@@ -1742,6 +1742,7 @@ class REPLSession:
         offload_file_feedback: bool | int = False,
         legacy_shell_feedback_config: bool = False,
         legacy_check_reservation_config: bool = False,
+        legacy_tool_cutoff_config: bool = False,
     ) -> str:
         if project_context is None:
             project_context = ProjectContextSnapshot() if self._scoped_recorded_instructions() else self._project_snapshot
@@ -1774,6 +1775,8 @@ class REPLSession:
                 frozen_keys.add("offload_shell_feedback")
             if not legacy_check_reservation_config:
                 frozen_keys.add(AUTOMATIC_CHECK_RESERVATION_KEY)
+            if not legacy_tool_cutoff_config:
+                frozen_keys.add("retry_truncated_tool_proposal")
             if frozen_argument_repair:
                 frozen_keys.update({"native_argument_repair_hint", "native_argument_nested_repair_hint"})
             if frozen_saved_text_catalog:
@@ -1873,9 +1876,15 @@ class REPLSession:
     def _matches_recorded_binding(self, expected, policy=None, **options) -> bool:
         if self._matches_recorded_binding_version(expected, policy, **options):
             return True
-        # Older recordings included this admission-only preference in their digest.
-        return AUTOMATIC_CHECK_RESERVATION_KEY in self._wairu_config_section("protocol") and (
-            self._matches_recorded_binding_version(expected, policy, legacy_check_reservation_config=True, **options)
+        # Older recordings included these admission-only preferences in their digest.
+        protocol = self._wairu_config_section("protocol")
+        check_modes = (False, True) if AUTOMATIC_CHECK_RESERVATION_KEY in protocol else (False,)
+        cutoff_modes = (False, True) if "retry_truncated_tool_proposal" in protocol else (False,)
+        return any(
+            self._matches_recorded_binding_version(
+                expected, policy, legacy_check_reservation_config=check, legacy_tool_cutoff_config=cutoff, **options,
+            )
+            for check, cutoff in product(check_modes, cutoff_modes) if check or cutoff
         )
 
     def _matches_recorded_binding_version(self, expected, policy=None, **options) -> bool:
@@ -2329,10 +2338,9 @@ class REPLSession:
             if "required_check" in response_fields:
                 response_fields.update(verifier_supervision_fields(protocol))
                 response_fields.update(verifier_edit_observation_fields(protocol))
-                if schema is None and self._moderation_guard is None and self._recorded_budget is None:
-                    response_fields["output_limit_redraft"] = output_limit_redraft_from_config(
-                        protocol, required_check=True,
-                    )
+            if (not planning and schema is None and protocol.get("stream_tools") is True
+                    and self._moderation_guard is None and self._recorded_budget is None):
+                response_fields["output_limit_redraft"] = output_limit_redraft_from_config(protocol)
             if self._required_edit_paths and "required_check" in response_fields:
                 response_fields["required_edit_version"] = REQUIRED_EDIT_CHECK_GUIDANCE_VERSION
             if planning and not self._tool_dispatcher.supports_planning():

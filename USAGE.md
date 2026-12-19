@@ -14313,7 +14313,15 @@ recorded Lite turn can stream through JSONL on routes with native llmcore
 stream receipts. Text arrives as provisional `response.delta` events.
 Wairu emits `tool.proposed` only after the provider's terminal frame and the
 tool group have been verified. `model.settled` includes the finish reason.
-If the answer is clipped, Wairu tries one shorter answer using the saved
+With `max_output_tokens` set, a confirmed cutoff during an ordinary native
+tool proposal can use one remaining tool round to propose a smaller call.
+This also applies in the recorded terminal. The existing route, cap, tool
+scope and approval policy apply, and the reserved check round stays available.
+Set `retry_truncated_tool_proposal = false` for new turns to use the
+summary-only behavior. `model.settled.retry_truncated_tool_stream` records
+when a replacement was admitted.
+
+If the final answer is clipped, Wairu tries one shorter answer using the saved
 results with tools disabled. A still-incomplete answer exits with code 8
 and reports `status: incomplete` and `output_truncated: true`. This streaming
 option applies to plain answers without moderation or a response schema.

@@ -209,7 +209,8 @@ from wairu.sessions.tool_outcomes import (
     LIVE_SUMMARY_SOURCE_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY, SUMMARY_SOURCE_HISTORY_POLICIES,
     WORKSPACE_SEARCH_HISTORY_POLICY, foreground_source_validation,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES, TOOL_SCHEMA_STRING_RULES,
-    OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_TOOL_RETRY_POLICY,
+    FOREGROUND_TOOL_CUTOFF_RETRY_POLICY, OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
+    REQUIRED_CHECK_TOOL_CUTOFF_RETRY_POLICY, TOOL_CUTOFF_RETRY_POLICIES,
     CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     PYTEST_TARGET_FAILURE_POLICY, RETAINED_PYTEST_COLLECTION_FAILURE_POLICY,
@@ -1696,8 +1697,9 @@ class CodingReceipts(JournalWriter):
                 or type(body["output_limit_redraft"]) is not int
                 or body["output_limit_redraft"] not in OUTPUT_LIMIT_REDRAFT_POLICIES
                 or "plan_policy" in body or "response_schema" in body
-                or (body["output_limit_redraft"] == OUTPUT_LIMIT_TOOL_RETRY_POLICY
-                    and (not valid_check_command(body.get("required_check")) or body.get("budget_id") is not None))
+                or (body["output_limit_redraft"] in TOOL_CUTOFF_RETRY_POLICIES and body.get("budget_id") is not None)
+                or (body["output_limit_redraft"] == REQUIRED_CHECK_TOOL_CUTOFF_RETRY_POLICY
+                    and not valid_check_command(body.get("required_check")))
             ):
                 raise ValueError("Invalid output limit redraft policy")
             if "attached_steering" in body and (
@@ -4950,13 +4952,16 @@ class CodingReceipts(JournalWriter):
         )
 
     def can_retry_truncated_tool_proposal(self, step: int) -> bool:
-        if (self.opened.get("output_limit_redraft") != OUTPUT_LIMIT_TOOL_RETRY_POLICY or self.budget_id
+        policy = self.opened.get("output_limit_redraft")
+        if (policy not in TOOL_CUTOFF_RETRY_POLICIES or self.budget_id
                 or not self.step_scoped or step + 1 >= self.ordinary_tool_round_limit
                 or step in self.checkpoints or self.check_reminder_step is not None or self.check_finish is not None
                 or self.tool_stall or any(row.get("retry_truncated_tool_stream") for row in self.steps.values())):
             return False
         check = required_check_report(self)
-        return check is not None and check["status"] in {"missing", "failed", "superseded", "inconsistent", "timed_out"}
+        if check is None:
+            return policy == FOREGROUND_TOOL_CUTOFF_RETRY_POLICY
+        return check["status"] in {"missing", "failed", "superseded", "inconsistent", "timed_out"}
 
     @property
     def reports_output_limit(self) -> bool:

@@ -243,9 +243,11 @@ FINDINGS_SYNTHESIS_REDRAFT = (
 )
 LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY = 1
 OUTPUT_LIMIT_REDRAFT_POLICY = 2
-OUTPUT_LIMIT_TOOL_RETRY_POLICY = 3
+REQUIRED_CHECK_TOOL_CUTOFF_RETRY_POLICY = 3
+FOREGROUND_TOOL_CUTOFF_RETRY_POLICY = 4
+TOOL_CUTOFF_RETRY_POLICIES = (REQUIRED_CHECK_TOOL_CUTOFF_RETRY_POLICY, FOREGROUND_TOOL_CUTOFF_RETRY_POLICY)
 OUTPUT_LIMIT_REDRAFT_POLICIES = (
-    LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_TOOL_RETRY_POLICY,
+    LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_REDRAFT_POLICY, *TOOL_CUTOFF_RETRY_POLICIES,
 )
 LEGACY_OUTPUT_LIMIT_REDRAFT = (
     "The previous answer was cut off by the model's output limit. "
@@ -471,11 +473,11 @@ def reasoning_tokens_from_config(section: object, output_limit: int | None) -> i
     return value
 
 
-def output_limit_redraft_from_config(section: object, *, required_check: bool) -> int:
+def output_limit_redraft_from_config(section: object) -> int:
     retry = section.get("retry_truncated_tool_proposal", True) if isinstance(section, dict) else True
     if type(retry) is not bool:
         raise ValueError("wairu.protocol.retry_truncated_tool_proposal must be a boolean")
-    return OUTPUT_LIMIT_TOOL_RETRY_POLICY if required_check and retry else OUTPUT_LIMIT_REDRAFT_POLICY
+    return FOREGROUND_TOOL_CUTOFF_RETRY_POLICY if retry else OUTPUT_LIMIT_REDRAFT_POLICY
 
 
 def offload_shell_feedback_from_config(section: object) -> int | None:
@@ -615,7 +617,7 @@ def final_redraft_prompt(step: dict, *, output_redraft_policy: int | None, empty
     if findings and (output_limited_answer(step) or empty_tool_synthesis(step, empty_limit)):
         return FINDINGS_SYNTHESIS_REDRAFT
     if output_limited_answer(step):
-        if output_redraft_policy in (OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_TOOL_RETRY_POLICY):
+        if output_redraft_policy in (OUTPUT_LIMIT_REDRAFT_POLICY, *TOOL_CUTOFF_RETRY_POLICIES):
             return OUTPUT_LIMIT_REDRAFT
         if output_redraft_policy == LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY:
             return LEGACY_OUTPUT_LIMIT_REDRAFT

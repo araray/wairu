@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import wairu
 from benchmarks import replacement
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace
@@ -311,7 +312,8 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
         assert executions.read_text().splitlines() == ["verified"]
 
 
-def test_capped_native_tool_reply_is_adopted_without_running_partial_calls(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retry", [False, True], ids=["summary-only", "retry"])
+def test_capped_native_tool_reply_is_adopted_without_running_partial_calls(tmp_path, monkeypatch, retry):
     pytest.importorskip("openrouter")
     from inspect import signature
 
@@ -349,9 +351,17 @@ def test_capped_native_tool_reply_is_adopted_without_running_partial_calls(tmp_p
             assert "verified marker" in json.dumps(feedback)
             if len(self.requests) == 2:
                 return "cutoff-call", "run_command", {"command": command}
-            assert len(self.requests) == 3
-            assert not body.get("tools") and not replacement.native_feedback(body["messages"], "cutoff-call")
+            assert not replacement.native_feedback(body["messages"], "cutoff-call")
             assert "opaque-fixture-cutoff-call" not in json.dumps(body["messages"])
+            if retry:
+                if len(self.requests) == 3:
+                    assert body["tools"] and any(
+                        "Wairu discarded it" in (row.get("content") or "") for row in body["messages"]
+                    )
+                    return "small-read", "read_file_lines", {"path": "quote.py"}
+                assert len(self.requests) == 4 and replacement.native_feedback(body["messages"], "small-read")
+                return "The marker was verified and quote.py was read."
+            assert len(self.requests) == 3 and not body.get("tools")
             assert any("Do not repeat any action" in (row.get("content") or "") for row in body["messages"])
             return "The marker was verified. No further work ran."
 
@@ -372,11 +382,13 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
     script = Script()
     with replacement.serve(script) as endpoint:
         env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         profile.write_text(profile.read_text().replace(
-            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+            "[wairu.protocol]\n",
+            f"[wairu.protocol]\nstream_tools=true\nmax_output_tokens=8192\nretry_truncated_tool_proposal={str(retry).lower()}\n",
         ))
         base = ["--config", str(profile)]
-        options = ["--model", f"openrouter:{MODEL}", "--engine", "lite", "--allowed-tools", "run_command",
+        options = ["--model", f"openrouter:{MODEL}", "--engine", "lite", "--allowed-tools", "run_command,read_file_lines",
                    "--output-format", "jsonl"]
 
         def cli(argv, expected=0):
@@ -389,19 +401,106 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [turn] = journal.streams(str(workspace), "coding")
         assert len(script.requests) == 2 and marker.read_text() == "once\n"
-        frames = cli([str(entry), *base, *options, "--resume-turn", turn["id"]], expected=8)
+        frames = cli([str(entry), *base, *options, "--resume-turn", turn["id"]], expected=0 if retry else 8)
         [cutoff] = [row for row in frames if row.get("truncated_tool_stream")]
         assert cutoff["type"] == "model.settled" and cutoff["step"] == 1 and cutoff["recovered"] is True
-        assert not any(row["type"] == "tool.proposed" and row["step"] >= 1 for row in frames)
+        assert bool(cutoff.get("retry_truncated_tool_stream")) is retry
+        assert [row["call_id"] for row in frames if row["type"] == "tool.proposed" and row["step"] >= 1] == (
+            ["small-read"] if retry else []
+        )
         result = frames[-1]["result"]
-        assert frames[-1]["status"] == "incomplete" and "The marker was verified." in result["response"]
-        assert result["truncated_tool_stream"] is True
+        assert frames[-1]["status"] == ("ok" if retry else "incomplete")
+        assert result["response"].startswith("The marker was verified")
+        assert bool(result.get("truncated_tool_stream")) is not retry
         [usage] = cli([str(entry), *base, "turn", "usage", turn["id"], "--attempts", "--json"])
         [record] = [row for row in usage["requests"] if row.get("truncated_tool_stream")]
         assert record["request_sequence"] == cutoff["attempt_at"] and record["state"] == "settled"
         assert record["usage"]["source"] == "provider-reported"
-    assert len(script.requests) == 3 and not script.failures
+    assert len(script.requests) == (4 if retry else 3) and not script.failures
     assert marker.read_text() == "once\n"
+
+
+def test_terminal_recovers_a_capped_edit_without_a_required_check(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openrouter")
+    from inspect import signature
+
+    from llmcore import LLMCore
+
+    if "accept_truncated_tool_stream" not in signature(LLMCore.chat).parameters:
+        pytest.skip("Requires llmcore native stream cutoff handling")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "completion", lambda body, answer: stream_response(
+        body, answer, fault="truncated-tool" if isinstance(answer, tuple) and answer[0] == "partial-edit" else None,
+        repeat_finish=True,
+    ))
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    source = workspace / "quote.py"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            assert body["max_tokens"] == 8192
+            if len(self.requests) == 1:
+                return "read-source", "read_file_lines", {"path": "quote.py"}
+            assert replacement.native_feedback(messages, "read-source")
+            if len(self.requests) == 2:
+                return "partial-edit", "patch_file", {
+                    "path": "quote.py", "old_string": replacement.OLD, "new_string": "discard this edit",
+                }
+            assert "opaque-fixture-partial-edit" not in json.dumps(messages)
+            assert all("partial-edit" not in json.dumps(row) for row in messages)
+            if len(self.requests) == 3:
+                if not body.get("tools"):
+                    return "The edit remains unfinished."
+                assert any("Wairu discarded it" in (row.get("content") or "") for row in messages)
+                return "small-edit", "patch_file", {
+                    "path": "quote.py", "old_string": replacement.OLD, "new_string": replacement.NEW,
+                }
+            assert len(self.requests) == 4 and replacement.native_feedback(messages, "small-edit")
+            return "The small edit is complete."
+
+    with replacement.serve(script := Script()) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nstream_tools=true\nmax_output_tokens=8192\n",
+        ))
+        argv = [str(entry), "--config", str(profile)]
+        with Peer([*argv, "run", "--session", "owner"], env, workspace, 60, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/model openrouter:{MODEL}\r".encode())
+            peer.terminal(b"Route selected")
+            peer.send(b"Read quote.py and correct the quote.\r")
+            assert peer.terminal(
+                b"/allow 1", b"The edit remains unfinished", b"The request to the model failed",
+            ) == b"/allow 1", script.failures
+            assert source.read_text() == replacement.ORIGINAL and len(script.requests) == 3
+            peer.kill()
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nretry_truncated_tool_proposal=false\n",
+        ))
+        with Peer([*argv, "--resume", "owner"], env, workspace, 60, tmp_path / "after.log") as peer:
+            peer.terminal(b"/allow 1")
+            assert source.read_text() == replacement.ORIGINAL and len(script.requests) == 3
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"The small edit is complete.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert source.read_text() == replacement.EXPECTED
+    assert len(script.requests) == 4 and not script.failures
 
 
 def test_capped_native_feedback_stream_summarizes_a_failed_required_check(tmp_path, monkeypatch):
@@ -490,8 +589,6 @@ def test_required_check_recovers_a_cutoff_tool_proposal(tmp_path, monkeypatch, b
     from inspect import signature
 
     from llmcore import LLMCore
-    import wairu
-
     if "accept_truncated_tool_stream" not in signature(LLMCore.chat).parameters:
         pytest.skip("Requires llmcore native stream cutoff handling")
     entry = Path(sys.executable).with_name("wairu")

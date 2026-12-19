@@ -1316,9 +1316,7 @@ def print_command(
                         **({**foreground_argument_repair_options(protocol_section),
                             "saved_text_requires_selector": saved_text_requires_selector_from_config(protocol_section)}
                            if run_engine == "lite" else {}),
-                        **({"output_limit_redraft": output_limit_redraft_from_config(
-                            protocol_section, required_check=require_check is not None,
-                        )}
+                        **({"output_limit_redraft": output_limit_redraft_from_config(protocol_section)}
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
                         **context_fields,
