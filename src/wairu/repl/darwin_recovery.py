@@ -177,7 +177,7 @@ def _pending_coordination(recording, name):
 
 
 def _register_repl_tool(session, manager, definition, **handler_options) -> str | None:
-    from wairu.sessions.darwin_stream import darwin_tool_metadata, upsert_darwin_tool
+    from wairu.sessions.darwin_stream import darwin_tool_inventory_metadata, upsert_darwin_tool
     from wairu.sessions.tool_dispatch import convert_tools_to_llmcore
 
     allowed = getattr(session._active_persona, "tool_allow", None)
@@ -190,7 +190,7 @@ def _register_repl_tool(session, manager, definition, **handler_options) -> str 
     if not upsert_darwin_tool(
         registry, tool, f"wairu.repl.{session.session_id}.{definition.name}",
         session._make_repl_darwin_tool_handler(definition, **handler_options),
-        darwin_tool_metadata(definition),
+        darwin_tool_inventory_metadata(definition),
     ):
         raise ValueError(f"{definition.name} could not be registered for this Darwin turn.")
     return definition.name

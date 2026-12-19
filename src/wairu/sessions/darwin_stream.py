@@ -2312,6 +2312,28 @@ def darwin_tool_metadata(tool_def: Any) -> dict[str, Any]:
     return metadata
 
 
+def darwin_tool_inventory_metadata(tool_def: Any) -> dict[str, Any]:
+    """Add prompt-only guidance outside the tool's recorded authority."""
+    metadata = darwin_tool_metadata(tool_def)
+    if tool_def.name == "read_file_ranges":
+        from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT, FilesPlugin
+
+        if getattr(tool_def.handler, "__func__", None) is FilesPlugin.read_file_ranges:
+            metadata["planning_guidance"] = (
+                f"Read up to {READ_FILE_RANGES_LIMIT} source ranges per call. Keep each result's revision and exact edit text. "
+                "For literal anchors, set before and after to include the needed lines."
+            )
+    elif tool_def.name == "patch_files":
+        from wairu.sessions.batch_patch import bound_patch
+
+        if bound_patch(tool_def) is not None:
+            metadata["planning_guidance"] = (
+                "Review several edits in one call. Each existing file needs its path, its read revision as "
+                "expected_revision, and edits with unique old and new text."
+            )
+    return metadata
+
+
 def upsert_darwin_tool(
     tool_manager: Any,
     tool: Any,
@@ -2401,7 +2423,7 @@ def register_plugin_tools(
             implementation = make_handler(wairu_tool)
             implementations[impl_key] = implementation
             registrations.append(
-                (llmcore_tool, impl_key, implementation, darwin_tool_metadata(wairu_tool))
+                (llmcore_tool, impl_key, implementation, darwin_tool_inventory_metadata(wairu_tool))
             )
 
         register_implementations(implementations)

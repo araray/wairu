@@ -141,6 +141,8 @@ resource_throttle_wait_seconds = 0.0
 # markdown_plan_steps = true
 # Include the remaining action iterations when Darwin makes or revises a plan.
 # plan_action_budget = true
+# Give PLAN guidance for the grouped workspace tools available in this turn.
+# plan_tool_guidance = true
 # Ask supporting providers for one tool proposal per Darwin decision.
 # single_native_proposal = true
 # Tell headless Darwin which required files still need a confirmed edit.

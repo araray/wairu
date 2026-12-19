@@ -2498,7 +2498,9 @@ def test_headless_darwin_advertises_grouped_patches_only_when_allowed(tmp_path, 
     advertised = []
 
     def answer(body):
-        if "strategic planning agent" in json.dumps(body["messages"]):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            assert "- patch_files:" not in messages
             return "1. Inspect the available tools.\n2. Report readiness."
         advertised.append({item["function"]["name"] for item in body.get("tools", ())})
         return "Final Answer: The session is ready."
@@ -2517,6 +2519,84 @@ def test_headless_darwin_advertises_grouped_patches_only_when_allowed(tmp_path, 
         assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
         assert any("read_file_lines" in names for names in advertised)
         assert all("patch_files" not in names for names in advertised)
+
+
+def test_headless_darwin_plans_a_grouped_edit_with_recovered_source(tmp_path):
+    from wairu.plugins.text_edits import byte_revision
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    names = ("first.py", "second.py")
+    original = b"VALUE = 1\n"
+    for name in names:
+        (workspace / name).write_bytes(original)
+    verifier = tmp_path / "verify.py"
+    verifier.write_text("from pathlib import Path\n"
+                        f"assert all(Path(name).read_bytes() == b'VALUE = 2\\n' for name in {names!r})\n")
+    provider = Script()
+    planned = []
+    revision = byte_revision(original)
+
+    def answer(body):
+        messages = "\n".join(str(item.get("content") or "") for item in body["messages"])
+        if "strategic planning agent" in messages:
+            assert "- read_file_ranges:" in messages and "- patch_files:" in messages
+            planned.append(messages)
+            if len(planned) == 2:
+                return "PLAN:\n1. Use patch_files with the revisions from the saved batch."
+            return "PLAN:\n1. Read both definitions with read_file_ranges.\n\n2. Use patch_files for both exact edits."
+        catalog = {item["function"]["name"] for item in body.get("tools", ())}
+        assert {"read_file_ranges", "patch_files"} <= catalog
+        if len(planned) == 1:
+            return "batch", "read_file_ranges", {"ranges": [{"path": name, "offset": 1, "limit": 2} for name in names]}
+        assert messages.count(revision) >= 2 and "Current plan step: Use patch_files" in messages
+        return "patch", "patch_files", {"files": [
+            {"path": name, "expected_revision": revision, "edits": [{"old": "VALUE = 1", "new": "VALUE = 2"}]}
+            for name in names
+        ]}
+
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+checkpoint = DarwinRecording.checkpoint
+async def stop(self, *, extra, **kwargs):
+    if extra.get('iteration') == 1:
+        extra['state']['working_memory']['plan_needs_update'] = True
+    await checkpoint(self, extra=extra, **kwargs)
+    if extra.get('iteration') == 1:
+        os._exit(74)
+
+DarwinRecording.checkpoint = stop
+main()
+"""]
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = profile.read_text().replace("headless_max_iterations = 6", "headless_max_iterations = 4")
+        files = "\n[wairu.plugins.files]\nbatch_reads = true\n"
+        profile.write_text(config + files)
+        flags = ["--engine", "darwin", "--output-format", "jsonl", "--allowed-tools",
+                 "read_file_ranges,patch_files,patch_file,run_command", "--require-edit", names[0],
+                 "--require-edit", names[1], "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
+                 "-p", "Update the constants in first.py and second.py from one to two, then verify."]
+        code, expired, stdout, stderr = replacement.invoke(launcher[0], [
+            *launcher[1:], "--config", str(profile), *flags,
+        ], env, workspace, 65)
+        assert (code, expired) == (74, False), (provider.failures, stdout, stderr)
+        assert len(planned) == 1 and all((workspace / name).read_bytes() == original for name in names)
+        turn = next(row["turn_id"] for line in stdout.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        profile.write_text(config + "plan_tool_guidance = false\n" + files)
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
+    assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
+    assert len(planned) == 2
+    result = json.loads(resumed.stdout)
+    assert result["termination_reason"] == "verified_edits"
+    assert result["required_check"]["status"] == "passed"
+    assert [call["name"] for call in result["tool_calls"]] == ["read_file_ranges", "patch_files", "run_command"]
 
 
 @pytest.mark.parametrize("retention", ["paged", "disabled", "credential-context", "no-undo"])

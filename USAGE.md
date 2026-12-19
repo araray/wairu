@@ -15309,6 +15309,12 @@ verifier. Set `[wairu.darwin].plan_action_budget = false` to omit this
 guidance on new turns. Recorded turns retain their setting on resume and
 calculate the allowance from the remaining segment.
 
+Darwin's planner can use grouped source reads and revision-checked
+patches when the active turn admits those tools. Set
+`[wairu.darwin].plan_tool_guidance = false` to omit these hints on new
+turns. Enable `[wairu.plugins.files].batch_reads` to offer grouped reads
+through `read_file_ranges`.
+
 On compatible llmcore versions, foreground Darwin asks supporting
 providers for one native proposal per decision. Set
 `[wairu.darwin].single_native_proposal = false` to opt out on new turns.

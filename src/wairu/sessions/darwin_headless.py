@@ -173,6 +173,7 @@ async def run_headless_darwin_turn(
     native_decision_prompt: bool | None = None,
     markdown_plan_steps: bool = False,
     plan_action_budget: bool = False,
+    plan_tool_guidance: bool = False,
     single_native_proposal: bool = False,
     interactive: DarwinInteractiveHost | None = None,
     response_contract: DarwinResponse | None = None,
@@ -221,6 +222,7 @@ async def run_headless_darwin_turn(
         native_decision_prompt: Select the prompt for schema-bearing decisions in an unrecorded run.
         markdown_plan_steps: Retain a numbered Markdown plan in an unrecorded run.
         plan_action_budget: Include the remaining action allowance in PLAN for an unrecorded run.
+        plan_tool_guidance: Describe admitted grouped tools in PLAN for an unrecorded run.
         single_native_proposal: Ask supporting providers for one native proposal per unrecorded decision.
         inline_images: Required local image snapshots on the selected direct vision route.
         required_check: An exact native verifier to run before publishing a final answer.
@@ -739,6 +741,7 @@ async def run_headless_darwin_turn(
 
     selected = recording.opening["darwin_config"] if recording is not None else {
         "markdown_plan_steps": markdown_plan_steps, "plan_action_budget": plan_action_budget,
+        "plan_tool_guidance": plan_tool_guidance,
         "single_native_proposal": single_native_proposal,
     }
     state_options = {
