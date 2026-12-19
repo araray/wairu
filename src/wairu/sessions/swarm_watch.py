@@ -598,6 +598,8 @@ def format_finding_progress(progress):
         return f"Findings awaiting checks · {progress['required']} required"
     label = "Last checked findings" if progress["state"] == "last_checked" else "Findings"
     counts = f"{progress['verified']}/{progress['required']} verified · {progress['cited']} cited"
+    if expanded := progress.get("expanded_citations"):
+        counts += f" · {expanded} expanded"
     issues = [f"{count} {code.replace('_', ' ')}" for code, count in progress["issue_counts"].items()]
     return " · ".join([f"{label} {counts}", *issues])
 

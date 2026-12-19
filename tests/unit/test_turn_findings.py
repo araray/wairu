@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from wairu.sessions.swarm_findings import check_findings_from_rows, findings_pass
 from wairu.sessions.turn_findings import _available_rows, _observed_ranges, finding_contract
 
@@ -9,7 +11,8 @@ def test_foreground_findings_use_complete_rows_from_returned_requests(tmp_path):
     revision = "sha256:" + "b" * 64
     scope = {"path": "source.py", "revision": revision, "start": 6, "end": 8}
     check = {"id": "definition", "question": "What is the definition?", "ranges": [1], "literal": "def solve():"}
-    policy, ranges = finding_contract({"ranges": [scope], "checks": [check]})
+    manifest = {"ranges": [scope], "checks": [check]}
+    policy, ranges = finding_contract(manifest)
     path = str(tmp_path / scope["path"])
     original = {"path": path, "revision": revision, "lines": ["6|tail", "7|def solve():", "8|unfinished"],
                 "offset": 6, "column_offset": 3, "total_lines": 11, "truncated": True,
@@ -43,6 +46,12 @@ def test_foreground_findings_use_complete_rows_from_returned_requests(tmp_path):
     response = json.dumps({"findings": [{"id": "definition", "claim": "Definition", "value": "def solve():",
                                         "citation": {"range": 1, "line": 7, "quote": "def solve():"}}]})
     assert findings_pass(check_findings_from_rows(policy, ranges, available, response, completion_required=False))
+    short = response.replace('"quote": "def solve():"', '"quote": "solve()"')
+    assert not findings_pass(check_findings_from_rows(policy, ranges, available, short, completion_required=False))
+    expanded, _ = finding_contract({**manifest, "expand_literal_citations": True})
+    assert findings_pass(check_findings_from_rows(expanded, ranges, available, short, completion_required=False))
+    with pytest.raises(ValueError):
+        finding_contract({**manifest, "expand_literal_citations": 1})
     bad = response.replace('"line": 7', '"line": 6')
     [finding] = check_findings_from_rows(policy, ranges, available, bad, completion_required=False)["findings"]
     assert finding["issue"] == "source_unavailable"

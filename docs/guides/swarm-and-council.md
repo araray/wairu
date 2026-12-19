@@ -173,6 +173,15 @@ with `wairu swarm timeline BATCH_ID --member 1`. An exact quote
 with a wrong value counts as cited and leaves the check unverified. A
 passing computed answer appears as `checked_value` in the report.
 
+When the worker gives the exact literal but quotes only part of it, Wairu
+can expand the checked citation on the same verified source line. The
+original quote must match exactly and fall inside one occurrence of the
+literal. The report records the worker's quote and offset under
+`citation_expansion` and preserves its reply in the journal. Set
+`"expand_literal_citations": false` in a member's findings policy to
+require the worker to quote the whole literal itself. Headless foreground
+findings accept the same setting and require explicit opt-in.
+
 When the worker already cited the required literal in a retained,
 verified excerpt, the correction identifies the exact JSON `value`
 to copy from that excerpt. A malformed report receives JSON repair

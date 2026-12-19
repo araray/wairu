@@ -236,6 +236,61 @@ def test_literal_verification_uses_exact_utf8_occurrence_and_token_boundary():
     assert verified["read_receipts"] == ["read-id"] and "issue" not in verified
 
 
+def test_expand_short_literal_citation_preserves_its_utf8_anchor():
+    pytest.importorskip("semantiscan.indexing.passages")
+    prefix, literal = "é tag(x) + ", "tag(x)"
+    offset = len(prefix.encode())
+    check = {**_POLICY["checks"][0], "literal": literal}
+    policy = {**_POLICY, "checks": [check], "expand_literal_citations": True}
+    available = {(2, 40): (["verified-read"], prefix + literal)}
+    finding = {"id": "limit", "claim": "The source calls tag.", "value": literal,
+               "citation": {"range": 2, "line": 40, "quote": "(x)", "byte_offset": offset + 3}}
+    response = json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+
+    report = check_findings_from_rows(policy, _RANGES, available, response)
+    [result] = report["findings"]
+    assert result["citation"] == {**finding["citation"], "quote": literal, "byte_offset": offset}
+    assert result["citation_expansion"] == {"quote": "(x)", "line_byte_offset": offset + 3}
+    assert result["read_receipts"] == ["verified-read"]
+    assert result["line_byte_offset"] == offset
+    assert finding_counts(report) == {"required": 1, "cited": 1, "verified": 1, "expanded_citations": 1}
+    assert valid_finding_report(report, policy, response)
+    assert not valid_finding_report(report, policy, response + " ")
+    forged = {**report, "findings": [{**result, "citation_expansion": {"quote": "(x)", "line_byte_offset": 0}}]}
+    assert not valid_finding_report(forged, policy, response)
+    for strict in ({**_POLICY, "checks": [check]}, {**policy, "expand_literal_citations": False}):
+        assert not valid_finding_report({**report, "contract": contract_digest(strict)}, strict)
+        [rejected] = check_findings_from_rows(strict, _RANGES, available, response)["findings"]
+        assert rejected["issue"] == "literal_not_verified"
+
+
+@pytest.mark.parametrize(
+    "text, literal, value, quote, offset, issue",
+    [
+        ("call() + other", "call()", "call()", "other", None, "literal_not_verified"),
+        ("call()", "call()", "Call()", "call", None, "literal_not_verified"),
+        ("call()", "call()", "call()", "other", None, "quote_not_verified"),
+        ("call() + call()", "call()", "call()", "call", None, "quote_not_verified"),
+        ("recalled()", "called()", "called()", "called", None, "literal_not_verified"),
+        ("> call()", "call()", "call()", "call", 0, "quote_not_verified"),
+        ("tag + tag + tag", "tag + tag", "tag + tag", "tag", 6, "literal_not_verified"),
+    ],
+)
+def test_literal_citation_expansion_requires_one_verified_enclosing_occurrence(
+    text, literal, value, quote, offset, issue,
+):
+    passages = pytest.importorskip("semantiscan.indexing.passages")
+    check = {**_POLICY["checks"][0], "literal": literal}
+    cite = {"range": 2, "line": 40, "quote": quote}
+    if offset is not None:
+        cite["byte_offset"] = offset
+    finding = {"id": "limit", "claim": "Read the source.", "value": value, "citation": cite}
+    result = _binding(passages.SourcePassage, finding, check, _RANGES, {(2, 40): (["read"], text)},
+                      expand_literal_citations=True)
+    assert result["issue"] == issue
+    assert "citation_expansion" not in result
+
+
 @pytest.mark.parametrize("value", [None, 1.0, 2**53, -(2**53), [], {}, " "])
 def test_required_expected_value_rejects_unsupported_types(value):
     check = {"id": "limit", "question": "Compute the increment.", "ranges": [2], "expected_value": value}

@@ -53,9 +53,12 @@ def validate_member_findings(value, reads, *, admitted=False):
     for policy, ranges in zip(value, reads, strict=True):
         if policy is None:
             continue
-        optional = {"allow_surrounding_prose", "prompt_version"} if admitted else {"allow_surrounding_prose"}
+        optional = {"allow_surrounding_prose", "expand_literal_citations"}
+        if admitted:
+            optional.add("prompt_version")
         if (not isinstance(policy, dict) or policy.keys() - optional != {"checks", "correction_excerpt_bytes"}
                 or type(policy.get("allow_surrounding_prose", False)) is not bool
+                or type(policy.get("expand_literal_citations", False)) is not bool
                 or type(cap := policy["correction_excerpt_bytes"]) is not int or not 0 <= cap <= MAX_EXCERPT_BYTES
                 or not isinstance(checks := policy["checks"], list) or not 1 <= len(checks) <= MAX_FINDINGS):
             raise ValueError("Each finding policy needs checks and a bounded correction_excerpt_bytes")
@@ -273,10 +276,15 @@ def finding_repair_guidance(policy, report, response):
     )
 
 
-def _contains_literal(text, literal, start, end):
+def _literal_spans(text, literal, *, overlapping=False):
     expression = r"(?<!\w)" + re.escape(literal) + r"(?!\w)"
-    return any(start <= len(text[:match.start()].encode()) and len(text[:match.end()].encode()) <= end
-               for match in re.finditer(expression, text))
+    expression = f"(?=({expression}))" if overlapping else f"({expression})"
+    for match in re.finditer(expression, text):
+        yield len(text[:match.start(1)].encode()), len(text[:match.end(1)].encode())
+
+
+def _contains_literal(text, literal, start, end):
+    return any(start <= first and last <= end for first, last in _literal_spans(text, literal))
 
 
 def finding_completion(response, policy):
@@ -454,7 +462,16 @@ def _valid_correction(row):
             and _closed(notes))
 
 
-def _binding(source_type, finding, check, ranges, available):
+def _expand_literal_quote(passage, quote, literal):
+    """Extend the verified anchor only within one occurrence of the reported value."""
+    matches = [start for start, end in _literal_spans(passage.text, literal, overlapping=True)
+               if start <= quote.start and quote.end <= end]
+    if len(matches) == 1:
+        return passage.locate_quote(literal, offset=matches[0])
+    return None
+
+
+def _binding(source_type, finding, check, ranges, available, *, expand_literal_citations=False):
     base = {"id": check["id"]}
     if finding is None:
         return {**base, "issue": "missing_finding"}
@@ -476,8 +493,18 @@ def _binding(source_type, finding, check, ranges, available):
                 "read_receipts": read_ids, "quote_sha256": quote.content_sha256, "line_byte_offset": quote.start}
     if "literal" in check:
         literal = check["literal"]
-        if finding.get("value") != literal or not _contains_literal(text, literal, quote.start, quote.end):
+        if finding.get("value") != literal:
             return {**accepted, "issue": "literal_not_verified"}
+        if not _contains_literal(text, literal, quote.start, quote.end):
+            expanded = _expand_literal_quote(passage, quote, literal) if expand_literal_citations else None
+            if expanded is None:
+                return {**accepted, "issue": "literal_not_verified"}
+            accepted.update(
+                citation={**cite, "quote": literal, "byte_offset": expanded.start},
+                citation_expansion={"quote": cite["quote"], "line_byte_offset": quote.start},
+                quote_sha256=expanded.content_sha256,
+                line_byte_offset=expanded.start,
+            )
         accepted["value"] = literal
     elif "expected_value" in check:
         expected = check["expected_value"]
@@ -528,7 +555,9 @@ def check_findings_from_rows(
         verified = [{"id": check["id"], "issue": "invalid_report"} for check in checks]
     else:
         resolver = passage_type()
-        verified = [_binding(resolver, report.get(check["id"]), check, ranges, available) for check in checks]
+        expand = policy.get("expand_literal_citations", False)
+        verified = [_binding(resolver, report.get(check["id"]), check, ranges, available,
+                             expand_literal_citations=expand) for check in checks]
     focused = policy.get("prompt_version") == COMPACT_FINDING_PROMPT_VERSION
     retained = set(retained_ids) if focused else set()
     failed = [check for result, check in zip(verified, checks, strict=True)
@@ -557,8 +586,11 @@ def check_findings_from_rows(
 
 def finding_counts(report):
     findings = report["findings"]
-    return {"required": len(findings), "cited": sum("citation" in row for row in findings),
-            "verified": sum("issue" not in row for row in findings)}
+    counts = {"required": len(findings), "cited": sum("citation" in row for row in findings),
+              "verified": sum("issue" not in row for row in findings)}
+    if expanded := sum("citation_expansion" in row for row in findings):
+        counts["expanded_citations"] = expanded
+    return counts
 
 
 def finding_progress(report):
@@ -599,6 +631,25 @@ def _valid_checked_value(row, check):
     return _matches_expected(row.get("checked_value"), check["expected_value"])
 
 
+def _valid_citation_expansion(row, check, enabled):
+    if "citation_expansion" not in row:
+        return True
+    original, citation = row["citation_expansion"], row.get("citation")
+    literal, start = check.get("literal"), row.get("line_byte_offset")
+    if (not enabled or "issue" in row or literal is None or row.get("value") != literal
+            or not isinstance(citation, dict) or citation.get("quote") != literal
+            or type(start) is not int or start < 0
+            or type(citation.get("byte_offset")) is not int or citation["byte_offset"] != start
+            or not isinstance(original, dict) or original.keys() != {"quote", "line_byte_offset"}
+            or not _text(original["quote"], MAX_QUOTE)
+            or type(original["line_byte_offset"]) is not int):
+        return False
+    data, anchor = literal.encode(), original["quote"].encode()
+    offset = original["line_byte_offset"] - start
+    return (offset >= 0 and len(anchor) < len(data) and data[offset:offset + len(anchor)] == anchor
+            and sha256(data).hexdigest() == row.get("quote_sha256"))
+
+
 def valid_finding_report(report, policy, response=None):
     if (not isinstance(report, dict) or set(report) != {"contract", "response_sha256", "findings", "excerpts"}
             or report["contract"] != contract_digest(policy)
@@ -612,5 +663,6 @@ def valid_finding_report(report, policy, response=None):
             and all("issue" in row or ("citation" in row and "read_receipts" in row) for row in report["findings"])
             and all("correction" not in row or _valid_correction(row) for row in report["findings"])
             and all(_valid_checked_value(row, check)
+                    and _valid_citation_expansion(row, check, policy.get("expand_literal_citations", False))
                     for row, check in zip(report["findings"], policy["checks"], strict=True))
             and sum(len(contract_bytes(item)) for item in report["excerpts"]) <= policy["correction_excerpt_bytes"])

@@ -1866,7 +1866,8 @@ class LocalSwarm:
                     member_required_reads,
                 )
                 member_required_findings = [
-                    {**policy, "prompt_version": FINDING_PROMPT_VERSION} if policy is not None else None
+                    {"expand_literal_citations": True, **policy, "prompt_version": FINDING_PROMPT_VERSION}
+                    if policy is not None else None
                     for policy in member_required_findings
                 ]
                 passage_type()

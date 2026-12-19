@@ -32,10 +32,12 @@ def valid_findings_repair_excerpt_bytes(value):
 
 
 def finding_contract(manifest):
-    if not isinstance(manifest, dict) or manifest.keys() != {"ranges", "checks"}:
+    if not isinstance(manifest, dict) or manifest.keys() - {"expand_literal_citations"} != {"ranges", "checks"}:
         raise ValueError("A foreground findings manifest needs ranges and checks.")
     ranges = manifest["ranges"]
     policy = {"checks": manifest["checks"], "correction_excerpt_bytes": 0}
+    if "expand_literal_citations" in manifest:
+        policy["expand_literal_citations"] = manifest["expand_literal_citations"]
     validate_required_reads([ranges], 1, admitted=True)
     validate_member_findings([policy], [ranges])
     return policy, ranges
