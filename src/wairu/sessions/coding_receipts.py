@@ -1096,6 +1096,15 @@ class CodingReceipts(JournalWriter):
             if version in RESERVED_CHECK_TURN_VERSIONS:
                 if type(limit) is not int or limit < 2 or body.get("tool_limit_synthesis") not in TOOL_LIMIT_SYNTHESIS_POLICIES:
                     raise ValueError("A reserved check requires ordinary tool rounds and final synthesis")
+            if "headless_repair_source" in body:
+                from wairu.sessions.headless_repair import valid_repair_source
+
+                source = body["headless_repair_source"]
+                if (self.stream_category != "coding" or self.parent or body.get("parent_session")
+                        or "headless_route" not in body or "headless_tool_scope" not in body
+                        or version not in RESERVED_CHECK_TURN_VERSIONS or not valid_repair_source(source)
+                        or source["turn_id"] == self.id):
+                    raise ValueError("A headless repair needs a distinct sealed verifier source and a scoped direct route")
             if "local_verifier_fallback" in body and (
                 self.stream_category != "coding" or version not in RESERVED_CHECK_TURN_VERSIONS
                 or body["local_verifier_fallback"] is not True
@@ -6142,6 +6151,8 @@ class CodingReceipts(JournalWriter):
             ]} if self.opened.get("headless_review") else {}),
             **({"headless_review_only": self.opened["headless_review_only"]} if "headless_review_only" in self.opened else {}),
             **({"headless_tool_scope": self.opened["headless_tool_scope"]} if "headless_tool_scope" in self.opened else {}),
+            **({"headless_repair_source": self.opened["headless_repair_source"]}
+               if "headless_repair_source" in self.opened else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"required_edits": edits} if (edits := required_edits_report(self)) else {}),
             **({"spec_verification": self.closed["spec_verification"]}

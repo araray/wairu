@@ -15401,6 +15401,29 @@ run while a browser check is still waiting. Wairu checks the first pending entry
 considers later independent entries in schedule order. Usage and trace
 events show which checks ran under the independent setting.
 
+#### Repair a headless turn after its verifier fails
+
+```sh
+wairu turn repair TURN_ID --plan
+wairu turn repair TURN_ID --output-format jsonl
+```
+
+Use the same workspace and profile as the failed turn. Repair starts a
+new recorded Lite turn from a sealed, scoped direct turn with a nonzero
+required verifier exit. It carries the original task, the verifier
+result and bounded, redacted diagnostics. Wairu checks the recorded
+route before sending the repair prompt. The new turn uses the original
+tool scope, approval policy and exact verifier. Individual approvals
+belong to their own turn. The opening identifies the source turn and
+verifier receipt. A normal `--resume-turn` reopens the new repair if it
+is interrupted.
+
+Use `--instruction` to add repair guidance and `--max-tool-rounds` to
+change the round cap. `--diagnostic-bytes` controls the excerpt taken
+from each retained verifier stream. Zero carries the structured
+diagnostics alone. `--plan` reads the same evidence
+without contacting a provider or opening a turn.
+
 In a reserved Lite turn with `--require-edit`, Wairu switches to a
 tools-disabled summary once all required paths have edits and the final
 verifier passes on that work. Wairu saves the decision for the turn, so a

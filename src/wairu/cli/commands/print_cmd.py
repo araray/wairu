@@ -303,6 +303,7 @@ def print_command(
     retry_read_timeout: int | None = None,
     spec_workflow_scope: dict | None = None,
     tool_scope: str | None = None,
+    repair_plan: dict | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -496,7 +497,10 @@ def print_command(
         return EXIT_FATAL
     named_launch_route = None
     try:
-        if route is None:
+        if repair_plan is not None:
+            named_launch_route = read_route_record(repair_plan["route"])
+            provider, model, qualified = named_launch_route.choice.provider, named_launch_route.choice.model, True
+        elif route is None:
             provider, model, qualified = parse_launch_model(
                 config, provider, model, load_dotenv_file=key_from_dotenv is None,
             )
@@ -514,7 +518,10 @@ def print_command(
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
-    resolved_prompt = _resolve_prompt(prompt) if resume_turn is None else ""
+    if repair_plan is not None:
+        resolved_prompt = repair_plan["prompt"]
+    else:
+        resolved_prompt = _resolve_prompt(prompt) if resume_turn is None else ""
     if resume_turn is None and not resolved_prompt.strip():
         print("Error: empty prompt", file=sys.stderr)
         return EXIT_FATAL
@@ -583,6 +590,11 @@ def print_command(
     protocol_section = (
         wairu_config.get("protocol", {}) if isinstance(wairu_config, dict) else {}
     )
+    if repair_plan is not None:
+        protocol_section = dict(protocol_section or {})
+        for key in ("checkpoints", "check_after_rounds", "check_checkpoint_command"):
+            protocol_section.pop(key, None)
+        protocol_section.update(finish_after_check=True, verifier_only_run_command=True)
     tool_role = tool_role_mode_from_config(protocol_section)
     round_settings = protocol_section if resume_turn is None else {}
     if tool_round_limit is not None:
@@ -1195,6 +1207,8 @@ def print_command(
                     from wairu.sessions.deferred_tools import without_worker_tool_schema_settings
 
                     binding_plugins = without_worker_tool_schema_settings(plugin_config)
+                repair_source = (repair_plan["source"] if repair_plan is not None
+                                 else receipts.opened.get("headless_repair_source"))
                 binding_fields = {
                     "provider": None if pinned_pool else effective_provider,
                     "model": None if pinned_pool else effective_model,
@@ -1208,6 +1222,7 @@ def print_command(
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
                     **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
+                    **({"headless_repair_source": repair_source} if repair_source else {}),
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
@@ -1353,6 +1368,7 @@ def print_command(
                         **({"headless_review": True} if review_tools else {}),
                         **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
                         **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
+                        **({"headless_repair_source": repair_source} if repair_source else {}),
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         headless_approval_policy={"permission_mode": binding_fields["permission_mode"],
                                                   "allowed_tools": binding_fields["allowed_tools"]},
@@ -1658,6 +1674,15 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
             version=version,
         )
     before_insert = partial(install_steering_inbox, headless=True) if opening.get("headless_steering") else None
+    if opening.get("headless_repair_source"):
+        from wairu.sessions.headless_repair import require_repair_source_in
+
+        def validate_repair_source(db):
+            require_repair_source_in(db, receipts, opening)
+            if opening.get("headless_steering"):
+                install_steering_inbox(db, headless=True)
+
+        before_insert = validate_repair_source
     await receipts.add("turn.opened", "", before_insert=before_insert, **opening)
     print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)
 

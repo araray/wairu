@@ -21,6 +21,7 @@ from wairu.cli.commands.artifact_options import (
 )
 from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT, review_handoff
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
+from wairu.sessions.headless_repair import DEFAULT_DIAGNOSTIC_BYTES
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, WorkspaceOutputQuota
 
@@ -329,6 +330,54 @@ def turn_recovery(ctx: typer.Context, turn_id: str, json_output: bool = typer.Op
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(snapshot, ensure_ascii=False) if json_output else detail)
+
+
+@app.command("repair")
+def repair_turn(
+    ctx: typer.Context,
+    turn_id: str,
+    plan: bool = typer.Option(False, "--plan", help="Show the repair prompt and scope without calling a provider."),
+    instruction: str = typer.Option("", "--instruction", help="Add an instruction to this repair."),
+    diagnostic_bytes: int = typer.Option(DEFAULT_DIAGNOSTIC_BYTES, "--diagnostic-bytes", min=0, max=RANGE_LIMIT,
+                                         help="Bytes to read per verifier output stream. Zero omits output excerpts."),
+    max_tool_rounds: int | None = typer.Option(None, "--max-tool-rounds", min=2, help="Override the original round cap."),
+    output_format: str = typer.Option("text", "--output-format", help="Use text, json or jsonl."),
+    trace_file: Path | None = typer.Option(None, "--trace-file", help="Save a private trace of the new turn."),
+) -> None:
+    """Open a new scoped Lite turn to repair a sealed, failed shell check."""
+    from wairu.cli.commands.print_cmd import OUTPUT_FORMATS, print_command
+    from wairu.cli.headless_jsonl import jsonl_stdout
+    from wairu.sessions.headless_repair import read_headless_repair
+
+    if output_format not in OUTPUT_FORMATS:
+        raise typer.BadParameter("Choose text, json or jsonl for --output-format.")
+    try:
+        repair = read_headless_repair(default_journal(), str(Path.cwd().resolve()), turn_id,
+                                     diagnostic_bytes=diagnostic_bytes, instruction=instruction)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    rounds = max_tool_rounds if max_tool_rounds is not None else repair["max_tool_rounds"]
+    if plan:
+        typer.echo(json.dumps({**repair, "max_tool_rounds": rounds}, ensure_ascii=False, indent=2))
+        return
+    settings = ctx.obj or {}
+    check = repair["check"]
+    options = dict(
+        prompt=repair["prompt"], config=settings.get("config_path"), early_config=settings.get("early_config"),
+        engine="lite", record_turn=True, pin_task=True, repair_plan=repair, tool_round_limit=rounds,
+        tool_scope=",".join(repair["tool_scope"]), allowed_tools=repair["approval"]["allowed_tools"],
+        permission_mode=repair["approval"]["permission_mode"], review_tools=repair["review_tools"],
+        review_only=",".join(repair["review_only"]) or None, require_edit=repair["required_edits"],
+        require_check=check["command"], check_tail_lines=check.get("output_tail_lines"), check_timeout=check.get("timeout"),
+        reserve_check_round=True, output_format=output_format,
+        trace_file=trace_file, trace_context=trace_file is not None, trace_http=trace_file is not None,
+    )
+    if output_format == "jsonl":
+        with jsonl_stdout() as stream:
+            code = stream.run(print_command, resume=False, **options)
+    else:
+        code = print_command(**options)
+    raise typer.Exit(code)
 
 
 @app.command("usage")

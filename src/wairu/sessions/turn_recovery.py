@@ -204,6 +204,11 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         snapshot["pause"] = pause
     if check := required_check_report(turn, pending=turn.closed is None):
         snapshot["required_check"] = check
+        if turn.closed and check["status"] == "failed":
+            from wairu.sessions.headless_repair import repair_source_in
+
+            if source := repair_source_in(db, turn):
+                snapshot["repair_source"] = source
     if edits := required_edits_report(turn):
         snapshot["required_edits"] = edits
     if turn.closed and (spec := spec_completion_summary(turn.closed.get("spec_verification"))):
@@ -666,6 +671,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
             lines.append(f"{condition}/retry-provider {timeout_at} --retry-read-timeout SECONDS sets the timeout for this resend.")
     if live:
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
+    if surface == "cli" and phase == "closed" and snapshot.get("repair_source"):
+        lines.append(f"Use wairu turn repair {ident} --plan to inspect a new repair using the saved verifier evidence.")
     if surface == "picker" or phase in {"closed", "archived"}:
         return "\n".join(lines)
     if surface == "observer" and phase == "approval":
