@@ -155,6 +155,20 @@ named files that still need confirmed edits. Set
 `[wairu.darwin].headless_named_edit_progress = false` to omit that
 guidance from new turns.
 
+To reserve a patch-only decision after one further iteration on a failed
+candidate, enable both settings in the profile used to start the turn.
+
+```toml
+[wairu.darwin]
+headless_named_edit_focus_after = 1
+headless_named_edit_scope_schema = true
+```
+
+The native patch schemas list the admitted paths and revisions for that
+decision. If the model needs more evidence and budget remains, it can use
+the ordinary tools before returning to the focused patch. Recorded turns
+keep these settings when they resume.
+
 When a tool group settles at the limit, Wairu asks for a final answer with
 tools disabled. That request asks the model to report verified results and
 any remaining work. The terminal displays the limit when reached. Headless
