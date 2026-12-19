@@ -1944,6 +1944,12 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded required-check reminder")
             self.check_reminder_step = step
         elif kind == "attempt.started":
+            if "findings_guidance_bytes" in body:
+                from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+                size = body["findings_guidance_bytes"]
+                if type(size) is not int or not 0 < size <= MAX_GUIDANCE_BYTES or not body.get("step"):
+                    raise ValueError("Invalid joined source guidance size")
             repair_sequence = body.get("findings_repair_sequence")
             expected_repair = self.findings_repairs.get(body["step"], {}).get("sequence")
             if (repair_sequence is not None and type(repair_sequence) is not int) or repair_sequence != expected_repair:

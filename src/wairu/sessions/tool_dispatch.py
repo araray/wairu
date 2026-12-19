@@ -6566,11 +6566,23 @@ class ToolDispatcher:
                 from wairu.sessions.numbered_read_guidance import guide_numbered_read_request
 
                 prepared_options = guide_numbered_read_request(receipts, step, prepared_options)
+            earlier_guidance = prepared_options.get("request_guidance") or ""
             if (step and receipts.opened.get("findings_synthesis_excerpt_bytes")
                     and supports_request_guidance(self._llmcore)):
                 from wairu.sessions.turn_findings import guide_findings_synthesis
 
                 prepared_options = await asyncio.to_thread(guide_findings_synthesis, receipts, step, prepared_options)
+            if (worker_turn and step and worker_turn.worker.finding_policy
+                    and worker_turn.worker.finding_policy.get("synthesis_excerpt_bytes")
+                    and self._observe_result_ids and supports_request_guidance(self._llmcore)):
+                from wairu.sessions.swarm_findings import guide_swarm_findings_synthesis
+
+                prepared_options = await asyncio.to_thread(
+                    guide_swarm_findings_synthesis, worker_turn.worker, prepared_options, self._observe_result_ids,
+                )
+            findings_guidance = prepared_options.get("request_guidance") or ""
+            findings_guidance_bytes = (len(findings_guidance.encode()) - len(earlier_guidance.encode())
+                                       if findings_guidance != earlier_guidance else 0)
             fingerprint_options = (
                 {**prepared_options, "disabled_tool_catalog_sha256": disabled_tool_catalog_sha256}
                 if verifier_cache else prepared_options
@@ -6732,6 +6744,7 @@ class ToolDispatcher:
             try:
                 await receipts.add(
                     "attempt.started", attempt, step=step,
+                    **({"findings_guidance_bytes": findings_guidance_bytes} if findings_guidance_bytes else {}),
                     **({"check_summary_inputs": check_summary_inputs} if check_summary_inputs is not None else {}),
                     **({"findings_repair_sequence": receipts.findings_repairs[step]["sequence"]}
                        if step in receipts.findings_repairs else {}),

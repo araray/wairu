@@ -577,9 +577,9 @@ def print_command(
         findings_repair_excerpt_bytes = None
         findings_synthesis_excerpt_bytes = None
         if required_findings is not None and resume_turn is None:
+            from wairu.sessions.findings_source_guidance import DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES
             from wairu.sessions.turn_findings import (
-                DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES, DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
-                valid_findings_excerpt_bytes,
+                DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES, valid_findings_excerpt_bytes,
             )
 
             configured = protocol_section if isinstance(protocol_section, dict) else {}

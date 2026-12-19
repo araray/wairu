@@ -173,6 +173,14 @@ with `wairu swarm timeline BATCH_ID --member 1`. An exact quote
 with a wrong value counts as cited and leaves the check unverified. A
 passing computed answer appears as `checked_value` in the report.
 
+When numbered tool pages complete a required source line, a new
+recorded Lite reviewer can see the joined text before its first
+report. Each excerpt uses that reviewer's own admitted source
+revision and read receipts. The Swarm timeline shows the size of
+the prepared evidence. Set `synthesis_excerpt_bytes` in a member's
+findings policy to change the 2,048-byte allowance. Zero disables
+the excerpts for that member.
+
 When the worker gives the exact literal but quotes only part of it, Wairu
 can expand the checked citation on the same verified source line. The
 original quote must match exactly and fall inside one occurrence of the

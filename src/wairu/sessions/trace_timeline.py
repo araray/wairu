@@ -639,6 +639,9 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
         if (kind == "attempt.started" and type(size := body.get("feedback_guidance_bytes")) is int
                 and 0 < size <= MAX_GUIDANCE_BYTES):
             entry["feedback_guidance_bytes"] = size
+        if (kind == "attempt.started" and type(size := body.get("findings_guidance_bytes")) is int
+                and 0 < size <= MAX_GUIDANCE_BYTES):
+            entry["findings_guidance_bytes"] = size
         if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             entry.update(context_pressure_fields(body))
         if kind in ROLLING_TOKENIZER_FALLBACK_EVENTS:
@@ -1269,6 +1272,8 @@ def format_timeline_entry(entry):
     lines = [title]
     if "feedback_guidance_bytes" in entry:
         lines.append(f"  Request-local tool feedback guidance · {entry['feedback_guidance_bytes']:,} B")
+    if "findings_guidance_bytes" in entry:
+        lines.append(f"  Joined source evidence · {entry['findings_guidance_bytes']:,} B")
     if offload:
         lines.append(f"  {format_feedback_offload(offload)}")
     if page := entry.get("saved_text_page"):

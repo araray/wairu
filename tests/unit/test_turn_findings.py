@@ -4,12 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.plugins.line_reader import numbered_row_fragments, snapshot_line_page
+from wairu.sessions.findings_source_guidance import _synthesis_quote, _synthesis_source_rows
 from wairu.sessions.swarm_findings import check_findings_from_rows, findings_pass
 from wairu.sessions.turn_findings import (
     _available_rows,
     _observed_ranges,
-    _synthesis_quote,
-    _synthesis_source_rows,
     finding_contract,
 )
 

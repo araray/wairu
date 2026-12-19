@@ -1855,6 +1855,7 @@ class LocalSwarm:
                 )
             if member_required_findings is not None or (_operator_submission and _operator_submission.requires_findings):
                 from wairu.sessions.council_sources import passage_type
+                from wairu.sessions.findings_source_guidance import DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES
                 from wairu.sessions.swarm_evidence import align_member_evidence
                 from wairu.sessions.swarm_findings import FINDING_PROMPT_VERSION, validate_member_findings
 
@@ -1866,7 +1867,8 @@ class LocalSwarm:
                     member_required_reads,
                 )
                 member_required_findings = [
-                    {"expand_literal_citations": True, **policy, "prompt_version": FINDING_PROMPT_VERSION}
+                    {"expand_literal_citations": True, "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
+                     **policy, "prompt_version": FINDING_PROMPT_VERSION}
                     if policy is not None else None
                     for policy in member_required_findings
                 ]

@@ -54,7 +54,7 @@ def validate_member_findings(value, reads, *, admitted=False):
     for policy, ranges in zip(value, reads, strict=True):
         if policy is None:
             continue
-        optional = {"allow_surrounding_prose", "expand_literal_citations"}
+        optional = {"allow_surrounding_prose", "expand_literal_citations", "synthesis_excerpt_bytes"}
         if admitted:
             optional.add("prompt_version")
         if (not isinstance(policy, dict) or policy.keys() - optional != {"checks", "correction_excerpt_bytes"}
@@ -66,6 +66,9 @@ def validate_member_findings(value, reads, *, admitted=False):
         if "prompt_version" in policy and (type(policy["prompt_version"]) is not int
                                           or policy["prompt_version"] not in _FINDING_PROMPT_VERSIONS):
             raise ValueError("Unsupported saved finding prompt version")
+        if (type(budget := policy.get("synthesis_excerpt_bytes", 0)) is not int
+                or not 0 <= budget <= MAX_EXCERPT_BYTES):
+            raise ValueError("synthesis_excerpt_bytes must be a bounded nonnegative byte count")
         seen = set()
         for check in checks:
             if (not isinstance(check, dict)
@@ -337,7 +340,7 @@ def _report(response, policy=None, *, completion_required=True):
     return by_id
 
 
-def _read_rows(db, ranges, proofs):
+def _read_parts(db, ranges, proofs):
     from wairu.sessions.swarm_reads import _verify_feedback
 
     fragments = defaultdict(list)
@@ -361,7 +364,40 @@ def _read_rows(db, ranges, proofs):
             for index in matching:
                 if ranges[index - 1]["start"] <= line <= ranges[index - 1]["end"]:
                     fragments[index, line].append((column, text, final, proof["id"]))
+    return fragments
+
+
+def _read_rows(db, ranges, proofs):
+    fragments = _read_parts(db, ranges, proofs)
     return {key: row for key, pieces in fragments.items() if (row := _complete_row(pieces)) is not None}
+
+
+def guide_swarm_findings_synthesis(worker, options, feedback_ids):
+    """Join this member's verified and imminent native source feedback."""
+    from wairu.sessions.findings_source_guidance import with_joined_source_excerpts
+    from wairu.sessions.swarm_reads import pending_required_read_proofs_in, required_read_proofs_in
+    from wairu.sessions.worktree_read_context import pinned_native_tool_feedback
+
+    feedback = set(feedback_ids)
+    pinned = {message.id: (message.tool_call_id, sha256(message.content.encode()).hexdigest())
+              for message in pinned_native_tool_feedback(options) if message.id in feedback}
+    if not pinned:
+        return options
+    with worker.journal.transaction() as db:
+        db.execute("BEGIN")
+        confirmed = required_read_proofs_in(db, worker, feedback=pinned)
+        pending = pending_required_read_proofs_in(db, worker, json.dumps(list(pinned)))
+        current = [row for row in sorted([*confirmed, *pending], key=lambda row: row["sequence"])
+                   if pinned.get(row["feedback"]) == (row["call"], row["feedback_sha256"])]
+        if not any(row["first_column"] or row["end_position"][0] == row["last"] for row in current):
+            return options
+        prior = [row for row in required_read_proofs_in(db, worker) if row["feedback"] not in pinned]
+        earlier_parts = _read_parts(db, worker.required_reads, prior)
+        current_parts = _read_parts(db, worker.required_reads, current)
+    policy = worker.finding_policy
+    return with_joined_source_excerpts(
+        options, earlier_parts, current_parts, policy["checks"], policy["synthesis_excerpt_bytes"],
+    )
 
 
 def _complete_row(pieces):

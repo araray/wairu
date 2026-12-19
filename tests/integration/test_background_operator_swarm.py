@@ -146,6 +146,7 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
 def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_path, monkeypatch, scope):
     import re
 
+    from wairu.sessions.findings_source_guidance import DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES
     from wairu.sessions.swarm_findings import FINDING_PROMPT_VERSION
     from wairu.sessions.swarm_reads import read_receipts
 
@@ -240,7 +241,8 @@ def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_pa
             assert finished(jobs, launch)["state"] == "exited"
             opening = operator_manifest(journal, jobs.workspace, batch)
             assert opening["member_required_findings"] == [{
-                **policy, "expand_literal_citations": True, "prompt_version": FINDING_PROMPT_VERSION,
+                **policy, "expand_literal_citations": True, "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
+                "prompt_version": FINDING_PROMPT_VERSION,
             }]
             [first] = read_swarm(journal, jobs.workspace, batch)["members"]
             assert first["state"] == "failed" and first["result"]["error"] == "required_findings_failed"

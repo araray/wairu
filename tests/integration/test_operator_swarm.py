@@ -296,6 +296,116 @@ main()
     assert reviewer.calls == {"repair-finding": 3, "still-missing": 2, "unfinished": 1}
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["parallel", "restart"])
+def test_swarm_synthesis_uses_only_the_members_joined_numbered_pages(tmp_path, restart):
+    from collections import Counter
+
+    from benchmarks import replacement as fixture
+
+    entries = [
+        ("alpha", "café; mode=x; enabled=true; retained", "enabled=true"),
+        ("beta", "récord; mode=y; enabled=false; private", "enabled=false"),
+    ]
+    assignments = entries[:1] if restart else entries
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "settings.txt").write_text("".join(f"{source}\n" for _, source, _ in entries), encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    opening = {
+        "description": "Check each member's own setting",
+        "prompt_template": "Audit setting {{item}} in the admitted range.",
+        "items": [name for name, _, _ in assignments],
+        "model": f"deepseek:{fixture.MODEL}",
+        "member_required_reads": [[{"path": "settings.txt", "start": line, "end": line}]
+                                  for line, _ in enumerate(assignments, 1)],
+        "member_required_findings": [{
+            "checks": [{"id": "setting", "question": "Give the exact enable setting.",
+                        "ranges": [1], "literal": literal}],
+            "correction_excerpt_bytes": 256,
+        } for _, _, literal in assignments],
+    }
+    manifest.write_text(json.dumps(opening))
+
+    class Reviewer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.calls = Counter()
+
+        def answer(self, body):
+            messages = body["messages"]
+            task = next(message["content"] for message in messages if message["role"] == "user")
+            [(line, name, source, value)] = [(line, *entry) for line, entry in enumerate(assignments, 1)
+                                            if f"Audit setting {entry[0]}" in task]
+            self.calls[name] += 1
+            step = self.calls[name]
+            if step == 1:
+                return "prefix", "read_file_lines", {"path": "settings.txt", "offset": line, "limit": 1, "max_chars": 22}
+            if step == 2:
+                _, feedback = fixture.native_feedback(messages, "prefix")
+                page = json.loads(feedback[1])
+                assert page["lines"] == [f"{line}|{source[:20]}"]
+                return "suffix", "read_file_lines", page["next_read"]
+            assert step == 3
+            _, feedback = fixture.native_feedback(messages, "suffix")
+            page = json.loads(feedback[1])
+            assert page["lines"] == [f"{line}|{source[20:]}"] and "next_read" not in page
+            [joined] = [json.loads(item) for message in messages
+                        if message["role"] == "user" and "Joined numbered source excerpts" in message["content"]
+                        for item in message["content"].splitlines() if item.startswith('{"range"')]
+            assert joined == {"range": 1, "line": line, "text": source, "complete_line": True}
+            answer = {"id": "setting", "claim": "The line specifies the enable setting.", "value": value,
+                      "citation": {"range": 1, "line": line, "quote": value}}
+            return json.dumps({"findings": [answer]}) + "\nGOAL_COMPLETE"
+
+    entry = Path(sys.executable).with_name("wairu")
+    with fixture.serve(script := Reviewer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        with Path(flags[1]).open("a") as profile:
+            profile.write('\n[wairu.subagents]\nmax_iterations_per_child=1\nmax_tool_rounds_per_iteration=2\n'
+                          'max_parallel=2\nrequired_evidence_retry_turns=0\nallow_tools=["read_file_lines"]\n')
+        common = [*flags[:2], "swarm"]
+        launch = [*common, "run", "--require-complete", "--manifest", str(manifest)]
+        if restart:
+            cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+async def stop(self, kind, *args, **kwargs):
+    await add(self, kind, *args, **kwargs)
+    if kind == "tool.result" and kwargs["result"]["call_id"] == "suffix":
+        os._exit(74)
+RecordedWorkerTurn.add = stop
+main()
+"""
+            code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cut, *launch], env, workspace, 70)
+            assert code == 74 and not expired and script.calls == {"alpha": 2}, (output, error, script.failures)
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [batch] = journal.streams(str(workspace), "swarm")
+            opening["member_required_findings"][0]["synthesis_excerpt_bytes"] = 0
+            manifest.write_text(json.dumps(opening))
+            launch = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
+        code, expired, output, error = fixture.invoke(entry, launch, env, workspace, 70)
+        assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+    assert script.calls == {name: 3 for name, _, _ in assignments}
+    report = json.loads(output)
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    [batch] = journal.streams(str(workspace), "swarm")
+    for index, member in enumerate(report["members"], 1):
+        assert member["state"] == "completed" and member["result"]["iterations"] == 1
+        [finding] = member["result"]["finding_evidence"]["findings"]
+        assert len(finding["read_receipts"]) == 2 and "issue" not in finding
+        code, expired, timeline, error = fixture.invoke(
+            entry, [*common, "timeline", batch["id"], "--member", str(index)], env, workspace, 30,
+        )
+        assert code == 0 and not expired, error
+        [prepared] = [row for row in json.loads(timeline)["worker_events"] if "findings_guidance_bytes" in row]
+        assert prepared["kind"] == "attempt.started" and prepared["step"] == 2 and prepared["findings_guidance_bytes"] > 0
+
+
 def test_swarm_cli_can_require_all_workers_to_complete(tmp_path):
     from benchmarks import replacement as fixture
 
