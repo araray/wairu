@@ -460,9 +460,10 @@ class _MeteredDarwinProvider:
                                 extra = self._checkpoint_result(response)
                                 if isawaitable(extra):
                                     extra = await extra
-                            elif (self._phase == "think" and kwargs.get("stream", False) is False
-                                  and kwargs.get("tools") and self._usage.approvals is not None):
-                                extra = self._usage.approvals.stage_response(_workspace_state.get(), response, number)
+                            elif self._phase == "think" and kwargs.get("stream", False) is False:
+                                extra = self._usage.checkpoint_think_reply(
+                                    self._provider, model, response, number, native=bool(kwargs.get("tools")),
+                                )
                             elif steering is not None and self._phase == "plan":
                                 extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
                         guard = (steering.finish_stream(number, record["outcome"])
@@ -625,6 +626,7 @@ class _MeteredDarwinProvider:
         from wairu.sessions.darwin_parent_spending import PARENT_REJECTION
 
         spend = self._usage.parent_spend
+        provider, instance, model = spend.route(binding)
         extra = None
         guard = None
         if rejection is not None:
@@ -635,10 +637,11 @@ class _MeteredDarwinProvider:
                 extra = self._checkpoint_result(response)
                 if isawaitable(extra):
                     extra = await extra
-            elif self._phase == "think" and kwargs.get("tools") and self._usage.approvals is not None:
-                extra = self._usage.approvals.stage_response(_workspace_state.get(), response, binding["number"])
+            elif self._phase == "think":
+                extra = self._usage.checkpoint_think_reply(
+                    self._provider, model, response, binding["number"], native=bool(kwargs.get("tools")),
+                )
             guard = spend.settlement_check(binding, response)
-        provider, instance, model = spend.route(binding)
         record = self._usage.observe(provider, model, response, instance=instance,
                                      phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure,
                                      has_tool_schemas=bool(kwargs.get("tools")))
@@ -994,9 +997,19 @@ class DarwinUsage:
         self.capture_native_input = capture_native_input
         self.max_phase_input_tokens = max_phase_input_tokens
         self.question_feedback = question_feedback
+        self.stage_deferred_reply = None
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
+
+    def checkpoint_think_reply(self, provider, model, response, attempt, *, native):
+        state = _workspace_state.get()
+        if self.stage_deferred_reply is not None:
+            if extra := self.stage_deferred_reply(state, provider, model, response, attempt):
+                return extra
+        if native and self.approvals is not None:
+            return self.approvals.stage_response(state, response, attempt)
+        return None
 
     def live_phase(self, number):
         from wairu.sessions.live_response import live_response_supported, publish_darwin_progress

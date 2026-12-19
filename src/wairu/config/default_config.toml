@@ -157,6 +157,8 @@ resource_throttle_wait_seconds = 0.0
 # headless_named_edit_continue_after_decline = true
 # Return to the scoped patch tools once after a successful evidence read.
 # headless_named_edit_refocus_after_read = true
+# Commit a declined repair decision with the settled provider attempt on compatible llmcore versions.
+# headless_named_edit_checkpoint_decline = true
 # Use the native decision prompt when headless Darwin sends function schemas.
 # headless_native_decision_prompt = true
 # Preserve JSON types in recorded decision history on compatible llmcore versions.

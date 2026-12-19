@@ -3263,7 +3263,7 @@ main()
     assert (tmp_path / "checks").read_text() == "WRONG WRONG\nREADY WRONG\nREADY READY\n"
 
 
-@pytest.mark.parametrize("scenario", ["resume", "no-refocus", "last-slot", "last-attempt", "disabled"])
+@pytest.mark.parametrize("scenario", ["resume", "settlement", "no-refocus", "last-slot", "last-attempt", "disabled"])
 def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_path, scenario):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -3279,7 +3279,7 @@ def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_pat
     provider = Script()
     decisions = []
     all_tools = {"read_file_lines", "patch_file", "run_command"}
-    continues = scenario in {"resume", "no-refocus"}
+    continues = scenario in {"resume", "settlement", "no-refocus"}
 
     def answer(body):
         messages = json.dumps(body["messages"])
@@ -3303,7 +3303,7 @@ def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_pat
             decisions.append("read-policy")
             return "read-policy", "read_file_lines", {"path": "policy.txt", "limit": 1}
         assert decisions[-1] == "read-policy" and "EXPECTED_VALUE=READY" in messages
-        assert names == ({"patch_file"} if scenario == "resume" else all_tools)
+        assert names == ({"patch_file"} if scenario != "no-refocus" else all_tools)
         decisions.append("repair")
         return "repair", "patch_file", {"path": "datum.txt", "old_string": "WRONG", "new_string": "READY"}
 
@@ -3316,7 +3316,10 @@ from wairu.sessions.darwin_recording import DarwinRecording
 save = DarwinRecording.checkpoint
 async def stop(self, *, extra, **options):
     await save(self, extra=extra, **options)
-    if extra.get('iteration') == int(os.environ['WAIRU_TEST_CUT_STEP']):
+    cut = os.environ['WAIRU_TEST_CUT_STEP']
+    settled = 'settled_focused_edit_decline' in extra
+    if (cut == 'settlement' and settled or
+            not settled and cut != 'settlement' and extra.get('iteration') == int(cut)):
         os._exit(74)
 
 DarwinRecording.checkpoint = stop
@@ -3339,7 +3342,7 @@ main()
                    f'tool_allow = {json.dumps(sorted(all_tools))}\n')
         off = "headless_named_edit_continue_after_decline = false\n"
         profile.write_text(config + (off if scenario == "disabled" else "") + persona)
-        env["WAIRU_TEST_CUT_STEP"] = "3"
+        env["WAIRU_TEST_CUT_STEP"] = "settlement" if scenario == "settlement" else "3"
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
             "--require-edit", "datum.txt", "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
@@ -3351,7 +3354,7 @@ main()
         if continues:
             turn = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
             profile.write_text(config + off + persona)
-            if scenario == "resume":
+            if scenario in {"resume", "settlement"}:
                 env["WAIRU_TEST_CUT_STEP"] = "4"
                 code, expired, output, error = replacement.invoke(launcher[0], [
                     *launcher[1:], "--config", str(profile), "--resume-turn", turn, "--output-format", "jsonl",

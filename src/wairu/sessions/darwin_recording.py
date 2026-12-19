@@ -22,8 +22,9 @@ from wairu.sessions.darwin_attempts import (
 )
 from wairu.sessions.darwin_edit_gate import (
     FOCUSED_DECLINE, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE, REPAIR_FOCUS_RETURN,
-    approved_replacement_text, continue_after_focused_decline, edit_focus_after, refocus_after_repair_read,
-    repair_evidence_limit, terminal_verifier_edit_images, terminal_verifier_edit_plan,
+    REPAIR_FOCUS_SETTLE, SETTLED_FOCUSED_DECLINE, approved_replacement_text, checkpoint_focused_decline,
+    continue_after_focused_decline, edit_focus_after, refocus_after_repair_read, repair_evidence_limit,
+    terminal_verifier_edit_images, terminal_verifier_edit_plan,
 )
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import (
@@ -108,6 +109,7 @@ _DARWIN_NAMED_EDIT_REPAIR_OFFSET = 8388608
 _DARWIN_NAMED_EDIT_FOCUS_OFFSET = 16777216
 _DARWIN_NAMED_EDIT_DECLINE_OFFSET = 33554432
 _DARWIN_NAMED_EDIT_RETURN_OFFSET = 67108864
+_DARWIN_NAMED_EDIT_SETTLE_OFFSET = 134217728
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -124,7 +126,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_PLAN_ACTION_BUDGET_OFFSET | _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET
     | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET | _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
-    | _DARWIN_NAMED_EDIT_RETURN_OFFSET
+    | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -582,6 +584,10 @@ class DarwinRecording:
             if (bool(body["version"] & _DARWIN_NAMED_EDIT_RETURN_OFFSET) != refocus
                     or (REPAIR_FOCUS_RETURN in config and (not refocus or not continuation))):
                 raise ValueError("Invalid recorded headless Darwin return to focused repair policy.")
+            settles_decline = checkpoint_focused_decline(config)
+            if (bool(body["version"] & _DARWIN_NAMED_EDIT_SETTLE_OFFSET) != settles_decline
+                    or (REPAIR_FOCUS_SETTLE in config and (not settles_decline or not continuation))):
+                raise ValueError("Invalid recorded headless Darwin decline checkpoint policy.")
             if named_edits:
                 from wairu.sessions.required_edits import valid_edit_paths
 
@@ -785,6 +791,8 @@ class DarwinRecording:
                     if "structured_outcome" in body:
                         self.response_contract.check_outcome(body["structured_outcome"])
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                if SETTLED_FOCUSED_DECLINE in body:
+                    self._validate_settled_focused_decline(body, saved)
                 if INPUT_PREFLIGHT in body:
                     self._save_input_preflight(body, saved, sequence)
                 if NATIVE_STREAM_TIMING in body:
@@ -966,6 +974,30 @@ class DarwinRecording:
                 or (self.extra.get(FOCUSED_DECLINE) or {}).get("candidate") == verdict.get("candidate_sha256")
                 or declined != {"iteration": iteration, "candidate": verdict.get("candidate_sha256"), "tool_calls": len(calls)}):
             raise ValueError("Invalid deferred Darwin repair decision.")
+
+    def _validate_settled_focused_decline(self, body, saved):
+        config = self.opening["darwin_config"]
+        receipt = body[SETTLED_FOCUSED_DECLINE]
+        verdict = self.extra.get("edit_verdict") or {}
+        latest = saved["recent"][-1] if saved and saved["recent"] else {}
+        snapshot = body.get("state") or {}
+        iteration = body.get("iteration")
+        attempt = latest.get("number")
+        was_open = self.attempts.get(attempt, {}).get("outcome")
+        can_settle = was_open == "started" or (attempt in self.parent_attempts and was_open in {"unconfirmed", "interrupted", "failed"})
+        if (not checkpoint_focused_decline(config) or not isinstance(receipt, dict)
+                or receipt.keys() != {"attempt", "iteration", "candidate", "observation"}
+                or type(receipt["attempt"]) is not int or receipt["attempt"] != attempt or not can_settle
+                or (latest.get("phase"), latest.get("outcome")) != ("think", "completed")
+                or type(iteration) is not int or iteration != self.extra.get("iteration", 0) + 1
+                or receipt["iteration"] != iteration or snapshot.get("metrics", {}).get("iteration_count") != iteration
+                or receipt["candidate"] != verdict.get("candidate_sha256") or verdict.get("report", {}).get("status") != "failed"
+                or not isinstance(note := receipt["observation"], str) or not 0 < len(note) <= repair_evidence_limit(config)
+                or snapshot.get("current_iteration") is not None or snapshot.get("is_finished") is not False
+                or snapshot.get("final_answer") or body.get("final_ready") is not False
+                or body.get("tool_calls") != self.extra.get("tool_calls", [])
+                or any(self.extra.get(key) or body.get(key) for key in ("pending_approval", "pending_native_decision"))):
+            raise ValueError("Invalid settled Darwin repair decline.")
 
     def _apply_pause(self, sequence, body):
         if self.opening.get(SHARED_DARWIN_PAUSE) is not True or len(body) != 1:
@@ -1226,6 +1258,8 @@ class DarwinRecording:
             version += _DARWIN_NAMED_EDIT_DECLINE_OFFSET
         if refocus_after_repair_read(body.get("darwin_config", {})):
             version += _DARWIN_NAMED_EDIT_RETURN_OFFSET
+        if checkpoint_focused_decline(body.get("darwin_config", {})):
+            version += _DARWIN_NAMED_EDIT_SETTLE_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

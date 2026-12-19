@@ -835,7 +835,8 @@ async def run_headless_darwin_turn(
     checkpoint_room = max(2, reserved_finalize + 1)
 
     from wairu.sessions.darwin_edit_gate import (
-        FOCUSED_DECLINE, continue_after_focused_decline, edit_focus_after, refocus_after_repair_read, repair_evidence_limit,
+        FOCUSED_DECLINE, SETTLED_FOCUSED_DECLINE, checkpoint_focused_decline, continue_after_focused_decline,
+        edit_focus_after, refocus_after_repair_read, repair_evidence_limit,
     )
     from wairu.sessions.saved_commands import approval_evidence_allowed
 
@@ -843,6 +844,7 @@ async def run_headless_darwin_turn(
     focus_after = edit_focus_after(recording.opening["darwin_config"]) if edit_repair_bytes else 0
     focus_continue = continue_after_focused_decline(recording.opening["darwin_config"]) if focus_after else False
     focus_return = refocus_after_repair_read(recording.opening["darwin_config"]) if focus_continue else False
+    settle_declines = checkpoint_focused_decline(recording.opening["darwin_config"]) if focus_continue else False
     pending_decline = None
     repair_tools = frozenset()
     if focus_after:
@@ -879,16 +881,10 @@ async def run_headless_darwin_turn(
         if candidate := edit_gate.verdict.get("candidate"):
             focused_candidate = focus_candidate(prior_iterations, candidate, repair_guidance(candidate))
 
-    def defer_focused_answer(agent_state, decision):
-        nonlocal pending_decline
-
+    def decline_feedback(agent_state, decision):
         iteration = agent_state.current_iteration.iteration_number
         if focused_candidate is None or iteration > last_repair_boundary or not usage.has_model_capacity():
             return None
-        verdict = edit_gate.verdict
-        if (focus_return and iteration == verdict["report"]["iteration"] + focus_after + 1
-                and iteration + 1 <= last_repair_boundary and usage.has_model_capacity(2)):
-            pending_decline = {"iteration": iteration, "candidate": verdict["candidate_sha256"], "tool_calls": len(executed)}
         feedback = (
             "The focused decision ended without a repair. The ordinary admitted tools are available again. "
             "Use the verifier diagnostic and obtain any missing evidence for the next repair."
@@ -898,6 +894,53 @@ async def run_headless_darwin_turn(
             if len(feedback) + len(detail) <= edit_repair_bytes and approval_evidence_allowed(llmcore, note):
                 feedback += detail
         return feedback
+
+    def refocus_receipt(iteration):
+        verdict = edit_gate.verdict
+        if (focus_return and iteration == verdict["report"]["iteration"] + focus_after + 1
+                and iteration + 1 <= last_repair_boundary and usage.has_model_capacity(2)):
+            return {"iteration": iteration, "candidate": verdict["candidate_sha256"], "tool_calls": len(executed)}
+        return None
+
+    def defer_focused_answer(agent_state, decision):
+        nonlocal pending_decline
+
+        iteration = agent_state.current_iteration.iteration_number
+        settled = recording.extra.get(SETTLED_FOCUSED_DECLINE)
+        if settled and settled["iteration"] == iteration:
+            return settled["observation"]
+        feedback = decline_feedback(agent_state, decision)
+        if feedback is not None:
+            pending_decline = refocus_receipt(iteration)
+        return feedback
+
+    if settle_declines:
+        project = getattr(cognitive_cycle_of(manager), "project_deferred_answer", None)
+        if not callable(project):
+            raise DarwinUnavailable("The recorded Darwin policy requires llmcore's deferred answer projection.")
+
+        def stage_focused_decline(agent_state, adapter, target_model, response, attempt):
+            if focused_candidate is None or agent_state is None or not isinstance(response, dict):
+                return None
+            projected = project(
+                agent_state, response=response, text=adapter.extract_response_content(response),
+                provider=adapter.get_name(), model=target_model, gate=decline_feedback,
+            )
+            if projected is None:
+                return None
+            declined_state, feedback = projected
+            iteration = declined_state.iteration_count
+            return {
+                "state": declined_state.to_resume_snapshot(**checkpoint_limits), "iteration": iteration,
+                "tool_calls": list(executed), "final_ready": False,
+                SETTLED_FOCUSED_DECLINE: {
+                    "attempt": attempt, "iteration": iteration, "candidate": edit_gate.verdict["candidate_sha256"],
+                    "observation": feedback,
+                },
+                **({FOCUSED_DECLINE: refocus} if (refocus := refocus_receipt(iteration)) is not None else {}),
+            }
+
+        usage.stage_deferred_reply = stage_focused_decline
 
     async def verify_edits(iteration: int, *, final: bool = False, restoring_guard: bool = False) -> bool:
         nonlocal focused_candidate

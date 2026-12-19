@@ -2044,8 +2044,8 @@ async def _run_headless(
                 )
                 from wairu.sessions.darwin_edit_gate import (
                     DEFAULT_REPAIR_EVIDENCE_BYTES, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE,
-                    REPAIR_FOCUS_RETURN, continue_after_focused_decline, edit_focus_after, refocus_after_repair_read,
-                    repair_evidence_limit,
+                    REPAIR_FOCUS_RETURN, REPAIR_FOCUS_SETTLE, checkpoint_focused_decline, continue_after_focused_decline,
+                    edit_focus_after, refocus_after_repair_read, repair_evidence_limit,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_source_history import (
@@ -2098,6 +2098,9 @@ async def _run_headless(
                 recorded_config.pop(REPAIR_FOCUS_CONTINUE, None)
                 focus_return = refocus_after_repair_read(recorded_config, default=focus_continue)
                 recorded_config.pop(REPAIR_FOCUS_RETURN, None)
+                supports_decline_checkpoint = callable(getattr(CognitiveCycle, "project_deferred_answer", None))
+                focus_settle = checkpoint_focused_decline(recorded_config, default=supports_decline_checkpoint)
+                recorded_config.pop(REPAIR_FOCUS_SETTLE, None)
                 if (darwin_opening or {}).get("verify_after_edits"):
                     if not recorded_config["headless_observe_file_edits"]:
                         raise ValueError("Darwin --require-edit requires native file-edit observation.")
@@ -2115,6 +2118,10 @@ async def _run_headless(
                                 recorded_config[REPAIR_FOCUS_CONTINUE] = True
                                 if focus_return:
                                     recorded_config[REPAIR_FOCUS_RETURN] = True
+                                if focus_settle:
+                                    if not supports_decline_checkpoint:
+                                        raise ValueError("Darwin decline checkpoints require llmcore's deferred answer projection.")
+                                    recorded_config[REPAIR_FOCUS_SETTLE] = True
                 recorded_config["retire_stale_tool_sources"] = source_history_enabled(
                     recorded_config, CognitiveCycle, observe_edits=recorded_config["headless_observe_file_edits"],
                 )
