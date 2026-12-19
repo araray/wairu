@@ -3624,8 +3624,9 @@ main()
     with pytest.raises(ValueError, match="no verified saved page"):
         asyncio.run(reader.read(script.ref, batch_index=2, batch_byte_offset=0))
     for args in ({"offset": 1}, {"line": 3}, {"match": "alpha"}):
-        with pytest.raises(ValueError, match="batch_byte_offset"):
-            asyncio.run(reader.read(script.ref, batch_index=3, batch_byte_offset=0, **args))
+        assert asyncio.run(reader.read(script.ref, batch_index=3, batch_byte_offset=0, **args)) == {
+            "error_code": "invalid_args", "error": "Use batch_byte_offset without offset, line or match.",
+        }
     checks = iter((True, True, False))
     revoked = SavedTextReader(turn, lambda *_: next(checks))
     with pytest.raises(ValueError, match="access was withdrawn"):
