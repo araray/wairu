@@ -2872,6 +2872,36 @@ main()
                 cli, [*flags[:2], "council", "show", memo["council_id"]], env, workspace, 35,
             )
             assert code == 0 and not expired and len(script.council_briefs) == 2, error
+            if mode == "resume-settled-expected-value":
+                scoped = [*council, "--swarm-passages-only"]
+                assert all("verify_digests=False" in json.dumps(brief) for brief in script.council_briefs)
+                code, expired, _, error = replacement.invoke(
+                    cli, [*scoped, "--expect-evidence", preview["sha256"]], env, workspace, 35,
+                )
+                assert code == 2 and not expired and b"evidence changed" in error, error
+                assert len(script.council_briefs) == 2
+                code, expired, scoped_out, error = replacement.invoke(
+                    cli, [*scoped, "--preview-roster"], env, workspace, 35,
+                )
+                assert code == 0 and not expired, error
+                scoped_preview = json.loads(scoped_out)["evidence_preview"]
+                assert scoped_preview["sources"] == preview["sources"]
+                script.council_briefs.clear()
+                code, expired, scoped_out, error = replacement.invoke(
+                    cli, [*scoped, "--expect-evidence", scoped_preview["sha256"]], env, workspace, 45,
+                )
+                assert code == 0 and not expired, (error, script.failures)
+                assert len(script.council_briefs) == 2
+                assert all("verify_digests=False" not in json.dumps(brief) for brief in script.council_briefs)
+                granted, = [brief for brief in script.council_briefs if brief["source_passages"]]
+                assert granted["checked_findings"][0]["value"] == correct_value
+                assert granted["source_passages"] == received["source_passages"]
+                scoped_memo = json.loads(scoped_out)
+                code, expired, scoped_out, error = replacement.invoke(
+                    cli, [*flags[:2], "council", "show", scoped_memo["council_id"]], env, workspace, 35,
+                )
+                assert code == 0 and not expired and json.loads(scoped_out) == scoped_memo, error
+                assert len(script.council_briefs) == 2
             if (not computed or mode == "resume-settled-expected-value") and importlib.util.find_spec("avui") is not None:
                 monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
                 from replacement_interactive import Peer

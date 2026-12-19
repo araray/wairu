@@ -8548,6 +8548,14 @@ to select a commit. The AVUI finding's **Browse confirmed reads** view also
 shows required pages from earlier confirmations. When you open a worker
 read from a council claim, the evidence view shows that council's excerpt.
 
+Add `--swarm-passages-only` when a voter should receive the confirmed
+excerpts and checked values without the complete worker reports. Use it
+with `--cite-required-reads` or `--cite-finding`. Each voter receives its
+own granted passages, and the anonymous finding IDs still link to the
+original results in the operator's memo. Preview the evidence with this
+option before approval. The saved brief keeps the same scope on resume
+or when a named poll reuses its evidence.
+
 A blind council from a budgeted swarm uses that swarm's spending limit.
 The AVUI brief and CLI roster preview show the inherited budget. You can
 omit `--budget` or pass the source budget explicitly. Council seats and the

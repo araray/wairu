@@ -295,6 +295,7 @@ def draft_swarm_findings(batch, members, findings):
 
 def read_swarm_evidence(
     batch: str | None, ordinals: list[int], *, blind: bool = False, saved: list[str] | None = None,
+    passages_only: bool = False,
 ) -> tuple[dict, str | None]:
     """Read the selected evidence and its budget from the same swarm snapshot."""
     if saved and (ordinals or not blind):
@@ -305,27 +306,30 @@ def read_swarm_evidence(
             **(sources[0] if len(sources) == 1 else {"sources": sources}),
             "members": findings, "provenance": "worker-reported; source freshness unverified",
         }
-        return _seal_swarm_packet(packet), budget
-    if not batch:
-        raise ValueError("Choose a swarm batch or use a qualified saved finding.")
-    roster = _evidence_roster(batch, include_result_sequences=blind)
-    members = {m["ordinal"]: m for m in roster["members"]}
-    selected = set(ordinals)
-    if len(selected) != len(ordinals) or selected - members.keys():
-        raise ValueError("Select each existing swarm ordinal at most once.")
-    findings = [swarm_finding(members[ordinal]) for ordinal in sorted(selected or members)]
-    through = roster["through_seq"]
-    if blind and findings and all(map(completed_finding, findings)):
-        # Bind the results the owner reviewed. Later events belonging to other
-        # members can advance the batch without changing these findings.
-        through = max(row["result_sequence"] for row in findings)
-    packet = {
-        "batch_id": batch,
-        "through_seq": through,
-        "members": findings,
-        "provenance": "worker-reported; source freshness unverified",
-    }
-    return _seal_swarm_packet(packet), roster.get("budget_id")
+    else:
+        if not batch:
+            raise ValueError("Choose a swarm batch or use a qualified saved finding.")
+        roster = _evidence_roster(batch, include_result_sequences=blind)
+        members = {m["ordinal"]: m for m in roster["members"]}
+        selected = set(ordinals)
+        if len(selected) != len(ordinals) or selected - members.keys():
+            raise ValueError("Select each existing swarm ordinal at most once.")
+        findings = [swarm_finding(members[ordinal]) for ordinal in sorted(selected or members)]
+        through = roster["through_seq"]
+        if blind and findings and all(map(completed_finding, findings)):
+            # Later events belonging to other members do not change the chosen results.
+            through = max(row["result_sequence"] for row in findings)
+        packet = {"batch_id": batch, "through_seq": through, "members": findings,
+                  "provenance": "worker-reported; source freshness unverified"}
+        budget = roster.get("budget_id")
+    if passages_only:
+        if not blind or not findings or not all(map(completed_finding, findings)):
+            raise ValueError("Select completed blind Swarm findings to review only their checked passages.")
+        # Keep the anonymous finding IDs and checked-read attribution on replay.
+        # Replace report text before computing the evidence digest or size.
+        packet["members"] = [{**row, "summary": "Swarm report withheld. See granted source passages."}
+                             for row in findings]
+    return _seal_swarm_packet(packet), budget
 
 
 def _seal_swarm_packet(packet: dict) -> dict:
@@ -1285,6 +1289,7 @@ async def consult_options(
     cite_read: list[str] | None = None,
     cite_required_reads: list[str] | None = None,
     cite_finding: list[str] | None = None,
+    swarm_passages_only: bool = False,
     cite_index: list[str] | None = None,
     cite_search: list[str] | None = None,
     cite_receipt: list[str] | None = None,
@@ -1373,6 +1378,8 @@ async def consult_options(
         raise ValueError("--cite-required-reads requires --blind-swarm and a selected finding.")
     if cite_finding and not blind_swarm:
         raise ValueError("--cite-finding requires --blind-swarm and a selected finding.")
+    if swarm_passages_only and (not blind_swarm or not (cite_required_reads or cite_finding)):
+        raise ValueError("--swarm-passages-only requires --blind-swarm with --cite-finding or --cite-required-reads.")
     draft_selector = spec_draft if spec_draft is not None else swarm_draft
     if ((spec_draft is not None and swarm_draft is not None)
             or (draft_selector is not None and (swarm or finding or worktree or swarm_edit))
@@ -1518,6 +1525,7 @@ async def consult_options(
         if swarm or finding:
             evidence, source_budget = await asyncio.to_thread(
                 read_swarm_evidence, swarm, member, blind=blind_swarm, **({"saved": finding} if finding else {}),
+                **({"passages_only": True} if swarm_passages_only else {}),
             )
         if swarm_edit:
             evidence, source_budget = await asyncio.to_thread(read_swarm_edit_evidence, swarm_edit)
@@ -2985,6 +2993,9 @@ def run(
         None, "--swarm-evidence", help="Send the selected local swarm summaries to every seat."
     ),
     blind_swarm: bool = typer.Option(False, "--blind-swarm", help="Send anonymous findings in a per-seat order and save attribution locally."),
+    swarm_passages_only: bool = typer.Option(
+        False, "--swarm-passages-only", help="Send granted Swarm excerpts and omit the full worker reports from voter prompts.",
+    ),
     member: list[int] = typer.Option(
         [], "--member", help="Include this swarm ordinal. Repeat to select a subset."
     ),
