@@ -62,6 +62,7 @@ def test_query_recalls_a_relevant_older_passage_within_the_same_byte_limit(monke
     assert "713 ms" in dialogue["text"] and "use North" in dialogue["text"]
     assert secret not in dialogue["text"] and dialogue["omitted_sensitive_pairs"] == 1
     if earlier_match:
+        assert "Kepler archive index" in dialogue["text"]
         control = darwin_dialogue.capture_dialogue(
             None, "workspace", "parent", "lite", client, turns=1, byte_limit=1280,
             query="What was the Kepler retry ceiling?",

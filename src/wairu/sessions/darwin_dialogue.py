@@ -214,25 +214,39 @@ def _line(row: dict) -> str:
     return _json(row) + "\n"
 
 
-def _excerpt_focus(value: str, budget: int, terms: re.Pattern | None, keywords: str) -> int | None:
-    if terms is None or _width(value) <= budget:
-        return None
-    if keywords:
-        try:
-            from semantiscan.retrieval.keyword_snapshot import keyword_line_window
-        except ImportError:
-            pass
-        else:
-            lines = value.splitlines(keepends=True)
-            if window := keyword_line_window(keywords, lines, max_lines=1):
-                index, _ = window
-                line = lines[index]
-                start = sum(map(len, lines[:index]))
-                if _width(line) + 2 * _width(_CLIPPED) > budget and (match := terms.search(line)):
-                    return start + match.start()
-                return start + len(line) // 2
-    match = terms.search(value)
-    return match.start() if match else None
+def _clip_dialogue_field(value: str, budget: int, terms: re.Pattern | None, keywords: str) -> str:
+    if _width(value) <= budget:
+        return value
+    match = terms.search(value) if terms else None
+    if not (keywords and match):
+        return _excerpt(value, budget, match.start() if match else None)
+    try:
+        from semantiscan.retrieval.keyword_snapshot import keyword_line_window
+    except ImportError:
+        return _excerpt(value, budget, match.start())
+    lines = value.splitlines(keepends=True)
+    window = keyword_line_window(keywords, lines, max_lines=1)
+    if window is None:
+        return _excerpt(value, budget, match.start())
+    index, _ = window
+    line = lines[index]
+    start = sum(map(len, lines[:index]))
+    selected_cost = _width(line) + 2 * _width(_CLIPPED)
+    if selected_cost > budget and (line_match := terms.search(line)):
+        return _excerpt(value, budget, start + line_match.start())
+    focus = start + len(line) // 2
+    excerpt = _excerpt(value, budget, focus)
+    position = 0
+    for earlier in lines[:index]:
+        end = position + len(earlier)
+        if end > match.start():
+            lead = (_CLIPPED if position else "") + earlier
+            left = budget - _width(lead)
+            if earlier not in excerpt and selected_cost <= left:
+                return lead + _excerpt(value[end:], left, focus - end)
+            break
+        position = end
+    return excerpt
 
 
 def _clip_pair(row: dict, remaining: int, terms: re.Pattern | None, *, keywords: str = "") -> dict | None:
@@ -245,8 +259,8 @@ def _clip_pair(row: dict, remaining: int, terms: re.Pattern | None, *, keywords:
     reply_allowance = budget - prompt_allowance
     return {
         **row,
-        "user": _excerpt(prompt, prompt_allowance, _excerpt_focus(prompt, prompt_allowance, terms, keywords)),
-        "assistant": _excerpt(reply, reply_allowance, _excerpt_focus(reply, reply_allowance, terms, keywords)),
+        "user": _clip_dialogue_field(prompt, prompt_allowance, terms, keywords),
+        "assistant": _clip_dialogue_field(reply, reply_allowance, terms, keywords),
     }
 
 
