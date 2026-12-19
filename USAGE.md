@@ -14922,6 +14922,10 @@ project name, option or setting you want to recall. `turn show` marks
 each lexical match and reports its relevance, source turn and closing
 sequence. Set `repl_history_recall_turns = 0` to keep recent dialogue
 only. This recall runs locally and uses the same conversation scope.
+For a clipped older exchange, Wairu centers the excerpt on the line
+that best matches the question. Set
+`[wairu.darwin].repl_history_recall_focus_line = false` to center on the
+first matching term.
 
 If the terminal stopped with a native file edit open for review,
 `/resume-turn` reopens the same proposal without a model request.

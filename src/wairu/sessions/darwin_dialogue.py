@@ -15,7 +15,7 @@ DEFAULT_HISTORY_BYTES = 8192
 DIALOGUE_POLICY_KEYS = frozenset({
     "repl_history_turns", "repl_history_bytes", "repl_history_recall_turns", "repl_history_recall_candidates",
     "repl_history_recall_bytes", "repl_history_recall_min_score", "repl_history_recall_prefer_recent",
-    "repl_history_fork_swarm",
+    "repl_history_recall_focus_line", "repl_history_fork_swarm",
 })
 _DIALOGUE_HEADER = (
     "Earlier settled dialogue in chronological order. Use later evidence when a fact changes. "
@@ -32,6 +32,7 @@ class DialogueRecall:
     bytes: int = 2048
     min_score: float = 0.6
     prefer_recent: bool = True
+    focus_line: bool = True
 
     @classmethod
     def from_config(cls, config: dict) -> DialogueRecall:
@@ -46,10 +47,13 @@ class DialogueRecall:
         score = config.get("repl_history_recall_min_score", defaults.min_score)
         if type(score) not in (int, float) or not 0 < score <= 1:
             raise ValueError("[wairu.darwin].repl_history_recall_min_score must be greater than 0 and at most 1.")
-        prefer_recent = config.get("repl_history_recall_prefer_recent", defaults.prefer_recent)
-        if type(prefer_recent) is not bool:
-            raise ValueError("[wairu.darwin].repl_history_recall_prefer_recent must be a boolean.")
-        return cls(**values, min_score=score, prefer_recent=prefer_recent)
+        for name in ("prefer_recent", "focus_line"):
+            key = f"repl_history_recall_{name}"
+            value = config.get(key, getattr(defaults, name))
+            if type(value) is not bool:
+                raise ValueError(f"[wairu.darwin].{key} must be a boolean.")
+            values[name] = value
+        return cls(**values, min_score=score)
 
 
 def dialogue_limits(config: dict) -> tuple[int, int]:
@@ -210,7 +214,28 @@ def _line(row: dict) -> str:
     return _json(row) + "\n"
 
 
-def _clip_pair(row: dict, remaining: int, terms: re.Pattern | None) -> dict | None:
+def _excerpt_focus(value: str, budget: int, terms: re.Pattern | None, keywords: str) -> int | None:
+    if terms is None or _width(value) <= budget:
+        return None
+    if keywords:
+        try:
+            from semantiscan.retrieval.keyword_snapshot import keyword_line_window
+        except ImportError:
+            pass
+        else:
+            lines = value.splitlines(keepends=True)
+            if window := keyword_line_window(keywords, lines, max_lines=1):
+                index, _ = window
+                line = lines[index]
+                start = sum(map(len, lines[:index]))
+                if _width(line) + 2 * _width(_CLIPPED) > budget and (match := terms.search(line)):
+                    return start + match.start()
+                return start + len(line) // 2
+    match = terms.search(value)
+    return match.start() if match else None
+
+
+def _clip_pair(row: dict, remaining: int, terms: re.Pattern | None, *, keywords: str = "") -> dict | None:
     budget = remaining - len(_line({**row, "user": "", "assistant": ""}).encode("utf-8"))
     if budget < (4 if terms else 2) * (_width(_CLIPPED) + 1):
         return None
@@ -218,13 +243,14 @@ def _clip_pair(row: dict, remaining: int, terms: re.Pattern | None) -> dict | No
     reply = row["assistant"]
     prompt_allowance = min(_width(prompt), max(budget // 2, budget - _width(reply)))
     reply_allowance = budget - prompt_allowance
-    focus_prompt = terms.search(prompt) if terms else None
-    focus_reply = terms.search(reply) if terms else None
-    return {**row, "user": _excerpt(prompt, prompt_allowance, focus_prompt.start() if focus_prompt else None),
-            "assistant": _excerpt(reply, reply_allowance, focus_reply.start() if focus_reply else None)}
+    return {
+        **row,
+        "user": _excerpt(prompt, prompt_allowance, _excerpt_focus(prompt, prompt_allowance, terms, keywords)),
+        "assistant": _excerpt(reply, reply_allowance, _excerpt_focus(reply, reply_allowance, terms, keywords)),
+    }
 
 
-def _pack_dialogue(candidates, client, remaining, *, recall_terms=None, max_pairs=None):
+def _pack_dialogue(candidates, client, remaining, *, recall_terms=None, recall_keywords="", max_pairs=None):
     context = []
     omitted = 0
     for candidate in candidates:
@@ -243,7 +269,7 @@ def _pack_dialogue(candidates, client, remaining, *, recall_terms=None, max_pair
         clipped = False
         text = _line(row)
         if len(text.encode("utf-8")) > remaining:
-            if context or (row := _clip_pair(row, remaining, recall_terms)) is None:
+            if context or (row := _clip_pair(row, remaining, recall_terms, keywords=recall_keywords)) is None:
                 break
             clipped, text = True, _line(row)
         elif (diagnostic := candidate.get("verifier_diagnostic")) and approval_evidence_allowed(client, diagnostic):
@@ -293,7 +319,8 @@ def _recall_dialogue(journal, workspace, parent, lite_session, client, *, query,
     terms = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, words)) + r")(?!\w)", re.IGNORECASE)
     context, left, omitted = _pack_dialogue(
         ({**candidate, "relevance": round(score, 4)} for score, candidate, _ in ranked),
-        client, budget, recall_terms=terms, max_pairs=policy.turns,
+        client, budget, recall_terms=terms, recall_keywords=" ".join(words) if policy.focus_line else "",
+        max_pairs=policy.turns,
     )
     return context, budget - left, omitted
 

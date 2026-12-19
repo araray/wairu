@@ -205,6 +205,7 @@ repl_history_bytes = 8192
 # repl_history_recall_bytes = 2048
 # repl_history_recall_min_score = 0.6
 # repl_history_recall_prefer_recent = true  # Give a recent match priority when it covers the same query words.
+# repl_history_recall_focus_line = true  # Center clipped recalls on the strongest matching line.
 # repl_history_fork_swarm = true  # Share admitted Darwin dialogue with explicitly forked Swarm workers.
 # Configure the recorded conversation reader for both engines.
 # [wairu.history]

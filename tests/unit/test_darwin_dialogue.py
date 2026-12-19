@@ -29,7 +29,8 @@ def test_dialogue_retains_both_ends_under_a_utf8_budget(monkeypatch):
         darwin_dialogue.validate_dialogue(receipt, context.replace("front-user", "edit--user"))
 
 
-def test_query_recalls_a_relevant_older_passage_within_the_same_byte_limit(monkeypatch):
+@pytest.mark.parametrize("earlier_match", ["", "Kepler archive index.\n"])
+def test_query_recalls_a_relevant_older_passage_within_the_same_byte_limit(monkeypatch, earlier_match):
     pytest.importorskip("semantiscan.memory.lexical")
     client = SimpleNamespace(config={})
     secret = "token-fixture-038B7"
@@ -37,11 +38,14 @@ def test_query_recalls_a_relevant_older_passage_within_the_same_byte_limit(monke
     base = {"engine": "darwin", "sequence": 2, "verification": None, "outcome": "converged",
             "answered_at": "2026-12-01T10:46:00Z"}
     recent = [dict(base, position=12, turn_id="last", prompt="Should we rename the chart?", response="Yes, use North.")]
+    value = "Kepler retry ceiling is 713 ms. "
+    if earlier_match:
+        value = f"\n{value}\n"
     older = [
         dict(base, position=11, turn_id="miss", prompt="Select a ceiling color.", response="Blue."),
         dict(base, position=9, turn_id="private", prompt="Kepler retry ceiling", response=secret),
         dict(base, position=8, turn_id="found", prompt="Record the Kepler retry ceiling.",
-             response=("Earlier filler. " * 150 + "Kepler retry ceiling is 713 ms. " + "Later filler. " * 150)),
+             response=earlier_match + "Earlier filler. " * 150 + value + "Later filler. " * 150),
     ]
 
     def read(*args, limit, offset=0, **kwargs):
@@ -57,6 +61,14 @@ def test_query_recalls_a_relevant_older_passage_within_the_same_byte_limit(monke
     assert dialogue["sources"][0]["selection"] == "lexical" and dialogue["sources"][0]["clipped"]
     assert "713 ms" in dialogue["text"] and "use North" in dialogue["text"]
     assert secret not in dialogue["text"] and dialogue["omitted_sensitive_pairs"] == 1
+    if earlier_match:
+        control = darwin_dialogue.capture_dialogue(
+            None, "workspace", "parent", "lite", client, turns=1, byte_limit=1280,
+            query="What was the Kepler retry ceiling?",
+            recall=darwin_dialogue.DialogueRecall.from_config({"repl_history_recall_focus_line": False}),
+        )
+        assert "Kepler archive index" in control["text"] and "713 ms" not in control["text"]
+        assert dialogue["sources"] == control["sources"]
 
     unrelated = darwin_dialogue.capture_dialogue(
         None, "workspace", "parent", "lite", client, turns=1, byte_limit=1280,
