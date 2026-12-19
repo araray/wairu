@@ -10,6 +10,7 @@ from wairu.sessions.council_research import (
     research_passage_reference,
     research_protocol,
 )
+from wairu.sessions.council_worker_archive import WORKER_ARCHIVE_SCHEMA, worker_archive_reference
 from wairu.sessions.session_redaction import redact_known_secrets
 
 CONSULTATION_SPELL = "wairu/council/explore"
@@ -40,6 +41,7 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
     from wairu.sessions.council_dialogue import DIALOGUE_SCHEMA, dialogue_base_packet, verify_dialogue_entries
     from wairu.sessions.council_sources import GIT_SCHEMA, WORKSPACE_SCHEMA, verify_research_packet
     from wairu.sessions.council_swarm_draft import DRAFT_SCHEMAS, require_foreground_draft_packet
+    from wairu.sessions.council_worker_archive import verify_worker_archive
     from wairu.sessions.journal import contract_digest
 
     fields = {"schema", "commit", "order", "entries", "seats", "sha256"}
@@ -56,7 +58,7 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
         fields.add("draft")
     if isinstance(packet, dict) and packet.get("research") is True:
         fields.add("research")
-    if (schema not in (GIT_SCHEMA, WORKSPACE_SCHEMA, RESEARCH_SCHEMA, DIALOGUE_SCHEMA, *DRAFT_SCHEMAS)
+    if (schema not in (GIT_SCHEMA, WORKSPACE_SCHEMA, RESEARCH_SCHEMA, DIALOGUE_SCHEMA, WORKER_ARCHIVE_SCHEMA, *DRAFT_SCHEMAS)
             or packet.keys() != fields or digest != packet["sha256"]
             or digest != contract_digest({key: value for key, value in packet.items() if key != "sha256"})):
         raise ValueError("The private Council source packet changed or has an unsupported scope")
@@ -95,6 +97,8 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
         if len(dialogue) != len(entries) or packet["commit"] is not None:
             raise ValueError("Invalid private Council dialogue revision scope.")
         verify_dialogue_entries(dialogue, conversation)
+    elif schema == WORKER_ARCHIVE_SCHEMA:
+        verify_worker_archive(packet, conversation)
     else:
         if dialogue:
             raise ValueError("Conversation passages require a recorded dialogue grant.")
@@ -403,6 +407,8 @@ def bounded_findings(seats: list[dict], contract: dict, *, redact: bool = True, 
                     **({"commit": source_packet["commit"]} if source_packet["commit"] else {"revision": source["revision"]}),
                     **({"file_line": source["first_line"] + citation["line"] - 1} if "first_line" in source else {}),
                 }
+                if source.get("origin") == "worker_archive":
+                    finding["source_citation"].update(worker_archive_reference(source))
     return findings
 
 
@@ -527,6 +533,13 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
                 {"range_id": range_ids[key], **{field: record[field] for field in ("batch", "member", "generation", "id")}}
                 for key in grants if key in reads for record in reads[key]
             ]
+        if archived := [key for key in grants if packet["entries"][key].get("origin") == "worker_archive"]:
+            outcomes[-1]["worker_read_ranges"] = [
+                {"range_id": range_ids[key], "archived": True,
+                 **{field: packet["entries"][key]["worker_archive"]["receipt"][field]
+                    for field in ("batch", "member", "generation", "id")}}
+                for key in archived
+            ]
         current = [{**finding, "round": final_round} for finding in row["findings"]] if row.get("status") == "consulted" else []
         cited = {finding["deliverable"] for finding in current if finding.get("source_citation")}
         prior = [earlier_findings[seat, label] for label in contract["deliverables"]
@@ -559,6 +572,8 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
                 origin = dialogue_reference(entry, excerpt_line=citation["line"])
                 if "exchange_line" in origin:
                     reference["exchange_line"] = origin["exchange_line"]
+            if entry.get("origin") == "worker_archive":
+                reference.update(read_id=entry["worker_archive"]["receipt"]["id"], byte_scope="archived_passage")
             if parent_evidence_bytes:
                 key = range_id, citation["line"]
                 if key not in evidence_ids:
@@ -571,7 +586,9 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
                         evidence_ids[key] = len(excerpts) + 1
                         excerpts.append({
                             "evidence_id": evidence_ids[key], "range_id": range_id, **window,
-                            **({"untrusted_content": True} if entry.get("origin") in {"research", "dialogue"} else {}),
+                            **({"untrusted_content": True}
+                               if entry.get("origin") in {"research", "dialogue", "worker_archive"} else {}),
+                            **({"byte_scope": "archived_passage"} if entry.get("origin") == "worker_archive" else {}),
                         })
                 if evidence_id := evidence_ids[key]:
                     reference["evidence_id"] = evidence_id
@@ -596,9 +613,12 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
     draft = packet["draft"] if packet.get("schema") in DRAFT_SCHEMAS else None
     mixed_draft = packet["schema"] == MIXED_DRAFT_SCHEMA
     dialogue = packet["schema"] == DIALOGUE_SCHEMA
+    worker_archive = packet["schema"] == WORKER_ARCHIVE_SCHEMA
     mixed_dialogue = DIALOGUE_BASE_SHA256 in packet
     if dialogue:
         basis = {"basis": "selected_conversation_exchanges"}
+    elif worker_archive:
+        basis = {"basis": "archived_worker_reads"}
     elif packet.get("research"):
         basis = {"basis": "selected_mixed_ranges"}
     elif draft:
@@ -634,6 +654,8 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
         location_guidance = "Use excerpt_line with the recorded turn, closing sequence, seat and round. "
         if any("first_exchange_line" in row["dialogue"] for row in packet["entries"].values()):
             location_guidance += "When present, exchange_line identifies the line in the original exchange. "
+    elif worker_archive:
+        location_guidance = "Use file_line with the matching historical read ID. Byte offsets are local to the retained passage. "
     else:
         location_guidance = "Use file_line with the matching range path, seat and round. Excerpt_line is local to the range. "
     if mixed_dialogue:
@@ -672,6 +694,9 @@ def source_range(entry):
         return {**research_passage_reference(entry), "start": entry["start"], "end": entry["end"]}
     if entry.get("origin") == "dialogue":
         return {**dialogue_reference(entry), "start": entry["start"], "end": entry["end"]}
+    if entry.get("origin") == "worker_archive":
+        return {**worker_archive_reference(entry),
+                **{key: entry[key] for key in ("start", "end", "first_line", "last_line")}}
     return {"path": entry["source"], "start": entry["start"], "end": entry["end"],
             **({"revision": entry["revision"]} if entry.get("origin") == "workspace" else {}),
             **({key: entry[key] for key in ("first_line", "last_line")} if "first_line" in entry else {})}

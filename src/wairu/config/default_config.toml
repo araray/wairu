@@ -887,6 +887,7 @@ council_tool_citations = []
 # Seat-scoped confirmed Swarm file reads, in SEAT=BATCH/READ_ID or SEAT=BATCH/#SEQUENCE form.
 council_tool_read_receipts = []
 council_tool_source_workspace = false
+council_tool_source_archive = false  # Use confirmed archived rows for the selected read receipts.
 council_tool_search_receipts = []
 # Seat-scoped native Swarm archive reads, in SEAT=research:BATCH/TURN/RESULT form.
 council_tool_research_receipts = []

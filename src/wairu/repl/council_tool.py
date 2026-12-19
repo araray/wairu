@@ -123,7 +123,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     usage = (
         "Use /council tool on PRESET --budget ID [--automatic] [--consultation] "
         "[--cite SEAT=PATH:FIRST-LAST] [--source-ref REF] "
-        "[--cite-read SEAT=BATCH/READ_ID] [--source-workspace] "
+        "[--cite-read SEAT=BATCH/READ_ID] [--source-workspace | --source-archive] "
         f"[--cite-receipt SEAT=RECEIPT#RANK, {RESEARCH_SELECTOR}, {CONVERSATION_RESEARCH_SELECTOR}, "
         f"or {CONVERSATION_SWARM_RESEARCH_SELECTOR}] "
         "[--cite-dialogue SEAT=TURN@CLOSING_SEQUENCE[:FIRST-LAST]] "
@@ -140,7 +140,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     remaining = iter(arguments[4:])
     for option in remaining:
         if option in {"--automatic", "--consultation", "--require-source-citations", "--repair-only",
-                      "--source-workspace"} and option not in flags:
+                      "--source-workspace", "--source-archive"} and option not in flags:
             flags.add(option)
         elif option == "--parent-evidence-bytes" and parent_evidence_bytes is None:
             try:
@@ -211,6 +211,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
             "council_tool_citations": citations,
             "council_tool_read_receipts": reads,
             "council_tool_source_workspace": False,
+            "council_tool_source_archive": False,
             "council_tool_search_receipts": [spec for spec in receipts if not research_receipt(spec)],
             "council_tool_research_receipts": [spec for spec in receipts if research_receipt(spec)],
             "council_tool_dialogue_receipts": dialogue,
@@ -228,6 +229,10 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         if source_ref is not None:
             raise ValueError("Choose either --source-workspace or --source-ref for private Council reads.")
         coordination = {**coordination, "council_tool_source_workspace": True, "council_tool_source_ref": "HEAD"}
+    if "--source-archive" in flags:
+        if source_ref is not None:
+            raise ValueError("Use --source-archive without --source-ref for historical worker reads.")
+        coordination = {**coordination, "council_tool_source_archive": True, "council_tool_source_ref": "HEAD"}
     if source_ref is not None:
         if coordination.get("council_tool_draft_receipts"):
             raise ValueError("With --cite-draft, file passages resolve at the verified passing draft revision.")
@@ -308,6 +313,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 source_note += " Supporting file ranges are pinned to the passing draft."
         elif limits["council_tool_research_receipts"]:
             source_note = f" Archived web evidence pinned in packet {packet['sha256'][:12]}."
+        elif limits["council_tool_source_archive"]:
+            source_note = f" Archived Swarm reads pinned in packet {packet['sha256'][:12]}."
         elif limits["council_tool_read_receipts"]:
             source_note = f" Confirmed Swarm reads pinned in packet {packet['sha256'][:12]}."
         elif limits["council_tool_dialogue_receipts"]:

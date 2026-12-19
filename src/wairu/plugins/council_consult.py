@@ -271,6 +271,10 @@ class LocalCouncilConsult:
                         from wairu.sessions.council_dialogue import dialogue_reference
 
                         return {**dialogue_reference(entry), **{key: entry[key] for key in fields}}
+                    if entry.get("origin") == "worker_archive":
+                        from wairu.sessions.council_consultation import source_range
+
+                        return source_range(entry)
                     reads = packet.get("worker_reads", {}).get(seat, {}).get(entry_id)
                     lines = "first_line" in entry and (reads or packet["schema"] == MIXED_DRAFT_SCHEMA)
                     return {
@@ -308,6 +312,8 @@ class LocalCouncilConsult:
             packet = (self._recorded_launch or {}).get("source_packet")
             if research_protocol(packet) is not None:
                 source_note = " The owner has supplied scoped evidence that includes archived web passages."
+            elif packet and any(entry.get("origin") == "worker_archive" for entry in packet["entries"].values()):
+                source_note = " The owner has granted selected seats historical rows from confirmed Swarm reads."
             elif packet and (draft := packet.get("draft")):
                 source_note = " The owner has granted selected seats the verified patch and check from a saved Swarm result."
                 if draft.get("repair_base"):

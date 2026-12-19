@@ -26,7 +26,8 @@ VOTER_PRIOR_BALLOTS = "council_prior_ballots"
 COUNCIL_MEMORY_INPUT = "council_memory_input"
 _BALLOT_STATES = ("included", "withheld", "no_ballot")
 _SLOTS = ("system", "query")
-_ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index", "research")
+_ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index", "research",
+            "worker_archive")
 _STATUSES = ("matched", "changed", "absent", "unavailable")
 
 

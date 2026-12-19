@@ -57,6 +57,7 @@ def private_council_limits(config, preset):
     citations = limits["council_tool_citations"]
     reads = limits["council_tool_read_receipts"]
     workspace_reads = limits["council_tool_source_workspace"]
+    archive_reads = limits["council_tool_source_archive"]
     search_receipts = limits["council_tool_search_receipts"]
     research_receipts = limits["council_tool_research_receipts"]
     dialogue_receipts = limits["council_tool_dialogue_receipts"]
@@ -77,6 +78,7 @@ def private_council_limits(config, preset):
     if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
                  for items in (citations, reads, search_receipts, research_receipts, dialogue_receipts, draft_receipts, draft_paths))
             or type(workspace_reads) is not bool
+            or type(archive_reads) is not bool
             or type(repair_only) is not bool
             or not isinstance(ref, str) or not ref.strip() or not ref.isprintable()
             or type(source_bytes) is not int or not 0 < source_bytes <= 65_536):
@@ -89,6 +91,9 @@ def private_council_limits(config, preset):
         raise ValueError("Private Council source grants require consultation mode.")
     if workspace_reads and (not reads or citations or draft_receipts or ref != "HEAD"):
         raise ValueError("Use council_tool_source_workspace with worker reads and no committed sources.")
+    if archive_reads and (not reads or workspace_reads or citations or search_receipts or research_receipts
+                          or draft_receipts or ref != "HEAD"):
+        raise ValueError("Use --source-archive with --cite-read for an archived worker-read grant.")
     if search_receipts and (citations or ref != "HEAD" or (reads and not workspace_reads)):
         raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
     if dialogue_receipts and ref != "HEAD" and not (citations or reads):
@@ -112,7 +117,9 @@ def private_council_limits(config, preset):
 
 
 async def freeze_private_council_sources(limits, seats, config, *, conversation=None, client=None):
+    import asyncio
     from functools import partial
+    from pathlib import Path
 
     from wairu.sessions.council_sources import _seal_packet, freeze_evidence, scan_evidence_in_thread
     from wairu.sessions.council_dialogue import combine_dialogue_sources, freeze_dialogue_sources
@@ -120,6 +127,8 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
         combine_foreground_draft_passages,
         freeze_foreground_draft,
     )
+    from wairu.sessions.council_worker_archive import freeze_worker_archive
+    from wairu.sessions.journal import default_journal
     from wairu.sessions.session_redaction import redact_known_secrets
 
     citations = limits["council_tool_citations"]
@@ -132,11 +141,6 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
     names = [seat.name for seat in seats]
     dialogue_packet = None
     if dialogue:
-        import asyncio
-        from pathlib import Path
-
-        from wairu.sessions.journal import default_journal
-
         if not conversation:
             raise ValueError("Choose the private Council dialogue grant inside its recorded conversation.")
         dialogue_packet = await asyncio.to_thread(
@@ -145,8 +149,6 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
         )
     packet = None
     if drafts:
-        import asyncio
-
         packet = await asyncio.to_thread(
             freeze_foreground_draft, drafts, names, conversation, repair_only=limits["council_tool_draft_repair_only"],
             paths=limits["council_tool_draft_paths"], max_bytes=limits["council_tool_source_bytes"],
@@ -157,6 +159,11 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
                 config_path=config, include_line_ranges=True,
             )
             packet = combine_foreground_draft_passages(packet, files)
+    elif limits["council_tool_source_archive"]:
+        packet = await asyncio.to_thread(
+            freeze_worker_archive, default_journal(), str(Path.cwd().resolve()), conversation, reads, names,
+            check_batch=partial(_check_worker_read_batch, conversation),
+        )
     elif citations or reads or receipts:
         ref = limits["council_tool_source_ref"]
         packet = await scan_evidence_in_thread(
@@ -192,8 +199,9 @@ def _check_worker_read_batch(conversation, batch):
     from pathlib import Path
 
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.process_jobs import ProcessJobs
     from wairu.sessions.swarm_parent import require_foreground_swarm
-    from wairu.sessions.swarm_submissions import operator_parent
+    from wairu.sessions.swarm_submissions import operator_manifest, operator_parent
     from wairu.sessions.swarm_timeline import swarm_reader
 
     journal, workspace = default_journal(), str(Path.cwd().resolve())
@@ -202,10 +210,17 @@ def _check_worker_read_batch(conversation, batch):
         opening = next(journal.replay_in(db, workspace, "swarm", batch, through=1), None)
         if opening is None or opening["kind"] != "batch.opened":
             raise ValueError("The selected read has no recorded Swarm opening.")
-        if conversation:
+        if conversation and owner.parent != operator_parent(workspace):
             require_foreground_swarm(db, owner, opening["body"], conversation)
-        elif owner.parent != operator_parent(workspace) or not opening["body"].get("operator_submission"):
+            return
+        if owner.parent != operator_parent(workspace) or not opening["body"].get("operator_submission"):
             raise ValueError("Choose a read from an operator Swarm in this workspace.")
+    if conversation:
+        manifest = operator_manifest(journal, workspace, batch)
+        marker = manifest["operator_submission"] if manifest else None
+        jobs = ProcessJobs(journal, workspace, conversation)
+        if not marker or marker["version"] == 2 or not jobs.owns_swarm_review(batch, marker["sha256"]):
+            raise ValueError("Select a background Swarm owned by this conversation.")
 
 
 def private_council_source(session_id, budget, preset, roster, limits, consult, generation, *, automatic=False, source_packet=None):

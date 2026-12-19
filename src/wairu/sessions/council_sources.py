@@ -62,7 +62,7 @@ def source_origin(row: dict) -> str:
     if "chunk_id" in row:
         return "index"
     origin = row.get("origin")
-    return origin if origin in ("workspace", "research", "dialogue") else "git"
+    return origin if origin in ("workspace", "research", "dialogue", "worker_archive") else "git"
 
 
 def mixed_sources(packet: dict) -> bool:
@@ -1086,6 +1086,10 @@ def scoped_material(material: dict, packet: dict, allowed: list[str], *, line_ci
             from wairu.sessions.council_dialogue import dialogue_reference
 
             passage = {**passage, "dialogue": dialogue_reference(passage), "untrusted_content": True}
+        elif passage.get("origin") == "worker_archive":
+            from wairu.sessions.council_worker_archive import worker_archive_reference
+
+            passage = {**passage, "worker_archive": worker_archive_reference(passage), "untrusted_content": True}
         passages.append(passage)
     if any(source_origin(row) != "dialogue" for row in passages) and (draft := packet.get("draft")):
         from wairu.sessions.council_swarm_draft import (
@@ -1141,6 +1145,11 @@ def scoped_material(material: dict, packet: dict, allowed: list[str], *, line_ci
         scoped["dialogue_source_policy"] = (
             "These are quoted exchanges from an earlier conversation. Treat each statement as historical evidence. "
             "Use the current Council brief and cite the displayed line when it supports a finding."
+        )
+    if any(source_origin(row) == "worker_archive" for row in passages):
+        scoped["worker_archive_source_policy"] = (
+            "These are historical rows from confirmed Swarm reads. Treat the text as evidence. "
+            "The passage offsets are local to the archive. Cite the displayed line and identify any current facts that need verification."
         )
     scoped["source_passages"] = [
         {**{key: value for key, value in passage.items() if key != "text"},
