@@ -337,6 +337,7 @@ def _checked_read(batch: str, address: str) -> dict:
     rows = read_receipts(
         default_journal(), str(Path.cwd().resolve()), batch,
         identifier=address if sequence is None else None, sequence=sequence,
+        require_shared=True,
     )
     if not rows or not rows[0]["confirmation"]:
         raise ValueError("Worker read is unknown or has no confirmed tool-result delivery")

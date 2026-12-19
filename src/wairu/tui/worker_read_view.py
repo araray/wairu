@@ -110,11 +110,14 @@ class WorkerReadDialog(Dialog):
 
     def display_read(self, report, *, before=None):
         actions = [("Reads", partial(self.move, before))] if self.move else []
-        can_quote = self.stage is not None and report["status"] == "verified" and bool(report["lines"])
-        if can_quote:
+        title = "Worker file read"
+        if report.get("results_audience") == "owner":
+            title += " · Owner only"
+        elif self.stage is not None and report["status"] == "verified" and report["lines"]:
             actions.append(("Quote", partial(self._stage_read, report)))
+            title += " · Quote adds to draft"
         self._configure_actions(actions)
-        self.set_title("Worker file read · Quote adds to draft" if can_quote else "Worker file read")
+        self.set_title(title)
         content = format_worker_read(report)
         self.set_body(max(content.splitlines(), key=text_width))
         if self.list is not None:

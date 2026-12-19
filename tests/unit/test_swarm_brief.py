@@ -11,9 +11,55 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_brief import read_swarm_brief, swarm_brief_command
 from wairu.sessions.swarm_receipts import SwarmReceipts
-from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
+from wairu.sessions.swarm_reads import confirm_reads, inspect_read_evidence, prepare_reads, read_receipts, worker_read_quote
 from wairu.sessions.swarm_view import WorkerResultRef
 from wairu.subagents import SubagentResult
+
+
+def save_read(root, batch, member, name, text, *, delivered=True):
+    path = root / name
+    path.write_text(text + "\n")
+    inbox = SimpleNamespace(journal=batch.journal, workspace=batch.workspace, batch=batch.id, parent=batch.parent,
+                            member=member, generation=batch.generation)
+    page = {"path": str(path), "offset": 1, "lines": [f"1|{text}"], "revision": byte_revision(path.read_bytes())}
+    result = {"tool_name": "read_file_lines", "success": True, "call_id": name, "result": page}
+    message = SimpleNamespace(id=name, content=json.dumps(page))
+    proof = prepare_reads(inbox, "session", "request", [result], [message])
+    [receipt] = proof[name]
+    if delivered:
+        observed = SimpleNamespace(message_id=name, request_id="request", call_id=name,
+                                   content_sha256=receipt["feedback_sha256"])
+        confirm_reads(inbox, proof, [observed], "response", {"provider": "test", "model": "reviewer"})
+    return receipt["id"]
+
+
+def test_archived_private_worker_read_remains_inspectable_without_a_quote(tmp_path, monkeypatch):
+    from wairu.sessions import council_sources
+
+    monkeypatch.chdir(tmp_path)
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(council_sources, "default_journal", lambda: journal)
+    batch = SwarmReceipts(journal, workspace, "reviewer")
+    scope = {"stream": batch.id, "workspace": workspace, "parent": batch.parent, "category": "swarm"}
+    journal.append(**scope, expected_tail=0, command="open", kind="batch.opened",
+                   body={"member_memory": {"1": []}, "generation": 1, "steering": 1})
+    for member in (1, 2):
+        journal.append(**scope, expected_tail=member, command=f"1:start-{member}", kind="member.started", body={})
+    private = save_read(tmp_path, batch, 1, "private.md", "Private worker source")
+    public = save_read(tmp_path, batch, 2, "public.md", "Public worker source")
+
+    report = inspect_read_evidence(journal, workspace, batch.id, private)
+    assert report["status"] == "verified" and report["results_audience"] == "owner"
+    assert report["lines"] == ["1|Private worker source"]
+    with pytest.raises(ValueError, match="Owner-only worker reads"):
+        worker_read_quote(report)
+    with pytest.raises(ValueError, match="Owner-only worker reads"):
+        council_sources._checked_read(batch.id, private)
+    [receipt] = read_receipts(journal, workspace, batch.id, identifier=private)
+    assert receipt["id"] == private
+    assert council_sources._checked_read(batch.id, public)["id"] == public
+    assert "> 1|Public worker source" in worker_read_quote(inspect_read_evidence(journal, workspace, batch.id, public))
 
 
 async def test_swarm_brief_includes_failed_and_pending_workers_without_reusing_old_results(tmp_path, monkeypatch):
@@ -96,25 +142,10 @@ async def test_swarm_brief_attaches_only_confirmed_reads_from_the_selected_gener
         "items": ["Release check", "Sibling"], "steering": 1,
     })
 
-    def save_read(member, name, text, *, delivered=True):
-        path = tmp_path / name
-        path.write_text(text + "\n")
-        inbox = SimpleNamespace(journal=journal, workspace=workspace, batch=batch.id, parent=batch.parent,
-                                member=member, generation=batch.generation)
-        page = {"path": str(path), "offset": 1, "lines": [f"1|{text}"], "revision": byte_revision(path.read_bytes())}
-        result = {"tool_name": "read_file_lines", "success": True, "call_id": name, "result": page}
-        message = SimpleNamespace(id=name, content=json.dumps(page))
-        proof = prepare_reads(inbox, "session", "request", [result], [message])
-        if delivered:
-            [receipt] = proof[name]
-            observed = SimpleNamespace(message_id=name, request_id="request", call_id=name,
-                                       content_sha256=receipt["feedback_sha256"])
-            confirm_reads(inbox, proof, [observed], "response", {"provider": "test", "model": "reviewer"})
-
     await batch.member_event(1, None)
     await batch.member_event(2, None)
-    save_read(1, "old.md", "Old evidence")
-    save_read(2, "sibling.md", "Sibling evidence")
+    save_read(tmp_path, batch, 1, "old.md", "Old evidence")
+    save_read(tmp_path, batch, 2, "sibling.md", "Sibling evidence")
     await batch.member_event(1, SubagentResult(ok=False, summary="Original report."))
     await batch.member_event(2, SubagentResult(ok=True, summary="Sibling report."))
     await batch.record("close", "batch.closed", {"state": "partial"})
@@ -122,8 +153,8 @@ async def test_swarm_brief_attaches_only_confirmed_reads_from_the_selected_gener
     batch.generation = 2
     await batch.record("resume", "batch.resumed", {"ordinals": [1], "steering": 1})
     await batch.member_event(1, None)
-    save_read(1, "staged.md", "Undelivered evidence", delivered=False)
-    save_read(1, "recovered.md", "Revised gate: déjà vu")
+    save_read(tmp_path, batch, 1, "staged.md", "Undelivered evidence", delivered=False)
+    save_read(tmp_path, batch, 1, "recovered.md", "Revised gate: déjà vu")
     await batch.member_event(1, SubagentResult(ok=True, summary="Recovered report."))
     await batch.record("close", "batch.closed", {"state": "completed"})
     (tmp_path / "recovered.md").write_text("Changed working copy\n")

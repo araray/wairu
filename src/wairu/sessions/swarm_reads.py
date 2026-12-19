@@ -399,7 +399,7 @@ def read_counts(journal, workspace, batch):
 
 def read_receipts(
     journal, workspace, batch, *, member=None, generation=None, after=0, limit=100, identifier=None, sequence=None,
-    confirmed_for=None, required_ids=(),
+    confirmed_for=None, required_ids=(), require_shared=False,
 ):
     """Read a receipt page, optionally limited to one confirmation generation."""
     if after < 0 or not 1 <= limit <= 500:
@@ -422,7 +422,12 @@ def read_receipts(
             f"SELECT seq,body,confirmation FROM swarm_file_reads WHERE {' AND '.join(where)} ORDER BY seq LIMIT ?",
             (*args, limit),
         )
-        return [_receipt_row(row) for row in rows]
+        receipts = [_receipt_row(row) for row in rows]
+        if require_shared and receipts:
+            owner_members = _owner_read_members(journal, db, workspace, batch)
+            if any(str(receipt["member"]) in owner_members for receipt in receipts):
+                raise ValueError("Owner-only worker reads are available for local inspection.")
+        return receipts
 
 
 def _read_table(db, table):
@@ -433,6 +438,13 @@ def _read_scope(db, workspace, batch):
     if not db.execute("SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='swarm'",
                       (batch, workspace)).fetchone():
         raise ValueError("Unknown swarm in this workspace")
+
+
+def _owner_read_members(journal, db, workspace, batch):
+    events = journal.events_in(db, workspace, "swarm", batch, limit=1)
+    if not events or events[0]["kind"] != "batch.opened":
+        raise ValueError("Missing swarm admission record")
+    return events[0]["body"].get("member_memory", {})
 
 
 def _receipt_row(row):
@@ -591,12 +603,14 @@ def inspect_read_evidence(journal, workspace, batch, identifier, *, member=None)
         if row is None:
             raise ValueError("No matching worker read in this selection")
         receipt = _verified_row(row, workspace, batch)
+        owner_only = str(receipt["member"]) in _owner_read_members(journal, db, workspace, batch)
         content = db.execute(
             "SELECT content FROM swarm_read_feedback WHERE id=?", (receipt["id"],),
         ).fetchone() if receipt["confirmation"] and _read_table(db, "swarm_read_feedback") else None
     lines = _verify_feedback(receipt, content["content"]) if content is not None else None
     return {"schema": WORKER_READ_SCHEMA, "batch_id": batch, "receipt": receipt, "lines": lines,
-            "status": "verified" if lines is not None else "unavailable" if receipt["confirmation"] else "unconfirmed"}
+            "status": "verified" if lines is not None else "unavailable" if receipt["confirmation"] else "unconfirmed",
+            **({"results_audience": "owner"} if owner_only else {})}
 
 
 def read_swarm_brief_sources(journal, workspace, batch, positions):
@@ -685,6 +699,8 @@ def safe_worker_read_text(text: str) -> str:
 
 def worker_read_quote(report: dict) -> str:
     """Quote the verified native rows with the historical file's provenance."""
+    if report.get("results_audience") == "owner":
+        raise ValueError("Owner-only worker reads are available for local inspection.")
     if report["status"] != "verified" or not report["lines"]:
         raise ValueError("Only a confirmed worker read with verified historical rows can be quoted.")
     receipt = report["receipt"]
