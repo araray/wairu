@@ -3419,6 +3419,7 @@ def test_saved_pytest_failure_repairs_the_required_check_after_restart(tmp_path,
                 _, feedback = fixture.native_feedback(body["messages"], "check")
                 header, preview = feedback[1].split("--- stdout ---", 1)
                 assert all(node in header and node not in preview for node in nodes)
+                assert "Observed Python failure locations" in header and "test_repetition.py" in header
                 if managed:
                     assert "Missing Python imports: chess_rules" in header
                     assert "Check the verifier's interpreter" in json.dumps(body["messages"])
@@ -3470,8 +3471,13 @@ next_main()
         assert [row["test"] for row in details["failures"]] == nodes
         assert all(row["state"] == ("error" if managed else "failed") for row in details["failures"])
         assert details["missing_imports"] == (["chess_rules"] if managed else [])
+        assert turn.opened["python_verifier_sites"] is True
+        assert result["result"]["python_failure_sites"][0]["path"] == "test_repetition.py"
         artifact = result["output_artifacts"]["stdout"]["artifact_id"]
         (turn.output_directory / (artifact.replace("-", "") + ".bin")).rename(tmp_path / artifact)
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\npython_verifier_sites=false\n",
+        ))
         code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 65)
         assert code == 0 and not expired and not script.failures and len(script.requests) == 4, (stdout, stderr, script.failures)
         assert json.loads(stdout.splitlines()[-1])["result"]["required_check"]["status"] == "passed"
