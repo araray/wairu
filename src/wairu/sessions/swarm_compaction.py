@@ -91,6 +91,11 @@ def _base_policy(settings):
         raise ValueError("rolling_saved_text_address_hints requires a boolean and rolling_reopen_text_reads")
     if address_hints:
         policy["rolling_saved_text_address_hints"] = True
+    shorter_pages = settings.get("rolling_reuse_shorter_saved_pages", False)
+    if type(shorter_pages) is not bool or (shorter_pages and not reopen):
+        raise ValueError("rolling_reuse_shorter_saved_pages requires a boolean and rolling_reopen_text_reads")
+    if shorter_pages:
+        policy["rolling_reuse_shorter_saved_pages"] = True
     if {"rolling_numbered_read_bytes", "rolling_numbered_page_bytes"} & settings.keys():
         from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
@@ -255,6 +260,8 @@ def worker_compaction_policy(settings):
         settings = {**settings, "rolling_coalesce_saved_text_pages": True}
     if settings.get("rolling_reopen_text_reads") is True and "rolling_saved_text_address_hints" not in settings:
         settings = {**settings, "rolling_saved_text_address_hints": True}
+    if settings.get("rolling_reopen_text_reads") is True and "rolling_reuse_shorter_saved_pages" not in settings:
+        settings = {**settings, "rolling_reuse_shorter_saved_pages": True}
     if settings.get("rolling_reopen_text_reads") is True and "rolling_numbered_read_bytes" not in settings:
         settings = {**settings, "rolling_numbered_read_bytes": DEFAULT_ROLLING_NUMBERED_READ_BYTES}
     policy = _base_policy(settings)

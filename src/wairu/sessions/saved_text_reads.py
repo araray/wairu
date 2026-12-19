@@ -550,6 +550,48 @@ def retained_saved_text_pages(turn, covered, *, prefix_sources=(), prefix_text="
     return frozenset(selected)
 
 
+def shorter_saved_numbered_page(turn, covered, removed, kept, allowed):
+    """Find an already observed prefix of a numbered archive quote being shortened."""
+    pages = {}
+    for message, _, step, call in covered_tool_results(turn, covered, SAVED_TEXT_READ_TOOL):
+        key = turn.call_key(step, call["id"])
+        page = turn.saved_text_pages.get(key)
+        if page is None or "first_line" not in page or message.id in kept:
+            continue
+        execution = turn.results[key]["result"]
+        if message.content == _saved_feedback(execution):
+            pages[message.id] = (page, execution["result"], len(json.dumps(message.content, ensure_ascii=False).encode()))
+    if removed not in pages:
+        return None
+    receipt, original, size = pages.pop(removed)
+    if original["scope"] != "historical numbered lines":
+        return None
+    origin = next((turn.results[key] for key, seq in turn.result_sequences.items()
+                   if seq == receipt["source_result_sequence"]), None)
+    if origin is None:
+        return None
+    source = _verified_result(turn, origin["step"], origin["result"]["call_id"])
+    if source is None:
+        return None
+    batch = receipt.get("batch_index")
+    name = source["tool_name"]
+    try:
+        paths = _read_source_paths(turn, source, batch)
+    except ValueError:
+        return None
+    if not paths or not allowed(name, None) or not all(allowed(name, path) for path in paths):
+        return None
+    alternatives = (
+        (candidate_size, message_id) for message_id, (page, payload, candidate_size) in pages.items()
+        if (candidate_size < size and page["source_result_sequence"] == receipt["source_result_sequence"]
+            and page.get("batch_index") == batch and page["first_line"] == receipt["first_line"]
+            and payload["scope"] == original["scope"] and payload["column_offset"] == original["column_offset"]
+            and len(payload["lines"]) < len(original["lines"])
+            and payload["lines"] == original["lines"][:len(payload["lines"])])
+    )
+    return min(alternatives, key=lambda item: item[0], default=(0, None))[1]
+
+
 def _source_focus(prompt, content, *, multiple=False):
     """Keep exact text at the strongest task identifier's source locations."""
     if not isinstance(prompt, str) or not isinstance(content, str):

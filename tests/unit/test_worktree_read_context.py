@@ -692,6 +692,58 @@ def test_worker_numbered_retention_keeps_old_admissions_and_honors_the_byte_limi
         worker_compaction_policy({**profile, "rolling_numbered_read_bytes": 900, "rolling_numbered_page_bytes": 901})
 
 
+def test_worker_can_pin_or_disable_reusing_a_shorter_saved_page():
+    profile = {"auto": "literal", "rolling_threshold_bytes": 5300, "rolling_reopen_text_reads": True}
+    policy = worker_compaction_policy(profile)
+    assert validate_worker_compaction_policy(policy)["rolling_reuse_shorter_saved_pages"] is True
+    assert worker_rolling_policy({"compaction": policy})["reuse_shorter_saved_pages"] is True
+    legacy = {key: value for key, value in policy.items() if key != "rolling_reuse_shorter_saved_pages"}
+    disabled = worker_compaction_policy({**profile, "rolling_reuse_shorter_saved_pages": False})
+    assert validate_worker_compaction_policy(legacy) == validate_worker_compaction_policy(disabled)
+    assert "reuse_shorter_saved_pages" not in worker_rolling_policy({"compaction": legacy})
+    with pytest.raises(ValueError, match="rolling_reuse_shorter_saved_pages"):
+        worker_compaction_policy({**profile, "rolling_reopen_text_reads": False, "rolling_reuse_shorter_saved_pages": True})
+
+
+def test_shorter_archived_page_must_be_an_exact_authorized_prefix():
+    from wairu.sessions.saved_text_reads import _saved_feedback, shorter_saved_numbered_page
+
+    source, seq = "src.py", 7
+    turn = SimpleNamespace(opened={"worker": {}, "compaction": {"rolling_reopen_text_reads": True}},
+                           steps={}, results={}, saved_text_pages={}, result_sequences={"0/read": seq},
+                           call_key=lambda step, call_id: f"{step}/{call_id}")
+    turn.results["0/read"] = {"step": 0, "executed": True, "result": {
+        "tool_name": "read_file_lines", "call_id": "read", "file_page": True, "local_text_source": source,
+    }}
+    messages = []
+
+    def reopen(rows, *, receipt=seq, column=0):
+        step = len(turn.steps) + 1
+        name, call_id = "read_saved_text", "same-id"
+        assistant = Message(role=Role.ASSISTANT, content="", tool_calls=[{
+            "id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"},
+        }])
+        execution = {"tool_name": name, "success": True, "result": {
+            "scope": "historical numbered lines", "column_offset": column, "lines": rows,
+        }}
+        message = Message(role=Role.TOOL, content=_saved_feedback(execution), tool_call_id=call_id)
+        turn.steps[step] = {"request_id": assistant.id, "calls": [{"id": call_id, "name": name, "arguments": {}}]}
+        key = turn.call_key(step, call_id)
+        turn.results[key] = {"result": execution}
+        turn.saved_text_pages[key] = {"source_result_sequence": receipt, "first_line": 3}
+        messages.extend((assistant, message))
+        return message.id
+
+    prefix = reopen(["3|def read():"])
+    longer = reopen(["3|def read():", "4|    return 1", "5|    # verified"])
+    reopen(["3|def read():"], receipt=seq + 1)
+    reopen(["3|def read():"], column=1)
+    reopen(["3|different"])
+    assert shorter_saved_numbered_page(turn, messages, longer, set(), lambda *_: True) == prefix
+    assert shorter_saved_numbered_page(turn, messages, longer, {prefix}, lambda *_: True) is None
+    assert shorter_saved_numbered_page(turn, messages, longer, set(), lambda _, path: path != source) is None
+
+
 def test_short_numbered_feedback_retains_the_middle_and_replaces_an_older_revision(tmp_path):
     from wairu.sessions.saved_text_reads import _saved_feedback, retained_numbered_feedback
 

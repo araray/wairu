@@ -36,6 +36,7 @@ from wairu.sessions.saved_text_reads import (
     saved_text_prefix,
     saved_text_reads_enabled,
     saved_text_request_guidance,
+    shorter_saved_numbered_page,
     worker_saved_text_enabled,
 )
 
@@ -248,6 +249,7 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"worktree_archive_overflow": True} if preserve and policy.get("worktree_archive_overflow") else {}),
             **({"reopen_worker_reads": True} if policy.get("rolling_reopen_text_reads") else {}),
             **({"coalesce_saved_text_pages": True} if policy.get("rolling_coalesce_saved_text_pages") else {}),
+            **({"reuse_shorter_saved_pages": True} if policy.get("rolling_reuse_shorter_saved_pages") else {}),
             **({"numbered_read_bytes": policy["rolling_numbered_read_bytes"],
                 "numbered_page_bytes": policy["rolling_numbered_page_bytes"]}
                if policy.get("rolling_numbered_read_bytes") else {}),
@@ -1081,7 +1083,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return byte_policy and reactive_step is None and candidate["after_bytes"] < previous["after_bytes"]
 
     async def attempt(alias_repeated_user_text, omit_tool_roles=False, archive=False, sizes=None, budget=None,
-                      refresh_prefix=False, retain_numbered=True, shorten_archived=False):
+                      refresh_prefix=False, retain_numbered=True, shorten_archived=False, reuse_shorter=False):
         nonlocal rebuilt_retained_pages, rebuilt_matched_reads
         declined = "compaction_unavailable"
         fallback = None
@@ -1106,6 +1108,12 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             largest = max((message for message in selected if message.id in retained),
                           key=lambda message: len(message.content.encode()))
             retained = retained - {largest.id}
+            if reuse_shorter:
+                shorter = await asyncio.to_thread(shorter_saved_numbered_page, receipts, selected,
+                                                  largest.id, retained, text_reader.allowed)
+                if shorter is None:
+                    return None, declined
+                retained = retained | {shorter}
         if archive and worker and pages and protected_reads:
             pages = {source: page for source, page in pages.items() if source not in protected_reads}
         # The archive rendering ignores optional excerpt sizes, so it is tried
@@ -1193,7 +1201,13 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     decision, declined = await attempt(False, refresh_prefix=refresh or refresh_numbered_prefix)
     if numbered_feedback and (decision is None or not fits_prompt(decision)):
         # Free space for a recent exact read while keeping earlier archive evidence available.
-        focused, reason = await attempt(False, refresh_prefix=refresh or refresh_numbered_prefix, shorten_archived=True)
+        focused = None
+        if policy.get("reuse_shorter_saved_pages"):
+            focused, reason = await attempt(False, refresh_prefix=refresh or refresh_numbered_prefix,
+                                            shorten_archived=True, reuse_shorter=True)
+        if focused is None or not fits_prompt(focused):
+            focused, reason = await attempt(False, refresh_prefix=refresh or refresh_numbered_prefix,
+                                            shorten_archived=True)
         if focused is not None and prefer(focused, decision):
             decision, declined = focused, reason
     if decision is None and retrying and base and not (same_interval or retired_reads):

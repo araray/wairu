@@ -667,6 +667,7 @@ warn_usd = 0.0
 # rolling_saved_text_guidance_bytes = 1024    # request-local archive cue, 0 disables it
 # rolling_coalesce_saved_text_pages = true   # keep one exact copy of a confirmed archive page in a worker's rolling cut
 # rolling_saved_text_address_hints = true    # show usable line ranges and explain invalid archive coordinates
+# rolling_reuse_shorter_saved_pages = true   # keep a shorter verified archive page when its longer quote cannot fit
 # rolling_numbered_read_bytes = 4096         # exact short native read feedback retained per cut, 0 disables it
 # rolling_numbered_page_bytes = 1536         # maximum bytes per retained numbered read
 # research_reference_bytes = 2048  # keep bounded research reopening arguments in opening, rolling, or reactive handoffs
