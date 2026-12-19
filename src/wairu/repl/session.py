@@ -72,7 +72,7 @@ from wairu.sessions.deferred_tools import (
     compact_tool_annotations_from_config, eager_tools_from_config, exact_tool_search_from_config,
     tool_schema_budget_from_config,
 )
-from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
+from wairu.sessions.saved_text_reads import offload_file_feedback_from_config, saved_text_requires_selector_from_config
 from wairu.sessions.journal import JournalConflict, JournalWriter, _is_contention, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
@@ -1730,6 +1730,7 @@ class REPLSession:
         frozen_dialogue_policy: bool = False,
         frozen_dialogue_lookup: bool = False,
         frozen_argument_repair: bool = False,
+        frozen_saved_text_catalog: bool = False,
         config: dict[str, Any] | None = None,
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
@@ -1774,6 +1775,8 @@ class REPLSession:
                 frozen_keys.add(AUTOMATIC_CHECK_RESERVATION_KEY)
             if frozen_argument_repair:
                 frozen_keys.update({"native_argument_repair_hint", "native_argument_nested_repair_hint"})
+            if frozen_saved_text_catalog:
+                frozen_keys.add("saved_text_requires_selector")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
                 # These policies are bound by the turn or by its individual requests.
                 wairu = dict(settings)
@@ -2450,6 +2453,8 @@ class REPLSession:
                 context_options["offload_shell_feedback"] = offload
             file_offload = not planning and offload_file_feedback_from_config(protocol)
             argument_options = foreground_argument_repair_options(protocol, self._llmcore) if not planning else {}
+            if not planning:
+                context_options["saved_text_requires_selector"] = saved_text_requires_selector_from_config(protocol)
             if file_offload:
                 context_options["offload_file_feedback"] = file_offload
             if compaction and compaction.get("reactive"):
@@ -2550,6 +2555,7 @@ class REPLSession:
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
                     frozen_argument_repair=bool(argument_options),
+                    frozen_saved_text_catalog="saved_text_requires_selector" in context_options,
                     **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
@@ -2579,6 +2585,7 @@ class REPLSession:
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
                     frozen_argument_repair=bool(argument_options),
+                    frozen_saved_text_catalog="saved_text_requires_selector" in context_options,
                     **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
@@ -3056,6 +3063,7 @@ class REPLSession:
                            "frozen_dialogue_policy": "prior_dialogue" in opened,
                            "frozen_dialogue_lookup": "dialogue_lookup" in opened,
                            "frozen_argument_repair": "native_argument_repair_hint" in opened,
+                           "frozen_saved_text_catalog": "saved_text_requires_selector" in opened,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
                            "reasoning_tokens": opened.get("reasoning_tokens", 0),

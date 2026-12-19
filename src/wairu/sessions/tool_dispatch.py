@@ -120,7 +120,7 @@ from wairu.sessions.saved_commands import (
 )
 from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, SavedTextReader,
-    offloaded_file_feedback, searchable_file_feedback,
+    has_saved_text_selector, offloaded_file_feedback, searchable_file_feedback,
     retains_whole_file_source, saved_batch_reads_enabled, saved_grep_reads_enabled, saved_numbered_reads_enabled,
     saved_text_reads_enabled,
     saved_text_root, worker_saved_batch_reads_enabled, worker_saved_text_enabled,
@@ -5020,6 +5020,11 @@ class ToolDispatcher:
                 response_text = str(response) if response else ""
             else:
                 response_text = cached["text"]
+            proposal_tools = llmcore_tools
+            model_attempt = receipts.provider_attempt if receipts else None
+            if (model_attempt and model_attempt["step"] == _round
+                    and model_attempt.get("saved_text_tool_withheld")):
+                proposal_tools = [tool for tool in llmcore_tools or () if tool.name != SAVED_TEXT_READ_TOOL] or None
             tool_calls = []
             request_id = None
             rejected_round = bool(cached and cached.get("tool_round_rejected"))
@@ -5053,7 +5058,7 @@ class ToolDispatcher:
             if (
                 not cached and reply is not None
                 and (not worker_turn or direct_unguarded_worker)
-                and not llmcore_tools
+                and not proposal_tools
                 and finish_reason == "tool_calls"
             ):
                 rejection_metadata = reply.assistant.metadata
@@ -5093,7 +5098,7 @@ class ToolDispatcher:
                         "provider_outcome_unknown",
                         "The recorded model stream proposed unadvertised tools",
                     )
-            if repair_tools and not cached and _round < max_tool_rounds and llmcore_tools:
+            if repair_tools and not cached and _round < max_tool_rounds and proposal_tools:
                 metadata = reply.assistant.metadata if reply else {}
                 if not metadata.get(_TOOL_PROPOSAL_REJECTION) and receipts is None and self._assistant_message_id:
                     persistent = await self._llmcore.get_session(self._session_id)
@@ -5134,7 +5139,7 @@ class ToolDispatcher:
                 and not tool_rejection
                 and _round != repair_step
                 and (cached is not None or not self._last_response_streamed or reply is not None)
-                and (not self.coding_loop or llmcore_tools)
+                and (not self.coding_loop or proposal_tools)
                 and not review_only
             ):
                 strict = self.coding_loop or bool(exclusive) or peers is not None
@@ -5172,7 +5177,7 @@ class ToolDispatcher:
                                     "the focused read requires the rejected edit's file", "argument_schema", position,
                                 )
                     if strict and tool_calls:
-                        _validate_coding_group(tool_calls, {t.name: t.parameters for t in llmcore_tools or []},
+                        _validate_coding_group(tool_calls, {t.name: t.parameters for t in proposal_tools or ()},
                                                schema_limits=schema_limits, schema_fields=schema_fields,
                                                schema_strings=schema_strings,
                                                verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight,
@@ -5537,7 +5542,7 @@ class ToolDispatcher:
             moderation_reason = await self._moderate_model_output(response_text, tool_calls)
             pending_before = len(pending_approvals)
             round_options = {
-                "advertised_names": {tool.name for tool in llmcore_tools or []}
+                "advertised_names": {tool.name for tool in proposal_tools or ()}
                 if self.coding_loop or peers or self._tool_catalog_permission is not None
                 else None,
                 "tools_executed": tools_executed,
@@ -6385,6 +6390,25 @@ class ToolDispatcher:
             interactive_cut = receipts.interactive_cut(step, apply_retry=True) if interactive_compaction else None
             pressure_sequence = (receipts.pressure_sequence(step) if interactive_compaction or worker_turn else
                                  (receipts.rolling_cut or receipts.context_pressure or {}).get("sequence"))
+            evidence_pins = {
+                key: sequence for key, sequence in (
+                    ("pressure_sequence", pressure_sequence),
+                    ("rolling_cut_sequence", interactive_cut["sequence"] if interactive_cut else None),
+                    ("context_retry_sequence", retry_sequence),
+                    ("context_handoff_sequence", receipts.retained_context_handoff_sequence),
+                ) if sequence is not None
+            }
+            # Serving tokenizers already measured this exact catalog during planning.
+            tools = prepared_options.get("tools") or ()
+            withhold_saved_text = (
+                text_reader is not None and receipts.opened.get("saved_text_requires_selector") is True
+                and not (receipts.coding_rolling_policy or {}).get("native_tokenizer")
+                and any(tool.name == SAVED_TEXT_READ_TOOL for tool in tools)
+                and not has_saved_text_selector(receipts, step, evidence_pins)
+            )
+            if withhold_saved_text:
+                prepared_options = {**prepared_options, "tools": [tool for tool in tools
+                                    if tool.name != SAVED_TEXT_READ_TOOL] or None}
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
             previous = receipts.provider_attempt or {}
@@ -6679,11 +6703,8 @@ class ToolDispatcher:
                     **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
                     **({"headless_prompt_sequence": receipts.headless_prompt_sequence}
                        if receipts.headless_prompt_sequence is not None else {}),
-                    **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
-                    **({"rolling_cut_sequence": interactive_cut["sequence"]} if interactive_cut else {}),
-                    **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
-                    **({"context_handoff_sequence": inherited_cut}
-                       if (inherited_cut := receipts.retained_context_handoff_sequence) else {}),
+                    **evidence_pins,
+                    **({"saved_text_tool_withheld": True} if withhold_saved_text else {}),
                     **({"handoff_feedback_reuse": feedback_reuse} if feedback_reuse else {}),
                     **({"handoff_source_retirement": source_retirement} if source_retirement else {}),
                     **({"summary_source_retirement": summary_retirement} if summary_retirement else {}),
@@ -6822,15 +6843,23 @@ class ToolDispatcher:
                                         **(dispatch_options.get("route_options") or {}),
                                         "guarded_pool_cooldown_recovery": cooldown,
                                     }}
-                            answer = await self._chat(
-                                attempt_text, system_prompt,
-                                **dispatch_options,
-                                **({"completion_key": completion["key"]} if completion else {}),
-                                **({"recorded_transport": transport} if transport is not None else {}),
-                                **({"single_attempt": True} if (
-                                    owner_retry or streaming or throttle or receipts.opened.get("worker_retry_buffered_once")
-                                ) else {}),
-                            )
+                            validator = self._tool_proposal_validator
+                            if withhold_saved_text and validator is not None:
+                                self._tool_proposal_validator = partial(validator, catalog={
+                                    tool.name: tool.parameters for tool in dispatch_options.get("tools") or ()
+                                })
+                            try:
+                                answer = await self._chat(
+                                    attempt_text, system_prompt,
+                                    **dispatch_options,
+                                    **({"completion_key": completion["key"]} if completion else {}),
+                                    **({"recorded_transport": transport} if transport is not None else {}),
+                                    **({"single_attempt": True} if (
+                                        owner_retry or streaming or throttle or receipts.opened.get("worker_retry_buffered_once")
+                                    ) else {}),
+                                )
+                            finally:
+                                self._tool_proposal_validator = validator
                     metered_usage = self._pending_recorded_usage[0] if self._pending_recorded_usage else None
                     terminal_text = (
                         completion is not None and receipts.records_buffered_finish_reason

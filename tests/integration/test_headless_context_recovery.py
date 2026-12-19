@@ -2301,7 +2301,8 @@ def test_required_edit_uses_recoverable_large_file_feedback(tmp_path, mode):
     assert count == (1 if offload else 0)
 
 
-def test_selector_rejection_recovers_original_evidence_after_restart(tmp_path):
+@pytest.mark.parametrize("gated", [False, True], ids=["schema-repair", "withheld-reader"])
+def test_selector_rejection_recovers_original_evidence_after_restart(tmp_path, gated):
     from benchmarks import replacement as fixture
     from llmcore import LLMCore
     from wairu.host.service import HostService
@@ -2318,6 +2319,8 @@ def test_selector_rejection_recovers_original_evidence_after_restart(tmp_path):
     expected = {"code": "argument_schema", "call": 1, "tool": "read_saved_text", "violations": [
         {"path": ["ref"], "rule": "maxLength", "bound": 32}, {"path": ["ref"], "rule": "pattern"},
     ]}
+    if gated:
+        expected = {"code": "unadvertised_tool", "call": 1}
 
     class Script:
         def __init__(self):
@@ -2326,18 +2329,21 @@ def test_selector_rejection_recovers_original_evidence_after_restart(tmp_path):
 
         def answer(self, body):
             step = len(self.requests)
+            assert ("read_saved_text" in {item["function"]["name"] for item in body["tools"]}) is not gated
             if step == 1:
                 return "read-answer", "read_file_lines", {"path": "answer.txt", "limit": 1}
             messages = body["messages"]
             assert "Current seed is 17." in fixture.native_feedback(messages, "read-answer")[-1][1]
             if step == 2:
-                assert "read_saved_text" in {item["function"]["name"] for item in body["tools"]}
                 return "bad-ref", "read_saved_text", {"ref": bad_selector}
             assert step == 3 and bad_selector not in json.dumps(body)
             correction = messages[-1]["content"]
-            assert "`ref` must contain at most 32 characters" in correction
-            assert "`ref` must match the tool's declared string format" in correction
-            assert "If no selector was delivered, answer from the original tool results" in correction
+            if gated:
+                assert "outside the advertised catalog" in correction
+            else:
+                assert "`ref` must contain at most 32 characters" in correction
+                assert "`ref` must match the tool's declared string format" in correction
+                assert "If no selector was delivered, answer from the original tool results" in correction
             return "The current seed is 17."
 
     crash = """
@@ -2362,14 +2368,15 @@ next_main()
         profile = Path(flags[1])
         base = profile.read_text()
         rolling = "\n[wairu.compaction]\nheadless_threshold_bytes=100000\nheadless_reopen_text_reads=true\n"
-        profile.write_text(base + rolling)
+        profile.write_text(base + f"saved_text_requires_selector={str(gated).lower()}\n" + rolling)
         args = [*flags[:2], "--output-format", "jsonl", "--engine", "lite",
                 "--allowed-tools", "read_file_lines,read_saved_text"]
         code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", crash, *args, "--record-turn",
                                                                      "-p", "Read the current seed."], env, workspace, 45)
         assert code == 79 and not expired and len(script.requests) == 2, (output, error, script.failures)
         turn_id = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
-        profile.write_text(base + "native_argument_repair_hint=false\n" + rolling)
+        profile.write_text(base + "native_argument_repair_hint=false\n"
+                           + f"saved_text_requires_selector={str(not gated).lower()}\n" + rolling)
         launcher = Path(sys.executable).with_name("wairu-next")
         code, expired, output, error = fixture.invoke(launcher, [*args, "--resume-turn", turn_id], env, workspace, 45)
         assert code == 0 and not expired and not script.failures, (output, error, script.failures)
@@ -2377,6 +2384,8 @@ next_main()
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
     turn = CodingReceipts(journal, str(workspace), turn_id)
     turn.load()
+    assert turn.opened["saved_text_requires_selector"] is gated
+    assert bool(turn.provider_attempt.get("saved_text_tool_withheld")) is gated
     assert turn.steps[1]["tool_rejection"]["issue"] == expected
     assert len(turn.results) == 1 and bad_selector not in json.dumps(turn.steps)
     service = HostService(journal, str(workspace), read_only=True)
@@ -2385,7 +2394,7 @@ next_main()
              "include_issues": True, "include_schema_fields": True}
     legacy = service.call("turn.tools", scope)
     latest = service.call("turn.tools", {**scope, "include_string_constraints": True})
-    assert json.loads(b64decode(legacy["data"]))["tool_execution"]["issue"] == {"code": "argument_schema", "call": 1}
+    assert json.loads(b64decode(legacy["data"]))["tool_execution"]["issue"] == {"code": expected["code"], "call": 1}
     assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == expected
 
 
@@ -3215,6 +3224,7 @@ main()
                     first, missing, notes = json.loads(self.archived)["results"]
                     assert "error" in missing and first["lines"] and notes["lines"][0] == archived_row
                 return "latest-read", "read_file_lines", {"path": "task-state.txt", "limit": 1}
+            assert "read_saved_text" not in {tool["function"]["name"] for tool in body["tools"]}
             arguments = {"ranges": [{"path": "evidence.txt", "limit": 1}, notes_range]} if batched else {
                 "path": "evidence.txt",
             }

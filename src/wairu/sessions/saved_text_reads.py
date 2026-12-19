@@ -63,6 +63,13 @@ def offload_file_feedback_from_config(section, *, required_edits=False):
     return COMPACT_FILE_FEEDBACK_POLICY if enabled else False
 
 
+def saved_text_requires_selector_from_config(section):
+    enabled = section.get("saved_text_requires_selector", True) if isinstance(section, dict) else True
+    if type(enabled) is not bool:
+        raise ValueError("wairu.protocol.saved_text_requires_selector must be a boolean")
+    return enabled
+
+
 def file_feedback_policy(opened):
     """Read the file feedback policy admitted by a recorded turn."""
     policy = opened.get("offload_file_feedback")
@@ -552,9 +559,10 @@ def _matching_file_result(turn, step, feedback, path):
     return None
 
 
-def active_saved_evidence_cut(turn):
+def active_saved_evidence_cut(turn, attempt=None):
     """Find the exact historical projection bound to the current model attempt."""
-    attempt = turn.provider_attempt or {}
+    if attempt is None:
+        attempt = turn.provider_attempt or {}
     retry = getattr(turn, "context_retry", None) or {}
     active_retry = getattr(turn, "context_retry_active_handoff", None) or retry
     if ((active := active_retry.get("active_handoff"))
@@ -568,6 +576,29 @@ def active_saved_evidence_cut(turn):
         return {**history_retry, "source_digest": history_retry["handoff"]["source_digest"]}, "context_retry_sequence"
     cut = turn.rolling_cut or {}
     return (cut if _projected_cut(attempt) == cut.get("sequence") else {}), "context_cut_sequence"
+
+
+def has_saved_text_selector(turn, step, attempt):
+    """Check the same receipt sources the reader can open after dispatch."""
+    cut, _ = active_saved_evidence_cut(turn, attempt)
+    if cut.get("saved_text_reads"):
+        return True
+    if any(number <= step and entry.get("saved_text_calls")
+           and (turn.opened.get("offload_file_feedback") or entry.get("serving"))
+           for number, entry in turn.offloaded_feedback.items()):
+        return True
+    from wairu.sessions.saved_search_reads import projected_search_refs
+
+    current_retry = turn.context_retry or {}
+    for number in turn.compact_feedback.keys() | turn.settled_retry_feedback.keys() | {step}:
+        if number > step:
+            continue
+        retry = current_retry if current_retry.get("step") == number else turn.settled_retry_feedback.get(number, {})
+        projection = {**turn.compact_feedback.get(number, {}), **retry.get("feedback", {})}
+        # Feedback receipts validate these selectors against the original search.
+        if any(projected_search_refs(content) for content in projection.values()):
+            return True
+    return False
 
 
 def _saved_text_source(turn, ref):

@@ -1014,6 +1014,7 @@ next_main()
             assert guidance in messages[-1]["content"]
             self.checks.append(step)
             if step == 0:
+                assert "read_saved_text" not in {tool["function"]["name"] for tool in body["tools"]}
                 self.admitted.set()
                 assert self.release.wait(15)
                 if batched:
@@ -1030,6 +1031,7 @@ next_main()
                 assert secret_middle in self.archived
                 return "current-edit", *self.steps[1]
             if step == 2:
+                assert "read_saved_text" in {tool["function"]["name"] for tool in body["tools"]}
                 assert not fixture.native_feedback(messages, "old-read")
                 assert self.cut["text"] in [m["content"] for m in messages]
                 assert secret_middle not in self.cut["text"]
@@ -1132,6 +1134,8 @@ next_main()
 
         # The restarted executable must use the admitted policy and exact command.
         profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nsaved_text_requires_selector=false\n",
+        ).replace(
             f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=90000",
         ).replace("keep_recent=1", "keep_recent=12").replace("interactive_reopen_grep=true", "interactive_reopen_grep=false"))
         (workspace / "history.txt").write_text("Current working copy.\n")

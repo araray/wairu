@@ -60,7 +60,8 @@ from wairu.sessions.headless_compaction import (
     worker_rolling_policy,
 )
 from wairu.sessions.saved_text_reads import (
-    MAX_SAVED_TEXT_READS, file_feedback_policy, inherited_saved_text_roster, observe_saved_text_page, offloaded_file_feedback,
+    MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, file_feedback_policy, inherited_saved_text_roster, observe_saved_text_page,
+    offloaded_file_feedback,
     retains_whole_file_source, saved_numbered_reads_enabled, saved_text_reads_enabled,
     saved_text_root, worker_saved_text_enabled,
     valid_retry_saved_text_roster, valid_saved_text_roster, valid_saved_text_source,
@@ -951,6 +952,11 @@ class CodingReceipts(JournalWriter):
                             body["native_argument_nested_repair_hint"] is not True or body["native_argument_repair_hint"] is not True
                         ))):
                     raise ValueError("Invalid foreground argument repair policy")
+            if "saved_text_requires_selector" in body and (
+                self.stream_category != "coding" or "plan_policy" in body
+                or type(body["saved_text_requires_selector"]) is not bool
+            ):
+                raise ValueError("Invalid saved text catalog policy")
             version = coding_opening_version(body)
             profile_version = coding_opening_profile_version(body)
             if profile_version == DIRECT_INPUT_WINDOW_TURN_VERSION:
@@ -2164,6 +2170,12 @@ class CodingReceipts(JournalWriter):
                 if (not valid_tool_inventory(inventory)
                         or inventory["runtime"] != body.get("completion", {}).get("runtime", inventory["runtime"])):
                     raise ValueError("Invalid saved tool inventory")
+            if "saved_text_tool_withheld" in body and (
+                self.opened.get("saved_text_requires_selector") is not True
+                or body["saved_text_tool_withheld"] is not True
+                or any(tool["name"] == SAVED_TEXT_READ_TOOL for tool in body.get("tool_inventory", {}).get("requested", ()))
+            ):
+                raise ValueError("Invalid saved text catalog decision")
             if "disabled_tool_catalog_sha256" in body and (
                 self.opened.get("preserve_responses_tool_cache") is not True
                 or body["step"] - 1 != self.check_reminder_step
@@ -2618,6 +2630,10 @@ class CodingReceipts(JournalWriter):
                                for call in body["calls"])):
                     raise ValueError("Invalid recorded swarm fork route")
             model_attempt = self.provider_attempt or {}
+            if model_attempt.get("saved_text_tool_withheld") and any(
+                call["name"] == SAVED_TEXT_READ_TOOL for call in body["calls"]
+            ):
+                raise ValueError("The model proposed a saved text reader withheld from this attempt")
             completion = model_attempt.get("completion", {})
             finish = body.get("stream_finish_reason")
             if "buffered_finish_reason" in body and (

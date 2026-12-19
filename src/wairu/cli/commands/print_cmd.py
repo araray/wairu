@@ -103,7 +103,7 @@ from wairu.sessions.deferred_tools import (
     compact_tool_annotations_from_config, eager_tools_from_config, exact_tool_search_from_config,
     tool_schema_budget_from_config,
 )
-from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
+from wairu.sessions.saved_text_reads import offload_file_feedback_from_config, saved_text_requires_selector_from_config
 from wairu.sessions.headless_prompt import (
     BASE_SPELL,
     CHECK_SPELL,
@@ -1225,7 +1225,9 @@ def print_command(
                            if headless_compaction or headless_context or swarm_scope is not None or council_preset is not None else {}),
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                         host_tool_validation=foreground_source_validation(source_history),
-                        **(foreground_argument_repair_options(protocol_section) if run_engine == "lite" else {}),
+                        **({**foreground_argument_repair_options(protocol_section),
+                            "saved_text_requires_selector": saved_text_requires_selector_from_config(protocol_section)}
+                           if run_engine == "lite" else {}),
                         **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
