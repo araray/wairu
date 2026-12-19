@@ -200,6 +200,57 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
         thread.join()
 
 
+def test_last_round_argument_correction_uses_the_original_guarded_budget(tmp_path):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    def respond(handler, wire):
+        messages = wire["messages"]
+        feedback = [message for message in messages if message["role"] == "tool"]
+        correction = "Send one corrected native tool call" in json.dumps(messages)
+        if feedback:
+            assert not wire.get("tools") and feedback[-1]["tool_call_id"] == "corrected"
+            delta, finish = {"content": "Updated the fixture."}, "stop"
+        else:
+            assert wire.get("tools")
+            edit = {"new": "answer = 1"}
+            if correction:
+                assert "edits[0].old" in json.dumps(messages)
+                edit["old"] = "answer = 0"
+            delta, finish = {"tool_calls": [{
+                "index": 0, "id": "corrected" if correction else "rejected", "type": "function", "function": {
+                    "name": "edit_file", "arguments": json.dumps({"path": "fixture.py", "edits": [edit]}),
+                },
+            }]}, "tool_calls"
+        header = {"id": "boundary", "object": "chat.completion.chunk", "model": wire["model"], "created": 1}
+        frames = [
+            {**header, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+            {**header, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+            {**header, "choices": [], "usage": {"prompt_tokens": 16, "completion_tokens": 5, "total_tokens": 21}},
+        ]
+        data = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n").encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", respond=respond) as harness:
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        args = ["--engine", "lite", "--allowed-tools", "edit_file", "--max-tool-rounds", "1", "--output-format", "json"]
+        result = harness.cli(*args, "--budget", budget, "--record-turn", "-p", "Set the fixture answer to one.")
+        assert result["response"] == "Updated the fixture." and result["tokens_used"] == 63
+        assert harness.source.read_text() == harness.updated and len(harness.calls) == 3
+        spending = harness.cli("budget", "show", budget, "--attempts")
+        assert spending["held"] == 0 and [row["state"] for row in spending["attempts"]] == ["settled"] * 3
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        turn = CodingReceipts(journal, str(tmp_path), result["turn_id"])
+        turn.load()
+        assert turn.boundary_argument_repair_step == 1 and set(turn.steps) == {0, 1, 2}
+        assert len(turn.effects) == 1
+        assert {row["spend"]["attempt"] for row in turn.steps.values()} == {row["id"] for row in spending["attempts"]}
+
+
 @pytest.mark.parametrize("use_pool", [False, True])
 @pytest.mark.parametrize("structured_cutoff", [False, True])
 def test_structured_repair_is_charged_to_the_same_guarded_turn(tmp_path, use_pool, structured_cutoff):
