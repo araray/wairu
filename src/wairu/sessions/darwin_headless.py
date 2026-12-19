@@ -170,6 +170,7 @@ async def run_headless_darwin_turn(
     tool_argument_feedback: bool = True,
     synthesis_on_progress_stall: bool = True,
     reflect_initial_context: bool | None = None,
+    native_decision_prompt: bool | None = None,
     interactive: DarwinInteractiveHost | None = None,
     response_contract: DarwinResponse | None = None,
     response_snapshot_limits: dict | None = None,
@@ -214,6 +215,7 @@ async def run_headless_darwin_turn(
         trace: Optional semantic recorder for provider and tool observations.
         initial_context: Captured workspace guidance carried separately from the goal.
         reflect_initial_context: Include the admitted context in unrecorded reflection requests.
+        native_decision_prompt: Select the prompt for schema-bearing decisions in an unrecorded run.
         inline_images: Required local image snapshots on the selected direct vision route.
         required_check: An exact native verifier to run before publishing a final answer.
 
@@ -224,6 +226,7 @@ async def run_headless_darwin_turn(
         DarwinUnavailable: When setup fails before cycle entry.
     """
     from wairu.sessions.darwin_stream import (
+        HEADLESS_NATIVE_PROMPT,
         DarwinStop,
         DarwinUsage,
         build_darwin_tool_handler,
@@ -269,9 +272,19 @@ async def run_headless_darwin_turn(
         model_calls_wrapped = darwin_model_calls_metered(manager)
     if not streaming_available(manager):
         raise DarwinUnavailable("llmcore cognitive-cycle streaming surface unavailable")
+    cycle = cognitive_cycle_of(manager)
+    if interactive is not None:
+        native_decision_prompt = interactive.native_decision_prompt
+    else:
+        if recording is not None:
+            native_decision_prompt = recording.opening["darwin_config"].get(HEADLESS_NATIVE_PROMPT)
+        if native_decision_prompt is not None:
+            inventory = getattr(getattr(cycle, "agents_config", None), "tool_inventory", None)
+            if type(getattr(inventory, "native_decision_prompt", None)) is not bool:
+                raise DarwinUnavailable("The installed llmcore cannot honor the admitted Darwin decision prompt.")
     from wairu.sessions.darwin_stream import reflection_context_enabled
 
-    supports_reflection_context = getattr(cognitive_cycle_of(manager), "supports_initial_context_in_reflection", False) is True
+    supports_reflection_context = getattr(cycle, "supports_initial_context_in_reflection", False) is True
     if recording is not None:
         reflect_initial_context = recording.opening["darwin_config"].get("reflect_initial_context", False)
     try:
@@ -945,7 +958,7 @@ async def run_headless_darwin_turn(
                 before_publish=verify_before_publish if required_check is not None or recording is not None else None,
                 synthesis_on_progress_stall=synthesis_on_progress_stall,
                 tool_allow=persona_tool_allow,
-                native_decision_prompt=interactive.native_decision_prompt if interactive else None,
+                native_decision_prompt=native_decision_prompt,
                 act_resume=act_resume,
                 decision_resume=decision_resume,
                 observe_resume=observe_resume,

@@ -15281,6 +15281,12 @@ corrected call. Set `[wairu.darwin].typed_history_arguments = false` to
 select the earlier history projection for new recordings. Existing turns
 use the policy saved at admission.
 
+Headless Darwin uses the native decision prompt when the request carries
+function schemas. Set `[wairu.darwin].headless_native_decision_prompt = false`
+to use the textual ReAct prompt on new turns. A recorded turn keeps its
+preference through restart. Requests without function schemas use the
+textual prompt.
+
 `turn recovery` reads the journal and prints the next
 available action. Use `--json` for the action kind and argument list. If a
 provider attempt has no confirmed outcome, its action uses the attempt

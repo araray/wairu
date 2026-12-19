@@ -137,6 +137,8 @@ resource_throttle_wait_seconds = 0.0
 # Darwin engine (F4) — only relevant when execution_engine is "darwin"/"auto"
 # -----------------------------------------------------------------------------
 [wairu.darwin]
+# Use the native decision prompt when headless Darwin sends function schemas.
+# headless_native_decision_prompt = true
 # Preserve JSON types in recorded decision history on compatible llmcore versions.
 # typed_history_arguments = true
 # Store prepared HTTP input counts alongside settled recorded Darwin phases.

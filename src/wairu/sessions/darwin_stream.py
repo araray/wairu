@@ -166,6 +166,22 @@ def streaming_available(manager: Any) -> bool:
     return cycle is not None and callable(getattr(cycle, "run_streaming", None))
 
 
+HEADLESS_NATIVE_PROMPT = "headless_native_decision_prompt"
+
+
+def headless_native_prompt(config: dict) -> bool | None:
+    from llmcore.config.agents_config import AgentsConfig
+
+    inventory = getattr(AgentsConfig(), "tool_inventory", None)
+    supported = type(getattr(inventory, "native_decision_prompt", None)) is bool
+    enabled = config.get(HEADLESS_NATIVE_PROMPT, supported)
+    if type(enabled) is not bool:
+        raise ValueError(f"[wairu.darwin].{HEADLESS_NATIVE_PROMPT} must be a boolean.")
+    if enabled and not supported:
+        raise ValueError("The installed llmcore cannot select the native Darwin decision prompt.")
+    return enabled if supported else None
+
+
 def reflection_context_enabled(config, *, supported: bool, scope: str = "wairu.darwin") -> bool:
     enabled = config.get("reflect_initial_context", supported)
     if type(enabled) is not bool:

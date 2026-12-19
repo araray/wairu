@@ -2046,12 +2046,21 @@ async def _run_headless(
                     withhold_unverified_history,
                 )
                 from wairu.sessions.darwin_state import typed_history_arguments_enabled
-                from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
+                from wairu.sessions.darwin_stream import (
+                    HEADLESS_NATIVE_PROMPT,
+                    headless_native_prompt,
+                    reflection_context_enabled,
+                    supports_native_decision_stream,
+                )
                 from wairu.sessions.darwin_workspace_search import SEARCH_POLICY, search_history_enabled
                 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
 
                 recorded_config = dict(darwin_config or {})
                 recorded_config.pop("repl_swarm_result_observation_bytes", None)
+                if (native_prompt := headless_native_prompt(recorded_config)) is not None:
+                    recorded_config[HEADLESS_NATIVE_PROMPT] = native_prompt
+                else:
+                    recorded_config.pop(HEADLESS_NATIVE_PROMPT, None)
                 recorded_config["native_context_receipts"] = native_context_receipts(recorded_config)
                 recorded_config["max_phase_input_tokens"] = phase_input_limit(recorded_config)
                 recorded_config["reviewed_edit_preview_bytes"] = edit_preview_bytes(recorded_config)
@@ -3033,7 +3042,11 @@ async def _run_headless_darwin(
     from wairu.sessions.darwin_attempts import phase_input_limit
     from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, settle_darwin_pause
     from wairu.sessions.darwin_recording import snapshot_limits
-    from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, tool_argument_feedback_enabled
+    from wairu.sessions.darwin_stream import (
+        DARWIN_INTERRUPTED_MESSAGE,
+        headless_native_prompt,
+        tool_argument_feedback_enabled,
+    )
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
     from wairu.sessions.turn_pausing import SHARED_DARWIN_PAUSE
 
@@ -3047,6 +3060,7 @@ async def _run_headless_darwin(
     skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
     try:
         argument_feedback = tool_argument_feedback_enabled(darwin_config)
+        native_prompt = headless_native_prompt(darwin_config) if recording is None else None
         max_phase_input_tokens = phase_input_limit(darwin_config)
         stall_synthesis = darwin_config.get("headless_synthesis_on_progress_stall", True)
         if type(stall_synthesis) is not bool:
@@ -3110,6 +3124,7 @@ async def _run_headless_darwin(
                 max_phase_input_tokens=max_phase_input_tokens,
                 tool_argument_feedback=argument_feedback,
                 synthesis_on_progress_stall=stall_synthesis,
+                **({"native_decision_prompt": native_prompt} if native_prompt is not None else {}),
                 **({"reflect_initial_context": darwin_config["reflect_initial_context"]}
                    if "reflect_initial_context" in darwin_config else {}),
                 claim_interrupt=claim_interrupt,

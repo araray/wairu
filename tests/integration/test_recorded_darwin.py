@@ -2690,6 +2690,82 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
             """, (turn,)).fetchall() == [(attempt,)]
 
 
+@pytest.mark.parametrize(
+    "recorded,preference,schemas",
+    [(True, None, True), (True, False, True), (True, True, False), (False, None, True)],
+    ids=["recorded-native-default", "recorded-react", "recorded-no-schemas", "unrecorded-native-default"],
+)
+def test_headless_darwin_matches_its_decision_prompt_to_the_wire_catalog(tmp_path, recorded, preference, schemas):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "datum.txt").write_text("checked file contents\n")
+    provider = Script()
+    catalog = None
+    decisions = []
+
+    def answer(body):
+        nonlocal catalog
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Read the requested file.\n2. Answer from its contents."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+        native = schemas and preference is not False
+        assert bool(body.get("tools")) is schemas
+        assert ("send one native function call" in messages) is native
+        assert ("Use the ReAct format" in messages) is not native
+        decisions.append(native)
+        if len(decisions) == 1:
+            catalog = body.get("tools")
+            arguments = {"path": "datum.txt", "offset": 1, "limit": 1}
+            if schemas:
+                assert any(tool["function"]["name"] == "read_file_lines" for tool in catalog)
+                return "read-datum", "read_file_lines", arguments
+            return "Thought: Read the file\nAction: read_file_lines\nAction Input: " + json.dumps(arguments)
+        assert body.get("tools") == catalog
+        assert "checked file contents" in messages
+        return "Final Answer: checked file contents"
+
+    provider.answer = answer
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+save = DarwinRecording.checkpoint
+async def stop(self, *, extra, **options):
+    await save(self, extra=extra, **options)
+    if extra.get("iteration") == 1:
+        os._exit(74)
+
+DarwinRecording.checkpoint = stop
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = profile.read_text()
+        inventory = "" if schemas else "\n[agents.tool_inventory]\nmax_native_tool_schemas = 0\n"
+        policy = "" if preference is None else f"headless_native_decision_prompt = {str(preference).lower()}\n"
+        profile.write_text(config + policy + inventory)
+        prompt = ["--engine", "darwin", "--allowed-tools", "read_file_lines", "-p", "Read datum.txt and quote it."]
+        if recorded:
+            code, expired, output, error = replacement.invoke(launcher[0], [
+                *launcher[1:], "--config", str(profile), "--record-turn", "--output-format", "jsonl", *prompt,
+            ], env, workspace, 55)
+            assert (code, expired) == (74, False), (provider.failures, output, error)
+            turn = next(row["turn_id"] for line in output.splitlines()
+                        if (row := json.loads(line))["type"] == "turn.opened")
+            flipped = str(preference is False).lower()
+            profile.write_text(config + f"headless_native_decision_prompt = {flipped}\n" + inventory)
+            prompt = ["--resume-turn", turn]
+        outcome = invoke(workspace, env, profile, *prompt, "--output-format", "json", timeout=60)
+        assert outcome.returncode == 0 and not provider.failures, (provider.failures, outcome.stdout, outcome.stderr)
+        assert json.loads(outcome.stdout)["response"] == "checked file contents"
+        assert decisions == [schemas and preference is not False] * 2
+
+
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy-history", "typed-history"])
 def test_darwin_grouped_argument_repair_keeps_types_across_process_loss(tmp_path, typed):
     workspace = tmp_path / "checkout"
