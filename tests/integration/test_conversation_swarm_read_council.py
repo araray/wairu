@@ -21,7 +21,7 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_reads import read_receipts
 
 
-@pytest.mark.parametrize("source", ["git", "workspace", "headless"])
+@pytest.mark.parametrize("source", ["git", "workspace", "archive", "headless"])
 async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path, monkeypatch, source):
     workspace = tmp_path / "repo"
     workspace.mkdir()
@@ -29,7 +29,7 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
     reports = {"primary.txt": "Primary latency budget λ19.", "other.txt": "Unrelated result β27."}
     for path, text in reports.items():
         (workspace / path).write_text(f"Heading\n{text}\n")
-    if source != "workspace":
+    if source not in {"workspace", "archive"}:
         fixture.git(workspace, "init", "-q")
         fixture.git(workspace, "add", *reports)
         fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Pin inputs")
@@ -68,7 +68,14 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             [passage] = passages
             assert passage["lines"] == [{"line": 1, "text": reports["primary.txt"]}]
             assert "worker_reads" not in brief and "private_conversation_sha256" not in last
+            if source == "archive":
+                assert passage["origin"] == "worker_archive" and passage["untrusted_content"] is True
+                assert passage["worker_archive"]["byte_scope"] == "archived_passage"
+                assert "receipt" not in passage["worker_archive"] and "conversation_sha256" not in last
             citation = {"entry_id": passage["entry_id"], "line": 1}
+        if source == "archive":
+            template = brief["finding_reply_format"]["example"]["findings"]["<deliverable>"]
+            assert (isinstance(template["source_citation"], dict) if passages else template["source_citation"] is None)
         assert reports["other.txt"] not in last and "Changed on disk" not in last
         briefs.append(passages)
         return json.dumps({"findings": {"Limit": {
@@ -146,24 +153,35 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             selector = f"reader={batch['id']}/" + (receipt["id"] if source == "git" else f"#{receipt['sequence']}")
             budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
             args = ["on", "release", "--budget", budget, "--consultation", "--cite-read", selector]
-            if source == "workspace":
-                args += ["--source-workspace"]
+            if source in {"workspace", "archive"}:
                 (workspace / "primary.txt").write_text("Changed on disk.\n")
                 with pytest.raises(ValueError, match="differs from the worker read"):
-                    await council_tool_command(session, args)
-                (workspace / "primary.txt").write_text(f"Heading\n{reports['primary.txt']}\n")
-            assert "Confirmed Swarm reads pinned" in await council_tool_command(session, args)
+                    await council_tool_command(session, [*args, "--source-workspace"])
+                if source == "workspace":
+                    args += ["--source-workspace"]
+                    (workspace / "primary.txt").write_text(f"Heading\n{reports['primary.txt']}\n")
+                else:
+                    args += ["--source-archive"]
+            note = "Archived Swarm reads pinned" if source == "archive" else "Confirmed Swarm reads pinned"
+            assert note in await council_tool_command(session, args)
             admission = session._agent_council
             packet = admission.recorded_scope()["launch"]["source_packet"]
             [key] = packet["seats"]["reader"]
             assert packet["seats"]["observer"] == []
             assert packet["entries"][key]["first_line"] == 2
-            [origin] = packet["worker_reads"]["reader"][key]
+            if source == "archive":
+                origin = packet["entries"][key]["worker_archive"]["receipt"]
+            else:
+                [origin] = packet["worker_reads"]["reader"][key]
             assert origin["id"] == receipt["id"] and origin["confirmation"] == receipt["confirmation"]
-            with pytest.raises(ValueError, match="different|differs from"):
+            with pytest.raises(ValueError, match="different|differs from|for this conversation"):
                 require_consultation_packet(packet, packet["sha256"], conversation=uuid4().hex)
             approval = admission.review_arguments({"question": question, "deliverables": ["Limit"]})
-            assert approval["source_grants"]["reader"][0]["worker_reads"][0]["id"] == receipt["id"]
+            grant = approval["source_grants"]["reader"][0]
+            if source == "archive":
+                assert grant["read_id"] == receipt["id"] and grant["byte_scope"] == "archived_passage"
+            else:
+                assert grant["worker_reads"][0]["id"] == receipt["id"]
             assert "observer" not in approval["source_grants"]
 
             class Interrupted(BaseException):
@@ -209,6 +227,9 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             assert result["council_id"] == child
             [cited] = [line["source_citation"] for line in result["role_findings"] if line.get("source_citation")]
             assert cited["file_line"] == 2
+            if source == "archive":
+                assert cited["read_id"] == receipt["id"] and cited["byte_scope"] == "archived_passage"
+                assert result["source_coverage"]["basis"] == "archived_worker_reads"
             [reader] = [seat for seat in result["seat_outcomes"] if seat["seat"] == "reader"]
             assert reader["worker_read_ranges"][0]["id"] == receipt["id"]
             assert reports["primary.txt"] not in json.dumps(result, ensure_ascii=False)

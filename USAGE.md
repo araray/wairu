@@ -2883,6 +2883,13 @@ with a positive `read_bytes` and `source_cursor="start"`. It can reuse
 until that cursor is empty. Large archived reads come back in labeled
 fragments so the agent can collect the rest within its next allowance.
 
+To give a private Council the same historical evidence, enable its tool
+with `--consultation --source-archive --cite-read SEAT=BATCH/READ_ID`.
+Use the read ID from the result, or `BATCH/#SEQUENCE` from the read
+inspector. Repeat `--cite-read` to choose each recipient. This works
+for a recorded foreground Swarm and a background review owned by the
+conversation. The Council cites the original file line and read ID.
+
 Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use
 normal model steps. If a notice will not fit, Wairu defers it to a later step.
