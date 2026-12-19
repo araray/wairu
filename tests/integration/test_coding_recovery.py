@@ -4048,6 +4048,9 @@ def test_terminal_tool_rejection_uses_only_the_reserved_check(workspace, case, c
     if not getattr(LLMCore, "supports_tool_proposal_validation", False):
         pytest.skip("requires saved tool rejection feedback")
     (workspace / "check-after-rejection").write_text(case)
+    # Exercise the terminal rejection contract with the optional late correction disabled.
+    profile = workspace / "fixture.toml"
+    profile.write_text(profile.read_text() + "\n[wairu.protocol]\nretry_argument_at_boundary = false\n")
     command = f"{shlex.quote(sys.executable)} verify.py"
     rounds = 3 if case == "failed" else 6
     options = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", str(rounds)]
