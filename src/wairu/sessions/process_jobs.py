@@ -20,8 +20,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.live_process_usage import valid_process_sample
 from wairu.sessions.local_process import shell_command_argv
-from wairu.sessions.workspace_shell import recorded_shell_matches
 from wairu.sessions.process_usage import valid_resource_usage
+from wairu.sessions.workspace_shell import recorded_shell_matches
 
 START_JOB = "start_job"
 START_CODE_INDEX = "start_code_index"

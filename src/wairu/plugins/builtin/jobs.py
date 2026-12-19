@@ -15,8 +15,8 @@ from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     START_CODE_INDEX,
-    START_JOB,
     START_GRACE,
+    START_JOB,
     SWARM_REVIEW_TOOLS,
     TERMINAL_TOOLS,
     JobError,
