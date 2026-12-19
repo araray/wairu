@@ -1111,6 +1111,11 @@ class CodingReceipts(JournalWriter):
                         or version not in RESERVED_CHECK_TURN_VERSIONS or not valid_repair_source(source)
                         or source["turn_id"] == self.id):
                     raise ValueError("A headless repair needs a distinct sealed verifier source and a scoped direct route")
+            if "headless_repair_progress" in body:
+                from wairu.sessions.repair_progress import valid_repair_progress
+
+                if "headless_repair_source" not in body or not valid_repair_progress(body["headless_repair_progress"]):
+                    raise ValueError("Repair progress requires a recorded failed verifier and valid comparison policy")
             if "local_verifier_fallback" in body and (
                 self.stream_category != "coding" or version not in RESERVED_CHECK_TURN_VERSIONS
                 or body["local_verifier_fallback"] is not True
@@ -3560,6 +3565,13 @@ class CodingReceipts(JournalWriter):
                     or not valid_python_failure_sites(payload["python_failure_sites"])
                 ):
                     raise ValueError("Python failure sites lack a settled failed native verifier result")
+            if isinstance(payload := result.get("result"), dict) and "repair_regression" in payload:
+                from wairu.sessions.repair_progress import repair_regression
+
+                call = next((row for row in self.steps[body["step"]]["calls"] if row["id"] == result["call_id"]), None)
+                if ("shell_completion" not in body or call is None or payload["repair_regression"] is None
+                        or payload["repair_regression"] != repair_regression(self, body["step"], call, payload)):
+                    raise ValueError("Repair regression lacks matching settled verifier and edit evidence")
             if (result.get("tool_name") == "run_command" and isinstance(payload := result.get("result"), dict)
                     and "pytest_failure_details" in payload):
                 from wairu.sessions.pytest_output import valid_pytest_failure_details

@@ -59,13 +59,23 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
                 assert "initial diagnostic before the recorded tail" not in text
                 assert "first attempt only" not in text
                 assert text.count("Make the verifier pass.") == 1
+                return "comparison", "run_command", verify
+            if request in (8, 9):
+                assert "3 failed and 1 passed, compared with 1 failed and 3 passed" in json.dumps(body["messages"])
+                if request == 8:
+                    return "read-change", "read_file_lines", {"path": "answer.txt"}
                 return "patch", "patch_file", {"path": "answer.txt", "old_string": "intermediate", "new_string": "new"}
-            if request in (2, 5, 8):
+            if request in (2, 5, 10):
                 return f"check-{request}", "run_command", verify
-            assert request in (3, 6, 9)
+            assert request in (3, 6, 11)
             if request in (3, 6):
                 assert "Observed Python failure locations" in json.dumps(body["messages"])
-            return "The verifier passed." if request == 9 else "The verifier failed."
+            if request == 6:
+                messages = json.dumps(body["messages"])
+                assert "Repair regression evidence" in messages
+                assert "3 failed and 1 passed, compared with 1 failed and 3 passed" in messages
+                assert "answer.txt" in messages
+            return "The verifier passed." if request == 11 else "The verifier failed."
 
     with fixture.serve(script := Script()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -97,6 +107,8 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert plan["source"]["turn_id"] == original and plan["check"]["command"] == command
         assert plan["task_turn_id"] == original
         assert plan["headless_compaction"]["threshold_bytes"] == 32_768
+        reference = {"turn_id": original, "result_at": plan["source"]["check_result_at"], "passed": 3, "failed": 1}
+        assert plan["headless_repair_progress"]["reference"] == reference
         assert "diagnostic before the recorded tail" in plan["prompt"] and "example-token-for-redaction" not in plan["prompt"]
         compact, _ = run(["turn", "repair", original, "--plan", "--diagnostic-bytes", "0"], 0)
         compact_prompt = json.loads(compact)["prompt"]
@@ -124,6 +136,12 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert opened["repair_source"] == plan["source"]
         partial = opened["turn_id"]
         assert partial != original
+        check_frame = next(row for row in frames if row["type"] == "tool.settled" and row["name"] == "run_command")
+        regression = check_frame["repair_regression"]
+        assert regression["reference"] == reference and regression["current"] == {"passed": 1, "failed": 3}
+        assert [row["path"] for row in regression["edited_paths"]] == ["answer.txt"]
+        recovery, _ = run(["turn", "recovery", partial, "--json"], 0)
+        assert json.loads(recovery)["repair_regression"] == regression
         assert frames[-1]["result"]["required_check"]["status"] == "failed"
         partial_before = list(journal.replay(str(workspace), "coding", partial))
         output, _ = run(["turn", "repair", partial, "--plan"], 0)
@@ -136,9 +154,10 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert details["reported_test_counts"]["pytest"]["stdout"] == {"failed": 3, "passed": 1}
         assert details["previous_verifier"]["source"] == plan["source"]
         assert details["previous_verifier"]["reported_test_counts"]["pytest"]["stdout"] == {"failed": 1, "passed": 3}
+        assert details["best_comparable_verifier"] == reference
         assert len(script.requests) == 6
 
-        output, _ = run(["turn", "repair", partial, "--output-format", "jsonl"], 0)
+        output, _ = run(["turn", "repair", partial, "--max-tool-rounds", "6", "--output-format", "jsonl"], 0)
         frames = [json.loads(line) for line in output.splitlines()]
         opened = next(row for row in frames if row["type"] == "turn.opened")
         assert opened["repair_source"] == next_plan["source"]
@@ -149,5 +168,6 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         admission = next(journal.replay(str(workspace), "coding", opened["turn_id"]))["body"]
         assert admission["headless_compaction"]["threshold_bytes"] == 32_768
         assert admission["headless_compaction"]["keep_recent"] == 4
+        assert admission["headless_repair_progress"]["reference"] == reference
         output, _ = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
-        assert json.loads(output)["required_check"]["status"] == "passed" and len(script.requests) == 9
+        assert json.loads(output)["required_check"]["status"] == "passed" and len(script.requests) == 11

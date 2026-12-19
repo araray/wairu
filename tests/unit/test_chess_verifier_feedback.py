@@ -193,3 +193,21 @@ def test_chess_observer_joins_accounting_before_and_after_resume_to_original_req
     assert request["accounting_lookups"] == [{"capture": "first", **dispatch}, {"capture": "resumed", **recovery}]
     assert interrupted["accounting_lookups"] == {"handoffs": 1, "linked": 3, "unlinked": 0}
     assert resumed["accounting_lookups"] == {"handoffs": 0, "linked": 1, "unlinked": 1}
+
+
+def test_repair_count_reference_requires_comparable_completed_pytest_verdicts():
+    from wairu.sessions.repair_progress import prefer_reference, pytest_reference
+
+    def score(report, exit_code=1, stderr=""):
+        return pytest_reference("a" * 32, 19, {"success": True, "result": {
+            "stdout": report, "stderr": stderr, "returncode": exit_code, "timed_out": False,
+        }})
+
+    improved = score("1 failed, 52 passed in 1.01s")
+    worse = score("21 failed, 32 passed in 1.23s")
+    assert improved["failed"] == 1 and improved["passed"] == 52
+    assert prefer_reference(worse, improved) == improved
+    assert prefer_reference(improved, score("2 failed, 4 passed in 1.20s")) == improved
+    assert score("1 failed, 52 passed in 1.01s", exit_code=0) is None
+    assert score("2 errors in 0.03s", exit_code=2) is None
+    assert score("1 failed, 52 passed in 1.01s", stderr="2 failed, 51 passed in 0.90s") is None

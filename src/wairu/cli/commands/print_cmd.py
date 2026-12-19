@@ -1214,6 +1214,8 @@ def print_command(
                     binding_plugins = without_worker_tool_schema_settings(plugin_config)
                 repair_source = (repair_plan["source"] if repair_plan is not None
                                  else receipts.opened.get("headless_repair_source"))
+                repair_progress = (repair_plan if repair_plan is not None
+                                   else receipts.opened).get("headless_repair_progress")
                 binding_fields = {
                     "provider": None if pinned_pool else effective_provider,
                     "model": None if pinned_pool else effective_model,
@@ -1228,6 +1230,7 @@ def print_command(
                     "persona_allow": persona_tool_allow,
                     **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                     **({"headless_repair_source": repair_source} if repair_source else {}),
+                    **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
@@ -1374,6 +1377,7 @@ def print_command(
                         **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
                         **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                         **({"headless_repair_source": repair_source} if repair_source else {}),
+                        **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         headless_approval_policy={"permission_mode": binding_fields["permission_mode"],
                                                   "allowed_tools": binding_fields["allowed_tools"]},

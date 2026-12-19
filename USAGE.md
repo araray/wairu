@@ -15444,6 +15444,16 @@ suffix. `--plan` reports the effective `headless_compaction` policy. The
 watermark triggers compaction of settled history. The current native
 tool result and original task can still require a larger request.
 
+Repair uses the best comparable pytest result in its recorded chain as
+a reference. When the exact verifier reports more failures on the same
+total of completed cases, Wairu highlights the regression and any
+verified edits made in the current turn since the reference. That
+guidance stays active until another required check settles. The figures
+describe reported counts. `wairu turn recovery TURN_ID` shows the
+comparison, and JSONL tool results carry its journal coordinates. Set
+`[wairu.protocol].repair_regression_feedback = false` for new repairs
+to disable it.
+
 In a reserved Lite turn with `--require-edit`, Wairu switches to a
 tools-disabled summary once all required paths have edits and the final
 verifier passes on that work. Wairu saves the decision for the turn, so a

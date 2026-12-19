@@ -204,6 +204,11 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         snapshot["pause"] = pause
     if check := required_check_report(turn, pending=turn.closed is None):
         snapshot["required_check"] = check
+        if turn.opened.get("headless_repair_progress") and type(check.get("step")) is int:
+            from wairu.sessions.repair_progress import latest_repair_regression
+
+            if regression := latest_repair_regression(turn, check["step"] + 1):
+                snapshot["repair_regression"] = regression
         if turn.closed and check["status"] == "failed":
             from wairu.sessions.headless_repair import repair_source_in
 
@@ -673,6 +678,10 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
     if surface == "cli" and phase == "closed" and snapshot.get("repair_source"):
         lines.append(f"Use wairu turn repair {ident} --plan to inspect a new repair using the saved verifier evidence.")
+    if regression := snapshot.get("repair_regression"):
+        current, reference = regression["current"], regression["reference"]
+        lines.append(f"Pytest reported {current['failed']} failures, compared with {reference['failed']} "
+                     f"at the earlier verifier receipt {reference['result_at']} in turn {reference['turn_id']}.")
     if surface == "picker" or phase in {"closed", "archived"}:
         return "\n".join(lines)
     if surface == "observer" and phase == "approval":

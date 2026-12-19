@@ -946,6 +946,8 @@ def shell_result_summary(tool_name: str, execution: dict) -> dict:
 
         if valid_python_failure_sites(sites):
             summary["python_failure_sites"] = sites
+    if regression := payload.get("repair_regression"):
+        summary["repair_regression"] = regression
     outputs = execution.get("output_artifacts")
     if isinstance(outputs, dict):
         fields = ("artifact_id", "observed_bytes", "retained_bytes", "gap")

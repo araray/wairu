@@ -2337,6 +2337,9 @@ def _format_result_value(tool_name: str, result: Any) -> str:
                 if valid_python_failure_sites(sites):
                     lines.append("Observed Python failure locations (inspect current source): "
                                  + json.dumps(sites, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+            if tool_name == "run_command" and (regression := result.get("repair_regression")):
+                lines.append("Repair regression evidence: "
+                             + json.dumps(regression, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
             if tool_name == "run_command" and (target_failure := result.get("pytest_target_failure")):
                 from wairu.sessions.pytest_output import pytest_target_failure_hint
 
@@ -5912,6 +5915,11 @@ class ToolDispatcher:
                     and receipts.opened.get("reserved_check_guidance") is True
                     and (round_notice := reserved_round_notice(receipts, _round + 1))):
                 continuation = f"{continuation}\n\n{round_notice}"
+            if receipts and receipts.opened.get("headless_repair_progress"):
+                from wairu.sessions.repair_progress import latest_repair_regression, regression_guidance
+
+                if regression := latest_repair_regression(receipts, _round + 1):
+                    continuation += "\n\n" + regression_guidance(regression, tools_allowed=bool(llmcore_tools))
             if (checkpoint_round and (smoke_command := receipts.checkpoint_command(_round))
                     and smoke_command != receipts.opened["required_check"]):
                 continuation += f"\n\n{SMOKE_CHECK_FEEDBACK}"
@@ -8685,7 +8693,8 @@ class ToolDispatcher:
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
                 payload = await self._collect_foreground(foreground, step, call_id, receipts.effect_sequences[key])
-                payload = await self._settled_shell_feedback(receipts, shell, call["arguments"], payload)
+                payload = await self._settled_shell_feedback(receipts, shell, call["arguments"], payload,
+                                                              step=step, call_id=call_id)
                 result = {"tool_name": call["name"], "call_id": call_id,
                           **self._with_shell_outputs({"success": True, "result": payload})}
                 if self._recorder:
@@ -10513,7 +10522,7 @@ class ToolDispatcher:
         )
 
     @staticmethod
-    async def _settled_shell_feedback(receipts, shell, arguments, payload, *, workspace_matches=True):
+    async def _settled_shell_feedback(receipts, shell, arguments, payload, *, step, call_id, workspace_matches=True):
         policy = receipts.opened.get("host_tool_validation")
         if policy in SHELL_TEST_FEEDBACK_POLICIES:
             from wairu.sessions.test_output import annotate_shell_test_result
@@ -10569,6 +10578,12 @@ class ToolDispatcher:
             target_failure = await asyncio.to_thread(recorded_pytest_target_failure, receipts.output_directory, payload)
             if target_failure:
                 payload = {**payload, PYTEST_TARGET_FAILURE: target_failure}
+        if workspace_matches and receipts.opened.get("headless_repair_progress"):
+            from wairu.sessions.repair_progress import repair_regression
+
+            if regression := repair_regression(receipts, step, {"name": "run_command", "id": call_id,
+                                                                "arguments": arguments}, payload):
+                payload = {**payload, "repair_regression": regression}
         return payload
 
     async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, *, start_foreground):
@@ -10600,7 +10615,8 @@ class ToolDispatcher:
             else:
                 effect_at = receipts.effect_sequences[receipts.call_key(step, call_id)]
             result = await self._collect_foreground(foreground, step, call_id, effect_at)
-            result = await self._settled_shell_feedback(receipts, tool.handler.__self__, arguments, result)
+            result = await self._settled_shell_feedback(receipts, tool.handler.__self__, arguments, result,
+                                                        step=step, call_id=call_id)
             return self._with_shell_outputs({"success": True, "result": result})
         return admission
 
@@ -10671,7 +10687,8 @@ class ToolDispatcher:
                 if python_diagnostics:
                     payload = python_diagnostics(payload, prefixes=captured.prefixes(), tails=tails)
             payload = await self._settled_shell_feedback(
-                receipts, tool.handler.__self__, arguments, payload, workspace_matches=workspace_matches,
+                receipts, tool.handler.__self__, arguments, payload, step=step, call_id=call_id,
+                workspace_matches=workspace_matches,
             )
             result = self._with_shell_outputs({"success": True, "result": payload})
             result = {"tool_name": "run_command", "call_id": call_id, **result}
