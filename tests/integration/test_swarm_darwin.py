@@ -896,6 +896,109 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         assert not packets
 
 
+@pytest.mark.parametrize("proposal", ["identical-group", "promise", "explicit-blocker"])
+def test_reserved_darwin_edit_corrects_without_spending_the_edit_position(tmp_path, proposal):
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu")
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    source = b"state=pending\n"
+    (origin / "assigned.txt").write_bytes(source)
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    revision = byte_revision(source)
+    correct = proposal != "explicit-blocker"
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            if phase == 1:
+                return "read-first", "read_file_lines", {"path": "assigned.txt"}
+            if phase == 4:
+                assert not wire.get("tools")
+                return "Final Answer: Updated the assigned file. GOAL_COMPLETE"
+            assert {tool["function"]["name"] for tool in wire["tools"]} == {"patch_file", "edit_file", "patch_files"}
+            if phase == 2:
+                if proposal == "explicit-blocker":
+                    return "Final Answer: NEEDS_ESCALATION: The new state needs an owner decision."
+                if proposal == "promise":
+                    return "Final Answer: I will make the edit in a later turn."
+                return "unchanged", "patch_files", {"files": [
+                    {"path": "assigned.txt", "expected_revision": revision, "edits": [{"old": "pending", "new": "pending"}]},
+                ]}
+            assert phase == 3 and correct
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            assert "rejected before any call executed" in text
+            assert ("replacement text is identical" if proposal == "identical-group" else "The required edit is still pending") in text
+            return "edit", "patch_file", {
+                "path": "assigned.txt", "old_string": "pending", "new_string": "done", "expected_revision": revision,
+            }
+
+    model = Writer()
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+save = RecordedWorkerTurn.add
+async def cut(self, kind, key, **extra):
+    result = await save(self, kind, key, **extra)
+    if kind == 'attempt.settled' and extra.get('darwin_reply', {}).get('proposal_rejection', {}).get('status') == 'required_edit_pending':
+        os._exit(76)
+    return result
+
+RecordedWorkerTurn.add = cut
+main()
+"""]
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        config = profile.read_text() + (
+            f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+            "\n[wairu.swarm_darwin]\nplanning_mode=\"on_failure\"\nreflection_mode=\"on_failure\"\n"
+            "max_tool_attempts=2\nreserve_edit_tool_positions=1\nscope_reserved_edit_decisions=true\n"
+            "max_proposal_repairs=2\nfinalize_on_tool_limit=true\ncorrect_reserved_edit_proposals=true\n"
+        )
+        profile.write_text(config)
+
+        def command(*args):
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 65)
+            assert not expired and code == 0, (model.failures, out, err)
+            return json.loads(out)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")
+        launch = [*flags[:2], "swarm", "run", "--task", "Update the assigned state", "--worktree", f"1={assignment['assignment']}",
+                  "--member-engine", "1=darwin", "--model", f"deepseek:{fixture.MODEL}", "--require-edit", "1"]
+        code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *launch], env, origin, 65)
+        assert not expired and code == (76 if correct else 0), (model.failures, out, err)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(origin), "swarm")
+        assert (checkout / "assigned.txt").read_bytes() == source
+        assert len(model.requests) == 2
+        if correct:
+            profile.write_text(config.replace("correct_reserved_edit_proposals=true", "correct_reserved_edit_proposals=false"))
+            result = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+            assert result["state"] == "completed", result
+            assert len(model.requests) == 4
+            assert (checkout / "assigned.txt").read_text() == "state=done\n"
+        events = command("swarm", "timeline", batch["id"], "--member", "1")["worker_events"]
+    assert not model.failures
+    assert [row["tool"] for row in events if row["kind"] == "tool.result"] == [
+        "read_file_lines", *(["patch_file"] if correct else []),
+    ]
+    assert sum(row["kind"] == "turn.opened" for row in events) == 1
+    rejected = [row["darwin_proposal_rejection"] for row in events if "darwin_proposal_rejection" in row]
+    assert [row["status"] for row in rejected] == (["required_edit_pending"] if correct else [])
+
+
 @pytest.mark.parametrize("ending", ["ordinary", "step-limit", "unmarked-step-limit", "tool-limit", "operator-blocker",
                                      "model-claimed-limit", "inspection-only", "historical-archive", "archive-scope-withdrawn",
                                      "refreshed-iteration"])

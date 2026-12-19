@@ -21,6 +21,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.context_retry_evidence import record_context_rejection
 from wairu.sessions.darwin_source_history import GREP_SOURCE_POLICY
 from wairu.sessions.journal import contract_bytes, contract_digest
+from wairu.sessions.signals import worker_escalation
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
 from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
 from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT
@@ -93,6 +94,9 @@ _TOOL_BUDGET_SPELL = "wairu/subagents/tool_budget"
 _EDIT_CORRECTION_SPELL = "wairu/subagents/edit_correction_evidence"
 _TURN_HISTORY_SPELL = "wairu/subagents/darwin_turn_history"
 DRAFT_CHECK_FEEDBACK = "native_v1"
+_RESERVED_EDIT_REJECTION = "required_edit_pending"
+_IDENTICAL_EDIT = "The replacement text is identical to the original. Use a native edit that changes the assigned file."
+_MISSING_EDIT = "The required edit is still pending. Make the edit now, or use NEEDS_ESCALATION if it cannot be made safely."
 
 
 def _valid_guidance(guidance):
@@ -142,6 +146,15 @@ def _supports_reserved_edit_scope():
     return "select_tool_names" in inspect.signature(run_hosted_darwin_tools).parameters
 
 
+def _require_reserved_edit_rejection():
+    from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
+
+    try:
+        HostedProposalRejection(status=_RESERVED_EDIT_REJECTION, detail=_MISSING_EDIT)
+    except ValueError as exc:
+        raise ValueError("The installed llmcore cannot restore Darwin reserved edit corrections") from exc
+
+
 def _valid_turn_history_bytes(value):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
@@ -161,7 +174,8 @@ def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
-        "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
+        "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
+        "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
         LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY,
@@ -257,6 +271,9 @@ def read_darwin_binding(binding):
         or ("scope_reserved_edit_decisions" in binding and (
             binding["scope_reserved_edit_decisions"] is not True or "edit_tool_reserve" not in binding
         ))
+        or ("correct_reserved_edit_proposals" in binding and (
+            binding["correct_reserved_edit_proposals"] is not True or not binding.get("scope_reserved_edit_decisions")
+        ))
         or ("edit_correction_evidence" in binding and (
             not (binding.get("narrow_edit_corrections") or binding.get("scope_reserved_edit_decisions"))
             or not _valid_edit_correction_evidence(binding["edit_correction_evidence"])
@@ -317,6 +334,8 @@ def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations)
             engine["max_draft_repair_turns"] = repair_turns
     if "edit_tool_reserve" in engine and required_edit:
         engine["apply_edit_tool_reserve"] = True
+    if not required_edit:
+        engine.pop("correct_reserved_edit_proposals", None)
     return engine
 
 
@@ -420,6 +439,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     scope_edits = config.get("scope_reserved_edit_decisions", False)
     if type(scope_edits) is not bool:
         raise ValueError("Set wairu.swarm_darwin.scope_reserved_edit_decisions to true or false")
+    correct_reserved = config.get("correct_reserved_edit_proposals", False)
+    if type(correct_reserved) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.correct_reserved_edit_proposals to true or false")
     edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
     edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
     if (
@@ -504,6 +526,11 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
             if not _supports_reserved_edit_scope():
                 raise ValueError("The installed llmcore cannot scope Darwin's reserved edit decisions")
             reserve["scope_reserved_edit_decisions"] = True
+    if correct_reserved:
+        if not reserve.get("scope_reserved_edit_decisions"):
+            raise ValueError("Darwin reserved edit correction requires scoped decisions, reserved edit positions and proposal repairs")
+        _require_reserved_edit_rejection()
+        reserve["correct_reserved_edit_proposals"] = True
     edit_evidence = edit_excerpt_chars and (reserve.get("narrow_edit_corrections") or reserve.get("scope_reserved_edit_decisions"))
     if evidence_paths or revision_paths or read_redirect or show_tool_budget or edit_evidence or turn_history_bytes:
         from wairu.integrations.grimoire_runtime import bundled_runtime
@@ -715,6 +742,43 @@ def _reserved_edit_decision(receipts, binding, step, operation):
 
 def _exceeds_unreserved(calls, allowance):
     return allowance is not None and sum(call["name"] not in _WRITE_TOOLS for call in calls) > allowance
+
+
+def _identical_edits(edits):
+    return isinstance(edits, list) and bool(edits) and all(
+        isinstance(edit, dict) and isinstance(old := edit.get("old"), str) and old and old == edit.get("new")
+        for edit in edits
+    )
+
+
+def _identical_patch(call):
+    arguments = call["arguments"]
+    if call["name"] == "patch_file":
+        old = arguments.get("old_string")
+        return isinstance(old, str) and bool(old) and old == arguments.get("new_string")
+    if call["name"] == "edit_file":
+        return _identical_edits(arguments.get("edits"))
+    if call["name"] == PATCH_FILES:
+        files = arguments.get("files")
+        return isinstance(files, list) and bool(files) and all(
+            isinstance(file, dict) and "content" not in file and "move_to" not in file and not file.get("delete")
+            and _identical_edits(file.get("edits")) for file in files
+        )
+    return False
+
+
+def _reserved_edit_correction(receipts, request, attempt, calls, text):
+    binding = receipts.worker.engine
+    if (not binding.get("correct_reserved_edit_proposals") or not attempt.get("darwin_reserved_edit_tools")
+            or request.ordinal >= binding["max_model_attempts"]):
+        return None
+    if calls and all(_identical_patch(call) for call in calls):
+        return _IDENTICAL_EDIT
+    if not calls and not request.repair_of and text.strip():
+        answer = re.search(r"(?:^|\n)Final Answer:\s*(.+)", text, re.IGNORECASE | re.DOTALL)
+        if worker_escalation(answer.group(1).strip() if answer else text) is None:
+            return _MISSING_EDIT
+    return None
 
 
 def _phase_input(
@@ -1289,6 +1353,13 @@ def project_phase(receipts, kind, body, sequence=None):
         or rejection.status != "tool_attempt_limit" or not set(allowed_tools) <= _WRITE_TOOLS
     ):
         raise ValueError("A reduced Darwin correction must preserve the required edit allowance")
+    if rejection is not None and rejection.status == _RESERVED_EDIT_REJECTION and (
+        not binding.get("correct_reserved_edit_proposals") or not (prior or {}).get("darwin_reserved_edit_tools")
+        or (prior or {}).get("step") != step or step + 1 >= binding["max_model_attempts"]
+        or rejection.detail not in {_IDENTICAL_EDIT, _MISSING_EDIT}
+        or (rejection.detail == _MISSING_EDIT and "darwin_repair_of" in prior)
+    ):
+        raise ValueError("Darwin reserved edit correction requires an admitted edit decision")
     if "darwin_proposal_issue" in body and (
         rejection is None or not valid_tool_proposal_issue(issue := body["darwin_proposal_issue"])
         or rejection.detail != format_tool_proposal_issue(issue)
@@ -1598,6 +1669,11 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                 catalog=catalog, calls=calls,
             )
             calls = []
+    if repairable and rejection is None and (
+        detail := _reserved_edit_correction(receipts, request, attempt, calls, reply.assistant.content or "")
+    ):
+        rejection = HostedProposalRejection(status=_RESERVED_EDIT_REJECTION, detail=detail)
+        calls = []
     model_usage = capture_model_usage(reply)
     usage = receipts.usage_record(reply.usage, model_usage)
     priced = UsageRoute.observed(usage["adapter_provider"], usage["model"], usage["configured_instance"])
@@ -1731,6 +1807,8 @@ async def run_darwin_worker(dispatcher, receipts):
     if scope_edits and not _supports_reserved_edit_scope():
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen scoped Darwin edit decisions")
     try:
+        if binding.get("correct_reserved_edit_proposals"):
+            _require_reserved_edit_rejection()
         policy = require_darwin_descriptor(dispatcher._llmcore, binding)
     except ValueError as exc:
         raise UnsettledTurn("engine_changed", str(exc)) from exc
