@@ -11,7 +11,7 @@ import pytest
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_control import ensure_stop_table
-from wairu.sessions.swarm_receipts import BUFFERED_WORKER_CHECKPOINT, SwarmReceipts
+from wairu.sessions.swarm_receipts import BUFFERED_WORKER_CHECKPOINT
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.trace_capture import WorkerCapture, capture_recorded_turn
 from wairu.sessions.trace_catalog import conversation_trace, recorded_worker_captures
@@ -33,24 +33,26 @@ async def capture(journal, directory, workspace, parent, turn):
 async def test_native_worker_publishes_capture_and_opening_in_one_transaction(tmp_path, monkeypatch, reject_opening):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
-    batch = SwarmReceipts(journal, workspace, "parent")
+    batch = "b" * 32
     capture = WorkerCapture(tmp_path / "traces")
-    with batch.claim():
-        await batch.record("open", "batch.opened", {
-            "version": 1, "description": "Review", "session_id": "parent", "items": ["alpha"],
-            "generation_deadline": time.time() + 900,
-            "worker_checkpoint": {"version": BUFFERED_WORKER_CHECKPOINT, "store": "a" * 64,
-                                  "system": "Review independently", "readers": []},
-        })
-        await batch.member_event(1, None, stream_origin=1)
-        worker = RecordedWorker(journal, workspace, "parent", batch.id, 1, 1, 1, None, None)
-        turn = worker.turn(0)
+    async with journal.retain_wal(enabled=True):
         with journal.transaction(write=True) as db:
+            scope = {"stream": batch, "workspace": workspace, "parent": "parent", "category": "swarm"}
+            journal.append_in_transaction(db, **scope, expected_tail=0, command="1:open", kind="batch.opened", body={
+                "version": 1, "description": "Review", "session_id": "parent", "items": ["alpha"], "generation": 1,
+                "generation_deadline": time.time() + 900,
+                "worker_checkpoint": {"version": BUFFERED_WORKER_CHECKPOINT, "store": "a" * 64,
+                                      "system": "Review independently", "readers": []},
+            })
+            journal.append_in_transaction(db, **scope, expected_tail=1, command="1:start-1", kind="member.started",
+                                          body={"ordinal": 1, "stream_origin": 1, "generation": 1})
             ensure_stop_table(db)
             if reject_opening:
                 db.execute("""CREATE TRIGGER reject_opening BEFORE INSERT ON events
                               WHEN NEW.kind='turn.opened'
                               BEGIN SELECT RAISE(ABORT, 'opening rejected'); END""")
+        worker = RecordedWorker(journal, workspace, "parent", batch, 1, 1, 1, None, None)
+        turn = worker.turn(0)
 
         commits = 0
         write_receipts = journal.write_receipts
@@ -65,14 +67,14 @@ async def test_native_worker_publishes_capture_and_opening_in_one_transaction(tm
         monkeypatch.setattr(journal, "write_receipts", count_commits)
         async with turn.coordinate_interactive(keep_wal=None), capture.opening(turn) as (recorder, register):
             run, _, _ = recorder.capture_identity()
-            assert not recorded_worker_captures(journal, workspace, batch.id)
+            assert not recorded_worker_captures(journal, workspace, batch)
             outcome = pytest.raises(sqlite3.IntegrityError, match="opening rejected") if reject_opening else nullcontext()
             with outcome:
                 await turn.open("Review alpha", "Review independently", 3, send_system=True,
                                 input_pin={"session": {"session_id": worker.session, "digest": None}, "store": "a" * 64},
                                 register_capture=register)
             records = journal.streams(workspace, "swarm-turn")
-            found = recorded_worker_captures(journal, workspace, batch.id)
+            found = recorded_worker_captures(journal, workspace, batch)
             if reject_opening:
                 assert not records and not found and commits == 0
             else:
