@@ -2892,7 +2892,7 @@ inspector. Repeat `--cite-read` to choose each recipient. This works
 for a recorded foreground Swarm and a background review owned by the
 conversation. The Council cites the original file line and read ID.
 
-In recorded Lite chat, you can also ask the agent to propose an archived
+In recorded Lite or Darwin chat, you can also ask the agent to propose an archived
 read for named seats of a private Council. After locating the read in a
 foreground or background result, the agent uses `read_swarm_result` with
 `council_read_id` and `council_seats`. When its turn settles, review the proposal with
@@ -2901,6 +2901,9 @@ read and recipients. Press Enter in AVUI to enable the reviewed grant, or
 submit the printed command in the Rich REPL. Approve the subsequent
 `agent_council` request to run the consultation. Add `--archive-proposal TURN#RECEIPT`
 to the preview command to select an earlier proposal by its displayed reference.
+For Darwin, `[wairu.darwin].repl_swarm_result_observation_bytes` controls
+how much tool feedback can be retained. It defaults to 24,576 bytes.
+Set it to zero to disable saved Swarm result reads in Darwin.
 
 Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use

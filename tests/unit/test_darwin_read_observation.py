@@ -16,6 +16,7 @@ from wairu.sessions.darwin_source_history import (
     source_history_enabled,
 )
 from wairu.sessions.handoff_summary import json_line
+from wairu.sessions.process_jobs import READ_SWARM_RESULT
 from wairu.sessions.saved_commands import approval_evidence_allowed
 
 
@@ -101,6 +102,25 @@ async def test_saved_search_requires_the_admitted_search_policy(observation, mon
     assert enabled.load(saved, {"grep"}).result == result
     with pytest.raises(ValueError, match="admitted reader"):
         writer.load(saved, {"grep"})
+
+
+@pytest.mark.asyncio
+async def test_swarm_result_has_an_independent_recovery_allowance(observation, monkeypatch):
+    file_reader, recording, state, file_call = observation
+    swarm_reader = DarwinReadObservation(recording, 0, {}, lambda _: True, swarm_result_bytes=12)
+    result = ToolResult(tool_call_id=file_call.id, content="Archived λ")
+    assert not await swarm_reader.save(state, file_call, result)
+    call = ToolCall(id="swarm-result", name=READ_SWARM_RESULT, arguments={"member": 1, "generation": 1})
+    act = ActResumeCheckpoint(session_id="origin", iteration=1, action=call)
+    monkeypatch.setattr(ActResumeCheckpoint, "capture", lambda _: act)
+    result = result.model_copy(update={"tool_call_id": call.id})
+    assert not await file_reader.save(state, call, result)
+    assert await swarm_reader.save(state, call, result)
+    saved = recording.checkpoint.await_args.kwargs["extra"][READ_OBSERVATION]
+    assert swarm_reader.load(saved, {call.name}).result == result
+    with pytest.raises(ValueError, match="byte limit"):
+        file_reader.load(saved, {call.name})
+    assert not await swarm_reader.save(state, call, result.model_copy(update={"content": "λ" * 7}))
 
 
 @pytest.mark.asyncio

@@ -519,13 +519,15 @@ def test_terminal_schema_command_publishes_only_valid_darwin_json(tmp_path, monk
 
 @pytest.mark.parametrize("cut", [
     "live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure", "failed-post-hook",
-    "failed-skip-hook", "structured-decision",
+    "failed-skip-hook", "structured-decision", "archive-proposal",
 ])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
+    from wairu.sessions.council_archive_proposals import saved_archive_proposal
     from wairu.sessions.darwin_recording import find_darwin_recording
     from wairu.sessions.darwin_shared_review import read_shared_review
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_reads import read_receipts
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.swarm_timeline import inspect_swarm_timeline
     from wairu.sessions.swarm_usage import read_conversation_swarm_usage
@@ -553,6 +555,8 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
     proposed = False
     verified = False
     phases = []
+    archive = cut == "archive-proposal"
+    archive_calls = []
 
     def answer(body):
         nonlocal proposed, verified
@@ -562,9 +566,32 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         if "strategic planning agent" in text:
             phases.append("plan")
             return "1. Assign the review.\n2. Report the result."
+        if archive and "council_archive_proposal" in text:
+            assert "Executed read_swarm_result" in text
+            if not verified:
+                phases.append("observe")
+            verified = True
+            if "You are a reflective AI agent" in text:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return f"Final Answer: {final}"
         if any(message["role"] == "user" and prompt in message["content"] for message in messages):
             expected_values = (values["beta.txt"], "Tool 'agent_swarm' reported failure") if failed_worker else values.values()
             if all(value in text for value in expected_values):
+                if archive:
+                    if "You are a reflective AI agent" in text:
+                        return "STEP_COMPLETED: no\nPROGRESS: 0.7"
+                    assert "read_swarm_result" in names
+                    [admitted] = journal.streams(str(workspace), "swarm")
+                    read = {"batch_id": admitted["id"], "member": 1, "generation": 1}
+                    if "Historical worker read" not in text:
+                        archive_calls.append("locate")
+                        return "locate", "read_swarm_result", {**read, "source_cursor": "start", "read_bytes": 4096}
+                    [source] = read_receipts(journal, str(workspace), admitted["id"], member=1, confirmed_for=1)
+                    assert source["id"] in text
+                    archive_calls.append("propose")
+                    return "propose-archive", "read_swarm_result", {
+                        **read, "council_read_id": source["id"], "council_seats": ["reader"],
+                    }
                 if not verified:
                     phases.append("observe")
                 assert "Executed agent_swarm" in text and "Historical Swarm result" not in text
@@ -612,6 +639,8 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if archive and "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         with profile.open("a") as stream:
             stream.write("repl_record_turns = true\nrepl_max_iterations = 6\nrepl_share_approvals = true\n"
                          f"[wairu.subagents]\nmax_parallel = {2 if cut in {'live', 'one-turn'} else 1}\n")
@@ -644,6 +673,8 @@ async def record(self, command, kind, body, **kwargs):
     if ({cut!r} == "parent" and kind == "darwin.checkpoint" and effect.get("swarm") and effect["state"] == "started"
             or {cut!r} == "decision" and proposal.get("action", {{}}).get("name") == "agent_swarm"
             or {cut!r} == "partial" and kind == "member.result" and body["ordinal"] == 1
+            or {archive!r} and kind == "darwin.checkpoint" and "council_archive_proposal" in
+            (body.get("pending_read_observation") or {{}}).get("result", {{}}).get("content", "")
             or {cut!r} in ("seal", "failed-post-hook") and kind == "batch.closed" and body.get("coding_result")):
         Path({str(barrier)!r}).touch()
         await asyncio.Event().wait()
@@ -700,6 +731,25 @@ main()
                 peer.terminal(final.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
+        elif archive:
+            with pytest.raises(ValueError, match="No settled"):
+                saved_archive_proposal(journal, str(workspace), "darwin-swarm")
+            (workspace / "alpha.txt").write_text("Changed after the proposal.\n")
+            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume-archive.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            assert archive_calls == ["locate", "propose"]
+            [batch] = journal.streams(str(workspace), "swarm")
+            [source] = read_receipts(journal, str(workspace), batch["id"], member=1, confirmed_for=1)
+            reference, selectors = saved_archive_proposal(journal, str(workspace), "darwin-swarm")
+            assert selectors == [f"reader={batch['id']}/{source['id']}"]
+            assert saved_archive_proposal(journal, str(workspace), "darwin-swarm", reference) == (reference, selectors)
+            with pytest.raises(ValueError, match="No settled"):
+                saved_archive_proposal(journal, str(workspace), "different-conversation", reference)
         elif not live:
             expected = {"parent": [0, 0], "partial": [2, 0], "seal": [2, 2]}
             if with_hook:
