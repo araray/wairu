@@ -1379,7 +1379,7 @@ def _mark_pending_guarded_replies(
                     member["saved_reply_charge_settled"] = True
             else:
                 member["pending_guarded_reply"] = {
-                    "generation": generation, "attempt_sequence": attempt["seq"], "step": step,
+                    "generation": generation, "turn_id": turn_id, "attempt_sequence": attempt["seq"], "step": step,
                 }
 
 

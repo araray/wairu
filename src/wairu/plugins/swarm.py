@@ -88,7 +88,7 @@ from wairu.sessions.swarm_retry import (
     next_retry,
     parent_retry_admission,
     read_retry,
-    require_saved_buffered_replies,
+    require_saved_worker_replies,
     retry_candidate,
     select_retry_members,
 )
@@ -2838,7 +2838,8 @@ class LocalSwarm:
             async with AsyncExitStack() as batch_scope:
                 batch_scope.enter_context(receipt.claim())
                 roster = await asyncio.to_thread(
-                    read_swarm, self.journal, receipt.workspace, receipt.id
+                    read_swarm, self.journal, receipt.workspace, receipt.id,
+                    inspect_interrupted=not retry_unknown,
                 )
                 attached = None
                 if recover_effect is not None:
@@ -3019,7 +3020,10 @@ class LocalSwarm:
                             raise WorkerCheckoutChanged("The selected workers' checkouts changed after admission")
                         ordinals = [member["ordinal"] for member in selected]
                 if not (attached or retry_unknown):
-                    await require_saved_buffered_replies(self.dispatcher._llmcore, receipt, selected)
+                    await require_saved_worker_replies(
+                        self.dispatcher._llmcore, receipt, selected,
+                        guarded_budget=budget_id if guarded and parent_effect is None and owner_recovery_effect is None else None,
+                    )
                 pending = [
                     m
                     for m in roster["members"]

@@ -262,20 +262,32 @@ def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
     return selected
 
 
-async def require_saved_buffered_replies(client, receipt, members):
+def _guarded_reply_state(receipt, member, pending, budget):
+    from wairu.sessions.spending import BudgetLedger
+
+    owner = f"swarm/{receipt.id}/generation/{pending['generation']}/member/{member['ordinal']}"
+    ledger = BudgetLedger(receipt.journal, receipt.workspace)
+    with receipt.journal.transaction() as db:
+        return ledger.native_request_reply_state_in(db, budget, owner, pending["turn_id"], pending["attempt_sequence"])
+
+
+async def require_saved_worker_replies(client, receipt, members, *, guarded_budget=None):
     """Check saved-only recovery before admitting another worker generation."""
     from wairu.sessions.coding_archive import read_bound_saved_completion
     from wairu.sessions.coding_receipts import UnsettledTurn
 
     missing = []
-    verified = []
+    available = []
     problems = []
     for member in members:
-        if not (pending := member.get("pending_buffered_reply")):
+        guarded = member.get("pending_guarded_reply") if guarded_budget and not member.get("engine") else None
+        pending = guarded or member.get("pending_buffered_reply")
+        if not pending:
             continue
         seq = pending["attempt_sequence"]
+        stream = pending["turn_id"]
         events = await asyncio.to_thread(
-            receipt.journal.events, receipt.workspace, "swarm-turn", pending["turn_id"], after=seq - 1, limit=1,
+            receipt.journal.events, receipt.workspace, "swarm-turn", stream, after=seq - 1, limit=1,
         )
         if not events or (event := events[0])["seq"] != seq or event["kind"] != "attempt.started":
             raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
@@ -284,25 +296,43 @@ async def require_saved_buffered_replies(client, receipt, members):
         if body.get("step") != pending["step"] or not binding:
             raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
         ordinal = member["ordinal"]
+        if guarded:
+            openings = await asyncio.to_thread(
+                receipt.journal.events, receipt.workspace, "swarm-turn", stream, limit=1,
+            )
+            opening = openings[0]["body"] if openings and openings[0]["kind"] == "turn.opened" else {}
+            worker = opening.get("worker", {})
+            session_id = opening.get("llmcore_session_id")
+            if (worker.get("batch") != receipt.id or worker.get("member") != ordinal
+                    or worker.get("origin") != member.get("stream_origin") or opening.get("budget_id") != guarded_budget
+                    or body.get("worker_generation") != guarded["generation"] or binding.get("spend") is not True
+                    or not session_id):
+                raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
+        else:
+            session_id = member["result"]["session_id"]
         try:
-            reply = await read_bound_saved_completion(client, binding, member["result"]["session_id"])
+            reply = await read_bound_saved_completion(client, binding, session_id)
         except UnsettledTurn as exc:
             detail = f"Worker {ordinal} ({exc.state}) · {exc}."
             if exc.state == "history_changed":
                 detail += " Restore its original session or store."
-                if not member.get("worktree"):
+                if not guarded and not member.get("worktree"):
                     detail += f" To start a read-only child afresh, use --member {ordinal} --restart-member {ordinal} --retry-unknown."
             problems.append(detail)
         else:
-            (missing if reply is None else verified).append(ordinal)
+            staged = reply is None and guarded and await asyncio.to_thread(
+                _guarded_reply_state, receipt, member, guarded, guarded_budget,
+            )
+            (available if reply is not None or staged else missing).append(ordinal)
     if missing:
         workers = ", ".join(map(str, missing))
         label = "worker" if len(missing) == 1 else "workers"
-        problems.append(f"No saved provider reply for {label} {workers}. Select only those workers and use --retry-unknown to authorize a resend.")
+        problems.append(f"No saved provider reply for {label} {workers}. The Swarm generation is unchanged. "
+                        "Select only those workers and use --retry-unknown to authorize a resend.")
     if problems:
-        if verified:
-            flags = " ".join(f"--member {ordinal}" for ordinal in verified)
-            problems.append(f"Verified saved replies can be recovered separately with {flags}.")
+        if available:
+            flags = " ".join(f"--member {ordinal}" for ordinal in available)
+            problems.append(f"Saved replies can be recovered separately with {flags}.")
         raise ValueError("\n".join(problems))
 
 

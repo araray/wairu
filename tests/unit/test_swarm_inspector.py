@@ -624,7 +624,7 @@ async def test_saved_reply_preflight_reports_each_selected_worker(monkeypatch):
     from wairu.sessions import coding_archive
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.swarm_recovery_view import _worker_action
-    from wairu.sessions.swarm_retry import require_saved_buffered_replies
+    from wairu.sessions.swarm_retry import require_saved_worker_replies
 
     members = [
         {"ordinal": ordinal, "state": "failed", "result": {"session_id": str(ordinal)},
@@ -644,14 +644,14 @@ async def test_saved_reply_preflight_reports_each_selected_worker(monkeypatch):
 
     monkeypatch.setattr(coding_archive, "read_bound_saved_completion", read_reply)
     with pytest.raises(ValueError) as exc:
-        await require_saved_buffered_replies(None, receipt, members)
+        await require_saved_worker_replies(None, receipt, members)
     message = str(exc.value)
     assert receipt.journal.events.call_count == 4
     assert "Worker 1 (history_changed)" in message
     assert "--member 1 --restart-member 1 --retry-unknown" in message
     assert "Worker 4 (history_changed)" in message and "--restart-member 4" not in message
     assert "No saved provider reply for worker 3" in message
-    assert "Verified saved replies can be recovered separately with --member 2" in message
+    assert "Saved replies can be recovered separately with --member 2" in message
 
     roster = {"worker_checkpoint": {"version": 1}, "submission": "operator"}
     proposal = _worker_action(roster, members[0])

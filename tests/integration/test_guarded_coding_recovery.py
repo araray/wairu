@@ -896,23 +896,21 @@ def test_guarded_swarm_records_a_sdk_disconnect_before_headers(tmp_path):
         batch = result["batch_id"]
         recovery = cli("swarm", "recovery", batch)
         [blocked, sibling] = recovery["workers"]
-        assert blocked["pending_guarded_reply"] == {"generation": 1, "attempt_sequence": attempt["sequence"], "step": 0}
+        assert blocked["pending_guarded_reply"] == {
+            "generation": 1, "turn_id": attempt["turn_id"], "attempt_sequence": attempt["sequence"], "step": 0,
+        }
         assert sibling["action"] is None and "pending_guarded_reply" not in sibling
         lookup, authorized = recovery["choices"]
         assert lookup["members"] == authorized["members"] == [1]
         assert not lookup["retry_unknown"] and authorized["retry_unknown"]
         assert len(harness.calls) == 2 and not recovery["blockers"]
-        recovered = cli(*shlex.split(lookup["command"])[1:], expected=1)
+        cli(*shlex.split(lookup["command"])[1:], expected=2, error="No saved provider reply for worker 1")
         assert len(harness.calls) == 2
-        assert [row["state"] for row in recovered["members"]] == ["failed", "completed"]
-        cli(*shlex.split(authorized["command"])[1:], expected=2, error="Stale generation 1")
-        assert len(harness.calls) == 2
-        second_report = cli("swarm", "recovery", batch, "--member", "1")
-        assert second_report["workers"][0]["pending_guarded_reply"] == blocked["pending_guarded_reply"]
-        _, authorize_fresh = second_report["choices"]
-        assert authorize_fresh["retry_unknown"] and second_report["generation"] == recovered["generation"]
-        retried = cli(*shlex.split(authorize_fresh["command"])[1:])
+        assert cli("swarm", "recovery", batch) == recovery
+        assert cli("budget", "show", budget, "--attempts")["attempts"] == charges
+        retried = cli(*shlex.split(authorized["command"])[1:])
         assert len(harness.calls) == 3
+        assert retried["generation"] == 2
         assert [row["state"] for row in retried["members"]] == ["completed", "completed"]
         original = next(wire for wire in harness.calls if "Disconnect this review" in json.dumps(wire))
         assert original["messages"] == harness.calls[-1]["messages"]
