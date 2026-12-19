@@ -15418,6 +15418,15 @@ belong to their own turn. The opening identifies the source turn and
 verifier receipt. A normal `--resume-turn` reopens the new repair if it
 is interrupted.
 
+Set `[wairu.protocol].repair_verify_after_edit = true` to run the exact
+required verifier after the first settled repair tool group with a
+verified workspace edit. Wairu checks the live postimages, records the
+check and keeps an ordinary correction round and the final reserve.
+This needs at least four tool rounds. The verifier retains its recorded
+timeout and normal approval policy. `turn repair --plan` shows the
+latest round eligible for the early check. A fresh passing result can
+finish the turn.
+
 If a repair also fails, use its new turn ID for the next repair. Wairu
 uses the first task in the chain, the latest failure details, and any
 comparable test counts from the preceding verifier. `--plan` shows

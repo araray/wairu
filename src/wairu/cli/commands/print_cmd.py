@@ -595,6 +595,8 @@ def print_command(
         for key in ("checkpoints", "check_after_rounds", "check_checkpoint_command"):
             protocol_section.pop(key, None)
         protocol_section.update(finish_after_check=True, verifier_only_run_command=True)
+        if repair_plan.get("repair_verify_after_edit") is True:
+            protocol_section["check_after_rounds"] = repair_plan["check_after_rounds"]
     tool_role = tool_role_mode_from_config(protocol_section)
     round_settings = protocol_section if resume_turn is None else {}
     if tool_round_limit is not None:
@@ -655,6 +657,8 @@ def print_command(
                 check_fields = reserved_check_fields(
                     protocol_section, max_tool_rounds, require_check, required_edit_paths=required_edit_paths or (),
                 )
+                if repair_plan is not None and repair_plan.get("repair_verify_after_edit") is True:
+                    check_fields["repair_verify_after_edit"] = True
             check_fields["reserved_check_guidance"] = True
         if check_tail_lines is not None and resume_turn is None:
             check_fields["required_check_tail_lines"] = check_tail_lines

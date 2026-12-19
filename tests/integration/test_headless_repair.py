@@ -202,3 +202,80 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert admission["headless_repair_progress"]["reference"] == reference
         output, _ = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
         assert json.loads(output)["required_check"]["status"] == "passed" and len(script.requests) == 11
+
+
+def test_repair_checks_the_first_verified_edit_and_has_time_to_fix_a_timeout(tmp_path):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    target.write_text("old\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'import time\n'
+        'value = Path("answer.txt").read_text().strip()\n'
+        'if value == "partial":\n'
+        '    print("stalled after first edit", flush=True)\n'
+        '    time.sleep(10)\n'
+        'print("1 passed in 0.01s" if value == "fixed" else "1 failed in 0.01s")\n'
+        'raise SystemExit(0 if value == "fixed" else 1)\n'
+    )
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    verify = {"command": command, "timeout": 2}
+    tools = "patch_file,run_command"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            count = len(self.requests)
+            if count == 3:
+                return "partial", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "partial"}
+            if count == 4:
+                assert [tool["function"]["name"] for tool in body["tools"]] == ["run_command"]
+                assert "Run the early verification checkpoint now" in json.dumps(body["messages"])
+            if count == 5:
+                assert "The required check timed out on the current candidate" in json.dumps(body["messages"])
+                return "fixed", "patch_file", {"path": "answer.txt", "old_string": "partial", "new_string": "fixed"}
+            if count in (1, 4, 6):
+                return f"check-{count}", "run_command", verify
+            assert count in (2, 7)
+            return "The verifier failed." if count == 2 else "The verifier passed."
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
+                           .replace('thinking="disabled"\n', "") + "\nrepair_verify_after_edit=true\n")
+        entry = Path(sys.executable).with_name("wairu")
+
+        def run(args, expected):
+            code, expired, stdout, stderr = fixture.invoke(entry, [*flags[:2], *args], env, workspace, 60)
+            assert code == expected and not expired and not script.failures, (stdout, stderr, script.failures)
+            return stdout
+
+        output = run(["-p", "Repair the verifier.", "--model", f"deepseek:{fixture.MODEL}", "--record-turn",
+                      "--output-format", "json", "--allowed-tools", tools, "--tool-scope", tools,
+                      "--require-check", command, "--check-timeout", "2", "--reserve-check-round", "--max-tool-rounds", "2"], 9)
+        source = json.loads(output)["turn_id"]
+        plan = json.loads(run(["turn", "repair", source, "--max-tool-rounds", "6", "--plan"], 0))
+        assert plan["repair_verify_after_edit"] is True and plan["check_after_rounds"] == 3
+        frames = [json.loads(line) for line in run(
+            ["turn", "repair", source, "--max-tool-rounds", "6", "--output-format", "jsonl"], 0,
+        ).splitlines()]
+        [checkpoint] = [row for row in frames if row["type"] == "check.checkpoint"]
+        assert checkpoint["step"] == 1 and checkpoint["after_rounds"] == 3 and checkpoint["ready_edits_observed"] == 1
+        checks = [row for row in frames if row["type"] == "tool.settled" and row.get("name") == "run_command"]
+        assert [row["timed_out"] for row in checks] == [True, False]
+        assert target.read_text() == "fixed\n" and len(script.requests) == 7
+        repair_id = frames[-1]["turn_id"]
+        assert frames[-1]["result"]["required_check"]["status"] == "passed"
+
+        profile.write_text(profile.read_text().replace("repair_verify_after_edit=true", "repair_verify_after_edit=false"))
+        replay = json.loads(run(["--resume-turn", repair_id, "--output-format", "json"], 0))
+        assert replay["required_check"]["status"] == "passed" and len(script.requests) == 7

@@ -347,7 +347,7 @@ def repair_turn(
     """Open a scoped Lite turn after a recorded verifier failure or timeout."""
     from wairu.cli.commands.print_cmd import OUTPUT_FORMATS, print_command
     from wairu.cli.headless_jsonl import jsonl_stdout
-    from wairu.sessions.headless_repair import read_headless_repair
+    from wairu.sessions.headless_repair import read_headless_repair, repair_edit_checkpoint_fields
     from wairu.sessions.repair_progress import repair_progress_enabled
 
     if output_format not in OUTPUT_FORMATS:
@@ -358,6 +358,8 @@ def repair_turn(
         repair = read_headless_repair(default_journal(), str(Path.cwd().resolve()), turn_id,
                                      diagnostic_bytes=diagnostic_bytes, instruction=instruction,
                                      regression_feedback=repair_progress_enabled(wairu.get("protocol")))
+        rounds = max_tool_rounds if max_tool_rounds is not None else repair["max_tool_rounds"]
+        repair.update(repair_edit_checkpoint_fields(wairu.get("protocol"), rounds))
         if plan:
             from wairu.sessions.headless_compaction import headless_compaction_policy, repair_compaction_settings
 
@@ -365,7 +367,6 @@ def repair_turn(
             repair["headless_compaction"] = headless_compaction_policy(repair_compaction_settings(compaction))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    rounds = max_tool_rounds if max_tool_rounds is not None else repair["max_tool_rounds"]
     if plan:
         typer.echo(json.dumps({**repair, "max_tool_rounds": rounds}, ensure_ascii=False, indent=2))
         return

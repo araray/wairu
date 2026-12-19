@@ -154,6 +154,24 @@ def checkpoint_edit_readiness(turn, paths, *, observe: bool, recorded=None) -> l
     return None
 
 
+def repair_checkpoint_edit_readiness(turn, step, *, observe, recorded):
+    """Bind an early repair check to the settled postimages of the preceding tool group."""
+    effects = []
+    for call in turn.steps.get(step - 1, {}).get("calls", ()):
+        key = turn.call_key(step - 1, call["id"])
+        row = turn.results[key]
+        for image, size in approved_native_images(row, turn.approvals.get(key), turn.effects.get(key)):
+            if image["before"] != image["after"]:
+                effects.append((image, turn.result_sequences[key], size))
+    images = latest_workspace_edit_images(turn.workspace, sorted(effects, key=lambda row: row[1]))
+    if not images or len(images) > MAX_FILES:
+        return None
+    observations = observe_edit_images(images) if observe else recorded
+    if _valid_edit_observations(images, observations) and all(row["state"] == "after" for row in observations):
+        return observations
+    return None
+
+
 def valid_required_edit_completion(turn, body):
     """Rebuild the completion verdict from receipts and the saved observations."""
     if "required_edit_version" not in turn.opened:

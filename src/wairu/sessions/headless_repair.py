@@ -27,6 +27,14 @@ _INHERITED_FIELDS = (
 )
 
 
+def repair_edit_checkpoint_fields(protocol, rounds):
+    enabled = (protocol or {}).get("repair_verify_after_edit", False)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.protocol].repair_verify_after_edit must be a boolean.")
+    # Leave the checkpoint itself, an ordinary repair round and the final reserve.
+    return {"repair_verify_after_edit": True, "check_after_rounds": rounds - 3} if enabled and rounds >= 4 else {}
+
+
 def valid_repair_source(source) -> bool:
     if not isinstance(source, dict) or source.keys() != {"turn_id", "closed_at", "check_result_at"}:
         return False

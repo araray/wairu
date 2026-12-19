@@ -354,6 +354,7 @@ tool_loop = "coding"
 # python_verifier_sites = true  # retain workspace locations from failed Python verifiers
 # pytest_verifier_cases = true  # retain complete pytest failure identities when available
 # repair_regression_feedback = true  # compare completed pytest summaries during turn repair
+# repair_verify_after_edit = false  # run the exact verifier after the first settled native repair edit
 
 # An idle recorded terminal can claim prompts from a writable companion.
 accept_attached_prompts = false
