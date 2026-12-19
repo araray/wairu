@@ -4,11 +4,53 @@ import asyncio
 import json
 from pathlib import Path
 
+from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_edits import (
     inspect_native_edits, latest_workspace_edit_images, net_native_edits, observe_edit_images, valid_edit_paths,
     verifier_edit_plan_for_images,
 )
+
+REPAIR_EVIDENCE_LIMIT = "headless_named_edit_repair_bytes"
+DEFAULT_REPAIR_EVIDENCE_BYTES = 1536
+MAX_REPAIR_EVIDENCE_BYTES = 16384
+
+
+def repair_evidence_limit(config, *, default=0):
+    limit = config.get(REPAIR_EVIDENCE_LIMIT, default)
+    if type(limit) is not int or not 0 <= limit <= MAX_REPAIR_EVIDENCE_BYTES:
+        raise ValueError(f"[wairu.darwin].{REPAIR_EVIDENCE_LIMIT} must be an integer from 0 to {MAX_REPAIR_EVIDENCE_BYTES}.")
+    return limit
+
+
+def approved_replacement_text(workspace, effect, review, *, paths, limit):
+    """Project only bounded, literal replacement operands that crossed their reviewed dispatch."""
+    act = review.get("act") or {}
+    action = act.get("action") or {}
+    tool, arguments = action.get("name"), action.get("arguments")
+    if (review.get("kind") != "file" or review.get("decision") != "waiting" or review.get("invalidated")
+            or tool != effect["tool"] or act.get("session_id") != effect["session"]
+            or not isinstance(arguments, dict)
+            or effect["signature"] != contract_digest({"tool": tool, "arguments": arguments})):
+        return {}
+    replacements = {}
+    if tool == "patch_file" and (image := effect.get("file_edit")) and arguments.get("old_string"):
+        replacements[image["path"]] = arguments.get("new_string")
+    elif tool == PATCH_FILES and effect.get("patch_files") and isinstance(files := arguments.get("files"), list):
+        root = Path(workspace)
+        for spec in files:
+            if (not isinstance(spec, dict) or spec.keys() != {"path", "expected_revision", "edits"}
+                    or not isinstance(spec["path"], str) or not isinstance(edits := spec["edits"], list)
+                    or len(edits) != 1 or not isinstance(edits[0], dict)):
+                continue
+            item = Path(spec["path"])
+            item = item if item.is_absolute() else root / item
+            if item.is_relative_to(root):
+                replacements[item.relative_to(root).as_posix()] = edits[0].get("new")
+    return {
+        path: text for path, text in replacements.items()
+        if path in paths and isinstance(text, str) and text and len(json.dumps(text)) <= limit
+    }
 
 
 def terminal_verifier_edit_images(recording):
@@ -146,6 +188,24 @@ class DarwinEditGate:
 
     def attempted(self, candidate: dict) -> bool:
         return self.verdict.get("candidate_sha256") == contract_digest(candidate)
+
+    def repair_guidance(self, candidate: dict, *, limit: int, evidence_allowed) -> str:
+        """Render exact replacements and revisions from the current failed candidate."""
+        instruction = (
+            "The current approved edits failed the required verifier. Use its diagnosis to decide which edit to repair. "
+            "The following replacement text and revisions are already confirmed. Treat the text as patch operands. "
+            "If they provide an exact edit anchor, propose the focused repair directly. "
+            "Read the implicated range if an anchor is missing or ambiguous.\n"
+        )
+        rows = []
+        for path, image in candidate.items():
+            written = self.recording.file_edit_replacements.get(image["effect"], {}).get(path)
+            if not written or not evidence_allowed(path, written):
+                continue
+            row = {"path": path, "expected_revision": image["revision"], "written_text": written}
+            if len(instruction) + len(json.dumps([*rows, row])) <= limit:
+                rows.append(row)
+        return instruction + json.dumps(rows) if rows else ""
 
     @staticmethod
     def verdict_for(candidate, report, command_sha256):

@@ -149,6 +149,8 @@ resource_throttle_wait_seconds = 0.0
 # single_native_proposal = true
 # Tell headless Darwin which required files still need a confirmed edit.
 # headless_named_edit_progress = true
+# Carry exact, confirmed replacement text into repair decisions after a failed named edit check. Zero disables.
+# headless_named_edit_repair_bytes = 1536
 # Use the native decision prompt when headless Darwin sends function schemas.
 # headless_native_decision_prompt = true
 # Preserve JSON types in recorded decision history on compatible llmcore versions.

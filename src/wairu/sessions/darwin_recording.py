@@ -20,7 +20,10 @@ from wairu.sessions.darwin_attempts import (
     phase_input_limit,
     read_fly_attempts,
 )
-from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images, terminal_verifier_edit_plan
+from wairu.sessions.darwin_edit_gate import (
+    REPAIR_EVIDENCE_LIMIT, approved_replacement_text, repair_evidence_limit,
+    terminal_verifier_edit_images, terminal_verifier_edit_plan,
+)
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import (
     PARENT_ATTEMPT, PARENT_POOL_RETRY, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED,
@@ -100,6 +103,7 @@ _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET = 524288
 _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET = 1048576
 _DARWIN_SNAPSHOT_HISTORY_OFFSET = 2097152
 _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET = 4194304
+_DARWIN_NAMED_EDIT_REPAIR_OFFSET = 8388608
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -115,6 +119,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_HEADLESS_EDIT_GATE_OFFSET | _DARWIN_EDIT_PROGRESS_OFFSET | _DARWIN_MARKDOWN_PLAN_OFFSET
     | _DARWIN_PLAN_ACTION_BUDGET_OFFSET | _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET
     | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET | _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET
+    | _DARWIN_NAMED_EDIT_REPAIR_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -263,6 +268,7 @@ class DarwinRecording:
         self.tool_lineage = DarwinToolLineage()
         self.file_edit_receipts: dict[str, tuple[tuple[dict, ...], str]] = {}
         self.file_edit_sequences: dict[str, int] = {}
+        self.file_edit_replacements: dict[str, dict[str, str]] = {}
         self.verifier_guard_edit_scope: tuple[dict, list[dict]] | None = None
         self.reviewed_shell_commands: dict[str, str] = {}
         self.shared_review_decisions: dict[str, dict] = {}
@@ -555,6 +561,10 @@ class DarwinRecording:
             if (bool(body["version"] & _DARWIN_EDIT_PROGRESS_OFFSET) != progress
                     or (progress and (interactive or not named_edits or config["headless_named_edit_progress"] is not True))):
                 raise ValueError("Invalid recorded headless Darwin edit progress policy.")
+            repair_limit = repair_evidence_limit(config)
+            if (bool(body["version"] & _DARWIN_NAMED_EDIT_REPAIR_OFFSET) != bool(repair_limit)
+                    or (REPAIR_EVIDENCE_LIMIT in config and (interactive or not named_edits or not repair_limit))):
+                raise ValueError("Invalid recorded headless Darwin named edit repair policy.")
             if named_edits:
                 from wairu.sessions.required_edits import valid_edit_paths
 
@@ -961,6 +971,13 @@ class DarwinRecording:
     def _project_effect(self, effect: dict, sequence: int, *, recovered: bool) -> None:
         if effect.get("patch_files") and self.writer.category == DARWIN_RECORDING and not self.headless_grouped_patches:
             raise ValueError("The grouped patch does not have recorded headless authority.")
+        if (effect["state"] == "started" and not recovered
+                and (limit := self.opening.get("darwin_config", {}).get(REPAIR_EVIDENCE_LIMIT))
+                and (replacement := approved_replacement_text(
+                    self.writer.workspace, effect, self.extra.get("pending_approval") or {},
+                    paths=self.opening["verify_after_edits"], limit=limit,
+                ))):
+            self.file_edit_replacements[effect["id"]] = replacement
         if effect.get("reviewed_shell") and effect["state"] == "started" and "shell_command" not in effect:
             approval = self.extra.get("pending_approval") or {}
             action = approval.get("act", {}).get("action", {})
@@ -1165,6 +1182,8 @@ class DarwinRecording:
             version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
         if body.get("darwin_config", {}).get("headless_named_edit_progress") is True:
             version += _DARWIN_EDIT_PROGRESS_OFFSET
+        if repair_evidence_limit(body.get("darwin_config", {})):
+            version += _DARWIN_NAMED_EDIT_REPAIR_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

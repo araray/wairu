@@ -830,6 +830,11 @@ async def run_headless_darwin_turn(
     if getattr(convergence, "forced_finalize_enabled", False) and 0 < finalize_reserve < max_iterations:
         checkpoint_room = max(checkpoint_room, finalize_reserve + 1)
 
+    from wairu.sessions.darwin_edit_gate import repair_evidence_limit
+    from wairu.sessions.saved_commands import approval_evidence_allowed
+
+    edit_repair_bytes = repair_evidence_limit(recording.opening["darwin_config"]) if edit_gate is not None else 0
+
     async def verify_edits(iteration: int, *, final: bool = False, restoring_guard: bool = False) -> bool:
         candidate = await edit_gate.candidate()
         candidate_current = candidate is not None
@@ -849,6 +854,8 @@ async def run_headless_darwin_turn(
         elif candidate is None and not final and darwin_config.get("headless_named_edit_progress") is True:
             progress = await edit_gate.progress_guidance()
             state.context = "\n\n".join(filter(None, (decision_context, recording.extra.get("check_feedback"), progress)))
+        elif candidate is None and edit_repair_bytes:
+            state.context = "\n\n".join(filter(None, (decision_context, recording.extra.get("check_feedback"))))
         if await edit_gate.close_from_pass():
             settled = recording.extra
             state.final_answer = settled["state"]["final_answer"]
@@ -858,6 +865,13 @@ async def run_headless_darwin_turn(
         verdict = edit_gate.verdict.get("report", {}) if candidate is not None and edit_gate.attempted(candidate) else {}
         if verdict.get("status") == "passed":
             verdict = {}  # The byte check failed after the shell exit.
+        if candidate_current and not final and verdict.get("status") == "failed" and edit_repair_bytes:
+            state.context = "\n\n".join(filter(None, (
+                decision_context, recording.extra.get("check_feedback"),
+                edit_gate.repair_guidance(
+                    candidate, limit=edit_repair_bytes, evidence_allowed=partial(approval_evidence_allowed, llmcore),
+                ),
+            )))
         if (candidate_current and not final and verdict.get("status") == "failed"
                 and getattr(state, "plan_repair_evidence", False) is True and usage.has_model_capacity(2)):
             failed_candidate = edit_gate.verdict["candidate_sha256"]

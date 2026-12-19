@@ -3036,8 +3036,17 @@ main()
             assert all(attempt["state"] == "settled" for attempt in attempts)
 
 
-@pytest.mark.parametrize("enabled,cut,attempts", [(True, True, 12), (True, False, 12), (None, True, 12), (True, True, 3)])
-def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path, enabled, cut, attempts):
+@pytest.mark.parametrize("enabled,cut,attempts,repair_bytes,grouped,changed", [
+    (True, True, 12, 1536, True, False),
+    (True, False, 12, None, False, False),
+    (None, True, 12, 0, True, False),
+    (True, True, 3, 1536, False, False),
+    (None, True, 12, 1536, False, True),
+    (None, True, 12, 64, True, False),
+])
+def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(
+    tmp_path, enabled, cut, attempts, repair_bytes, grouped, changed,
+):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     target = workspace / "datum.txt"
@@ -3052,6 +3061,16 @@ def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path
     provider = Script()
     phases = []
     expect_plan = enabled is True and attempts >= 4
+    expect_context = repair_bytes not in (0, 64) and not changed
+
+    def check_repair_context(body):
+        content = "\n".join(message["content"] or "" for message in body["messages"])
+        if not expect_context:
+            assert "The following replacement text and revisions are already confirmed" not in content
+            return
+        postimage = "sha256:" + hashlib.sha256(b"WRONG\n").hexdigest()
+        evidence = [{"path": target.name, "expected_revision": postimage, "written_text": "WRONG"}]
+        assert json.dumps(evidence) in content
 
     def answer(body):
         messages = json.dumps(body["messages"])
@@ -3059,6 +3078,7 @@ def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path
             assert expect_plan and phases == ["read", "edit"]
             assert "NAMED_CHECK_REJECTED_VALUE" in messages
             assert "Recent execution evidence" in messages and "CONTRACT_FROM_ADMITTED_READ" in messages
+            check_repair_context(body)
             phases.append("plan")
             return "PLAN:\n1. Repair the value to satisfy the contract."
         if "You are a reflective AI agent" in messages:
@@ -3068,9 +3088,23 @@ def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path
             return "read", "read_file_lines", {"path": "contract.txt", "limit": 1}
         if phases == ["read"]:
             phases.append("edit")
+            if grouped:
+                return "edit", "patch_files", {"files": [{
+                    "path": target.name, "expected_revision": "sha256:" + hashlib.sha256(b"BEFORE\n").hexdigest(),
+                    "edits": [{"old": "BEFORE", "new": "WRONG"}],
+                }]}
             return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "WRONG"}
+        if changed and phases == ["read", "edit"]:
+            check_repair_context(body)
+            phases.append("recheck")
+            return "recheck", "read_file_lines", {"path": target.name, "limit": 1}
+        if changed:
+            assert phases == ["read", "edit", "recheck"] and "EXTERNAL_REVISION" in messages
+            phases.append("repair")
+            return "repair", "patch_file", {"path": target.name, "old_string": "EXTERNAL_REVISION", "new_string": "READY"}
         assert phases == (["read", "edit", "plan"] if expect_plan else ["read", "edit"])
         assert "NAMED_CHECK_REJECTED_VALUE" in messages and "CONTRACT_FROM_ADMITTED_READ" in messages
+        check_repair_context(body)
         phases.append("repair")
         return "repair", "patch_file", {"path": target.name, "old_string": "WRONG", "new_string": "READY"}
 
@@ -3095,22 +3129,24 @@ main()
             env["PYTHONPATH"] = pythonpath
         config = profile.read_text().replace("[agents.reflection]", '[agents.planning]\nmode = "on_failure"\n[agents.reflection]')
         config = config.replace("headless_max_model_attempts = 12", f"headless_max_model_attempts = {attempts}")
-        if enabled is not None:
-            config_enabled = f"plan_repair_evidence = {str(enabled).lower()}\n"
-            profile.write_text(config + config_enabled)
-        else:
-            profile.write_text(config)
+        options = "" if enabled is None else f"plan_repair_evidence = {str(enabled).lower()}\n"
+        if repair_bytes is not None:
+            options += f"headless_named_edit_repair_bytes = {repair_bytes}\n"
+        profile.write_text(config + options)
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
             "--require-edit", target.name, "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
-            "--allowed-tools", "read_file_lines,patch_file,run_command", "-p", "Repair datum.txt and verify it.",
+            "--allowed-tools", "read_file_lines,patch_file,patch_files,run_command", "-p", "Repair datum.txt and verify it.",
         ], env, workspace, 65)
         assert (code, expired) == (74 if cut else 0, False), (provider.failures, output, error)
         rows = [json.loads(line) for line in output.splitlines()]
         if cut:
             assert phases == ["read", "edit"] and (tmp_path / "checks").read_text() == "WRONG\n"
             turn = next(row["turn_id"] for row in rows if row["type"] == "turn.opened")
-            profile.write_text(config + f"plan_repair_evidence = {str(not enabled).lower()}\n")
+            if changed:
+                target.write_text("EXTERNAL_REVISION\n")
+            profile.write_text(config + f"plan_repair_evidence = {str(not enabled).lower()}\n"
+                               f"headless_named_edit_repair_bytes = {1536 if repair_bytes == 0 else 0}\n")
             resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
             assert resumed.returncode == 0, (provider.failures, resumed.stdout, resumed.stderr)
             result = json.loads(resumed.stdout)
@@ -3118,7 +3154,7 @@ main()
             result = next(row["result"] for row in rows if row["type"] == "result")
         assert not provider.failures
         assert result["termination_reason"] == "verified_edits"
-        assert phases == ["read", "edit", *(["plan"] if expect_plan else []), "repair"]
+        assert phases == ["read", "edit", *(["plan"] if expect_plan else []), *(["recheck"] if changed else []), "repair"]
         assert (tmp_path / "checks").read_text() == "WRONG\nREADY\n"
 
 
