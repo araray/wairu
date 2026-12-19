@@ -195,6 +195,8 @@ def test_citation_literal_derives_utf8_value_and_preserves_carry_shape():
 @pytest.mark.parametrize("quote, text, offset, value, issue", [
     ("log", "log(safe)", None, None, "citation_literal_missing"),
     ("safe", "unsafe", None, None, "citation_literal_missing"),
+    ("safe", "𐐀safe", None, None, "citation_literal_missing"),
+    ("safe", "safe𐐀", None, None, "citation_literal_missing"),
     ("safe + safe", "safe + safe", None, None, "citation_literal_ambiguous"),
     ("safe", "safe + safe", None, None, "quote_not_verified"),
     ("safe", "safe + safe", 7, None, None),

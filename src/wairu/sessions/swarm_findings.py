@@ -526,6 +526,18 @@ def _expand_literal_quote(passage, quote, literal):
     return None
 
 
+def _citation_literal_spans(source, quote, literal):
+    # Include adjacent characters so cropping the quote preserves word boundaries.
+    # A Unicode character occupies at most four UTF-8 bytes.
+    before = source[max(0, quote.start - 4):quote.start].decode(errors="ignore")[-1:]
+    after = source[quote.end:quote.end + 4].decode(errors="ignore")[:1]
+    prefix = len(before.encode())
+    end = prefix + quote.end - quote.start
+    base = quote.start - prefix
+    return [(base + first, base + last) for first, last in _literal_spans(before + quote.text + after, literal, overlapping=True)
+            if prefix <= first and last <= end]
+
+
 def _binding(source_type, finding, check, ranges, available, *, expand_literal_citations=False):
     base = {"id": check["id"]}
     if finding is None:
@@ -539,7 +551,8 @@ def _binding(source_type, finding, check, ranges, available, *, expand_literal_c
     if source is None:
         return {**base, "issue": "source_unavailable"}
     read_ids, text = source
-    passage = source_type(row["path"], row["revision"], 0, len(text.encode()), text)
+    source_bytes = text.encode()
+    passage = source_type(row["path"], row["revision"], 0, len(source_bytes), text)
     try:
         quote = passage.locate_quote(cite["quote"], offset=cite.get("byte_offset"))
     except ValueError:
@@ -562,12 +575,11 @@ def _binding(source_type, finding, check, ranges, available, *, expand_literal_c
             )
         accepted["value"] = literal
     elif "citation_literal" in check:
-        spans = [(start, end) for start, end in _literal_spans(text, check["citation_literal"], overlapping=True)
-                 if quote.start <= start and end <= quote.end]
+        spans = _citation_literal_spans(source_bytes, quote, check["citation_literal"])
         if len(spans) != 1:
             return {**accepted, "issue": "citation_literal_ambiguous" if spans else "citation_literal_missing"}
         start, end = spans[0]
-        accepted.update(value=text.encode()[start:end].decode(),
+        accepted.update(value=source_bytes[start:end].decode(),
                         literal_extraction={"line_byte_offset": start, "line_byte_end": end})
     elif "expected_value" in check:
         expected = check["expected_value"]

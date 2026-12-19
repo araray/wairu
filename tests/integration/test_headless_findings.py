@@ -15,7 +15,8 @@ import pytest
     ("json", 2, 0, False, False, 0), ("jsonl", 3, 0, False, False, 12),
     ("jsonl", 2, 1, False, False, 0), ("jsonl", 2, 1, True, False, 0),
     ("jsonl", 2, 1, False, True, 0),
-], ids=["buffered", "wrong-value", "corrected", "empty-redraft", "after-schema-repair"])
+    ("jsonl", "42", 0, False, False, 0),
+], ids=["buffered", "wrong-value", "corrected", "empty-redraft", "after-schema-repair", "citation-literal"])
 def test_headless_findings_publish_from_returned_source_and_replay(
     tmp_path, output_format, expected, repairs, blank, structured, exit_code,
 ):
@@ -26,13 +27,18 @@ def test_headless_findings_publish_from_returned_source_and_replay(
     workspace.mkdir()
     source = b"prior line\nanswer = 42\n"
     (workspace / "source.py").write_bytes(source)
+    citation_only = isinstance(expected, str)
+    check_key = "citation_literal" if citation_only else "expected_value"
+    question = "Cite the value assigned to answer." if citation_only else "What line defines answer?"
     contract = {
         "ranges": [{"path": "source.py", "revision": "sha256:" + sha256(source).hexdigest(), "start": 2, "end": 2}],
-        "checks": [{"id": "line", "question": "What line defines answer?", "ranges": [1], "expected_value": expected}],
+        "checks": [{"id": "line", "question": question, "ranges": [1], check_key: expected}],
     }
     manifest = tmp_path / "findings.json"
     response = {"findings": [{"id": "line", "claim": "The assignment is on line two.",
-                              "value": 2, "citation": {"range": 1, "line": 2, "quote": "answer = 42"}}]}
+                              "citation": {"range": 1, "line": 2, "quote": "answer = 42"}}]}
+    if not citation_only:
+        response["findings"][0]["value"] = 2
     if repairs:
         contract["checks"].append({"id": "definition", "question": "What is assigned?", "ranges": [1], "literal": "answer = 42"})
         response["findings"].append({"id": "definition", "claim": "The assignment.",
@@ -53,7 +59,7 @@ def test_headless_findings_publish_from_returned_source_and_replay(
 
         def answer(self, body):
             request = len(self.requests)
-            assert "What line defines answer?" in body["messages"][0]["content"]
+            assert question in body["messages"][0]["content"]
             if request == 1:
                 return "numbered", "read_file_lines", {"path": "source.py", "offset": 2, "limit": 1}
             if request == 2:
@@ -130,7 +136,7 @@ main()
                 asyncio.run(turn.add("turn.closed", "", **payload))
             turn.load()
             assert turn.tail == tail and turn.closed is None
-        contract["checks"][0]["expected_value"] = 99
+        contract["checks"][0][check_key] = "99" if citation_only else 99
         manifest.write_text(json.dumps(contract))
         code, expired, output, error = fixture.invoke(
             sys.executable, [*entry, *common, *resume, "--require-findings", str(manifest)], env, workspace, 40,
@@ -154,6 +160,10 @@ main()
             assert verdict["observed_lines"] == 1
             assert verdict["status"] == ("verified" if not exit_code else "incomplete")
             assert verdict["issue_counts"] == ({"expected_value_mismatch": 1} if exit_code else {})
+            if citation_only:
+                [checked] = verdict["report"]["findings"]
+                assert checked["value"] == "42"
+                assert checked["literal_extraction"] == {"line_byte_offset": 9, "line_byte_end": 11}
             verdicts.append(verdict)
         assert not script.failures and len(script.requests) == draft_request + repairs + blank and verdicts[0] == verdicts[1]
         if output_format == "json":
