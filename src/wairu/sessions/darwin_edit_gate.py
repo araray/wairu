@@ -16,6 +16,7 @@ REPAIR_FOCUS_AFTER = "headless_named_edit_focus_after"
 REPAIR_FOCUS_CONTINUE = "headless_named_edit_continue_after_decline"
 REPAIR_FOCUS_RETURN = "headless_named_edit_refocus_after_read"
 REPAIR_FOCUS_SETTLE = "headless_named_edit_checkpoint_decline"
+REPAIR_FOCUS_SCHEMA = "headless_named_edit_scope_schema"
 FOCUSED_DECLINE = "focused_edit_decline"
 SETTLED_FOCUSED_DECLINE = "settled_focused_edit_decline"
 DEFAULT_REPAIR_EVIDENCE_BYTES = 1536
@@ -55,6 +56,40 @@ def checkpoint_focused_decline(config, *, default=False):
     if type(enabled) is not bool:
         raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_SETTLE} must be a boolean.")
     return enabled
+
+
+def scope_focused_patch_schema(config):
+    enabled = config.get(REPAIR_FOCUS_SCHEMA, False)
+    if type(enabled) is not bool:
+        raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_SCHEMA} must be a boolean.")
+    return enabled
+
+
+def focused_patch_definition(tool, candidate):
+    """Describe replacement-only proposals on a copy of the tool definition."""
+    if tool.name not in {"patch_file", PATCH_FILES}:
+        return tool
+    fields = tool.parameters
+    if tool.name == PATCH_FILES:
+        fields = fields["properties"]["files"]["items"]
+        properties = fields["properties"]
+        for name in ("content", "delete", "move_to"):
+            properties.pop(name, None)
+        properties["edits"]["items"]["properties"]["old"]["minLength"] = 1
+        fields["required"] = ["path", "expected_revision", "edits"]
+        description = "Propose literal replacements in multiple existing candidate files. Use only the admitted paths and their checked revisions."
+    else:
+        properties = fields["properties"]
+        properties["old_string"]["minLength"] = 1
+        fields["required"] = ["path", "old_string", "new_string", "expected_revision"]
+        description = "Propose a literal replacement in an existing candidate file. Use a unique, nonempty old_string and the file's checked revision."
+    paths = sorted(candidate)
+    properties["path"].update(enum=paths, description="Workspace-relative path of a file in the rejected candidate.")
+    properties["expected_revision"].update(
+        enum=list(dict.fromkeys(candidate[path]["revision"] for path in paths)),
+        description="Copy the checked revision belonging to the selected file from the repair evidence.",
+    )
+    return tool.model_copy(update={"description": description})
 
 
 def approved_replacement_text(workspace, effect, review, *, paths, limit):

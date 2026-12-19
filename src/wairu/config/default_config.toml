@@ -153,6 +153,8 @@ resource_throttle_wait_seconds = 0.0
 # headless_named_edit_repair_bytes = 1536
 # Reserve one patch-only decision per failed candidate after this many further iterations. Zero disables.
 # headless_named_edit_focus_after = 0
+# Limit focused native patch schemas to the existing candidate files and their checked revisions.
+# headless_named_edit_scope_schema = false
 # Reopen the ordinary tools if a focused decision declines to patch and work capacity remains.
 # headless_named_edit_continue_after_decline = true
 # Return to the scoped patch tools once after a successful evidence read.

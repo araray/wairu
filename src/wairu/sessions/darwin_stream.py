@@ -1350,6 +1350,7 @@ async def stream_cognitive_updates(
     synthesis_on_progress_stall: bool | None = None,
     tool_allow: Iterable[str] | None = None,
     iteration_tool_scope: Callable[[], Iterable[str] | None] | None = None,
+    iteration_tool_definition: Callable[[Any], Any] | None = None,
     final_answer_gate: Callable[[Any, Any], str | None] | None = None,
     native_decision_prompt: bool | None = None,
     act_resume: ActResumeCheckpoint | None = None,
@@ -1392,6 +1393,7 @@ async def stream_cognitive_updates(
         tool_allow: Admitted persona tool names. An empty iterable admits
             no tools, and `None` leaves the catalog unrestricted.
         iteration_tool_scope: Optional further narrowing for a single engine update.
+        iteration_tool_definition: Project descriptions and schemas during narrowed updates.
         final_answer_gate: Optional host admission for a final THINK decision.
         native_decision_prompt: Preferred prompt for native schema requests on this run.
         act_resume: The saved native proposal to continue in the first iteration.
@@ -1489,13 +1491,18 @@ async def stream_cognitive_updates(
     last_iteration = iterations[-1] if iterations else None
     trace = usage.trace if usage is not None else None
     admitted_tools = None if tool_allow is None else frozenset(tool_allow)
+    project_definitions = getattr(getattr(manager, "_tool_manager", None), "project_tool_definitions", None)
+    if iteration_tool_definition is not None and not callable(project_definitions):
+        raise ValueError("The installed llmcore cannot project scoped Darwin tool definitions.")
     async with aclosing(cycle.run_streaming(**kwargs)) as updates:
         while True:
             mark = trace.mark_darwin_iteration() if trace is not None else None
             with usage.track(agent_state) if usage is not None else nullcontext():
                 try:
                     scope = iteration_tool_scope() if iteration_tool_scope is not None else None
-                    with darwin_tool_catalog_scope(manager, admitted_tools), darwin_tool_catalog_scope(manager, scope):
+                    projection = (project_definitions(iteration_tool_definition)
+                                  if scope is not None and iteration_tool_definition is not None else nullcontext())
+                    with darwin_tool_catalog_scope(manager, admitted_tools), darwin_tool_catalog_scope(manager, scope), projection:
                         update = await anext(updates)
                 except StopAsyncIteration:
                     return

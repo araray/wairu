@@ -3159,7 +3159,8 @@ main()
 
 
 @pytest.mark.parametrize("outside", [False, True], ids=["repair", "out-of-scope"])
-def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_path, outside):
+@pytest.mark.parametrize("scoped_schema", [False, True], ids=["ordinary-schema", "scoped-schema"])
+def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_path, outside, scoped_schema):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     for name in ("first.txt", "second.txt", "outside.txt"):
@@ -3176,6 +3177,8 @@ def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_
     all_tools = {"read_file_lines", "patch_file", "patch_files", "run_command"}
     patch_tools = {"patch_file", "patch_files"}
     initial_revision = "sha256:" + hashlib.sha256(b"BEFORE\n").hexdigest()
+    wrong_revision = "sha256:" + hashlib.sha256(b"WRONG\n").hexdigest()
+    ready_revision = "sha256:" + hashlib.sha256(b"READY\n").hexdigest()
 
     def answer(body):
         messages = json.dumps(body["messages"])
@@ -3184,9 +3187,23 @@ def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_
         if "strategic planning agent" in messages:
             assert outside and decisions[-1] == "focus-first"
             return "PLAN:\n1. Repair first.txt using the named verifier's evidence."
-        catalog = {tool["function"]["name"] for tool in body["tools"]}
+        catalog = {tool["function"]["name"]: tool["function"] for tool in body["tools"]}
         focused = "Wairu reserved this decision" in messages
-        assert catalog == (patch_tools if focused else all_tools)
+        assert set(catalog) == (patch_tools if focused else all_tools)
+        single = catalog["patch_file"]["parameters"]
+        group = catalog["patch_files"]["parameters"]["properties"]["files"]["items"]
+        if focused and scoped_schema:
+            revisions = [ready_revision, wrong_revision] if decisions[-1] == "read-second" else [wrong_revision]
+            for schema in (single, group):
+                assert schema["properties"]["path"]["enum"] == ["first.txt", "second.txt"]
+                assert schema["properties"]["expected_revision"]["enum"] == revisions
+                assert "expected_revision" in schema["required"]
+            assert single["properties"]["old_string"]["minLength"] == 1
+            assert set(group["properties"]) == {"path", "expected_revision", "edits"}
+            assert "edits" in group["required"]
+            assert group["properties"]["edits"]["items"]["properties"]["old"]["minLength"] == 1
+        else:
+            assert "enum" not in single["properties"]["path"] and "content" in group["properties"]
         if not decisions:
             assert not focused
             decisions.append("seed")
@@ -3203,7 +3220,7 @@ def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_
             decisions.append("focus-first")
             return "focus-first", "patch_file", {
                 "path": "outside.txt" if outside else "first.txt", "old_string": "BEFORE" if outside else "WRONG",
-                "new_string": "READY",
+                "new_string": "READY", "expected_revision": initial_revision if outside else wrong_revision,
             }
         if outside and decisions[-1] == "focus-first":
             assert not focused and "REPAIR_FIRST" in messages
@@ -3216,6 +3233,10 @@ def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_
             return "read-second", "read_file_lines", {"path": "second.txt", "limit": 1}
         assert focused and "REPAIR_SECOND" in messages and decisions[-1] == "read-second"
         decisions.append("focus-second")
+        if scoped_schema:
+            return "focus-second", "patch_files", {"files": [
+                {"path": "second.txt", "expected_revision": wrong_revision, "edits": [{"old": "WRONG", "new": "READY"}]},
+            ]}
         return "focus-second", "patch_file", {"path": "second.txt", "old_string": "WRONG", "new_string": "READY"}
 
     provider.answer = answer
@@ -3243,7 +3264,8 @@ main()
         persona = ('\n[wairu.persona]\ndefault = "repair"\n[wairu.personas.repair]\n'
                    'system_prompt = "Repair the named files."\n'
                    f'tool_allow = {json.dumps(sorted(all_tools))}\n')
-        profile.write_text(config + "headless_named_edit_focus_after = 1\n" + persona)
+        config += "headless_named_edit_focus_after = 1\n"
+        profile.write_text(config + f"headless_named_edit_scope_schema = {str(scoped_schema).lower()}\n" + persona)
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
             "--require-edit", "first.txt", "--require-edit", "second.txt",
@@ -3253,7 +3275,7 @@ main()
         assert (code, expired) == (74, False), (provider.failures, output, error)
         assert (tmp_path / "checks").read_text() == "WRONG WRONG\n"
         turn = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
-        profile.write_text(config + "headless_named_edit_focus_after = 0\n" + persona)
+        profile.write_text(config + f"headless_named_edit_scope_schema = {str(not scoped_schema).lower()}\n" + persona)
         resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
         assert resumed.returncode == 0 and not provider.failures, (provider.failures, resumed.stdout, resumed.stderr)
         assert json.loads(resumed.stdout)["termination_reason"] == "verified_edits"
@@ -3280,11 +3302,14 @@ def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_pat
     decisions = []
     all_tools = {"read_file_lines", "patch_file", "run_command"}
     settlement_cut = scenario in {"settlement", "guarded-settlement"}
+    scoped_schema = scenario == "guarded-settlement"
     continues = settlement_cut or scenario in {"resume", "no-refocus"}
 
     def answer(body):
         messages = json.dumps(body["messages"])
         names = {tool["function"]["name"] for tool in body["tools"]}
+        patch = next(tool["function"]["parameters"] for tool in body["tools"] if tool["function"]["name"] == "patch_file")
+        assert patch["properties"]["path"].get("enum") == (["datum.txt"] if scoped_schema and names == {"patch_file"} else None)
         if not decisions:
             assert names == all_tools
             decisions.append("seed")
@@ -3342,7 +3367,8 @@ main()
                    'system_prompt = "Repair the named file."\n'
                    f'tool_allow = {json.dumps(sorted(all_tools))}\n')
         off = "headless_named_edit_continue_after_decline = false\n"
-        profile.write_text(config + (off if scenario == "disabled" else "") + persona)
+        schema_option = "headless_named_edit_scope_schema = true\n"
+        profile.write_text(config + (schema_option if scoped_schema else "") + (off if scenario == "disabled" else "") + persona)
         env["WAIRU_TEST_CUT_STEP"] = "settlement" if settlement_cut else "3"
         budget_args = []
         if scenario == "guarded-settlement":

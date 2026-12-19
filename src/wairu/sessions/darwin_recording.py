@@ -22,8 +22,9 @@ from wairu.sessions.darwin_attempts import (
 )
 from wairu.sessions.darwin_edit_gate import (
     FOCUSED_DECLINE, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE, REPAIR_FOCUS_RETURN,
-    REPAIR_FOCUS_SETTLE, SETTLED_FOCUSED_DECLINE, approved_replacement_text, checkpoint_focused_decline,
-    continue_after_focused_decline, edit_focus_after, refocus_after_repair_read, repair_evidence_limit,
+    REPAIR_FOCUS_SCHEMA, REPAIR_FOCUS_SETTLE, SETTLED_FOCUSED_DECLINE, approved_replacement_text,
+    checkpoint_focused_decline, continue_after_focused_decline, edit_focus_after, refocus_after_repair_read,
+    repair_evidence_limit, scope_focused_patch_schema,
     terminal_verifier_edit_images, terminal_verifier_edit_plan,
 )
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
@@ -110,6 +111,7 @@ _DARWIN_NAMED_EDIT_FOCUS_OFFSET = 16777216
 _DARWIN_NAMED_EDIT_DECLINE_OFFSET = 33554432
 _DARWIN_NAMED_EDIT_RETURN_OFFSET = 67108864
 _DARWIN_NAMED_EDIT_SETTLE_OFFSET = 134217728
+_DARWIN_NAMED_EDIT_SCHEMA_OFFSET = 268435456
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -126,7 +128,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_PLAN_ACTION_BUDGET_OFFSET | _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET
     | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET | _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
-    | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET
+    | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -576,6 +578,10 @@ class DarwinRecording:
             if (bool(body["version"] & _DARWIN_NAMED_EDIT_FOCUS_OFFSET) != bool(focus_after)
                     or (REPAIR_FOCUS_AFTER in config and (not repair_limit or not focus_after))):
                 raise ValueError("Invalid recorded headless Darwin named edit focus policy.")
+            scope_schema = scope_focused_patch_schema(config)
+            if (bool(body["version"] & _DARWIN_NAMED_EDIT_SCHEMA_OFFSET) != scope_schema
+                    or (REPAIR_FOCUS_SCHEMA in config and (not scope_schema or not focus_after))):
+                raise ValueError("Invalid recorded headless Darwin scoped repair schema policy.")
             continuation = continue_after_focused_decline(config)
             if (bool(body["version"] & _DARWIN_NAMED_EDIT_DECLINE_OFFSET) != continuation
                     or (REPAIR_FOCUS_CONTINUE in config and (not continuation or not focus_after))):
@@ -1254,6 +1260,8 @@ class DarwinRecording:
             version += _DARWIN_NAMED_EDIT_REPAIR_OFFSET
         if edit_focus_after(body.get("darwin_config", {})):
             version += _DARWIN_NAMED_EDIT_FOCUS_OFFSET
+        if scope_focused_patch_schema(body.get("darwin_config", {})):
+            version += _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
         if continue_after_focused_decline(body.get("darwin_config", {})):
             version += _DARWIN_NAMED_EDIT_DECLINE_OFFSET
         if refocus_after_repair_read(body.get("darwin_config", {})):

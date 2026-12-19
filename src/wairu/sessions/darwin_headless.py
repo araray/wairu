@@ -835,13 +835,21 @@ async def run_headless_darwin_turn(
     checkpoint_room = max(2, reserved_finalize + 1)
 
     from wairu.sessions.darwin_edit_gate import (
-        FOCUSED_DECLINE, SETTLED_FOCUSED_DECLINE, checkpoint_focused_decline, continue_after_focused_decline,
-        edit_focus_after, refocus_after_repair_read, repair_evidence_limit,
+        FOCUSED_DECLINE,
+        SETTLED_FOCUSED_DECLINE,
+        checkpoint_focused_decline,
+        continue_after_focused_decline,
+        edit_focus_after,
+        focused_patch_definition,
+        refocus_after_repair_read,
+        repair_evidence_limit,
+        scope_focused_patch_schema,
     )
     from wairu.sessions.saved_commands import approval_evidence_allowed
 
     edit_repair_bytes = repair_evidence_limit(recording.opening["darwin_config"]) if edit_gate is not None else 0
     focus_after = edit_focus_after(recording.opening["darwin_config"]) if edit_repair_bytes else 0
+    focus_schema = scope_focused_patch_schema(recording.opening["darwin_config"]) if focus_after else False
     focus_continue = continue_after_focused_decline(recording.opening["darwin_config"]) if focus_after else False
     focus_return = refocus_after_repair_read(recording.opening["darwin_config"]) if focus_continue else False
     settle_declines = checkpoint_focused_decline(recording.opening["darwin_config"]) if focus_continue else False
@@ -1121,6 +1129,9 @@ async def run_headless_darwin_turn(
                 synthesis_on_progress_stall=synthesis_on_progress_stall,
                 tool_allow=persona_tool_allow,
                 iteration_tool_scope=(lambda: repair_tools if focused_candidate is not None else None) if repair_tools else None,
+                iteration_tool_definition=(
+                    (lambda tool: focused_patch_definition(tool, focused_candidate)) if focus_schema and repair_tools else None
+                ),
                 final_answer_gate=defer_focused_answer if focus_continue else None,
                 native_decision_prompt=native_decision_prompt,
                 act_resume=act_resume,
