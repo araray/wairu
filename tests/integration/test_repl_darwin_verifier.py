@@ -152,10 +152,12 @@ def test_installed_interactive_darwin_verifies_its_final_edit(tmp_path, monkeypa
         messages = json.dumps(body["messages"])
         if "strategic planning agent" in messages:
             assert "Leave this exact command for the host" in messages
+            assert "parallel_tool_calls" not in body
             return "1. Edit the fixture.\n2. Report the result."
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: no\nPROGRESS: 0.25"
         if body.get("tools"):
+            assert body["parallel_tool_calls"] is False
             decisions += 1
             if decisions == 1:
                 return "premature-verifier", "run_command", {"command": command, "output_tail_lines": 1}
