@@ -59,6 +59,8 @@ def foreground_workers(arm, reply):
 
 
 class SwarmScript:
+    worker_barrier_seconds = 12
+
     def __init__(self, arm, timeout, cut):
         self.arm = arm
         self.timeout = timeout
@@ -111,7 +113,7 @@ class SwarmScript:
                 self.all_workers.set()
 
             def await_peers():
-                if not self.all_workers.wait(min(12, self.timeout)):
+                if not self.all_workers.wait(min(self.worker_barrier_seconds, self.timeout)):
                     raise ValueError("All workers did not reach the read barrier concurrently")
                 return call_id, read_tool, {field: path}
 
