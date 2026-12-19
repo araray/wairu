@@ -151,6 +151,15 @@ def swarm_batch_label(row: dict, *, full_id: bool = False) -> str:
 
 
 
+PROVIDER_SLOT_HELD = "provider slot held"
+BETWEEN_PROVIDER_SLOTS = "between provider slots"
+
+
+def provider_scheduling_label(state: str) -> str:
+    # Keep the existing watch JSON state for clients of the scheduling projection.
+    return PROVIDER_SLOT_HELD if state == "request active" else state
+
+
 def _provider_activity(roster: dict, now: float) -> dict[int, tuple[str, str]]:
     activity = {}
     budget_activity = {}
@@ -208,10 +217,14 @@ def format_swarm_progress(roster: dict) -> str:
         elif state == "started" and roster.get("state", "open") != "open":
             state = ("pool input refusal saved" if member.get("pool_input_preflight")
                      else _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "unconfirmed"))
-        elif state == "started" and member.get("ordinal") in activity:
-            phase, _ = activity[member["ordinal"]]
-            if phase != "request active":
-                state = phase
+        elif state == "started":
+            scheduled = activity.get(member.get("ordinal"))
+            if member.get("retained_completion") or member.get("result_settlement_pending"):
+                state = "awaiting result publication"
+            elif scheduled:
+                state = provider_scheduling_label(scheduled[0])
+            elif roster.get("dispatch_control"):
+                state = BETWEEN_PROVIDER_SLOTS
         if state == "failed" and (member.get("result") or {}).get("timed_out") is True:
             state = "route_queue_timeout" if member.get("dispatch_state") == SAVED_CAPACITY_REQUEST else "timed_out"
         states[state] += 1
@@ -223,6 +236,8 @@ def format_swarm_progress(roster: dict) -> str:
         parts.append("dispatch paused")
     for count, label in (
         (states["started"], "running"),
+        (states[BETWEEN_PROVIDER_SLOTS], BETWEEN_PROVIDER_SLOTS),
+        (states[PROVIDER_SLOT_HELD], PROVIDER_SLOT_HELD if states[PROVIDER_SLOT_HELD] == 1 else "provider slots held"),
         (states["waiting for provider"], "waiting for provider"),
         (states["waiting for budget"], "waiting for budget"),
         (states["provider cooldown"], "in provider cooldown"),
@@ -232,6 +247,7 @@ def format_swarm_progress(roster: dict) -> str:
         (states["dispatch held"], "held before dispatch"),
         (states["queued"] + sum(states[label] for label in _SAVED_BOUNDARIES.values()), "queued"),
         (states[SAVED_ACCOUNTING_REPLY], "awaiting saved reply recovery"),
+        (states["awaiting result publication"], "awaiting result publication"),
         (states["stop_requested"], "stopping"),
         (states["failed"], "failed"),
         (states["route_queue_timeout"], "timed out in the route queue"),
@@ -272,6 +288,7 @@ def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=Fal
         except (OSError, ValueError, sqlite3.Error) as exc:
             roster["budget_detail"] = f"Budget {budget_id} unavailable: {exc}"
     activity = observe_swarm_workers(journal, workspace, roster)
+    roster["live_worker_observation"] = activity["coordinator_active"] and activity["observation"] == "observed"
     if workers := activity["workers"]:
         roster["worker_activity"] = workers if activity["coordinator_active"] else {
             ordinal: {**row, "historical": True} for ordinal, row in workers.items()
@@ -1017,6 +1034,7 @@ def project_swarm_view(batch, roster):
     title = f"Generation {generation}{pause} · {roster['description'][:140]}"
     nodes = [_node(batch, title, roster["state"], _batch_detail(batch, roster, requests))]
     activity = _provider_activity(roster, time.time())
+    live_observation = roster.get("live_worker_observation", True)
     eligible, retryable, restartable = {}, {}, {}
     council_receipts = []
     failed_draft_receipts = []
@@ -1039,16 +1057,23 @@ def project_swarm_view(batch, roster):
         elif state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
             display = ("pool input refusal saved" if member.get("pool_input_preflight")
                        else _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "outcome unknown"))
-        elif state == "started":
+        elif state == "started" and live_observation:
             if ordinal in activity:
                 phase, route_detail = activity[ordinal]
+                phase = provider_scheduling_label(phase)
+                if phase == PROVIDER_SLOT_HELD:
+                    route_detail = f"{phase.capitalize()} · {route_detail}"
+            elif roster.get("dispatch_control"):
+                phase = BETWEEN_PROVIDER_SLOTS
         elif state == "failed" and member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
             display = "route queue deadline"
         if checkpoint := roster.get("worker_activity", {}).get(ordinal):
             worker_phase, worker_detail = format_worker_activity(checkpoint)
-            if checkpoint.get("historical") or display != "started":
+            if checkpoint.get("historical") or display != "started" or not live_observation:
                 worker_detail = "Last observed · " + worker_detail
-            elif phase in (None, "request active"):
+            elif phase in (None, PROVIDER_SLOT_HELD, BETWEEN_PROVIDER_SLOTS):
+                if phase == BETWEEN_PROVIDER_SLOTS:
+                    route_detail = phase.capitalize()
                 phase = worker_phase
         retry_hint = ""
         buffered = member.get("pending_buffered_reply")

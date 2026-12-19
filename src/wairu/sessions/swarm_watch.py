@@ -45,7 +45,7 @@ from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TOOL_STAGES = {"approval.requested": "awaiting_approval", "effect.started": "running", "tool.result": "settled"}
 _PHASES = {
-    "model_request": "provider request", "tools": "tool group", "between_requests": "between requests",
+    "model_request": "model attempt pending", "tools": "tool group", "between_requests": "between requests",
     "draft_check": "worktree verification",
     "finalizing": "finalizing result", "recovery": "recovery boundary", "prior_generation": "earlier generation",
     "context_recovery": "context recovery", "tool_rejection": "tool proposal rejected",
@@ -378,13 +378,14 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
 
 
 def swarm_watch_snapshot(journal, workspace, batch, members=()):
-    from wairu.sessions.swarm_view import _provider_activity
+    from wairu.sessions.swarm_view import BETWEEN_PROVIDER_SLOTS, _provider_activity
 
     roster = read_swarm(journal, workspace, batch)
     if any(not 1 <= ordinal <= len(roster["members"]) for ordinal in members):
         raise ValueError("Choose worker ordinals from this swarm")
     activity = observe_swarm_workers(journal, workspace, roster, members=members)
-    routing = _provider_activity(roster, time()) if activity["coordinator_active"] and activity["observation"] == "observed" else {}
+    live = activity["coordinator_active"] and activity["observation"] == "observed"
+    routing = _provider_activity(roster, time()) if live else {}
     peer_waits = {wait["member"]: wait for route in roster.get("routes", ())
                   for wait in route.get("peer_budget_waiters", ())} if routing else {}
     rows = []
@@ -414,12 +415,16 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
             row["finding_progress"] = findings
         if receipts := activity.get("writer_receipts", {}).get(ordinal):
             row["writer_receipts"] = receipts
-        if member.get("generation", 1) == roster["generation"] and ordinal in routing:
-            phase, detail = routing[ordinal]
-            if phase != "waiting for budget" or member["state"] == "started":
-                row["scheduling"] = {"state": phase, "detail": detail}
-                if phase == "waiting for budget":
-                    row["peer_budget_wait"] = peer_waits[ordinal]
+        if live and row["generation"] == roster["generation"]:
+            if ordinal in routing:
+                phase, detail = routing[ordinal]
+                if phase != "waiting for budget" or member["state"] == "started":
+                    row["scheduling"] = {"state": phase, "detail": detail}
+                    if phase == "waiting for budget":
+                        row["peer_budget_wait"] = peer_waits[ordinal]
+            elif (roster.get("dispatch_control") and member["state"] == "started"
+                  and not member.get("retained_completion") and not member.get("result_settlement_pending")):
+                row["scheduling"] = {"state": BETWEEN_PROVIDER_SLOTS, "detail": "no route ticket observed"}
         rows.append(row)
     return {"schema": "wairu.swarm.watch.v1", "batch_id": batch, "generation": roster["generation"],
             "through_seq": roster["through_seq"], "state": roster["state"], "members": rows,
@@ -477,6 +482,16 @@ def _format_proposal_rejection(rejection):
 def format_worker_activity(row):
     context_stop = row.get("context_retry_stop")
     phase = "context retry stopped" if context_stop else _PHASES[row["phase"]]
+    if row["phase"] == "model_request":
+        observed = row.get("provider_phase")
+        if row.get("stream_drain") or observed == "schedule_releasing" or row.get("provider_outcome") == "returned":
+            phase = "settling provider call"
+        elif row.get("exchange") and row.get("http_outcome") == "unconfirmed":
+            phase = "HTTP exchange observed"
+        elif row.get("exchange"):
+            phase = "HTTP exchange ended"
+        elif observed == "resolved":
+            phase = "route resolved, awaiting dispatch evidence"
     if check := row.get("draft_check"):
         label = "Baseline check" if check["scope"] == "base" else "Draft check"
         details = [f"{label} {check['check']}", check["state"].replace("_", " ")]
@@ -489,7 +504,7 @@ def format_worker_activity(row):
         if receipts := row.get("writer_receipts"):
             details.append(_writer_receipt_summary(receipts))
         return phase, " · ".join(details)
-    details = [f"{phase.capitalize()} · journal #{row['at']}"]
+    details = [f"{phase[:1].upper()}{phase[1:]} · journal #{row['at']}"]
     if proposal := row.get("tool_rejection"):
         details = [f"Rejected tool proposal at journal #{proposal['proposal_at']}", _format_proposal_rejection(proposal)]
         if row.get("turn_stopped"):
@@ -588,6 +603,8 @@ def format_finding_progress(progress):
 
 
 def format_swarm_watch(snapshot):
+    from wairu.sessions.swarm_view import provider_scheduling_label
+
     coordinator = "coordinator active" if snapshot["coordinator_active"] else "coordinator idle"
     lines = [f"Swarm {snapshot['batch_id'][:8]} · generation {snapshot['generation']} · "
              f"{snapshot['state']} · {coordinator} · through #{snapshot['through_seq']}"]
@@ -614,7 +631,7 @@ def format_swarm_watch(snapshot):
             requested = datetime.fromtimestamp(member["stop_requested_at"], timezone.utc).isoformat(timespec="milliseconds")
             label += f" · stop requested at {requested}"
         if scheduled := member.get("scheduling"):
-            label += f" · {scheduled['state']} · {scheduled['detail']}"
+            label += f" · {provider_scheduling_label(scheduled['state'])} · {scheduled['detail']}"
         if row := member.get("activity"):
             _, detail = format_worker_activity(row)
             last_observed = row.get("historical") or not snapshot["coordinator_active"]

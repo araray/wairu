@@ -42,6 +42,23 @@ def test_progress_keeps_settled_siblings_and_counts_only_current_worker_activity
     assert format_swarm_progress(roster) == "Swarm g2 · 1/4 completed · 1 running · 1 queued · 1 unconfirmed"
 
 
+def test_scheduled_progress_distinguishes_workers_without_tickets_from_held_slots():
+    roster = {"generation": 2, "dispatch_control": True, "members": [
+        {"ordinal": 1, "state": "started", "generation": 2},
+        {"ordinal": 2, "state": "started", "generation": 2},
+        {"ordinal": 3, "state": "started", "generation": 2},
+        {"ordinal": 4, "state": "started", "generation": 2, "retained_completion": True},
+        {"ordinal": 5, "state": "started", "generation": 1},
+    ], "routes": [
+        {"provider": "primary", "model": "review", "blocked_until": 0, "active_members": [2, 3, 4, 5]},
+    ]}
+    progress = format_swarm_progress(roster)
+    assert progress == ("Swarm g2 · 0/5 completed · 1 between provider slots · 2 provider slots held"
+                        " · 1 awaiting result publication · 1 unconfirmed")
+    assert "3 between provider slots" in format_swarm_progress({**roster, "routes": [], "members": roster["members"][:3]})
+    assert "provider slot" not in format_swarm_progress({**roster, "state": "timed_out"})
+
+
 def test_progress_names_the_overload_cooldown_and_single_probe(monkeypatch):
     from wairu.sessions import swarm_view
 
@@ -52,9 +69,25 @@ def test_progress_names_the_overload_cooldown_and_single_probe(monkeypatch):
     roster = {"generation": 1, "routes": [route], "members": [
         {"ordinal": 1, "state": "started"}, {"ordinal": 2, "state": "started"},
     ]}
-    assert format_swarm_progress(roster) == "Swarm · 0/2 completed · 1 running · 1 in overload cooldown"
+    assert format_swarm_progress(roster) == "Swarm · 0/2 completed · 1 provider slot held · 1 in overload cooldown"
     now = 1005.0
-    assert format_swarm_progress(roster) == "Swarm · 0/2 completed · 1 running · 1 waiting for overload probe"
+    assert format_swarm_progress(roster) == "Swarm · 0/2 completed · 1 provider slot held · 1 waiting for overload probe"
+
+
+@pytest.mark.parametrize(("evidence", "label"), [
+    ({}, "model attempt pending"),
+    ({"provider_phase": "resolved"}, "route resolved, awaiting dispatch evidence"),
+    ({"provider_phase": "adapter_entered"}, "model attempt pending"),
+    ({"exchange": 1, "http_outcome": "unconfirmed"}, "HTTP exchange observed"),
+    ({"exchange": 1, "http_outcome": "eof"}, "HTTP exchange ended"),
+    ({"provider_phase": "schedule_releasing", "exchange": 1, "http_outcome": "eof"}, "settling provider call"),
+])
+def test_worker_activity_requires_transport_evidence_for_http_labels(evidence, label):
+    from wairu.sessions.swarm_watch import format_worker_activity
+
+    phase, detail = format_worker_activity({"phase": "model_request", "at": 7, **evidence})
+    assert phase == label
+    assert detail.startswith(f"{label[:1].upper()}{label[1:]} · journal #7")
 
 
 def test_watch_reads_again_when_recovery_advances_a_closed_roster(monkeypatch):
@@ -129,10 +162,12 @@ async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, mo
     from wairu.plugins import swarm
     from wairu.sessions.swarm_control import set_dispatch_hold
     from wairu.sessions.swarm_scheduling import RouteScheduler
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 
     journal = SessionJournal(tmp_path)
     batch = SwarmReceipts(journal, "repo", "parent")
-    worker_swarm = swarm.LocalSwarm(None, None, journal=journal)
+    worker_swarm = swarm.LocalSwarm(SimpleNamespace(session_id="parent"), None, journal=journal)
+    worker_swarm._enabled_for = "parent"
     worker_swarm._active_batch = (batch, None)
     scheduler = RouteScheduler(journal, "repo")
     deadline = time.time() + 120
@@ -144,6 +179,11 @@ async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, mo
         await batch.member_event(1, None)
         await batch.member_event(2, None)
         scheduler.start_generation(batch.id, 1, dispatch_control=True)
+        _, initial = await worker_swarm.active_progress()
+        assert "2 between provider slots" in initial
+        assert "2 between provider slots" in await worker_swarm.status_text()
+        before_dispatch = swarm_watch_snapshot(journal, "repo", batch.id)
+        assert format_swarm_watch(before_dispatch).count("between provider slots") == 2
         secondary = "openrouter-secondary" if account else "openrouter"
         scheduler.set_capacity("review", 1, sorted({"openrouter", secondary}), account=account)
         first = scheduler.bind(batch.id, 1, 1, deadline)
@@ -151,7 +191,15 @@ async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, mo
         assert scheduler.poll("first", first, "openrouter", "review") == 0
         assert scheduler.poll("second", second, secondary, "review") > 0
         cursor, text = await worker_swarm.active_progress()
-        assert "1 running · 1 waiting for provider" in text
+        assert "1 provider slot held · 1 waiting for provider" in text
+        watch = swarm_watch_snapshot(journal, "repo", batch.id)
+        assert watch["members"][0]["scheduling"]["state"] == "request active"
+        assert "provider slot held" in format_swarm_watch(watch)
+        started = read_swarm(journal, "repo", batch.id)
+        view = project_swarm_view(batch.id, started)
+        assert view["nodes"][1]["activity"] == "provider slot held"
+        stale = project_swarm_view(batch.id, {**started, "live_worker_observation": False})
+        assert all("provider slot held" not in node["detail"] for node in stale["nodes"])
         before = cursor.revision
 
         def unexpected(*_):

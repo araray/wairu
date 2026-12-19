@@ -4778,6 +4778,11 @@ def test_installed_watch_distinguishes_peer_budget_wait_from_request_dispatch(tm
                 )
                 rendered = cli(*selected).decode()
                 assert "waiting for budget" in rendered and "reserved" in rendered
+                running = next(row["ordinal"] for row in roster["members"] if row["ordinal"] != waiter["member"])
+                active = ("watch", batch, "--member", str(running), "--once")
+                [active_member] = json.loads(cli(*active, "--json"))["members"]
+                assert active_member["scheduling"]["state"] == "request active"
+                assert "provider slot held" in cli(*active).decode()
                 assert len(script.requests) == 1
 
                 if outcome == "coordinator-killed":

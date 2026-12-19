@@ -811,19 +811,22 @@ class LocalSwarm:
         if after is not None and after.revision == revision:
             if after.recheck_at is None or now < after.recheck_at:
                 return after, None
-            routes, paused_at = await asyncio.to_thread(
+            routes, dispatch = await asyncio.to_thread(
                 self._read_active_schedule, receipt.workspace, receipt.id, generation,
             )
-            roster = {**after.roster, "routes": routes, "dispatch_paused_at": paused_at}
+            roster = {**after.roster, "routes": routes, "dispatch_control": dispatch is not None,
+                      "dispatch_paused_at": dispatch["paused_at"] if dispatch is not None else None}
         else:
             saved = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
             if saved["state"] != "open" or saved["generation"] != generation:
                 return None, ""
-            roster = {key: saved[key] for key in ("generation", "routes", "dispatch_paused_at") if key in saved}
+            roster = {key: saved[key] for key in ("generation", "routes", "dispatch_control", "dispatch_paused_at") if key in saved}
             roster["members"] = [
                 {
                     "ordinal": member["ordinal"], "state": member["state"], "generation": member.get("generation", 1),
                     **({"dispatch_state": member["dispatch_state"]} if "dispatch_state" in member else {}),
+                    "retained_completion": member.get("retained_completion", False),
+                    "result_settlement_pending": member.get("result_settlement_pending", False),
                     "result": {"timed_out": (member.get("result") or {}).get("timed_out") is True},
                 }
                 for member in saved["members"]
@@ -836,7 +839,7 @@ class LocalSwarm:
     def _read_active_schedule(self, workspace, batch, generation):
         routes = RouteScheduler(self.journal, workspace).snapshot(batch, generation)
         dispatch = read_dispatch_control(self.journal, batch)
-        return routes, dispatch["paused_at"] if dispatch is not None and dispatch["generation"] == generation else None
+        return routes, dispatch if dispatch is not None and dispatch["generation"] == generation else None
 
     async def status_text(self) -> str:
         """Snapshot the active batch and workspace ledger without taking the coordinator lease."""
@@ -887,7 +890,7 @@ class LocalSwarm:
             counts = Counter(member["state"] for member in roster["members"])
             summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
             lines.append(f"Batch {receipt.id}, generation {roster['generation']}: {summary}.")
-            if roster.get("routes"):
+            if roster.get("dispatch_control") or roster.get("routes"):
                 lines.append(format_swarm_progress(roster))
             if "dispatch_paused_at" in roster:
                 lines.append("Dispatch paused. Use /swarm continue to release held requests.")
