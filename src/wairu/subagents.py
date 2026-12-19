@@ -764,6 +764,7 @@ class SubagentRunner:
         worker_output = None
         repair_input = None
         finding_repair = ""
+        repair_required_read = False
         repair_focus = False
         retrying_boundary_argument = False
         focus_darwin_edit = False
@@ -819,11 +820,14 @@ class SubagentRunner:
             result.finding_evidence = None
             focused_repair_turn = repair_focus
             path_retry_turn = focused_path_retry
+            read_repair_turn = repair_required_read
+            repair_required_read = False
             try:
                 if self._recorded_worker:
                     turn, worker_output, turn_admission, turn_path_images = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                         assignment=description, finding_guidance=finding_repair,
+                        repair_required_read=read_repair_turn,
                         protocol=protocol, iteration_limit=iteration_limit,
                         retrying_boundary_argument=retrying_boundary_argument,
                         previous_edit=edit_recorded if lite_worker and edit_retry_limit else None,
@@ -1014,6 +1018,7 @@ class SubagentRunner:
                     message = required_read_prompt(required_reads, review=result.read_evidence, batch_reads=batch_reads)
                     if finding_instruction:
                         message = f"{message}\n\n{finding_instruction}"
+                    repair_required_read = True
                     continue
             if finding_policy is not None and complete:
                 if turn.finding_evidence is None:
@@ -1235,7 +1240,7 @@ class SubagentRunner:
                                         iteration_limit, assignment, repair_input=None, protocol=None, edit_focus_read_rounds=None,
                                         retrying_boundary_argument=False, previous_edit: bool | None = None,
                                         require_unchanged_checkout: bool = False, focus_darwin_edit: bool = False,
-                                        progress_paths=(), finding_guidance=""):
+                                        progress_paths=(), finding_guidance="", repair_required_read=False):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -1350,6 +1355,19 @@ class SubagentRunner:
 
                     instance = route.instance or route.provider
                     retry_buffered = isinstance(self._llmcore.get_provider(instance), VLLMProvider)
+                native_read_repair = False
+                if repair_required_read and receipts.allows_required_read_repair(self._max_tool_rounds):
+                    configured = (protocol or {}).get("required_read_tool_repair", True)
+                    if type(configured) is not bool:
+                        raise ValueError("wairu.protocol.required_read_tool_repair must be a boolean")
+                    if configured and dispatcher.supports_required_read_tool():
+                        from wairu.plugins.builtin.files import FilesPlugin
+
+                        native_read_repair = any(
+                            source is None and tool.name == "read_file_lines"
+                            and getattr(tool.handler, "__func__", None) is FilesPlugin.read_file_lines
+                            for tool, source in self._tool_entries
+                        )
                 scope_darwin_edit = False
                 engine = self._recorded_worker.engine or {}
                 darwin_opening_sources = None
@@ -1396,6 +1414,7 @@ class SubagentRunner:
                     darwin_limit_edit_focus=scope_darwin_edit,
                     darwin_opening_sources=darwin_opening_sources,
                     required_edit_opening_read_rounds=opening_reads,
+                    required_read_tool_repair=native_read_repair,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)
                                               if self._recorded_worker.engine is None else None),

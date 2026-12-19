@@ -465,6 +465,7 @@ def request_fingerprint(request, runtime, options):
         **({"require_guarded_context": True} if route.get("require_guarded_context") is True else {}),
         **({"context_reserves": reserves.to_record()} if reserves is not None else {}),
         **({"response_format": response_format} if response_format is not None else {}),
+        **({"tool_choice": route["tool_choice"]} if route.get("tool_choice") is not None else {}),
         **({"disabled_tool_catalog_sha256": options["disabled_tool_catalog_sha256"]}
            if "disabled_tool_catalog_sha256" in options else {}),
         **({"active_history_handoff": [active.version, active.source_message_ids, active.source_digest, active.text]}

@@ -39,6 +39,91 @@ ProviderManager._initialize_configured_provider = observe
 """
 
 
+@pytest.mark.parametrize("repair_enabled", [True, False])
+def test_swarm_requires_the_numbered_reader_on_a_buffered_vllm_repair(tmp_path, repair_enabled):
+    from benchmarks import replacement
+    from wairu.sessions.swarm_reads import read_receipts
+
+    class Reviewer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests)
+            choice = body.get("tool_choice")
+            if step == 1:
+                assert choice in (None, "auto")
+                return "I inspected the source. GOAL_COMPLETE"
+            if step == 2:
+                assert "Required evidence is still missing" in body["messages"][-1]["content"]
+                if not repair_enabled:
+                    assert choice in (None, "auto")
+                    return "I inspected the source. GOAL_COMPLETE"
+                assert choice == {"type": "function", "function": {"name": "read_file_lines"}}
+                return "repair-read", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 1}
+            assert step == 3 and choice in (None, "auto")
+            assert "1|verified fixture line" in replacement.native_feedback(body["messages"], "repair-read")[-1][1]
+            return "I inspected the numbered source. GOAL_COMPLETE"
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires an installed Wairu entry point")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("verified fixture line\n", encoding="utf-8")
+    model = replacement.MODEL
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "description": "Read the evidence",
+        "prompt_template": "Read {{item}} then report what it contains.",
+        "items": ["line one of evidence.txt"],
+        "model": f"review-vllm:{model}",
+        "member_required_reads": [[{"path": "evidence.txt", "start": 1, "end": 1}]],
+    }), encoding="utf-8")
+    with replacement.serve(reviewer := Reviewer()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        config = (
+            profile.read_text(encoding="utf-8")
+            .replace('default_provider="deepseek"', 'default_provider="review-vllm"')
+            .replace("[providers.deepseek]", '[providers.review-vllm]\ntype="vllm"\ntransport="httpx"')
+            .replace('thinking="disabled"\n', "")
+        )
+        profile.write_text(
+            config + ("required_read_tool_repair=false\n" if not repair_enabled else "")
+            + '\n[wairu.subagents]\nmax_iterations_per_child=1\nallow_tools=["read_file_lines"]\n',
+            encoding="utf-8",
+        )
+        common = [*flags[:2], "swarm"]
+        code, expired, output, error = replacement.invoke(
+            entry, [*common, "run", "--manifest", str(manifest), "--request-id", REQUEST_ID],
+            env, workspace, 70,
+        )
+        assert code == 0 and not expired and not reviewer.failures, (error, reviewer.failures)
+        initial = json.loads(output)
+        [original] = initial["members"]
+        assert original["result"]["error"] == "required_read_evidence_missing"
+        batch = initial["batch_id"]
+        code, expired, output, error = replacement.invoke(
+            entry, [*common, "resume", batch, "--generation", "1", "--member", "1"],
+            env, workspace, 70,
+        )
+        assert code == (0 if repair_enabled else 1) and not expired and not reviewer.failures, (error, reviewer.failures)
+        [resumed] = json.loads(output)["members"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        proofs = read_receipts(journal, str(workspace), batch, member=1)
+        assert resumed["result"]["read_evidence"]["verified"] is repair_enabled
+        if repair_enabled:
+            assert resumed["state"] == "completed" and len(reviewer.requests) == 3
+            [proof] = proofs
+            assert proof["confirmation"]["confirmed_generation"] == 2
+            assert resumed["result"]["read_evidence"]["ranges"][0]["receipts"] == [proof["id"]]
+        else:
+            assert resumed["result"]["error"] == "required_read_evidence_missing"
+            assert len(reviewer.requests) == 2 and not proofs
+
+
 def test_swarm_cli_can_require_all_workers_to_complete(tmp_path):
     from benchmarks import replacement as fixture
 

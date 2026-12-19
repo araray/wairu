@@ -4431,6 +4431,9 @@ class ToolDispatcher:
                 if not isinstance(active_provider, VLLMProvider):
                     raise UnsettledTurn("contract_changed", "The saved buffered retry requires its original vLLM adapter")
                 runtime["worker_retry_buffered_once"] = True
+            if worker_turn and worker_turn.opened.get("required_read_tool_repair"):
+                if not self.supports_required_read_tool():
+                    raise UnsettledTurn("contract_changed", "Restore the original native route for the required read repair")
             if repair_tools:
                 runtime["tool_proposal_repair"] = 3 if schema_fields else 2 if schema_limits else 1
             if output_redraft:
@@ -4885,6 +4888,14 @@ class ToolDispatcher:
                         self._worker_spend.require_next_request()
                     step_route = ({**route_options, "response_format": repair_format}
                                   if _round == repair_step and repair_format is not None else route_options)
+                    if _round == 0 and worker_turn and worker_turn.opened.get("required_read_tool_repair"):
+                        if "read_file_lines" not in observe_reads or not any(
+                            tool.name == "read_file_lines" for tool in llmcore_tools or ()
+                        ):
+                            raise UnsettledTurn("contract_changed", "Restore the admitted numbered reader for the required read repair")
+                        step_route = {**(step_route or {}), "tool_choice": {
+                            "type": "function", "function": {"name": "read_file_lines"},
+                        }}
                     chat_options = {
                         "tools": llmcore_tools, "provider": provider, "model": model, **request_options,
                         **({"route_options": step_route} if step_route else {}),
@@ -10673,6 +10684,16 @@ class ToolDispatcher:
         return _accepts_kwarg(self._llmcore.chat, field) and (
             with_usage is None or _accepts_kwarg(with_usage, field)
         )
+
+    def supports_required_read_tool(self) -> bool:
+        if (self._member_route is None or not self._retains_tool_requests()
+                or not self._supports_chat_field("tool_choice")
+                or not _accepts_kwarg(getattr(self._llmcore, "chat_with_usage", None), "observe_tool_results")):
+            return False
+        from llmcore.providers.vllm_provider import VLLMProvider
+
+        provider = self._llmcore.get_provider(self._member_route.instance)
+        return isinstance(provider, VLLMProvider) and provider.supports_chat_http_observation
 
     def _native_response_repair_format(
         self, schema: ResponseSchema, provider: str | None, model: str | None, receipts: CodingReceipts | None,

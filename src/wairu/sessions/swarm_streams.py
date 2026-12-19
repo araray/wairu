@@ -704,6 +704,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["worker_retry_buffered_once"] is not True or not self.supports_buffered_retry()
             ):
                 raise ValueError("A buffered retry requires an unbudgeted direct vLLM worker")
+            if "required_read_tool_repair" in body and (
+                body["required_read_tool_repair"] is not True
+                or not self.allows_required_read_repair(body["rounds"])
+            ):
+                raise ValueError("A required read repair needs a direct Lite worker and pinned local ranges")
             if "compact_tool_annotations" in body and self.worker.engine is not None:
                 raise ValueError("Tool annotation recovery requires a recorded Lite worker")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
@@ -1385,7 +1390,8 @@ class RecordedWorkerTurn(CodingReceipts):
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
                    compact_tool_annotations=None, require_guarded_opening_input=False,
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
-                   feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None) -> None:
+                   feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
+                   required_read_tool_repair=False) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
@@ -1534,6 +1540,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 and self.worker.engine is None and self.worker.checkout is not None and not self.worker.peer_effects
             ) else {}),
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
+            **({"required_read_tool_repair": True} if required_read_tool_repair else {}),
             **({"compact_tool_annotations": compact_tool_annotations}
                if compact_tool_annotations is not None and self.worker.engine is None else {}),
             **({"feedback_assignment_bytes": feedback_assignment_bytes}
@@ -2090,6 +2097,14 @@ class RecordedWorkerTurn(CodingReceipts):
         return (
             worker.engine is None and not (worker.guarded or worker.native_stream)
             and isinstance(worker.route, MemberRoute) and worker.route.destination_revision is not None
+        )
+
+    def allows_required_read_repair(self, rounds: int) -> bool:
+        worker = self.worker
+        return (
+            self.iteration > 0 and rounds >= 2 and self.supports_buffered_retry()
+            and worker.checkout is None and not worker.tool_schema and bool(worker.required_reads)
+            and all("committed_source" not in row for row in worker.required_reads)
         )
 
     def buffered_retry_scope(self, failure) -> bool:
