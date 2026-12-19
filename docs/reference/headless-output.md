@@ -136,7 +136,7 @@ Notes:
 |---|---|---|
 | `status` | always | See the exit-code table. |
 | `exit_code` | always | Same value the process returns. |
-| `result` | exit 0, 1, 4, 6, 7, 8, 9, 11, and 130 without cancellation | The same payload as `json` output. |
+| `result` | exit 0, 1, 4, 6, 7, 8, 9, 11, 12, and 130 without cancellation | The same payload as `json` output. |
 | `replayed` | with `result` or cancellation | Whether the payload was replayed from the journal. |
 | `state`, `detail`, `recovery` | `status: "unsettled"` | `recovery` is `{"action": "retry_provider", "through_seq": N}` when a pinned resend is offered; pass `N` to `--retry-provider-at`. |
 | `credential_required` | exit 3 with a known missing key | Provider instance and environment variable name. |
