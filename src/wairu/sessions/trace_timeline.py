@@ -1113,6 +1113,11 @@ def _format_route(route):
         for span in handoff.get("source_ranges", ()):
             first, last = span["lines"]
             text += f"\n        Source {span['path']!r} · lines {first}–{last} · {span['revision']}"
+            if saved := span.get("saved_text"):
+                text += (f"\n          Archive receipt #{saved['receipt']} · {saved['locator'].replace('_', ' ')} · "
+                         f"original read #{saved['source_receipt']}")
+                if "batch_index" in saved:
+                    text += f" · range {saved['batch_index']}"
         if omitted := handoff.get("omitted_ranges"):
             text += f"\n        Additional source ranges · {omitted}"
     if feedback := route.get("prepared_feedback"):

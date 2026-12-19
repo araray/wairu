@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import re
 
+from wairu.plugins.line_reader import complete_numbered_rows
 from wairu.sessions.coding_handoff import _event, _handoff
 from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, _saved_feedback
 from wairu.sessions.swarm_feedback_reuse import handoff_projection_digest, project_feedback_pages, valid_feedback_reuse
 from wairu.sessions.swarm_source_retirement import recorded_source_revisions, retire_handoff_sources, valid_source_retirement
 from wairu.sessions.trace_ancestry import projection_digest
 from wairu.sessions.trace_worker_inputs import MAX_HISTORY, numbered_source_span, source_span
+from wairu.sessions.worktree_read_context import native_numbered_pages
 
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _READS = {"read_file_lines", "read_file_ranges", "read_review_file"}
@@ -124,10 +127,41 @@ def _read_ranges(quote, tool, root):
             yield numbered_source_span(item, root)
 
 
-def handoff_source_ranges(body, root):
+def saved_numbered_quote_sources(turn, root):
+    """Index replay-verified numbered pages by their native assistant and call IDs."""
+    if not turn.saved_text_pages:
+        return {}
+    results = {sequence: turn.results[key] for key, sequence in turn.result_sequences.items()}
+    sources = {}
+    for key, page in turn.saved_text_pages.items():
+        if "first_line" not in page:
+            continue
+        batch_index = page.get("batch_index")
+        original = results.get(page["source_result_sequence"], {})
+        native = dict(native_numbered_pages(original)).get(batch_index)
+        if native is None or (complete := complete_numbered_rows(native)) is None:
+            continue
+        first, rows = complete
+        span = source_span(native["path"], root, native["revision"], max(first, page["first_line"]),
+                           min(first + len(rows) - 1, page["last_line"]))
+        if span is None:
+            continue
+        result = turn.results[key]
+        execution = result["result"]
+        call_id = execution["call_id"]
+        proposal = turn.steps[result["step"]]
+        [call] = [call for call in proposal["calls"] if call["id"] == call_id]
+        locator = next((field for field in ("line", "match") if call["arguments"].get(field) is not None), "batch_start")
+        span["saved_text"] = {"receipt": page["result_sequence"], "source_receipt": page["source_result_sequence"],
+                              "locator": locator, **({"batch_index": batch_index} if batch_index is not None else {})}
+        sources[proposal["request_id"], call_id] = (execution, span)
+    return sources
+
+
+def handoff_source_ranges(body, root, *, saved_quotes=None):
     """Read source rows from literal tool occurrences, omitting cursors and aliases."""
     admitted = set(body["source_ids"])
-    calls, spans = {}, []
+    assistant, calls, spans = None, {}, []
     for line in body["text"].split("\n"):
         if not line.startswith("{"):
             continue
@@ -135,9 +169,16 @@ def handoff_source_ranges(body, root):
         if quote.get("source") not in admitted:
             continue
         if quote.get("role") == "assistant":
+            assistant = quote["source"]
             calls = {call["id"]: call["name"] for call in quote.get("calls", ())}
-        elif quote.get("role", "tool") == "tool" and (tool := calls.pop(quote.get("result_for"), None)) in _READS:
-            spans.extend(span for span in _read_ranges(quote, tool, root) if span)
+        elif quote.get("role", "tool") == "tool" and (call_id := quote.get("result_for")) in calls:
+            tool = calls.pop(call_id)
+            if tool in _READS:
+                spans.extend(span for span in _read_ranges(quote, tool, root) if span)
+            elif tool == SAVED_TEXT_READ_TOOL and saved_quotes and (saved := saved_quotes.get((assistant, call_id))):
+                execution, span = saved
+                if quote.get("text") == _saved_feedback(execution):
+                    spans.append(span)
         else:
             calls.clear()
     return spans
@@ -186,7 +227,8 @@ def _request_projection(db, turn_id, body, start, ancestry):
     return {**body, "text": handoff.text} if handoff_projection_digest(handoff, handoff.text) == prepared_digest else None
 
 
-def prepared_handoff_sources(db, worker, root, receipts, ancestry, provider, cache, *, turn_id=None, start=None):
+def prepared_handoff_sources(db, worker, root, receipts, ancestry, provider, cache, *, turn_id=None, start=None,
+                             saved_quotes=None):
     """Join the private projection identity and the matching saved cut."""
     if not ancestry or not (cuts := ancestry["cuts"]):
         return None
@@ -212,7 +254,10 @@ def prepared_handoff_sources(db, worker, root, receipts, ancestry, provider, cac
                 body = _request_projection(db, turn_id, body, start, ancestry)
             else:
                 body = None
-            cache[key] = handoff_source_ranges(body, root) if body is not None else None
+            quotes = None
+            if saved_quotes and cut["scope"] in ("local", "turn") and cut.get("source_turn", turn_id) == turn_id:
+                quotes = {key: row for key, row in saved_quotes.items() if row[1]["saved_text"]["receipt"] < cut["sequence"]}
+            cache[key] = handoff_source_ranges(body, root, saved_quotes=quotes) if body is not None else None
         except (KeyError, TypeError, ValueError):
             cache[key] = None
     spans = cache[key]

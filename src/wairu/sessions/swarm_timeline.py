@@ -57,7 +57,7 @@ from wairu.sessions.trace_worker_inputs import (
     worker_history_positions,
     worker_input_origin,
 )
-from wairu.sessions.trace_worker_handoff import prepared_handoff_sources
+from wairu.sessions.trace_worker_handoff import prepared_handoff_sources, saved_numbered_quote_sources
 
 _BATCH_LABELS = {
     "batch.opened": "Roster admitted",
@@ -269,11 +269,12 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
         worker_turn = worker.turn(iteration)
-        entries, receipts, tail = _project_worker(rows, starts, needed, db, receipt, worker_turn, manifest)
+        entries, receipts, tail, verified_worker = _project_worker(rows, starts, needed, db, receipt, worker_turn, manifest)
         if (opening := entries.get(1)) and (copied := _copied_opening_inputs(db, worker, manifest, iteration)) is not None:
             opening["copied_inputs"] = copied
         root = Path(worktrees[ordinal - 1]["path"] if worktrees[ordinal - 1] else receipt.workspace)
-        sources = partial(prepared_handoff_sources, db, worker, root, receipts, cache={}, turn_id=stream)
+        quotes = saved_numbered_quote_sources(verified_worker, root) if selected and verified_worker is not None else None
+        sources = partial(prepared_handoff_sources, db, worker, root, receipts, cache={}, turn_id=stream, saved_quotes=quotes)
         for number, report, marks in selected:
             scope = report["worker"]
             start = starts.get((ordinal, scope["generation"]), {})
@@ -623,6 +624,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entry["provider_reply_recovered"] = True
     for sequence, blocker in skipped.items():
         entries[sequence].update(outcome="not_dispatched", darwin_blocked_by=blocker)
+    verified_worker = None
     if reopens_text:
         targets = [entry for entry in entries.values() if entry["kind"] == "tool.result"
                    and entry.get("tool") == SAVED_TEXT_READ_TOOL and entry.get("outcome") == "succeeded"]
@@ -635,6 +637,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             except ValueError:
                 pages = {}
             else:
+                verified_worker = replayed
                 pages = {page["result_sequence"]: page for page in replayed.saved_text_pages.values()}
                 for sequence, restored in replayed.restored_saved_text_reads.items():
                     if entry := entries.get(sequence):
@@ -683,7 +686,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 entries[1]["recovered_base_check"] = {key: recovered[key] for key in (
                     "batch_id", "member", "generation", "turn_id", "edit_receipt", "run", "check", "state", "draft_commit",
                 )}
-    return entries, receipts, tail
+    return entries, receipts, tail, verified_worker
 
 
 def _handoff_evidence(db, worker, manifest, turn, kind, body):

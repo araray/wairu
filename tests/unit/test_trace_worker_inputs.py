@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.sessions.trace_ancestry import projection_digest
-from wairu.sessions.trace_worker_handoff import prepared_handoff_sources
+from wairu.sessions.saved_text_reads import _saved_feedback
+from wairu.sessions.trace_worker_handoff import prepared_handoff_sources, saved_numbered_quote_sources
 from wairu.sessions.trace_worker_inputs import (
     validate_worker_input_basis,
     validate_worker_input_matches,
@@ -173,6 +174,58 @@ def test_handoff_source_ranges_require_the_observed_projection_and_original_rece
     assert inspect(body, host={"identity": ancestry["identity"], "cuts": ancestry["cuts"]})["status"] == (
         "source_evidence_unavailable"
     )
+
+
+def test_prepared_archive_quote_uses_the_exact_reopen_and_complete_original_rows(tmp_path):
+    revision = "sha256:" + "b" * 64
+    path = str(tmp_path / "source.py")
+    rows = ["3|private first fragment", "4|private complete", "5|private last fragment"]
+    native = {"path": path, "revision": revision, "offset": 3, "column_offset": 2, "total_lines": 10, "lines": rows,
+              "truncated": True, "next_read": {"path": path, "expected_revision": revision, "offset": 5,
+                                               "limit": 3, "column_offset": 14}}
+    execution = {"tool_name": "read_saved_text", "call_id": "reused-id", "success": True,
+                 "result": {"scope": "historical numbered lines", "path": path, "revision": revision,
+                            "first_line": 3, "last_line": 5, "batch_index": 2, "lines": rows}}
+    turn = SimpleNamespace(
+        results={
+            "read": {"executed": True, "result": {"tool_name": "read_file_ranges", "success": True,
+                                                "classify_source_ranges": True,
+                                                "result": {"results": [{"error": "not available"}, native]}}},
+            "reopen": {"step": 1, "result": execution},
+        },
+        result_sequences={"read": 5, "reopen": 9},
+        saved_text_pages={"reopen": {"first_line": 3, "last_line": 5, "batch_index": 2,
+                                     "source_result_sequence": 5, "result_sequence": 9}},
+        steps={1: {"request_id": "reopen-request",
+                   "calls": [{"id": "reused-id", "arguments": {"match": "private literal", "batch_index": 2}}]}},
+    )
+    feedback = _saved_feedback(execution)
+    quotes = saved_numbered_quote_sources(turn, tmp_path)
+    assert saved_numbered_quote_sources(turn, tmp_path / "other") == {}
+
+    def inspect(*, assistant="reopen-request", text=feedback, provider_seen=True, sequence=10):
+        cut = {"source_ids": [assistant, "feedback"], "source_digest": "sha256:" + "c" * 64, "text": "\n".join((
+            json.dumps({"role": "assistant", "source": assistant,
+                        "calls": [{"id": "reused-id", "name": "read_saved_text"}]}),
+            json.dumps({"source": "feedback", "result_for": "reused-id", "text": text}),
+        ))}
+        ancestry = {"identity": "a" * 32, "projection_sha256": projection_digest(cut), "cuts": [
+            {"sequence": sequence, "scope": "local", "covered_messages": 2, "projection": "literal"},
+        ]}
+        provider = {"identity": ancestry["identity"], "start": 2, "end": 4, "position": 3} if provider_seen else None
+        return prepared_handoff_sources(None, None, tmp_path, {sequence: ("context.worker_compacted", cut)}, ancestry,
+                                        provider, {}, saved_quotes=quotes)
+
+    observed = inspect()
+    assert observed["source_ranges"] == [{
+        "path": "source.py", "revision": revision, "lines": [4, 4],
+        "saved_text": {"receipt": 9, "source_receipt": 5, "locator": "match", "batch_index": 2},
+    }]
+    assert "private" not in repr(observed)
+    assert inspect(assistant="another-request")["source_ranges"] == []
+    assert inspect(text=feedback[:-10])["source_ranges"] == []
+    assert inspect(sequence=8)["source_ranges"] == []
+    assert inspect(provider_seen=False)["status"] == "adapter_evidence_unavailable"
 
 
 def test_prefix_selection_is_bound_to_admission_and_replacement_to_the_observed_handoff():
