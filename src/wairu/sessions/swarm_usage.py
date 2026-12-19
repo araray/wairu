@@ -63,6 +63,7 @@ _BUFFERED_END = {
     "attempt.feedback_input_changed": "not_sent",
     "attempt.context_rejected": "context_rejected",
     "attempt.owner_retry": "unconfirmed",
+    "attempt.buffered_retry": "unconfirmed",
 }
 _CONVERSATION_SWARMS = f"""
     WITH roots AS MATERIALIZED (

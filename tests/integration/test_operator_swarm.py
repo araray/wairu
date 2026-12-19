@@ -2158,6 +2158,14 @@ main()
                 [resent] = [row for row in timeline["worker_events"] if row.get("retry_sequence") == retry["sequence"]]
                 assert resent["step"] == retry["step"] == 1
                 assert resent["prior_start_sequence"] == retry["original_attempt_sequence"]
+                usage = run("usage", report["batch_id"], "--attempts")
+                [original] = [row for row in usage["attempts"]
+                              if row["start_sequence"] == retry["original_attempt_sequence"]]
+                [resend] = [row for row in usage["attempts"] if row["start_sequence"] == resent["sequence"]]
+                assert original["end_sequence"] == retry["sequence"]
+                assert original["state"] == "unconfirmed" and original["usage"] is None
+                assert resend["step"] == original["step"] == 1
+                assert resend["state"] == ("unconfirmed" if failure == "twice" else "observed")
                 expected = ({"kind": "transport_timeout", "timeout_scope": "read"} if failure == "timeout"
                             else {"kind": "transport_connection"})
                 assert retry["provider_failure"] == expected
