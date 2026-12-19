@@ -253,6 +253,13 @@ wairu swarm stop BATCH_ID --member 2     # or --all
 Add `--retry-unknown` only when you accept that an earlier request may
 already have run (and been billed).
 
+For a guarded Lite worker launched from the CLI or a conversation that
+already received its Swarm result, the saved-reply check stops before
+opening a generation if the selected reply is missing. The reviewed
+resend command still applies while the batch cursor remains current.
+For a conversation-owned batch, run that command in the original
+conversation with its Swarm grant enabled.
+
 If a worker finished with a rejected tool proposal, use `swarm recovery`
 for its timeline and continuation command. Follow an available saved
 conversation with a new instruction. A read-only worker can restart

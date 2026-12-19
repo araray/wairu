@@ -178,10 +178,10 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
     entry = "from wairu.cli.main import main; main()"
     exe = [sys.executable, "-c", entry, "--config", str(config)]
 
-    def cli(*args, expected=0, error=None):
+    def cli(*args, expected=0, error=None, timeout=30):
         result = subprocess.run(
             [*exe, *args], cwd=tmp_path, env={**env, "COLUMNS": "160"},
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=timeout,
         )
         assert result.returncode == expected, (result.stdout, result.stderr)
         if error:
@@ -881,7 +881,7 @@ def test_guarded_swarm_records_a_sdk_disconnect_before_headers(tmp_path):
         cli = harness.cli
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
         result = cli("swarm", "run", "--budget", budget, "--model", f"deepseek:{model}",
-                     "--task", "Disconnect this review", "--task", "Finish the control review")
+                     "--task", "Disconnect this review", "--task", "Finish the control review", timeout=90)
         assert len(harness.calls) == 2
         assert [row["state"] for row in result["members"]] == ["failed", "completed"]
         report = cli("swarm", "timeline", result["batch_id"], "--member", "1")

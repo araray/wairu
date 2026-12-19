@@ -620,6 +620,37 @@ def test_owner_mixed_retry_authority_ends_at_the_admission_receipt(tmp_path):
         assert not turn._may_retry_unknown(db, {"sequence": old})
 
 
+@pytest.mark.parametrize("staged", [False, True])
+async def test_guarded_saved_reply_preflight_accepts_both_retained_sources(monkeypatch, staged):
+    from wairu.sessions import coding_archive, swarm_retry
+
+    batch, turn, session, budget = "swarm", "turn", "saved-session", "budget"
+    binding = {"key": "request", "spend": True}
+    opening = {"budget_id": budget, "llmcore_session_id": session,
+               "worker": {"batch": batch, "member": 2, "origin": 1}}
+    request = {"step": 0, "completion": binding, "worker_generation": 1}
+    journal = SimpleNamespace(events=Mock(side_effect=[
+        [{"seq": 2, "kind": "attempt.started", "body": request}],
+        [{"seq": 1, "kind": "turn.opened", "body": opening}],
+    ]))
+    receipt = SimpleNamespace(workspace="test", id=batch, journal=journal)
+    pending = {"turn_id": turn, "step": 0, "attempt_sequence": 2, "generation": 1}
+    worker = {"ordinal": 2, "stream_origin": 1, "pending_guarded_reply": pending}
+
+    async def read_reply(_client, saved_binding, saved_session):
+        assert saved_binding == binding and saved_session == session
+        return None if staged else object()
+
+    stage_state = Mock(return_value={"card_native_reply": "started"})
+    monkeypatch.setattr(coding_archive, "read_bound_saved_completion", read_reply)
+    monkeypatch.setattr(swarm_retry, "_guarded_reply_state", stage_state)
+    await swarm_retry.require_saved_worker_replies(None, receipt, [worker], guarded_budget=budget)
+    if staged:
+        stage_state.assert_called_once_with(receipt, worker, pending, budget)
+    else:
+        stage_state.assert_not_called()
+
+
 async def test_saved_reply_preflight_reports_each_selected_worker(monkeypatch):
     from wairu.sessions import coding_archive
     from wairu.sessions.coding_receipts import UnsettledTurn
