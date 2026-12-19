@@ -2320,8 +2320,8 @@ def darwin_tool_inventory_metadata(tool_def: Any) -> dict[str, Any]:
 
         if getattr(tool_def.handler, "__func__", None) is FilesPlugin.read_file_ranges:
             metadata["planning_guidance"] = (
-                f"Read up to {READ_FILE_RANGES_LIMIT} source ranges per call. Keep each result's revision and exact edit text. "
-                "For literal anchors, set before and after to include the needed lines."
+                f"Read up to {READ_FILE_RANGES_LIMIT} ranges per call. Keep revisions and exact edit lines. "
+                "Use numbered ranges or supported symbols. An anchor alone returns only its matching line."
             )
     elif tool_def.name == "patch_files":
         from wairu.sessions.batch_patch import bound_patch

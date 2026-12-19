@@ -2541,6 +2541,7 @@ def test_headless_darwin_plans_a_grouped_edit_with_recovered_source(tmp_path):
         messages = "\n".join(str(item.get("content") or "") for item in body["messages"])
         if "strategic planning agent" in messages:
             assert "- read_file_ranges:" in messages and "- patch_files:" in messages
+            assert "An anchor alone returns only its matching line." in messages
             planned.append(messages)
             if len(planned) == 2:
                 return "PLAN:\n1. Use patch_files with the revisions from the saved batch."
