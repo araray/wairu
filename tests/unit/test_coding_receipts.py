@@ -10,6 +10,7 @@ import pytest
 
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.jobs import (
+    PAGED_SWARM_RESULT_DESCRIPTION,
     PRE_PAGED_SWARM_RESULT_DESCRIPTION,
     PRE_SOURCE_SWARM_RESULT_DESCRIPTION,
     ProcessJobsPlugin,
@@ -32,8 +33,17 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
-from wairu.sessions.process_jobs import PAGED_SWARM_RESULT_SOURCES, READ_SWARM_RESULT, SWARM_REVIEW_TOOLS
-from wairu.sessions.tool_dispatch import _recorded_swarm_result_definition, _swarm_review_admitted, tool_outcome_ok
+from wairu.sessions.process_jobs import (
+    COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
+    PAGED_SWARM_RESULT_SOURCES,
+    READ_SWARM_RESULT,
+    SWARM_REVIEW_TOOLS,
+)
+from wairu.sessions.tool_dispatch import (
+    _recorded_swarm_result_definition,
+    _swarm_review_admitted,
+    tool_outcome_ok,
+)
 from wairu.sessions.turn_pausing import HeadlessPauseQueued, pause_headless_turn
 
 
@@ -272,7 +282,12 @@ async def test_background_review_catalog_respects_config_and_recorded_admission(
         assert prior.description == PRE_PAGED_SWARM_RESULT_DESCRIPTION
         assert "read_bytes" in prior.parameters and "source_cursor" not in prior.parameters
         latest.opened["swarm_result_sources"] = PAGED_SWARM_RESULT_SOURCES
-        assert _recorded_swarm_result_definition(reader, latest) is reader and "source_cursor" in reader.parameters
+        prior = _recorded_swarm_result_definition(reader, latest)
+        assert prior.description == PAGED_SWARM_RESULT_DESCRIPTION and "source_cursor" in prior.parameters
+        assert not {"council_read_id", "council_seats"} & prior.parameters.keys()
+        latest.opened["swarm_result_sources"] = COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES
+        assert _recorded_swarm_result_definition(reader, latest) is reader
+        assert {"council_read_id", "council_seats"} <= reader.parameters.keys()
 
 
 @pytest.mark.parametrize(("source", "older_unknown", "unknown_step"), [

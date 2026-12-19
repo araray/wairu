@@ -3612,6 +3612,7 @@ async def council_command(
     session: REPLSession, args: str, *, on_run_preview: Callable[[dict, str], str] | None = None,
     on_retry_review: Callable[[dict], str] | None = None,
     on_discussion: Callable[[str], str] | None = None,
+    on_archive_proposal: Callable[[str], str] | None = None,
 ) -> str:
     """Use the same run options as the CLI without nesting an event loop or closing the session."""
 
@@ -3633,6 +3634,7 @@ async def council_command(
             "Use --structured-ballots on supported direct routes to constrain the ballot format. "
             "Use --line-citations to cite numbered rows of the passages admitted to each seat. "
             "Use /council tool on PRESET --budget ID to let the assistant consult that Council in this conversation. "
+            "Use /council tool proposal PRESET --budget ID to review an archived read proposed by the assistant. "
             "Use /council tool to see remaining calls or /council tool off to disable it. "
             "Use /council preview-memory PRESET 'QUESTION' to inspect private lesson selection locally. "
             "Use /council show ID to get the active round and its pause command. "
@@ -3665,7 +3667,7 @@ async def council_command(
     if tokens[0].casefold() == "tool":
         from wairu.repl.council_tool import council_tool_command
 
-        return await council_tool_command(session, tokens[1:])
+        return await council_tool_command(session, tokens[1:], on_archive_proposal=on_archive_proposal)
     if tokens[0].casefold() == "history":
         from wairu.sessions.council_history import read_council_decision_page
 

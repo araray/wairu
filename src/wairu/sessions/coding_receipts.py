@@ -155,6 +155,7 @@ from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     JOB_START_TOOLS,
     JOB_WAIT_TOOLS,
+    COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
     PAGED_SWARM_RESULT_SOURCES,
     START_CODE_INDEX,
     START_TERMINAL,
@@ -1632,7 +1633,9 @@ class CodingReceipts(JournalWriter):
             if "swarm_result_sources" in body:
                 sources = body["swarm_result_sources"]
                 if body.get("swarm_result_reader") is not True or not (
-                    sources is True or (type(sources) is int and sources == PAGED_SWARM_RESULT_SOURCES)
+                    sources is True or (type(sources) is int and sources in (
+                        PAGED_SWARM_RESULT_SOURCES, COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
+                    ))
                 ):
                     raise ValueError("Invalid recorded swarm source reader")
             if "llmcore_bootstrap" in body and (
@@ -4678,7 +4681,7 @@ class CodingReceipts(JournalWriter):
             shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
             mcp_output=MCP_OUTPUT_VERSION,
             **({"swarm_result_reader": True, "default_swarm_reviews": True,
-                "swarm_result_sources": PAGED_SWARM_RESULT_SOURCES}
+                "swarm_result_sources": COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES}
                if "plan_policy" not in body else {}),
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,

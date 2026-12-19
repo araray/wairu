@@ -52,6 +52,12 @@ PRE_PAGED_SWARM_RESULT_DESCRIPTION = (
     " Set read_bytes to include verified historical source quotes from that worker generation (0 to 16384 bytes). "
     "When the task is to establish what the worker read, cite those receipts. For current file state, check the file revision."
 )
+PAGED_SWARM_RESULT_DESCRIPTION = (
+    PRE_PAGED_SWARM_RESULT_DESCRIPTION +
+    " To page through archived sources, set source_cursor to start with a positive read_bytes allowance. "
+    "Reuse historical_sources.next_cursor for the same worker result until it is null. "
+    "If minimum_read_bytes is present, increase the allowance to that value or more."
+)
 
 
 class ProcessJobsPlugin(WairuPlugin):
@@ -301,16 +307,15 @@ class ProcessJobsPlugin(WairuPlugin):
             return {"error": str(exc)}
 
     @tool(
-        description=PRE_PAGED_SWARM_RESULT_DESCRIPTION +
-        " To page through archived sources, set source_cursor to start with a positive read_bytes allowance. "
-        "Reuse historical_sources.next_cursor for the same worker result until it is null. "
-        "If minimum_read_bytes is present, increase the allowance to that value or more.",
+        description=PAGED_SWARM_RESULT_DESCRIPTION +
+        " In a recorded conversation, supply an exact council_read_id and council_seats to propose sharing "
+        "that confirmed read with named Council seats. The owner reviews the proposal before it can be used.",
         idempotent=True,
         execution_target="local",
     )
     async def read_swarm_result(
         self, job_id: str, member: int, generation: int, page: int = 1, receipt: int | None = None, read_bytes: int = 0,
-        source_cursor: str | None = None,
+        source_cursor: str | None = None, council_read_id: str | None = None, council_seats: list[str] | None = None,
     ) -> dict:
         from wairu.sessions.swarm_job_results import read_job_swarm_result
 
@@ -320,6 +325,7 @@ class ProcessJobsPlugin(WairuPlugin):
             return await asyncio.to_thread(
                 read_job_swarm_result, self.journal, self.jobs, job_id, member, generation,
                 page=page, receipt=receipt, read_bytes=read_bytes, source_cursor=source_cursor,
+                council_read_id=council_read_id, council_seats=council_seats,
             )
         except ValueError as exc:
             return {"error": str(exc)}

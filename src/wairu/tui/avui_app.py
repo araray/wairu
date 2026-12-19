@@ -5117,6 +5117,7 @@ class WairuAvui:
                 on_run_preview=lambda report, draft: self._present_council_preview(report, draft, command),
                 on_retry_review=lambda report: self._open_council_retry(report, command),
                 on_discussion=lambda draft: self._stage_council_discussion(draft, command),
+                on_archive_proposal=lambda draft: self._stage_council_archive_proposal(draft, command),
             )
             if text:
                 self._show_report(text)
@@ -5126,6 +5127,16 @@ class WairuAvui:
             self.error(str(exc))
         except Exception as exc:
             self._show_report(f"Council command failed. {exc}", TranscriptStatus.FAILED)
+
+    def _stage_council_archive_proposal(self, draft, submitted):
+        current = self.composer.value
+        if not self._closing and current in ("", submitted):
+            self.composer.set_text(draft)
+            if self.composer.value == draft:
+                self.composer.move_document_edge(True)
+                return "Archived Council grant ready. Enter enables it."
+            self.composer.set_text(current)
+        return f"Run the reviewed command to enable this grant.\n{draft}"
 
     def _stage_council_discussion(self, draft, submitted):
         current = self.composer.value

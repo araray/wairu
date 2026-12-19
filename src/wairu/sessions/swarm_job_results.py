@@ -44,7 +44,7 @@ def _admitted_roster(journal, workspace, binding):
 
 
 def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None, read_bytes=0,
-                          source_cursor=None):
+                          source_cursor=None, council_read_id=None, council_seats=None):
     """Read a completed finding by its original worker generation."""
     if type(member) is not int or not 1 <= member <= MAX_MEMBERS:
         raise JobError("Select a positive swarm member number")
@@ -73,6 +73,10 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
     summary = attempt["result"].get("summary")
     view = worker_result_page(ref, {**attempt, "result": {"summary": summary}}, page)
     report = {**view.record(), "job_id": job_id, "next_page": page + 1 if page < view.count else None}
+    if council_read_id is not None or council_seats is not None:
+        from wairu.sessions.council_archive_proposals import propose_archived_read
+
+        report["council_archive_proposal"] = propose_archived_read(journal, jobs.workspace, ref, council_read_id, council_seats)
     if source_cursor is not None:
         report["historical_sources"] = page_swarm_read_quotes(
             journal, jobs.workspace, ref, source_cursor, read_bytes,
