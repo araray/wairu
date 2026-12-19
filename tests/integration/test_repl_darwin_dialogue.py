@@ -947,6 +947,8 @@ def test_native_conversation_lookup_and_owner_commands(tmp_path, monkeypatch):
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         with profile.open("a") as stream:
             stream.write("repl_record_turns = true\nrepl_history_turns = 1\nrepl_history_recall_turns = 0\n")
@@ -1009,7 +1011,7 @@ main()
             peer.send(later.encode() + b"\r")
             while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                 time.sleep(0.05)
-            assert barrier.exists()
+            assert barrier.exists(), provider.failures
             peer.kill()
         assert seen == {vague}
 
