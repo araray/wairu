@@ -1014,19 +1014,21 @@ def format_route_capacity(route):
     return held + groups + (f" · account cooldown {account_wait}s" if account_wait > 0 else "")
 
 
-def project_swarm_view(batch, roster):
+def project_swarm_view(batch, roster, *, owner_controls=False):
     """Project the graph, action coordinates and displayed evidence together."""
     from wairu.sessions.swarm_watch import format_worker_activity
 
     generation = roster["generation"]
     requests = roster.get("retry_requests", [])
+    paused = "dispatch_paused_at" in roster
+    resume_after_parent_result = owner_controls and roster.get("owner_resume_after_parent_result") is True and not paused
     retry_available = (
         roster.get("retry_available", False)
-        and not any(key in roster for key in ("delegated_by", "goal", "workflow", "coding_result_sealed"))
+        and not any(key in roster for key in ("delegated_by", "goal", "workflow"))
+        and ("coding_result_sealed" not in roster or resume_after_parent_result)
         and not any(r["state"] == "queued" and r["generation"] == generation for r in requests)
         and not any(member.get("retained_completion") for member in roster["members"])
     )
-    paused = "dispatch_paused_at" in roster
     pause = " · dispatch paused" if paused else ""
     dispatch_action = None
     if roster.get("dispatch_control"):
@@ -1092,7 +1094,10 @@ def project_swarm_view(batch, roster):
                 retry_hint = restart_reason
             else:
                 retryable[owner] = [ordinal, unknown]
-                retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")
+                if resume_after_parent_result:
+                    retry_hint = "Press r to stage the owner retry."
+                else:
+                    retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")
                 if buffered:
                     retry_hint = f"Use /swarm recovery {batch} --member {ordinal} to check the saved reply or authorize another send."
                 elif member.get("pending_guarded_reply") and not unknown:
@@ -1144,6 +1149,7 @@ def project_swarm_view(batch, roster):
     return {
         "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
         "nodes": nodes, "eligible": eligible, "retryable": retryable,
+        **({"resume_after_parent_result": True} if resume_after_parent_result else {}),
         **({"council_receipts": sorted(council_receipts)} if council_receipts else {}),
         **({"failed_draft_receipts": sorted(failed_draft_receipts)} if failed_draft_receipts else {}),
         **({"restartable": restartable} if restartable else {}),

@@ -1721,7 +1721,7 @@ class SwarmInspector(AgentTaskActionService):
         return read_swarm_roster(self.journal, self.workspace, self.batch, include_result_sequences=True)
 
     def show(self, roster: dict) -> None:
-        self._show_view(project_swarm_view(self.batch, roster))
+        self._show_view(project_swarm_view(self.batch, roster, owner_controls=self.stage_retry is not None))
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
@@ -1841,7 +1841,7 @@ class SwarmInspector(AgentTaskActionService):
     async def _read_view(self):
         if self.connection is None:
             def project():
-                return project_swarm_view(self.batch, self._snapshot())
+                return project_swarm_view(self.batch, self._snapshot(), owner_controls=self.stage_retry is not None)
 
             return await asyncio.to_thread(project)
         view = await self.connection.read(self.batch)

@@ -1840,6 +1840,10 @@ def read_swarm(
         **({"review_resend": resend} if resend else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),
         **({"coding_result_sealed": True} if coding_result_sealed else {}),
+        **({"owner_resume_after_parent_result": True} if (
+            coding_result_sealed and effect.get("turn") and not operator
+            and not {"darwin_invocation", "workflow", "goal", "root_batch"} & effect.keys()
+        ) else {}),
         **({"peer_messages": opened["peer_messages"]} if "peer_messages" in opened else {}),
         **({"peer_messages_revoked": peer_revoked(
             journal, workspace, opened["session_id"], batch, generation

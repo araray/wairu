@@ -4289,6 +4289,11 @@ class WairuAvui:
         if self.composer.value or self.composer.submission_pending or self._staged_images():
             roster.status.set_text("Save or clear the chat draft before staging a worker retry.")
             return
+        if (roster.last_roster or {}).get("resume_after_parent_result"):
+            if not getattr(self.session._swarm, "enabled", False):
+                roster.status.set_text("Enable the original Swarm grant with /swarm on before retrying.")
+                return
+            operation = "resume"
         command = swarm_recovery_command(f"/swarm {operation}", roster.batch, generation, cursor, members, fresh, unconfirmed)
         self._leave_roster_for_chat(roster)
         self.composer.set_text(command)

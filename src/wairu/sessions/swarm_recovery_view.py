@@ -358,6 +358,9 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         _worker_action(roster, worker, findings_required=member_finding_policy(opening or {}, worker["ordinal"]) is not None)
         for worker in positions
     ]
+    resume_after_parent_result = roster.get("owner_resume_after_parent_result") is True and any(
+        worker["action"] in {"resume", "restart"} for worker in workers
+    )
     blockers = []
     if "dispatch_paused_at" in roster:
         blockers.append("dispatch_paused")
@@ -366,8 +369,10 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
     if any(row["state"] == "queued" and row["generation"] == generation
            for row in batch_retries(journal, workspace, batch)):
         blockers.append("retry_queued")
+    if roster.get("coding_result_sealed") and not resume_after_parent_result:
+        blockers.append("parent_settled")
     blockers.extend(label for key, label in (
-        ("coding_result_sealed", "parent_settled"), ("delegated_by", "delegated"), ("workflow", "workflow"), ("goal", "goal"),
+        ("delegated_by", "delegated"), ("workflow", "workflow"), ("goal", "goal"),
     ) if roster.get(key))
     if submission == "tower":
         blockers.append("tower")
@@ -415,15 +420,17 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 headless_parent = not parent.get("parent_session") and bool(parent.get("swarm_scope"))
                 if headless_parent:
                     operation = f"wairu-next --resume-turn {parent_turn} --swarm-retry"
-                    if "parent_settled" not in blockers:
+                    if not roster.get("coding_result_sealed"):
                         receipts = CodingReceipts(journal, workspace, parent_turn)
                         receipts.load()
                         if receipts.closed or not any(
                             effect["batch"] == batch for effect in coding_swarm_effects(receipts, pending=True)
                         ):
                             blockers.append("parent_inactive")
-                elif "parent_settled" not in blockers and pending_interactive(journal, workspace, owner) != parent_turn:
+                elif not roster.get("coding_result_sealed") and pending_interactive(journal, workspace, owner) != parent_turn:
                     blockers.append("parent_inactive")
+    if resume_after_parent_result:
+        operation = "/swarm resume"
     if operation is None and not any(code in blockers for code in {"tower", "delegated", "workflow", "goal"}):
         blockers.append("owner_unavailable")
     choices, alternate_drafts, withdrawals = [], [], []
@@ -464,7 +471,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 "action": "settle", "members": recover_members, "retry_unknown": False,
                 "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
             })
-        elif not selected and (submission == "operator" or parent_turn) and roster["state"] == "open":
+        elif (not selected and not resume_after_parent_result and (submission == "operator" or parent_turn)
+              and roster["state"] == "open"):
             charged_replies = [
                 member["ordinal"] for member in positions
                 if member["state"] == "started" and member.get("generation", 1) == generation
@@ -480,7 +488,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 })
 
         def command_for(ordinals, fresh, unknown):
-            if headless_parent:
+            if headless_parent and not resume_after_parent_result:
                 selection = swarm_recovery_command("", batch, generation, cursor, ordinals, fresh, unknown).strip()
                 return f"{operation} {shlex.quote(selection)}"
             return swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown)
@@ -523,7 +531,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             command = command_for(ordinals, fresh, unknown)
             choices.insert(0, {"action": "mixed", "members": ordinals, "restart_members": fresh,
                                "retry_unknown": unknown, "command": command})
-        if parent_turn and darwin is None and not selected and roster.get("owner_recovery"):
+        if (parent_turn and darwin is None and not selected and not resume_after_parent_result
+                and roster.get("owner_recovery")):
             admitted = [worker["ordinal"] for worker in workers if worker["generation"] == generation
                         and worker["state"] in {"queued", "started"} and worker["action"]]
             if admitted:
@@ -535,6 +544,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
         "through_seq": cursor, "blockers": blockers, "workers": workers,
         "choices": choices + alternate_drafts + withdrawals,
+        **({"resume_after_parent_result": True} if resume_after_parent_result else {}),
         **({"parent_turn": parent_turn} if parent_turn else {}),
         **({"parent_surface": "headless"} if headless_parent else {}),
         **({"operator_conversation": operator_conversation} if operator_conversation else {}),
@@ -549,6 +559,8 @@ def format_swarm_recovery(report: dict) -> str:
 
     lines = [f"Swarm recovery · {report['batch_id']} · generation {report['generation']} · journal #{report['through_seq']}"]
     lines.extend(_BLOCKERS[code] for code in report["blockers"])
+    if report.get("resume_after_parent_result"):
+        lines.append("The parent result is sealed. Retried member results appear in this Swarm's roster.")
     if (workflow := report.get("workflow")) and "parent_settled" not in report["blockers"]:
         lines.append(f"wairu workflow run {shlex.quote(workflow['run'])}")
     if (delegation := report.get("delegated_by")) and "parent_settled" not in report["blockers"]:
@@ -615,7 +627,9 @@ def format_swarm_recovery(report: dict) -> str:
         lines.append("Use the original configuration and allowed tools when resuming.")
     if any(choice["command"].startswith("/") for choice in report["choices"]):
         lines.append(f"Run the slash command in conversation {report.get('operator_conversation', report['session_id'])}.")
-        if (turn := report.get("parent_turn")) and report["choices"][0]["action"] != "resume_admission":
+        if report.get("resume_after_parent_result"):
+            lines.append("Enable the original Swarm grant with /swarm on in that conversation.")
+        elif (turn := report.get("parent_turn")) and report["choices"][0]["action"] != "resume_admission":
             lines.append(f"Reopen the recorded parent with wairu run --resume-turn {turn}.")
     return clip_swarm_text("\n".join(lines), 32_768)
 

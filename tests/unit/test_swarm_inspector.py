@@ -504,6 +504,13 @@ async def test_guarded_pending_reply_keeps_avui_retry_in_lookup_mode(tmp_path):
     stage_retry.assert_called_once_with(inspector, 2, 9, [1], False, [])
     sealed = project_swarm_view("batch", {**roster, "coding_result_sealed": True})
     assert not sealed["retryable"] and "--retry-unknown" not in sealed["nodes"][1]["detail"]
+    owned = {**roster, "coding_result_sealed": True, "owner_resume_after_parent_result": True}
+    assert not project_swarm_view("batch", owned)["retryable"]
+    inspector.show(owned)
+    assert inspector.last_roster["resume_after_parent_result"]
+    assert inspector.retryable == {"batch/1": (1, False)}
+    inspector.show({**owned, "dispatch_paused_at": 9})
+    assert not inspector.retryable
 
 
 @pytest.mark.parametrize("state", ["started", "failed"])
@@ -694,6 +701,36 @@ async def test_swarm_recovery_report_does_not_claim_or_advance_the_batch(tmp_pat
         busy = read_swarm_recovery(journal, workspace, batch.id)
         assert busy["blockers"] == ["coordinator_active"] and not busy["choices"]
     assert read_swarm(journal, workspace, batch.id)["through_seq"] == cursor
+
+
+@pytest.mark.parametrize("headless", [False, True])
+async def test_sealed_lite_parent_offers_standalone_worker_resume(tmp_path, headless):
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.swarm_recovery_view import format_swarm_recovery, read_swarm_recovery
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    parent = JournalWriter(journal, workspace, "owner", "coding")
+    await parent.record("open", "turn.opened", {"swarm_scope": {"preset": True}} if headless else {"parent_session": "owner"})
+    swarm = JournalWriter(journal, workspace, "owner", "swarm")
+    await swarm.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Review", "items": ["Complete", "Interrupted"],
+        "parent_effect": {"turn": parent.id, "batch": swarm.id},
+    })
+    await swarm.record("settled", "member.result", {"ordinal": 1, "result": {"ok": True, "summary": "Complete"}})
+    await swarm.record("running", "member.started", {"ordinal": 2})
+    await swarm.record("close", "batch.closed", {
+        "generation": 1, "state": "partial", "coding_result": {"ok": False, "batch_id": swarm.id, "generation": 1},
+    })
+    report = read_swarm_recovery(journal, workspace, swarm.id)
+    [choice] = report["choices"]
+    assert report["resume_after_parent_result"] and not report["blockers"]
+    assert choice["members"] == [2] and choice["retry_unknown"]
+    assert choice["command"] == f"/swarm resume {swarm.id} --generation 1 --at {swarm.tail} --member 2 --retry-unknown"
+    text = format_swarm_recovery(report)
+    assert "The parent result is sealed" in text and "--resume-turn" not in text
+    assert "another provider charge is possible" in text
+    assert read_swarm_recovery(journal, workspace, swarm.id, [1])["choices"] == []
 
 
 def test_failed_operator_writer_can_recover_the_checked_snapshot_as_an_alternative(tmp_path, monkeypatch):

@@ -2103,6 +2103,13 @@ Add `--text` for the terminal view. In the conversation that submitted a
 background Swarm, the report gives `/swarm retry` and `/swarm settle` commands
 you can run there. Inspect the report again after recovery advances the roster.
 
+After a recorded Lite parent receives its result, restore the original
+Swarm grant in that conversation. The recovery report offers `/swarm
+resume` for unfinished workers. In the owning AVUI roster, select a worker
+and press `r` to stage the same command. Read the recovered result in the
+Swarm roster. The recorded parent answer and completed sibling receipts
+remain available from their original generation.
+
 If local context preflight refused the latest worker request before send,
 the report shows the required and available input tokens and offers ordinary
 resume. A later request start supersedes that evidence.
