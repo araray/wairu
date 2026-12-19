@@ -2690,6 +2690,136 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
             """, (turn,)).fetchall() == [(attempt,)]
 
 
+@pytest.mark.parametrize("boundary", ["repair", "queued", "passed-exit", "failed-exit", "stale-final", "missing", "bad-check"])
+def test_headless_darwin_stops_at_the_named_edit_verifier(tmp_path, boundary):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    for name in ("first.txt", "second.txt"):
+        (workspace / name).write_text("BEFORE\n")
+    ledger = tmp_path / "checks"
+    verifier = tmp_path / "verify.py"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        "assert Path('first.txt').read_text() == 'READY\\n'\n"
+        "second = Path('second.txt').read_text().strip()\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print(second, file=log)\n"
+        "if second != 'READY':\n"
+        "    print('WRONG_SECOND_REVISION')\n"
+        "    raise SystemExit(7)\n"
+    )
+    repairing = boundary in {"repair", "failed-exit"}
+    cut = boundary in {"queued", "passed-exit", "failed-exit", "stale-final"}
+    expected_exit = "failed" if repairing else "passed"
+    provider = Script()
+    decisions = []
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Update the first file.\n2. Update the second file.\n3. Deliver the checked result."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+
+        assert "Leave the verifier to Wairu" in messages
+        if not decisions:
+            decisions.append("first")
+            return "first", "patch_file", {"path": "first.txt", "old_string": "BEFORE", "new_string": "READY"}
+        if decisions == ["first"]:
+            assert (workspace / "first.txt").read_text() == "READY\n" and not ledger.exists()
+            if boundary == "missing":
+                return "Final Answer: Finished."
+            decisions.append("second")
+            return "second", "patch_file", {"path": "second.txt", "old_string": "BEFORE",
+                                            "new_string": "WRONG" if repairing or boundary == "bad-check" else "READY"}
+        assert (repairing or boundary == "bad-check") and decisions == ["first", "second"]
+        assert "WRONG_SECOND_REVISION" in messages and ledger.read_text() == "WRONG\n"
+        if boundary == "bad-check":
+            return "Final Answer: I could not repair the check."
+        decisions.append("repair")
+        return "repair", "patch_file", {"path": "second.txt", "old_string": "WRONG", "new_string": "READY"}
+
+    provider.answer = answer
+    launcher = [sys.executable, "-B", "-c", f"""
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+from wairu.sessions.darwin_verifier_job import EDIT_VERIFIER_JOB
+
+saved = DarwinRecording.checkpoint
+async def stop(self, *, extra, **options):
+    if {boundary in {"passed-exit", "failed-exit"}!r} and extra.get("edit_verdict", {{}}).get("report", {{}}).get("status") == {expected_exit!r}:
+        os._exit(74)
+    await saved(self, extra=extra, **options)
+    if {boundary == "queued"!r} and EDIT_VERIFIER_JOB in extra:
+        os._exit(74)
+    if {boundary == "stale-final"!r} and extra.get("final_ready") and extra["state"]["termination_reason"] == "verified_edits":
+        os._exit(74)
+
+DarwinRecording.checkpoint = stop
+main()
+"""] if cut else CLI
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        code, expired, output, error = replacement.invoke(launcher[0], [
+            *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
+            "--require-edit", "first.txt", "--require-edit", "second.txt",
+            "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
+            "--allowed-tools", "patch_file,run_command", "-p", "Change both files to READY and verify.",
+        ], env, workspace, 65)
+        expected_code = {"missing": 11, "bad-check": 9}.get(boundary, 74 if cut else 0)
+        assert (code, expired) == (expected_code, False), (
+            provider.failures, output, error,
+        )
+        rows = [json.loads(line) for line in output.splitlines()]
+        turn = next(row["turn_id"] for row in rows if row["type"] == "turn.opened")
+        if cut:
+            assert decisions == ["first", "second"]
+            if boundary == "queued":
+                assert not ledger.exists()
+            else:
+                assert ledger.read_text() == ("WRONG\n" if repairing else "READY\n")
+            if boundary == "stale-final":
+                (workspace / "second.txt").write_text("EXTERNAL\n")
+            initial = len(provider.requests)
+            if boundary in {"queued", "passed-exit", "stale-final"}:
+                profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+            continued = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
+            if boundary == "stale-final":
+                assert continued.returncode and "verified edit images changed" in continued.stderr
+                assert len(provider.requests) == initial
+                assert ledger.read_text() == "READY\n" and (workspace / "second.txt").read_text() == "EXTERNAL\n"
+                return
+            assert continued.returncode == 0, (provider.failures, continued.stdout, continued.stderr)
+            payload = json.loads(continued.stdout)
+            if not repairing:
+                assert len(provider.requests) == initial
+        else:
+            payload = next(row["result"] for row in rows if row["type"] == "result")
+
+        assert not provider.failures
+        if boundary == "missing":
+            assert not ledger.exists() and payload["required_check"]["status"] == "missing"
+            assert payload["required_edits"]["missing"] == ["second.txt"]
+            assert payload["termination_reason"] == "unverified_edits"
+            return
+        if boundary == "bad-check":
+            assert payload["required_edits"]["status"] == "passed"
+            assert payload["required_check"]["status"] == "failed"
+            assert payload["termination_reason"] == "unverified_edits" and ledger.read_text() == "WRONG\n"
+            return
+
+        assert payload["termination_reason"] == "verified_edits"
+        assert payload["required_check"]["status"] == "passed"
+        assert payload["required_edits"]["status"] == "passed"
+        assert [edit["path"] for edit in payload["required_edits"]["edits"]] == ["first.txt", "second.txt"]
+        assert payload["response"] == "Verified native edits to first.txt, second.txt."
+        assert ledger.read_text().splitlines() == (["WRONG", "READY"] if repairing else ["READY"])
+        assert [call["name"] for call in payload["tool_calls"]].count("run_command") == (2 if repairing else 1)
+        assert (workspace / "second.txt").read_text() == "READY\n"
+
+
 @pytest.mark.parametrize(
     "recorded,preference,schemas",
     [(True, None, True), (True, False, True), (True, True, False), (False, None, True)],

@@ -92,9 +92,11 @@ _DARWIN_LIVE_SOURCE_OFFSET = 2048
 _DARWIN_UNVERIFIED_HISTORY_OFFSET = 4096
 _DARWIN_TYPED_HISTORY_OFFSET = 8192
 _DARWIN_HEADLESS_PROMPT_OFFSET = 16384
+_DARWIN_HEADLESS_EDIT_GATE_OFFSET = 32768
 _DARWIN_RECORDING_FEATURE_BITS = (
     _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET | _DARWIN_LIVE_SOURCE_OFFSET
     | _DARWIN_UNVERIFIED_HISTORY_OFFSET | _DARWIN_TYPED_HISTORY_OFFSET | _DARWIN_HEADLESS_PROMPT_OFFSET
+    | _DARWIN_HEADLESS_EDIT_GATE_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -527,6 +529,15 @@ class DarwinRecording:
                 body["observe_required_check_edits"] is not True or not body.get("verifier_arguments")
             ):
                 raise ValueError("Darwin edit verification requires a recorded verifier.")
+            named_edits = "verify_after_edits" in body
+            if bool(body["version"] & _DARWIN_HEADLESS_EDIT_GATE_OFFSET) != (named_edits and not interactive):
+                raise ValueError("The Darwin recording version and named edit policy disagree.")
+            if named_edits:
+                from wairu.sessions.required_edits import valid_edit_paths
+
+                if (not valid_edit_paths(body["verify_after_edits"]) or not body.get("verifier_arguments")
+                        or (not interactive and config.get("headless_observe_file_edits") is not True)):
+                    raise ValueError("The named Darwin edit check requires workspace paths, native edits and a verifier.")
             if (route := FlyDarwinRoute.from_extra(body)) is None:
                 raise ValueError("The Darwin turn has no saved route.")
             if version in _GUARDED_VERSIONS:
@@ -864,6 +875,16 @@ class DarwinRecording:
                         raise ValueError("Closing Darwin verifier observations must be a list.")
                     if body.get("required_check") != validate_final_verifier_edits(report, images, observations):
                         raise ValueError("Darwin completion differs from the recorded verifier outcome.")
+                if self.writer.category == DARWIN_RECORDING and self.opening.get("verify_after_edits"):
+                    from wairu.sessions.darwin_edit_gate import DarwinEditGate
+                    from wairu.sessions.required_edits import valid_observed_edit_completion
+
+                    gate = DarwinEditGate(self)
+                    report, _ = self._terminal_verifier_completion_inputs()
+                    if (report is None or body.get("required_check") != report
+                            or not valid_observed_edit_completion(gate.paths, gate.result_images(), body)
+                            or (report["status"] == "passed" and body["required_edits"]["status"] != "passed")):
+                        raise ValueError("Darwin completion differs from the recorded named edits or verifier.")
                 self.completed = body
             elif kind == "darwin.abandoned" and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
                 self.abandoned = True
@@ -1111,6 +1132,8 @@ class DarwinRecording:
             version += _DARWIN_TYPED_HISTORY_OFFSET
         if HEADLESS_NATIVE_PROMPT in body.get("darwin_config", {}):
             version += _DARWIN_HEADLESS_PROMPT_OFFSET
+        if self.writer.category == DARWIN_RECORDING and "verify_after_edits" in body:
+            version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
@@ -1150,6 +1173,21 @@ class DarwinRecording:
         if self.pending_question:
             raise ValueError("Settle the recorded question before closing Darwin.")
         report, images = self._terminal_verifier_completion_inputs()
+        if self.opening.get("verify_after_edits"):
+            from wairu.sessions.darwin_edit_gate import DarwinEditGate
+
+            gate = DarwinEditGate(self)
+            if report and report["status"] == "passed" and not await gate.confirm(gate.verdict.get("candidate") or {}):
+                raise ValueError("The verified edit images changed before the recorded turn could close.")
+            if self.writer.category == DARWIN_RECORDING:
+                from wairu.sessions.required_edits import observed_edit_completion
+
+                if report is None:
+                    raise ValueError("The named Darwin edit check has no saved outcome.")
+                edits = await asyncio.to_thread(observed_edit_completion, gate.paths, gate.result_images())
+                if report["status"] == "passed" and edits["required_edits"]["status"] != "passed":
+                    raise ValueError("The verified edit images changed before the recorded turn could close.")
+                result = {**result, "required_check": report, **edits}
         if report is not None and self.opening.get("observe_required_check_edits"):
             result = {**result, "required_check": report}
         if images:
@@ -1577,6 +1615,7 @@ class DarwinRecording:
             **({"last_skipped_post_tool_hook": next(reversed(self.skipped_post_tool_hooks.values()))}
                if self.skipped_post_tool_hooks else {}),
             "required_check": (self.completed or {}).get("required_check", self.extra.get("check_report")),
+            **({"required_edits": edits} if (edits := (self.completed or {}).get("required_edits")) else {}),
             **({"edit_gate": {"paths": paths, "status": verifier.get("report", {}).get("status", "waiting"),
                              "candidate_sha256": verifier.get("candidate_sha256")}}
                if (paths := self.opening.get("verify_after_edits")) else {}),

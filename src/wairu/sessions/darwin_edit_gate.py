@@ -45,16 +45,25 @@ class DarwinEditGate:
             + json.dumps({"paths": self.paths, "verifier": self.recording.opening["verifier_arguments"]})
         )
 
-    def _named_images(self):
+    def _net_images(self):
         root = Path(self.recording.writer.workspace)
         proofs = self.recording.file_edit_receipts
         images = net_native_edits(root, self.paths, (
             ({**image, "path": str(root / image["path"])}, effect_id, image.get("size"))
             for effect_id, (images, _) in proofs.items() for image in images
         ))
-        if list(images) == self.paths and all(proofs[effect_id][1] == "succeeded" for _, effect_id, _ in images.values()):
+        return {path: row for path, row in images.items() if proofs[row[1]][1] == "succeeded"}
+
+    def _named_images(self):
+        images = self._net_images()
+        if list(images) == self.paths:
             return images
         return None
+
+    def result_images(self):
+        sequences = self.recording.file_edit_sequences
+        return {path: (image, sequences[effect_id], size)
+                for path, (image, effect_id, size) in self._net_images().items()}
 
     @staticmethod
     def _candidate(images):
@@ -99,11 +108,15 @@ class DarwinEditGate:
 
     async def close_from_pass(self) -> bool:
         result = self.verdict
-        if (result.get("report", {}).get("status") != "passed" or not result.get("candidate")
-                or not await self.confirm(result["candidate"])):
+        if result.get("report", {}).get("status") != "passed" or not result.get("candidate"):
             return False
-        if (self.recording.extra.get("final_ready")
-                and self.recording.extra["state"].get("termination_reason") == "verified_edits"):
+        already_final = (self.recording.extra.get("final_ready")
+                         and self.recording.extra["state"].get("termination_reason") == "verified_edits")
+        if not await self.confirm(result["candidate"]):
+            if already_final:
+                raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
+            return False
+        if already_final:
             return True
         snapshot = dict(self.recording.extra["state"])
         snapshot.update(

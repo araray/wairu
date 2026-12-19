@@ -405,23 +405,29 @@ def print_command(
         if not valid_check_command(require_check):
             print("Error: --require-check requires a nonempty command of at most 8192 characters.", file=sys.stderr)
             return EXIT_FATAL
-        if resume_turn is None and (engine or configured_engine) == "darwin" and route is None and not require_edit:
+        if resume_turn is None and (engine or configured_engine) == "darwin" and route is None:
             darwin_verifier = pinned_verifier_arguments(require_check, check_tail_lines, check_timeout)
         else:
             record_turn |= resume_turn is None
     required_edit_paths = None
+    darwin_edit_paths = None
     if require_edit:
         from wairu.sessions.required_edits import prepare_edit_paths
 
-        if resume_turn is not None or preview_context or engine not in (None, "lite"):
-            print("Error: --require-edit requires a new recorded Lite turn.", file=sys.stderr)
+        if resume_turn is not None or preview_context or engine not in (None, "lite", "darwin"):
+            print("Error: --require-edit requires a new recorded Lite or Darwin turn.", file=sys.stderr)
             return EXIT_FATAL
         try:
             required_edit_paths = prepare_edit_paths(Path.cwd(), require_edit)
         except (OSError, RuntimeError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return EXIT_FATAL
-        engine, record_turn = "lite", True
+        engine, record_turn = ("darwin" if (engine or configured_engine) == "darwin" else "lite"), True
+        if engine == "darwin":
+            if darwin_verifier is None:
+                print("Error: Darwin --require-edit requires a local --require-check command.", file=sys.stderr)
+                return EXIT_FATAL
+            darwin_edit_paths, required_edit_paths = required_edit_paths, None
     # On --resume-turn these three become assertions of the exact values saved
     # in the recorded opening; no new check fields are computed from live config.
     if reserve_check_round and resume_turn is None and (require_check is None or preview_context):
@@ -931,7 +937,7 @@ def print_command(
             print("Error: Headless Darwin private Council requires its own --council-budget.", file=sys.stderr)
             return EXIT_FATAL
         if any((route, preview_context, spec_workflow_scope,
-                pin_task, allow_steering, review_tools, require_edit,
+                pin_task, allow_steering, review_tools,
                 retry_read_timeout, reserve_check_round)):
             print("Error: These Lite turn options are unavailable for recorded Darwin turns.", file=sys.stderr)
             return EXIT_FATAL
@@ -953,7 +959,7 @@ def print_command(
             }) if allow_questions else None
             verifier_supervision = (
                 {**verifier_supervision_fields(protocol_section or {}),
-                 **verifier_edit_observation_fields(protocol_section or {})}
+                 **(verifier_edit_observation_fields(protocol_section or {}) if darwin_edit_paths is None else {})}
                 if darwin_verifier and resume_turn is None else {}
             )
         except ValueError as exc:
@@ -964,6 +970,7 @@ def print_command(
             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             policy=(permission_mode, policy_tools), authority_fields=authority_fields, route_hint=(provider, model),
             verifier_supervision=verifier_supervision,
+            verify_after_edits=darwin_edit_paths,
             question_policy=question_policy,
             pause_policy=pause_policy,
             retry_provider_at=retry_provider_at, keep_journal_open=keep_coding_journal_open,
@@ -2076,6 +2083,8 @@ async def _run_headless(
                     enabled = recorded_config.setdefault(setting, effect_recovery)
                     if type(enabled) is not bool or (enabled and not effect_recovery):
                         raise ValueError(f"{setting} requires a boolean and a supporting Darwin runtime.")
+                if (darwin_opening or {}).get("verify_after_edits") and not recorded_config["headless_observe_file_edits"]:
+                    raise ValueError("Darwin --require-edit requires native file-edit observation.")
                 recorded_config["retire_stale_tool_sources"] = source_history_enabled(
                     recorded_config, CognitiveCycle, observe_edits=recorded_config["headless_observe_file_edits"],
                 )

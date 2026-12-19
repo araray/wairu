@@ -622,10 +622,7 @@ async def resume_recorded_darwin(
         if not latest.paused:
             await restore_verifier_job(latest)
         if latest.opening.get("verify_after_edits"):
-            gate = DarwinEditGate(latest)
-            if (not await gate.close_from_pass() and latest.extra.get("final_ready")
-                    and latest.extra["state"].get("termination_reason") == "verified_edits"):
-                raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
+            await DarwinEditGate(latest).close_from_pass()
         if (payload := latest.recover_completion()) is not None:
             return await _finish_recovered_darwin(session, latest, payload)
         authority_matches = latest.opening["authority"] == _authority(session)
@@ -670,7 +667,7 @@ async def resume_recorded_darwin(
 
 async def _resume_interactive_terminal_check(session, recording, moderation):
     from wairu.plugins.registry import workspace_plugin_config
-    from wairu.sessions.darwin_terminal_verifier import resume_terminal_verifier
+    from wairu.sessions.darwin_terminal_verifier import resume_local_verifier
     from wairu.sessions.trace_catalog import index_capture
 
     if started := getattr(session._ui, "darwin_turn_started", None):
@@ -685,7 +682,7 @@ async def _resume_interactive_terminal_check(session, recording, moderation):
         trace = await session._open_darwin_trace(turn_id=recording.writer.id)
         if trace is not None:
             await asyncio.to_thread(index_capture, recording.writer, trace.path, trace)
-        await resume_terminal_verifier(
+        await resume_local_verifier(
             recording, shell_config=plugins.get("shell"), provider_config=session._config,
             tool_policy=session._wairu_config_section("grimoire").get("tool_policy"), hooks=session._hook_runner,
             make_handler=partial(session._make_repl_darwin_tool_handler, moderation=lambda: moderation), trace=trace,

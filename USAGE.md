@@ -131,8 +131,8 @@ original limit and keep the existing approval and spending rules.
 
 Use `--require-edit PATH` with `wairu run` or `wairu -p` to require a
 settled native edit to an exact workspace file. Repeat the option for
-each file. The option enables Lite recording and uses the normal tool
-approval rules. If the model answers before making the required changes,
+each file. The option enables recording and uses the normal tool
+approval rules. In Lite, if the model answers before making the required changes,
 Wairu requests one correction within the turn's tool budget. A missing
 edit marks the outcome incomplete and returns exit code 11 in headless
 mode. Before closing a new turn, Wairu checks that the current files
@@ -145,6 +145,12 @@ When you use both options, Wairu checks the approved file images at
 verifier dispatch and settlement. A zero shell exit can still leave the
 required check superseded. The report names the affected paths and
 headless mode returns exit code 9 when the edits themselves are confirmed.
+
+In headless Darwin, combine `--require-edit PATH` with
+`--require-check COMMAND` to finish as soon as the exact named edits pass
+the host verifier. Wairu runs the check after all named files have
+approved edits. A failed check supplies the repair diagnostic before
+the model decides what to do next.
 
 When a tool group settles at the limit, Wairu asks for a final answer with
 tools disabled. That request asks the model to report verified results and

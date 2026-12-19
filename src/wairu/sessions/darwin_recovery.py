@@ -49,6 +49,8 @@ def _next_boundary(recording, snapshot):
             return "resume", "The verifier shell finished. Resume uses its original post-tool hook.", resume
         state = snapshot["verifier_job_state"]
         if state in ("queued", "running", "exited", "timed_out"):
+            if "candidate_sha256" in proof:
+                return "resume", f"The named edit verifier job is {state}. Resume uses that check and finishes if the edits pass.", resume
             if "iteration" in proof:
                 return "resume", f"The checkpoint verifier job is {state}. Resume delivers its result to Darwin's repair context.", resume
             return "resume", f"The approved verifier job is {state}. Resume uses its original command and result.", resume

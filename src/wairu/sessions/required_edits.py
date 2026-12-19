@@ -120,6 +120,10 @@ def required_edit_completion(turn):
     net_edits = _net_edits(turn, paths)
     if "required_edit_version" not in turn.opened:
         return {"required_edits": _report(paths, net_edits)}
+    return observed_edit_completion(paths, net_edits)
+
+
+def observed_edit_completion(paths, net_edits):
     observations = observe_edit_images(net_edits)
     return {"required_edits": _report(paths, net_edits, observations), "required_edit_observations": observations}
 
@@ -178,6 +182,10 @@ def valid_required_edit_completion(turn, body):
         return "required_edit_observations" not in body and body.get("required_edits") == required_edits_report(turn)
     paths = turn.opened["required_edit_paths"]
     net_edits = _net_edits(turn, paths)
+    return valid_observed_edit_completion(paths, net_edits, body)
+
+
+def valid_observed_edit_completion(paths, net_edits, body):
     observations = body.get("required_edit_observations")
     return (_valid_edit_observations(net_edits, observations)
             and body.get("required_edits") == _report(paths, net_edits, observations))

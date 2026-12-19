@@ -638,8 +638,8 @@ async def run_headless_darwin_turn(
         if recording.opening.get("verify_after_edits"):
             from wairu.sessions.darwin_edit_gate import DarwinEditGate
 
-            if interactive is None or required_check is None:
-                raise DarwinUnavailable("Verified edits require a recorded Darwin terminal and its saved verifier.")
+            if required_check is None:
+                raise DarwinUnavailable("Verified edits require the recorded Darwin verifier.")
             edit_gate = DarwinEditGate(recording)
             initial_context = "\n\n".join(filter(None, (initial_context, edit_gate.guidance())))
     decision_context = initial_context
@@ -821,7 +821,8 @@ async def run_headless_darwin_turn(
         if candidate is not None and not edit_gate.attempted(candidate):
             feedback = await edit_gate.verify(
                 candidate, required_check, manager._tool_manager, executed, iteration,
-                post_hook=interactive.verifier_post_hook,
+                post_hook=(interactive.verifier_post_hook if interactive is not None
+                           else getattr(hooks, "has_post_tool", False)),
             )
             state.invalidate_workspace_reads()
             if not await edit_gate.confirm(candidate):
@@ -831,13 +832,15 @@ async def run_headless_darwin_turn(
             settled = recording.extra
             state.final_answer = settled["state"]["final_answer"]
             state.termination_reason = settled["state"]["termination_reason"]
-            required_check.report.update(settled["check_report"])
+            required_check.report = dict(settled["check_report"])
             return True
         verdict = edit_gate.verdict.get("report", {}) if candidate is not None and edit_gate.attempted(candidate) else {}
         if verdict.get("status") == "passed":
             verdict = {}  # The byte check failed after the shell exit.
         if final or verdict.get("status") in ("denied", "blocked"):
             state.final_answer = "The required verifier did not confirm edits to " + ", ".join(edit_gate.paths) + "."
+            if interactive is None:
+                state.termination_reason = "unverified_edits"
             required_check.report = verdict or {"status": "missing", "command_sha256": required_check.report["command_sha256"]}
             snapshot = state.to_resume_snapshot(**checkpoint_limits)
             snapshot["final_answer"] = state.final_answer

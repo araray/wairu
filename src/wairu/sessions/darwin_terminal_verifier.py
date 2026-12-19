@@ -1,4 +1,4 @@
-"""Continue Darwin's saved terminal shell check without a model client."""
+"""Continue saved Darwin verifier jobs without a model client."""
 
 import asyncio
 import time
@@ -42,29 +42,40 @@ async def run_local_verifier(check, tool, *, session_id, make_handler, checkpoin
         raise ValueError(exc.detail or exc.reason) from None
 
 
+def _ready_for_local_verifier(recording, *, allow_paused):
+    saved = recording.extra
+    return (recording.pending and not saved.get("terminal_verified") and recording.opening.get("verifier_arguments")
+            and not recording.pending_question and (allow_paused or not recording.paused)
+            and recording.unconfirmed_provider_attempt is None
+            and len(recording.parent_attempts) <= recording.parent_phase_anchor
+            and not saved.get("pending_native_decision") and not saved.get("pending_approval")
+            and (saved.get("darwin_effect") or {}).get("state") not in {"started", "unknown"})
+
+
 def terminal_verifier_pending(recording, *, allow_paused=False) -> bool:
     saved = recording.extra
-    opening = recording.opening
-    if (not recording.pending or not saved.get("final_ready") or saved.get("terminal_verified")
-            or not saved.get("state", {}).get("final_answer") or not opening.get("verifier_arguments")
-            or opening.get("verify_after_edits") or recording.pending_question or (recording.paused and not allow_paused)
-            or recording.unconfirmed_provider_attempt is not None
-            or len(recording.parent_attempts) > recording.parent_phase_anchor
-            or saved.get("pending_native_decision") or saved.get("pending_approval")
-            or (saved.get("darwin_effect") or {}).get("state") in {"started", "unknown"}):
+    if (not _ready_for_local_verifier(recording, allow_paused=allow_paused)
+            or recording.opening.get("verify_after_edits") or not saved.get("final_ready")
+            or not saved.get("state", {}).get("final_answer")):
         return False
     if proof := pending_verifier_job(recording):
         return "iteration" not in proof
     return not saved.get("pending_verifier")
 
 
-async def resume_terminal_verifier(recording, *, shell_config, provider_config, tool_policy, hooks, make_handler, trace=None):
-    """Reapply the saved shell and approval policy under the caller's turn claim."""
+def local_verifier_pending(recording, *, allow_paused=False) -> bool:
+    if recording.opening.get("verify_after_edits"):
+        return bool(_ready_for_local_verifier(recording, allow_paused=allow_paused) and pending_verifier_job(recording))
+    return terminal_verifier_pending(recording, allow_paused=allow_paused)
+
+
+async def resume_local_verifier(recording, *, shell_config, provider_config, tool_policy, hooks, make_handler, trace=None):
+    """Recover an approved local job, or admit the final check, without a model client."""
     from wairu.plugins.rune_catalog import RuneCatalog
     from wairu.sessions.darwin_check import DarwinCompletionCheck
 
-    if not terminal_verifier_pending(recording):
-        raise ValueError("The turn has no terminal Darwin verifier to resume.")
+    if not local_verifier_pending(recording):
+        raise ValueError("The turn has no local Darwin verifier to resume.")
     if Path.cwd().resolve() != Path(recording.writer.workspace):
         raise ValueError("Resume the required Darwin verifier from its original workspace.")
     deadline = recording.opening.get("deadline")
@@ -81,7 +92,7 @@ async def resume_terminal_verifier(recording, *, shell_config, provider_config, 
         ) as tool:
             if pending_verifier_job(recording):
                 await restore_verifier_job(recording, shell=tool.handler.__self__, hooks=hooks)
-                if trace is not None and recording.extra.get("terminal_verified"):
+                if trace is not None and not recording.extra.get("pending_verifier"):
                     trace.receipt("effect.reconciled", recording.writer.tail)
                 return
 
