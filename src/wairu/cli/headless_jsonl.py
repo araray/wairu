@@ -366,7 +366,8 @@ class HeadlessJsonl:
         stall = self._worker_stalls.get(turn_id)
         if kind == "turn.opened":
             self._worker_stalls[turn_id] = ToolStallFrames()
-            self.emit("swarm.turn.opened", **origin)
+            carry = body.get("finding_carry")
+            self.emit("swarm.turn.opened", **origin, **({"retained_findings": len(carry["accepted"])} if carry else {}))
         elif kind == "turn.closed":
             self._worker_stalls.pop(turn_id, None)
             if evidence := body.get("read_evidence"):

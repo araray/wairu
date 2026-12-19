@@ -1274,14 +1274,22 @@ class SubagentRunner:
                 if checks_base(receipts):
                     historical = bool(receipts.steps or receipts.inflight is not None or receipts.closed is not None)
                     prompt = await asyncio.to_thread(base_check_prompt, receipts, prompt, historical=historical)
+                finding_carry = (receipts.opened.get("finding_carry") if exists
+                                 else await asyncio.to_thread(receipts.read_finding_carry))
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
+            retention = (
+                "\n\nWairu retains the already verified findings from this assignment. "
+                "Return the corrected entries for the remaining findings and end with GOAL_COMPLETE."
+                if finding_carry else ""
+            )
             if finding_guidance:
                 # Existing correction requests keep their admitted input. The
                 # refined prompt must reconstruct from the same verified report.
                 corrected = prompt + finding_guidance
-                if not exists or receipts.opened["prompt"] == corrected:
+                if not exists or receipts.opened["prompt"] == corrected + retention:
                     prompt = corrected
+            prompt += retention
             opening_reads = None
             if exists:
                 opening_reads = receipts.opened.get("required_edit_opening_read_rounds")
@@ -1424,6 +1432,7 @@ class SubagentRunner:
                     darwin_opening_sources=darwin_opening_sources,
                     required_edit_opening_read_rounds=opening_reads,
                     required_read_tool_repair=native_read_repair,
+                    finding_carry=finding_carry,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)
                                               if self._recorded_worker.engine is None else None),
@@ -1479,7 +1488,9 @@ class SubagentRunner:
                     evidence = await asyncio.to_thread(receipts.read_evidence)
                     result.read_evidence = evidence
                 if self._recorded_worker.finding_policy is not None and complete and evidence and evidence["verified"]:
-                    result.finding_evidence = await asyncio.to_thread(receipts.finding_evidence, result.response_text)
+                    result.response_text, result.finding_evidence = await asyncio.to_thread(
+                        receipts.checked_findings, result.response_text,
+                    )
                 capped = (receipts.tool_round_limit_reached is not None and not result.tool_stop
                           and not result.output_truncated)
                 escalation = worker_escalation(result.response_text)

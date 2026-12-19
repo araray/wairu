@@ -155,6 +155,7 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
             if not result.read_evidence["verified"]:
                 raise _UnfinishedReply("The saved reply did not complete the required reads")
         if worker.finding_policy is not None:
+            answer = turn.assemble_finding_answer(answer)
             result.finding_evidence = turn._finding_evidence_in(db, answer)
             if not findings_pass(result.finding_evidence):
                 raise _UnfinishedReply("The saved reply did not complete the required findings")

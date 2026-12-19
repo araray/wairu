@@ -1401,6 +1401,8 @@ def validate_darwin_close(receipts, body):
     if phase == "cognitive.think":
         marker = "Final Answer:"
         text = text[len(marker):].strip() if text.startswith(marker) else ""
+    if body.get("read_evidence", {}).get("verified") and "finding_evidence" in body:
+        text = receipts.assemble_finding_answer(text)
     if (
         receipts.inflight is not None or phase not in {"cognitive.think", "cognitive.finalize"}
         or latest.get("calls") or latest.get("darwin_reply", {}).get("proposal_rejection")

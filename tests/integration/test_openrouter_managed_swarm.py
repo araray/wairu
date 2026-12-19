@@ -1408,6 +1408,90 @@ def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_s
 
 
 @_NEEDS_FORK
+def test_managed_swarm_retains_verified_findings_when_settling_a_correction_offline(coding, router_script, monkeypatch):
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_streams import RecordedWorkerTurn
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    invoke, _, budget, source, wire, accounting, _ = coding
+    quote = source.read_text().strip()
+    manifest = source.with_name("offline-correction.json")
+    manifest.write_text(json.dumps({
+        "description": "Verify the assignment and its line number",
+        "prompt_template": "Review {{item}}.",
+        "items": ["fixture.py"], "model": f"router-fixture:{MODEL}",
+        "member_required_reads": [[{"path": "fixture.py", "start": 1, "end": 1}]],
+        "member_required_findings": [{"checks": [
+            {"id": "location", "question": "What line contains the assignment?", "ranges": [1], "expected_value": 1},
+            {"id": "value", "question": "What integer did the file assign?", "ranges": [1], "expected_value": 0},
+        ], "correction_excerpt_bytes": 512}],
+    }))
+
+    def finding(key, value):
+        return {"id": key, "claim": key, "value": value, "citation": {"range": 1, "line": 1, "quote": quote}}
+
+    def respond(body):
+        if len(wire) == 1:
+            call = {"index": 0, "id": "inspect", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": json.dumps({"path": "fixture.py", "offset": 1, "limit": 1}),
+            }}
+            return 200, [({"tool_calls": [call]}, "tool_calls")]
+        if len(wire) == 2:
+            rows = [finding("location", 1), finding("value", 7)]
+        else:
+            assert len(wire) == 3 and "retains the already verified findings" in body["messages"][-1]["content"]
+            rows = [finding("value", 0)]
+        return 200, [({"content": json.dumps({"findings": rows}) + "\nGOAL_COMPLETE"}, "stop")]
+
+    router_script["respond"] = respond
+    verify = ToolDispatcher._require_coding_settlement
+
+    async def stop_after_saved_correction(self, spend, receipts):
+        await verify(self, spend, receipts)
+        if isinstance(receipts, RecordedWorkerTurn) and receipts.iteration == 1:
+            assert len(wire) == len(accounting) == 3
+            os._exit(74)
+
+    with monkeypatch.context() as cut:
+        cut.setattr(ToolDispatcher, "_require_coding_settlement", stop_after_saved_correction)
+        process = multiprocessing.get_context("fork").Process(
+            target=invoke, args=("swarm", "run", "--budget", budget, "--manifest", str(manifest)),
+        )
+        process.start()
+        try:
+            process.join(90)
+            assert process.exitcode == 74
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("Offline findings settlement contacted a provider")
+
+    monkeypatch.delenv("WAIRU_FIXTURE_TOOL_KEY")
+    monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", unavailable)
+    router_script.update(respond=unavailable, on_catalog=unavailable, on_model_catalog=unavailable, on_accounting=unavailable)
+    journal, workspace = default_journal(), str(Path.cwd())
+    [stream] = journal.streams(workspace, "swarm")
+    roster = read_swarm(journal, workspace, stream["id"])
+    ledger = BudgetLedger(journal, workspace)
+    charges = ledger.status(budget, attempts=True)
+    assert len(charges["attempts"]) == 3 and charges["held"] == 0
+    settled = invoke("swarm", "resume", stream["id"], "--generation", "1", "--settle", "--at", str(roster["through_seq"]))
+    assert settled.exit_code == 0, (settled.output, settled.exception)
+    result = json.loads(settled.stdout)["members"][0]["result"]
+    assert result["iterations"] == 2 and result["ok"]
+    assert [(row["id"], row["checked_value"]) for row in result["finding_evidence"]["findings"]] == [
+        ("location", 1), ("value", 0),
+    ]
+    assert ledger.status(budget, attempts=True) == charges
+
+
+@_NEEDS_FORK
 @pytest.mark.parametrize("boundary", ["published", "charged-draft", "changed-checkout"])
 def test_managed_swarm_publishes_a_checked_writer_offline(coding, router_script, monkeypatch, boundary):
     import subprocess

@@ -479,6 +479,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     limit_reasons = {}
     reverted_edits = []
     findings = {}
+    finding_carry = None
     draft_source = admitted_draft_check(manifest, worker.member)
     phases = {}
     skipped = {}
@@ -488,10 +489,15 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     inherited_instructions = 0
 
     def bound_rows():
-        nonlocal previous_cut, legacy_roster, inherited_instructions
+        nonlocal previous_cut, legacy_roster, inherited_instructions, finding_carry
         for row in rows:
             if row["kind"] == "turn.opened" and isinstance(selection := row["body"].get("inherited_operator_instructions"), list):
                 inherited_instructions = len(selection)
+            if row["kind"] == "turn.opened" and "finding_carry" in row["body"]:
+                carry = row["body"]["finding_carry"]
+                if not worker_turn._valid_finding_carry(carry):
+                    raise ValueError("Invalid findings carry in the worker timeline")
+                finding_carry = {"turn": carry["turn"], "sequence": carry["sequence"], "retained": len(carry["accepted"])}
             if reopens_text and row["kind"] == WORKER_COMPACTION_EVENT:
                 legacy_roster = legacy_roster or inherited_saved_text_roster(previous_cut, row["body"]) is not None
                 previous_cut = row["body"]
@@ -673,6 +679,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entries[sequence]["output_truncated"] = True
     for sequence, report in findings.items():
         entries[sequence]["required_findings"] = report
+    if finding_carry is not None:
+        entries[1]["finding_carry"] = finding_carry
     for sequence in reverted_edits:
         entries[sequence]["required_edit_reverted"] = True
     fresh = manifest.get("fresh_draft_checks", {}).get(str(worker.member), {})

@@ -202,10 +202,16 @@ def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, stop_bef
                 assert source in replacement.native_feedback(messages, "read-fixture")[-1][1]
             else:
                 assert "literal_not_verified" in messages[-1]["content"] and source in messages[-1]["content"]
+                assert "retains the already verified findings" in messages[-1]["content"]
             finding = {"id": "declaration", "claim": "The first line declares a function.",
                        "citation": {"range": 1, "line": 1, "quote": source},
                        "value": "fixture_declaration" if step == 3 else source}
-            return json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+            location = {"id": "location", "claim": "The declaration is on line one.",
+                        "citation": {"range": 1, "line": 1, "quote": source}, "value": 1}
+            if step == 3:
+                location["citation"]["byte_offset"] = 1
+            report = [finding] if step == 3 and stop_before_result else [finding, location]
+            return json.dumps({"findings": report}) + "\nGOAL_COMPLETE"
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -218,8 +224,12 @@ def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, stop_bef
         "model": f"deepseek:{replacement.MODEL}",
         "member_required_reads": [[{"path": "evidence.py", "start": 1, "end": 1}]] * len(assignments),
         "member_required_findings": [{
-            "checks": [{"id": "declaration", "question": "Give the exact identifier on line one.",
-                        "ranges": [1], "literal": "fixture_declaration"}],
+            "checks": [
+                {"id": "declaration", "question": "Give the exact identifier on line one.",
+                 "ranges": [1], "literal": "fixture_declaration"},
+                {"id": "location", "question": "Give the line number of the declaration.",
+                 "ranges": [1], "expected_value": 1},
+            ],
             "correction_excerpt_bytes": 512,
         }, *([None] * (len(assignments) - 1))],
     }), encoding="utf-8")
@@ -272,6 +282,9 @@ main()
     assert report["generation"] == (2 if stop_before_result else 1) and report["required_evidence_retry_turns"] == 1
     corrected, *other = report["members"]
     assert corrected["state"] == "completed" and corrected["result"]["iterations"] == 2
+    declaration, location = corrected["result"]["finding_evidence"]["findings"]
+    assert declaration["value"] == "fixture_declaration"
+    assert location["checked_value"] == 1 and location["citation"] == {"range": 1, "line": 1, "quote": source}
     if stop_before_result:
         assert not other and reviewer.calls == {"repair-finding": 3}
         return

@@ -62,10 +62,13 @@ from wairu.sessions.swarm_inbox import (
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evidence
 from wairu.sessions.swarm_findings import (
+    accepted_findings,
     check_findings,
     finding_completion,
     findings_pass,
     member_finding_policy,
+    merge_accepted_findings,
+    valid_accepted_findings,
     valid_finding_report,
 )
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
@@ -538,6 +541,8 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
+            if "finding_carry" in body and not self._valid_finding_carry(body["finding_carry"]):
+                raise ValueError("The worker opening has an invalid findings carry")
             version = guarded_worker_context_version(body)
             profile_version = coding_opening_profile_version(body)
             tool_schema = {key: body[key] for key in TOOL_SCHEMA_FIELDS & body.keys()}
@@ -831,13 +836,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 validate_darwin_close(self, body)
             elif "darwin_host_handoff" in body or "darwin_limit_reason" in body:
                 raise ValueError("A hosted handoff or finalization reason requires a Darwin worker")
-            report = body.get("finding_evidence")
-            should_check = (self.worker.finding_policy is not None and not body.get("tool_stop")
-                            and not body.get("output_truncated") and body.get("read_evidence", {}).get("verified")
-                            and finding_completion(body["response"], self.worker.finding_policy) is not None)
-            if ((should_check and not valid_finding_report(report, self.worker.finding_policy, body["response"]))
-                    or (not should_check and "finding_evidence" in body)):
-                raise ValueError("Invalid required finding evidence in the worker turn")
+            self._validate_finding_close(body)
         if kind == "turn.closed" and "draft_repair" in body:
             from wairu.sessions.swarm_draft_checks import valid_draft_repair_pin
 
@@ -987,10 +986,78 @@ class RecordedWorkerTurn(CodingReceipts):
     def _read_evidence_in(self, db):
         return check_required_reads(self.worker.required_reads, required_read_proofs_in(db, self.worker))
 
-    def finding_evidence(self, response):
+    def read_finding_carry(self):
+        if self.iteration == 0 or self.worker.finding_policy is None:
+            return None
         with self.journal.transaction() as db:
             db.execute("BEGIN")
-            return self._finding_evidence_in(db, response)
+            return self._finding_carry_in(db)
+
+    def _valid_finding_carry(self, carry):
+        return (self.worker.finding_policy is not None and self.iteration > 0
+                and isinstance(carry, dict) and carry.keys() == {"turn", "sequence", "accepted"}
+                and carry["turn"] == self.worker.turn_id(self.iteration - 1)
+                and type(carry["sequence"]) is int and 0 < carry["sequence"] < 2**63
+                and valid_accepted_findings(carry["accepted"], self.worker.finding_policy, self.worker.required_reads))
+
+    def _finding_carry_in(self, db):
+        policy = self.worker.finding_policy
+        if policy is None or self.iteration == 0:
+            return None
+        previous = self.worker.turn_id(self.iteration - 1)
+        rows = {row["kind"]: row for row in db.execute(
+            """SELECT e.kind, e.seq, e.body FROM events e JOIN streams s ON e.stream=s.id
+               WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+               AND e.kind IN ('turn.opened', 'turn.closed')""", (previous, self.workspace, self.parent),
+        )}
+        if "turn.closed" not in rows:
+            return None
+        close = rows["turn.closed"]
+        closing = json.loads(close["body"])
+        opening = json.loads(rows["turn.opened"]["body"])
+        report = closing.get("finding_evidence")
+        retained = (opening.get("finding_carry") or {}).get("accepted", ())
+        if report is not None and not valid_finding_report(report, policy, closing["response"]):
+            raise ValueError("The prior worker turn has invalid findings")
+        if report is not None and findings_pass(report):
+            return None
+        accepted = {row["id"]: row for row in retained}
+        if report is not None:
+            accepted.update((row["id"], row) for row in accepted_findings(report))
+        if not accepted:
+            return None
+        carry = {"turn": previous, "sequence": close["seq"],
+                 "accepted": [accepted[check["id"]] for check in policy["checks"] if check["id"] in accepted]}
+        if not self._valid_finding_carry(carry):
+            raise ValueError("The prior worker turn did not supply usable verified findings")
+        return carry
+
+    def assemble_finding_answer(self, response):
+        if not (carry := self.opened.get("finding_carry")):
+            return response
+        policy = self.worker.finding_policy
+        return merge_accepted_findings(
+            response, carry["accepted"], policy["checks"], policy=policy, completion_required=True,
+        )
+
+    def _validate_finding_close(self, body):
+        policy = self.worker.finding_policy
+        checking = (policy is not None and not body.get("tool_stop") and not body.get("output_truncated")
+                    and body.get("read_evidence", {}).get("verified")
+                    and finding_completion(body["response"], policy) is not None)
+        if ((checking and not valid_finding_report(body.get("finding_evidence"), policy, body["response"]))
+                or (not checking and "finding_evidence" in body)):
+            raise ValueError("Invalid required finding evidence in the worker turn")
+        if checking and self.worker.engine is None and self.opened.get("finding_carry"):
+            latest = self.steps.get(max(self.steps, default=-1), {})
+            if body["response"] != self.assemble_finding_answer(latest.get("text", "")):
+                raise ValueError("The worker closure differs from its corrected findings answer")
+
+    def checked_findings(self, response):
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            answer = self.assemble_finding_answer(response)
+            return answer, self._finding_evidence_in(db, answer)
 
     def _finding_evidence_in(self, db, response):
         return check_findings(db, self.worker.finding_policy, self.worker.required_reads,
@@ -1397,7 +1464,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    compact_tool_annotations=None, require_guarded_opening_input=False,
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
-                   required_read_tool_repair=False) -> None:
+                   required_read_tool_repair=False, finding_carry=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
@@ -1547,6 +1614,7 @@ class RecordedWorkerTurn(CodingReceipts):
             ) else {}),
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
             **({"required_read_tool_repair": True} if required_read_tool_repair else {}),
+            **({"finding_carry": finding_carry} if finding_carry is not None else {}),
             **({"compact_tool_annotations": compact_tool_annotations}
                if compact_tool_annotations is not None and self.worker.engine is None else {}),
             **({"feedback_assignment_bytes": feedback_assignment_bytes}
@@ -1680,6 +1748,9 @@ class RecordedWorkerTurn(CodingReceipts):
             self.worker.require_current(db)
             if before_insert is not None:
                 before_insert(db)
+            if kind == "turn.opened" and "finding_carry" in body:
+                if body["finding_carry"] != self._finding_carry_in(db):
+                    raise JournalConflict("The prior closed worker findings changed before correction")
             if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
                 attempt = self._budget_wait_attempt(body)
                 if self.worker.workflow_review_file is None or self._has_charge(db, attempt):
@@ -1709,9 +1780,11 @@ class RecordedWorkerTurn(CodingReceipts):
                     raise JournalConflict("The checked draft changed before the repair handoff")
             if kind == "turn.closed" and "read_evidence" in body and body["read_evidence"] != self._read_evidence_in(db):
                 raise JournalConflict("Required read evidence changed before worker settlement")
-            if (kind == "turn.closed" and "finding_evidence" in body
-                    and body["finding_evidence"] != self._finding_evidence_in(db, body["response"])):
-                raise JournalConflict("Required finding evidence changed before worker settlement")
+            if kind == "turn.closed":
+                self._validate_finding_close(body)
+                if ("finding_evidence" in body
+                        and body["finding_evidence"] != self._finding_evidence_in(db, body["response"])):
+                    raise JournalConflict("Required finding evidence changed before worker settlement")
 
         try:
             await super().add(kind, key, before_insert=authorize, **body)

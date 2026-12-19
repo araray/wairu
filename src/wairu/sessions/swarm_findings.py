@@ -97,13 +97,32 @@ def accepted_findings(report):
     return findings
 
 
-def merge_accepted_findings(response, accepted, checks):
+def merge_accepted_findings(response, accepted, checks, *, policy=None, completion_required=False):
     """Use the draft's verified entries while the provider supplies the failed entries."""
-    if not accepted or (findings := _report(response, completion_required=False)) is None:
+    if not accepted or (findings := _report(response, policy, completion_required=completion_required)) is None:
         return response
     findings.update((row["id"], row) for row in accepted)
     ordered = [findings.pop(check["id"]) for check in checks if check["id"] in findings]
-    return _dump({"findings": [*ordered, *findings.values()]})
+    report = _dump({"findings": [*ordered, *findings.values()]})
+    return f"{report}\n{GOAL_COMPLETE}" if completion_required else report
+
+
+def valid_accepted_findings(rows, policy, ranges):
+    if not isinstance(rows, list) or not 0 < len(rows) <= len(policy["checks"]):
+        return False
+    checks = {check["id"]: check for check in policy["checks"]}
+    seen = set()
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(key := row.get("id"), str)
+                or key in seen or key not in checks or _corrections(row, checks[key], ranges)):
+            return False
+        check = checks[key]
+        if "literal" in check and row.get("value") != check["literal"]:
+            return False
+        if "expected_value" in check and not _matches_expected(row.get("value"), check["expected_value"]):
+            return False
+        seen.add(key)
+    return True
 
 
 def finding_prompt(policy, ranges, review=None, *, completion_required=True):
