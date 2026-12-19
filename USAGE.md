@@ -15430,6 +15430,12 @@ from each retained verifier stream. Zero carries the structured
 diagnostics alone. `--plan` reads the same evidence
 without contacting a provider or opening a turn.
 
+Recorded Python verifier failures can include workspace-relative source
+locations, exception types, and an identifier such as a missing
+attribute. These observations are available in JSONL tool results and
+remain in repair plans at `--diagnostic-bytes 0`. `[wairu.protocol].python_verifier_sites`
+can disable this capture for new turns.
+
 Repairs use the configured headless compaction watermarks. Without one,
 they use a 32 KiB estimated message watermark with four recent messages.
 `[wairu.compaction].repair_history_bytes` changes this fallback. Set it

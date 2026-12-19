@@ -899,7 +899,10 @@ def print_command(
         if type(preserve_responses_tool_cache) is not bool:
             raise ValueError("wairu.protocol.preserve_responses_tool_cache must be a boolean")
         if record_turn and resume_turn is None and effective_engine == "lite" and require_check:
+            from wairu.sessions.python_failure_sites import python_verifier_site_fields
+
             check_fields.update(verifier_supervision_fields(protocol_section or {}))
+            check_fields.update(python_verifier_site_fields(protocol_section or {}))
         if (record_turn and isinstance(settings, dict)
                 and (settings.get("reactive") or "max_context_retries" in settings)):
             from wairu.sessions.automatic_compaction import compaction_policy

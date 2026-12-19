@@ -240,11 +240,18 @@ def test_tail_text(data: bytes | bytearray, offset: int) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def test_prefix_text(data: bytes | bytearray, total: int) -> str:
+    if len(data) < total:
+        data = data.rpartition(b"\n")[0]
+    return data.decode("utf-8", errors="replace")
+
+
 class CapturedTestTails:
     """Bounded in-memory suffixes of the two native shell pipes."""
 
-    def __init__(self, downstream: ShellOutputSink | None = None) -> None:
+    def __init__(self, downstream: ShellOutputSink | None = None, *, capture_prefix=False) -> None:
         self._tails = {1: bytearray(), 2: bytearray()}
+        self._prefixes = {1: bytearray(), 2: bytearray()} if capture_prefix else {}
         self._observed = {1: 0, 2: 0}
         self._downstream = downstream
 
@@ -266,6 +273,8 @@ class CapturedTestTails:
         return ShellPipeCapture(observe, capture.write)
 
     def _observe(self, fd: int, data: bytes) -> None:
+        if (prefix := self._prefixes.get(fd)) is not None and (room := TEST_TAIL_BYTES - len(prefix)):
+            prefix.extend(data[:room])
         tail = self._tails[fd]
         tail.extend(data[-TEST_TAIL_BYTES:])
         del tail[:-TEST_TAIL_BYTES]
@@ -283,6 +292,10 @@ class CapturedTestTails:
             for fd, name in ((1, "stdout"), (2, "stderr"))
             if self._observed[fd]
         }
+
+    def prefixes(self) -> dict[str, str]:
+        return {stream: test_prefix_text(self._prefixes[fd], self._observed[fd])
+                for fd, stream in ((1, "stdout"), (2, "stderr")) if self._prefixes.get(fd)}
 
 
 def _summary_counts(payload: dict, *, test_policy: ShellTestPolicy) -> dict:

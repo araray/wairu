@@ -2341,8 +2341,11 @@ class REPLSession:
                 if self.check_tail_lines is not None:
                     response_fields["required_check_tail_lines"] = self.check_tail_lines
             if "required_check" in response_fields:
+                from wairu.sessions.python_failure_sites import python_verifier_site_fields
+
                 response_fields.update(verifier_supervision_fields(protocol))
                 response_fields.update(verifier_edit_observation_fields(protocol))
+                response_fields.update(python_verifier_site_fields(protocol))
             if (not planning and schema is None and protocol.get("stream_tools") is True
                     and self._moderation_guard is None and self._recorded_budget is None):
                 response_fields["output_limit_redraft"] = output_limit_redraft_from_config(protocol)

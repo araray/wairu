@@ -7,10 +7,13 @@ import sys
 from pathlib import Path
 from threading import Lock
 
+import pytest
+
 from wairu.sessions.journal import SessionJournal
 
 
-def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
+@pytest.mark.parametrize("supervised", [False, True], ids=["inline", "supervised"])
+def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, supervised):
     from benchmarks import replacement as fixture
 
     workspace = tmp_path / "work"
@@ -25,7 +28,10 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
         '    print("later diagnostic before the recorded tail")\n'
         'print("secret=example-token-for-redaction")\n'
         'print({"old": "1 failed, 3 passed", "intermediate": "3 failed, 1 passed", "new": "4 passed"}[value], "in 0.01s")\n'
-        'raise SystemExit(0 if value == "new" else 3)\n'
+        'if value == "old":\n'
+        '    first_missing_value()\n'
+        'elif value != "new":\n'
+        '    later_missing_value()\n'
     )
     command = f"{shlex.quote(sys.executable)} verify.py"
     verify = {"command": command, "output_tail_lines": 1}
@@ -44,6 +50,7 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
                 text = json.dumps(body["messages"])
                 assert "initial diagnostic before the recorded tail" in text
                 assert "first attempt only" in text
+                assert "first_missing_value" in text
                 assert "example-token-for-redaction" not in text
                 return "partial-patch", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "intermediate"}
             if request == 7:
@@ -56,6 +63,8 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
             if request in (2, 5, 8):
                 return f"check-{request}", "run_command", verify
             assert request in (3, 6, 9)
+            if request in (3, 6):
+                assert "Observed Python failure locations" in json.dumps(body["messages"])
             return "The verifier passed." if request == 9 else "The verifier failed."
 
     with fixture.serve(script := Script()) as endpoint:
@@ -64,7 +73,8 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
             env["PYTHONPATH"] = source_path
         profile = Path(flags[1])
         profile.write_text(profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
-                           .replace('thinking="disabled"\n', ""))
+                           .replace('thinking="disabled"\n', "")
+                           + f"\nsupervise_required_check={str(supervised).lower()}\n")
         entry = Path(sys.executable).with_name("wairu")
 
         def run(args, expected):
@@ -79,6 +89,9 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
         original = json.loads(output)["turn_id"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         before = list(journal.replay(str(workspace), "coding", original))
+        shell = next(e["body"]["result"]["result"] for e in before
+                     if e["kind"] == "tool.result" and e["body"]["result"]["tool_name"] == "run_command")
+        assert ("job_id" in shell) is supervised
         plan, _ = run(["turn", "repair", original, "--plan"], 0)
         plan = json.loads(plan)
         assert plan["source"]["turn_id"] == original and plan["check"]["command"] == command
@@ -86,7 +99,13 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
         assert plan["headless_compaction"]["threshold_bytes"] == 32_768
         assert "diagnostic before the recorded tail" in plan["prompt"] and "example-token-for-redaction" not in plan["prompt"]
         compact, _ = run(["turn", "repair", original, "--plan", "--diagnostic-bytes", "0"], 0)
-        assert "diagnostic before the recorded tail" not in json.loads(compact)["prompt"]
+        compact_prompt = json.loads(compact)["prompt"]
+        assert "diagnostic before the recorded tail" not in compact_prompt
+        details = json.loads(compact_prompt.partition("Recorded verifier diagnostics (JSON data)\n")[2])
+        assert details["python_failure_sites"] == [
+            {"kind": "workspace_frame", "path": "verify.py", "line": 10, "exception": "NameError",
+             "symbol": "first_missing_value"},
+        ]
         assert len(script.requests) == 3 and (workspace / "answer.txt").read_text() == "old\n"
         hint, _ = run(["turn", "recovery", original], 0)
         assert f"turn repair {original} --plan" in hint.decode()
@@ -113,6 +132,7 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
         assert next_plan["task_turn_id"] == original and next_plan["source"]["turn_id"] == partial
         assert next_prompt.count("Recorded verifier diagnostics (JSON data)") == 1
         details = json.loads(next_prompt.partition("Recorded verifier diagnostics (JSON data)\n")[2])
+        assert [row["symbol"] for row in details["python_failure_sites"]] == ["later_missing_value"]
         assert details["reported_test_counts"]["pytest"]["stdout"] == {"failed": 3, "passed": 1}
         assert details["previous_verifier"]["source"] == plan["source"]
         assert details["previous_verifier"]["reported_test_counts"]["pytest"]["stdout"] == {"failed": 1, "passed": 3}

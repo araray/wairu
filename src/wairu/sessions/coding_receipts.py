@@ -1079,6 +1079,12 @@ class CodingReceipts(JournalWriter):
                 body["keep_verifier_attached"] is not True or body.get("supervise_required_check") is not True
             ):
                 raise ValueError("An attached verifier requires recorded supervision")
+            if "python_verifier_sites" in body and (
+                body["python_verifier_sites"] is not True or self.stream_category != "coding"
+                or version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
+                or not valid_check_command(body.get("required_check"))
+            ):
+                raise ValueError("Python failure sites require a recorded verifier")
             if "reserved_check_guidance" in body and (
                 version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
             ):
@@ -3538,6 +3544,22 @@ class CodingReceipts(JournalWriter):
                     or not valid_compiler_locations(payload["compiler_locations"])
                 ):
                     raise ValueError("Compiler error locations lack a settled failed native shell result")
+            if isinstance(payload := result.get("result"), dict) and "python_failure_sites" in payload:
+                from wairu.sessions.python_failure_sites import observes_python_verifier, valid_python_failure_sites
+
+                call = next((row for row in self.steps[body["step"]]["calls"] if row["id"] == result["call_id"]), None)
+                if (
+                    call is None or not observes_python_verifier(self, body["step"], call)
+                    or ("shell_completion" not in body and (
+                        not foreground_job or payload.get("status") != "exited"
+                        or body.get("executed") is not True or result.get("success") is not True
+                        or body.get("pending") is not None or key in self.results
+                    ))
+                    or payload.get("timed_out") is not False
+                    or type(payload.get("returncode")) is not int or payload["returncode"] <= 0
+                    or not valid_python_failure_sites(payload["python_failure_sites"])
+                ):
+                    raise ValueError("Python failure sites lack a settled failed native verifier result")
             if (result.get("tool_name") == "run_command" and isinstance(payload := result.get("result"), dict)
                     and "pytest_failure_details" in payload):
                 from wairu.sessions.pytest_output import valid_pytest_failure_details

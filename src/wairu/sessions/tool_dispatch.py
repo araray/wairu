@@ -2331,6 +2331,12 @@ def _format_result_value(tool_name: str, result: Any) -> str:
 
                 if valid_pytest_failure_details(details):
                     lines.extend(pytest_failure_detail_lines(details))
+            if tool_name == "run_command" and (sites := result.get("python_failure_sites")):
+                from wairu.sessions.python_failure_sites import valid_python_failure_sites
+
+                if valid_python_failure_sites(sites):
+                    lines.append("Observed Python failure locations (inspect current source): "
+                                 + json.dumps(sites, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
             if tool_name == "run_command" and (target_failure := result.get("pytest_target_failure")):
                 from wairu.sessions.pytest_output import pytest_target_failure_hint
 
@@ -10442,6 +10448,7 @@ class ToolDispatcher:
         from wairu.sessions.foreground_jobs import ForegroundCommand, capture_foreground_output
         from wairu.sessions.local_process import valid_output_tail_lines
         from wairu.sessions.process_jobs import DEFAULT_FOREGROUND_START_RETRIES, START_GRACE
+        from wairu.sessions.python_failure_sites import python_verifier_diagnostics
 
         tail_lines = call["arguments"].get("output_tail_lines", 0)
         key = receipts.call_key(step, call["id"])
@@ -10502,6 +10509,7 @@ class ToolDispatcher:
             spec_verifier_item=spec_item,
             require_attachment=require_attachment,
             workspace_shell=shell.workspace_shell,
+            python_verifier_diagnostics=python_verifier_diagnostics(receipts, step, call, shell.allowed_dirs),
         )
 
     @staticmethod
@@ -10628,6 +10636,7 @@ class ToolDispatcher:
             shell_resource_usage,
         )
         from wairu.sessions.shell_recovery import local_shell_proof
+        from wairu.sessions.python_failure_sites import python_verifier_diagnostics
         from wairu.sessions.test_output import CapturedTestTails, retain_test_observations
 
         if not _is_builtin_shell(tool):
@@ -10654,10 +10663,13 @@ class ToolDispatcher:
             if preview is not None:
                 preview.finish(resource_usage)
             if captured is not None:
+                tails = captured.text()
                 payload = retain_test_observations(
-                    payload, captured.text(), capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
+                    payload, tails, capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
                     test_policy=shell_test_summary_policy(policy),
                 )
+                if python_diagnostics:
+                    payload = python_diagnostics(payload, prefixes=captured.prefixes(), tails=tails)
             payload = await self._settled_shell_feedback(
                 receipts, tool.handler.__self__, arguments, payload, workspace_matches=workspace_matches,
             )
@@ -10697,7 +10709,11 @@ class ToolDispatcher:
 
             observed_paths = verification_inputs(item)
         policy = receipts.opened.get("host_tool_validation")
-        captured = CapturedTestTails() if eligible and policy in CAPTURED_TEST_COUNTS_POLICIES else None
+        call = {"name": "run_command", "id": call_id, "arguments": arguments}
+        python_diagnostics = (python_verifier_diagnostics(receipts, step, call, tool.handler.__self__.allowed_dirs)
+                              if workspace_matches else None)
+        captured = (CapturedTestTails(capture_prefix=bool(python_diagnostics))
+                    if eligible and (policy in CAPTURED_TEST_COUNTS_POLICIES or python_diagnostics) else None)
         cwd = None
         if (workspace_matches and saved_commands_enabled(receipts.coding_rolling_policy)
                 and (proof := receipts.effects.get(key, {}).get("proof"))

@@ -928,7 +928,7 @@ def shell_detached(tool_name: str, execution: dict) -> bool:
 
 
 def shell_result_summary(tool_name: str, execution: dict) -> dict:
-    """Project shell outcomes and retained output coordinates without exposing output content."""
+    """Project shell outcomes and bounded evidence without exposing raw output."""
     payload = execution.get("result")
     if tool_name != "run_command" or execution.get("success") is not True or not isinstance(payload, dict):
         return {}
@@ -941,6 +941,11 @@ def shell_result_summary(tool_name: str, execution: dict) -> dict:
         summary["state"] = state
     if isinstance(job := payload.get("job_id"), str) and job:
         summary["job_id"] = job
+    if sites := payload.get("python_failure_sites"):
+        from wairu.sessions.python_failure_sites import valid_python_failure_sites
+
+        if valid_python_failure_sites(sites):
+            summary["python_failure_sites"] = sites
     outputs = execution.get("output_artifacts")
     if isinstance(outputs, dict):
         fields = ("artifact_id", "observed_bytes", "retained_bytes", "gap")

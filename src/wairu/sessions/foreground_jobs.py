@@ -75,7 +75,8 @@ class ForegroundCommand:
     def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0,
                  capture_output=None, spill_minimum=None, capture_test_counts=False, capture_pytest_failures=False,
                  test_policy=ShellTestPolicy.STANDARD, defer_supervisor=False, verifier_edit_plan=None,
-                 spec_verifier_item=None, require_attachment=False, absolute_deadline=None, workspace_shell=None):
+                 spec_verifier_item=None, require_attachment=False, absolute_deadline=None, workspace_shell=None,
+                 python_verifier_diagnostics=None):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
@@ -94,6 +95,7 @@ class ForegroundCommand:
         self.require_attachment = require_attachment
         self.absolute_deadline = absolute_deadline
         self.workspace_shell = workspace_shell
+        self.python_verifier_diagnostics = python_verifier_diagnostics
         self.spec_verifier_item_sha256 = contract_digest(spec_verifier_item) if spec_verifier_item is not None else None
         self._shell_invocation = None
         self._startup_authority = None
@@ -194,8 +196,10 @@ class ForegroundCommand:
             **({"output_artifacts": artifacts} if artifacts else {}),
         }
         require_test_evidence = state.get("attachment_required") is True and result["returncode"] == 0
-        if (self.capture_test_counts or require_test_evidence) and status == "exited":
-            from wairu.sessions.test_output import TEST_TAIL_BYTES, retain_test_observations, test_tail_text
+        returncode = result["returncode"]
+        python_diagnostics = self.python_verifier_diagnostics if type(returncode) is int and returncode > 0 else None
+        if (self.capture_test_counts or require_test_evidence or python_diagnostics) and status == "exited":
+            from wairu.sessions.test_output import TEST_TAIL_BYTES, retain_test_observations, test_prefix_text, test_tail_text
 
             tails = {}
             for stream in clipped_streams:
@@ -216,6 +220,16 @@ class ForegroundCommand:
                 result, tails, capture_pytest_failures=self.capture_pytest_failures,
                 test_policy=self.test_policy,
             )
+            if python_diagnostics:
+                prefixes = {}
+                for stream in clipped_streams:
+                    try:
+                        page, data = self.jobs.read(self.job_id, stream, 0, TEST_TAIL_BYTES)
+                    except (OSError, ValueError, sqlite3.Error):
+                        continue
+                    if page["offset"] == 0:
+                        prefixes[stream] = test_prefix_text(data, state[f"{stream}_bytes"])
+                result = python_diagnostics(result, prefixes=prefixes, tails=tails)
         if self._shell_invocation is not None and status == "exited":
             from wairu.sessions.test_output import record_test_pipeline_exit
 
