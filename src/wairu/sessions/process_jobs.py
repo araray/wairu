@@ -320,8 +320,9 @@ class ProcessJobs:
         if data["state"] == "unknown" and startup_exit is not None:
             data["detail"] = "The supervisor exited before the foreground command started. Resume the turn to recover it."
             data["supervisor_exit_code"] = startup_exit
-            if "startup_retry_limit" in row.keys():
-                data["startup_retries_remaining"] = row["startup_retry_limit"] - row["startup_retries_used"]
+        if (data["state"] == "unknown" and "startup_retry_limit" in row.keys()
+                and self._unstarted_foreground(row) and self._startup_retryable(row)):
+            data["startup_retries_remaining"] = row["startup_retry_limit"] - row["startup_retries_used"]
         if include_sample and data["state"] in {"running", "stopping"} and "process_sample" in row.keys():
             if sample := self._fresh_process_sample(row["process_sample"]):
                 data["process_sample"] = sample
@@ -373,6 +374,12 @@ class ProcessJobs:
         if "launch_exit_code" in row.keys() and self._unstarted_foreground(row):
             return row["launch_exit_code"]
         return None
+
+    def _startup_retryable(self, row):
+        # The worker must claim this launch in begin before its saved deadline.
+        return self._supervisor_startup_exit(row) is not None or (
+            self._has_startup_policy(row) and row["launch_retry_at"] is not None and self._startup_expired(row)
+        )
 
     def _unstarted_swarm(self, row):
         return "swarm_review" in row.keys() and row["swarm_review"] is not None and self._unstarted(row)
@@ -607,7 +614,7 @@ class ProcessJobs:
             admitted_pipefail = os.name != "nt" and shell == shell_command_argv(command, pipefail=True)
             if not self._foreground_launch_needed(row):
                 return admitted_pipefail
-            if automatic and self._supervisor_startup_exit(row) is None:
+            if automatic and not self._startup_retryable(row):
                 return admitted_pipefail
             if not allow_launch:
                 raise JobError("Current shell policy blocks launching the queued command")

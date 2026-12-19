@@ -907,11 +907,14 @@ def test_supervisor_startup_timeout_survives_a_new_profile(tmp_path, supervisor_
     worker = ProcessJobs.for_worker(jobs.journal.path.parent)
     with worker.worker_lease(job):
         assert worker.begin(job, foreground_launch_at=expired_launch) is None
-    assert reopened.inspect(job)["state"] == "unknown"
-    reopened.resume_foreground(job, turn, command, allow_launch=True)
-    reopened.resume_foreground(job, turn, command, allow_launch=True)
+    expired = reopened.inspect(job)
+    assert expired["state"] == "unknown" and "supervisor_exit_code" not in expired
+    assert expired["startup_retries_remaining"] == 1
+    reopened.resume_foreground(job, turn, command, allow_launch=True, automatic=True)
+    reopened.resume_foreground(job, turn, command, allow_launch=True, automatic=True)
     assert supervisor_launches == [job, job]
-    assert reopened.inspect(job)["state"] == "queued"
+    retry = reopened.inspect(job)
+    assert retry["state"] == "queued" and retry["startup_retries_used"] == 1
     assert worker.foreground_start_wait(job, expired_launch) is None
     with worker.worker_lease(job):
         assert worker.begin(job, foreground_launch_at=expired_launch) is None
