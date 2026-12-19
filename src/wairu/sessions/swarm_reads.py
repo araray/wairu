@@ -649,6 +649,19 @@ def read_swarm_brief_sources(journal, workspace, batch, positions):
     return reports, len(rows) > READ_PAGE_SIZE
 
 
+def bounded_swarm_read_quotes(journal, workspace, batch, positions, read_bytes):
+    """Fit whole verified source quotes within the requested UTF-8 allowance."""
+    reports, page_limited = read_swarm_brief_sources(journal, workspace, batch, positions)
+    quotes = []
+    for report in reports:
+        quote = worker_read_quote(report)
+        size = len(quote.encode("utf-8")) + 2
+        if size <= read_bytes:
+            quotes.append(quote)
+            read_bytes -= size
+    return quotes, len(quotes) < len(reports), page_limited
+
+
 def _verify_feedback(receipt, content):
     if (not isinstance(content, bytes) or len(content) > MAX_ARCHIVED_READ_BYTES
             or hashlib.sha256(content).hexdigest() != receipt["feedback_sha256"]):

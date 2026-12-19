@@ -1628,6 +1628,10 @@ class CodingReceipts(JournalWriter):
                 body.get("swarm_result_reader") is not True or body["default_swarm_reviews"] is not True
             ):
                 raise ValueError("Invalid recorded background review profile")
+            if "swarm_result_sources" in body and (
+                body.get("swarm_result_reader") is not True or body["swarm_result_sources"] is not True
+            ):
+                raise ValueError("Invalid recorded swarm source reader")
             if "llmcore_bootstrap" in body and (
                 self.stream_category != "coding"
                 or (not body.get("parent_session") and not (body.get("headless_route") and body.get("budget_id")))
@@ -4670,7 +4674,8 @@ class CodingReceipts(JournalWriter):
                            else FLAT_SEARCH_OUTPUT_READER_VERSION),
             shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
             mcp_output=MCP_OUTPUT_VERSION,
-            **({"swarm_result_reader": True, "default_swarm_reviews": True} if "plan_policy" not in body else {}),
+            **({"swarm_result_reader": True, "default_swarm_reviews": True, "swarm_result_sources": True}
+               if "plan_policy" not in body else {}),
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,
         )

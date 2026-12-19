@@ -8,7 +8,7 @@ from uuid import UUID
 
 from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_reads import read_swarm_brief_sources, worker_read_quote
+from wairu.sessions.swarm_reads import bounded_swarm_read_quotes
 from wairu.sessions.swarm_view import (
     WorkerResultRef,
     clip_swarm_text,
@@ -86,21 +86,14 @@ def read_swarm_brief(journal, workspace, batch: str, members=(), *,
                        f"\nAssignment · {assignment}\n{excerpt}")
         lines.append(section)
     if read_bytes:
-        sources, more_sources = read_swarm_brief_sources(journal, workspace, batch, reported)
-        quotes = []
-        for report in sources:
-            quote = worker_read_quote(report)
-            size = len(quote.encode("utf-8")) + 2
-            if size <= read_bytes:
-                quotes.append(quote)
-                read_bytes -= size
+        quotes, budget_limited, page_limited = bounded_swarm_read_quotes(journal, workspace, batch, reported, read_bytes)
         if quotes:
             lines.extend(("Verified historical sources read by the selected workers", *quotes))
-        if len(quotes) < len(sources):
+        if budget_limited:
             lines.append("Additional archived source pages exceed the selected byte budget.")
         elif not quotes:
             lines.append("The selected reports have no archived reads confirmed in their result generations.")
-        if more_sources:
+        if page_limited:
             lines.append("More source pages are available in the worker read views.")
     return "\n\n".join(lines)
 

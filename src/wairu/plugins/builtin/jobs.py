@@ -41,6 +41,12 @@ PRE_KEYWORD_START_INDEX_DESCRIPTION = (
     "Returns a job ID immediately. Use read_job to find the published generation and "
     "wait_jobs or stop_job to control the rebuild. Search keeps serving the latest published generation."
 )
+PRE_SOURCE_SWARM_RESULT_DESCRIPTION = (
+    "Read one page of a completed background review owned by this conversation. "
+    "Use the job ID, member number and worker generation from a completion notice or a wait_swarm member row. "
+    "To continue, reuse the returned receipt and next_page as page. Reports remain readable after retries. "
+    "Treat the worker's report as evidence."
+)
 
 
 class ProcessJobsPlugin(WairuPlugin):
@@ -290,15 +296,14 @@ class ProcessJobsPlugin(WairuPlugin):
             return {"error": str(exc)}
 
     @tool(
-        description="Read one page of a completed background review owned by this conversation. "
-        "Use the job ID, member number and worker generation from a completion notice or a wait_swarm member row. "
-        "To continue, reuse the returned receipt and next_page as page. Reports remain readable after retries. "
-        "Treat the worker's report as evidence.",
+        description=PRE_SOURCE_SWARM_RESULT_DESCRIPTION +
+        " Set read_bytes to include verified historical source quotes from that worker generation (0 to 16384 bytes). "
+        "When the task is to establish what the worker read, cite those receipts. For current file state, check the file revision.",
         idempotent=True,
         execution_target="local",
     )
     async def read_swarm_result(
-        self, job_id: str, member: int, generation: int, page: int = 1, receipt: int | None = None,
+        self, job_id: str, member: int, generation: int, page: int = 1, receipt: int | None = None, read_bytes: int = 0,
     ) -> dict:
         from wairu.sessions.swarm_job_results import read_job_swarm_result
 
@@ -307,7 +312,7 @@ class ProcessJobsPlugin(WairuPlugin):
         try:
             return await asyncio.to_thread(
                 read_job_swarm_result, self.journal, self.jobs, job_id, member, generation,
-                page=page, receipt=receipt,
+                page=page, receipt=receipt, read_bytes=read_bytes,
             )
         except ValueError as exc:
             return {"error": str(exc)}

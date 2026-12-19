@@ -13,6 +13,8 @@ from wairu.sessions.process_jobs import (
     JobError,
     valid_job_wait_seconds,
 )
+from wairu.sessions.swarm_brief import check_brief_read_bytes
+from wairu.sessions.swarm_reads import bounded_swarm_read_quotes
 from wairu.sessions.swarm_receipts import (
     operator_settlement_offer,
     read_swarm,
@@ -41,7 +43,7 @@ def _admitted_roster(journal, workspace, binding):
     return read_swarm(journal, workspace, batch, include_result_sequences=True)
 
 
-def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None):
+def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None, read_bytes=0):
     """Read a completed finding by its original worker generation."""
     if type(member) is not int or not 1 <= member <= MAX_MEMBERS:
         raise JobError("Select a positive swarm member number")
@@ -50,6 +52,7 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
     if (type(page) is not int or page < 1
             or (receipt is not None and (type(receipt) is not int or not 0 < receipt < 2**63))):
         raise JobError("Select a positive result page and receipt")
+    check_brief_read_bytes(read_bytes, "read_bytes")
 
     binding = jobs.swarm_review(job_id)
     roster = _admitted_roster(journal, jobs.workspace, binding)
@@ -63,11 +66,16 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
         raise JobError("This worker generation has no completed finding")
     if receipt is not None and receipt != ref.receipt:
         raise JobError("The worker result receipt does not match the requested receipt")
-    # The model sees the finding only. Internal errors and the worker's
-    # transcript stay in their operator inspection surfaces.
+    # Internal errors and transcripts stay in the operator inspection surfaces.
     summary = attempt["result"].get("summary")
     view = worker_result_page(ref, {**attempt, "result": {"summary": summary}}, page)
-    return {**view.record(), "job_id": job_id, "next_page": page + 1 if page < view.count else None}
+    report = {**view.record(), "job_id": job_id, "next_page": page + 1 if page < view.count else None}
+    if read_bytes:
+        quotes, budget_limited, page_limited = bounded_swarm_read_quotes(
+            journal, jobs.workspace, ref.batch, [(member, generation)], read_bytes,
+        )
+        report["historical_sources"] = {"quotes": quotes, "budget_limited": budget_limited, "page_limited": page_limited}
+    return report
 
 
 def _selected_status(journal, jobs, job_id, binding, generation, members):

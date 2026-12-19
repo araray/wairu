@@ -1526,6 +1526,17 @@ def _swarm_review_admitted(definition, receipts):
     return plugin.commands_enabled or receipts.opened.get("default_swarm_reviews") is True
 
 
+def _recorded_swarm_result_definition(definition, receipts):
+    if (definition.name != READ_SWARM_RESULT or not _native_job_plugin(definition, READ_SWARM_RESULT)
+            or receipts.opened.get("swarm_result_sources")):
+        return definition
+    from wairu.plugins.builtin.jobs import PRE_SOURCE_SWARM_RESULT_DESCRIPTION
+
+    return replace(definition, description=PRE_SOURCE_SWARM_RESULT_DESCRIPTION, parameters={
+        name: schema for name, schema in definition.parameters.items() if name != "read_bytes"
+    })
+
+
 def _recorded_swarm_job_store(definition, receipts, hooks):
     if (receipts is None or not receipts.interactive or definition is None or not definition.requires_approval
             or (hooks and (hooks.has_pre_tool or hooks.has_post_tool))):
@@ -4074,7 +4085,7 @@ class ToolDispatcher:
                         if td.name not in SWARM_JOB_APPROVAL_TOOLS or not _native_job_plugin(td, td.name)
                         or (source is None and self.coding_loop and _recorded_swarm_job_store(td, receipts, self._hooks))]
         if receipts:
-            tool_entries = [(td, source) for td, source in tool_entries
+            tool_entries = [(_recorded_swarm_result_definition(td, receipts), source) for td, source in tool_entries
                             if _swarm_review_admitted(td, receipts) and (
                                 type(source) is not LocalCouncilConsult
                                 or ((receipts.interactive or receipts.opened.get("private_council_scope"))
