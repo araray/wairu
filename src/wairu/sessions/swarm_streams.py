@@ -1385,7 +1385,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
                    compact_tool_annotations=None, require_guarded_opening_input=False,
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
-                   feedback_assignment="", pool_input_limit=0, pool_input_policy=None) -> None:
+                   feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
@@ -1480,6 +1480,15 @@ class RecordedWorkerTurn(CodingReceipts):
         if self.worker.tool_schema:
             context.update(self.worker.tool_schema, tool_schema_profile_version=version)
             version = SWARM_TOOL_SCHEMA_TURN_VERSION
+        if register_capture is not None:
+            admit_context = context.get("before_insert")
+
+            def admit_with_capture(db):
+                if admit_context is not None:
+                    admit_context(db)
+                register_capture(db)
+
+            context["before_insert"] = admit_with_capture
         await self.add(
             "turn.opened", "", version=version,
             **({"guarded_worker_profile_version": self._receipt_version()} if guarded_context else {}),

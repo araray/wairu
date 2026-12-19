@@ -49,7 +49,7 @@ def interactive_trace_capture(session, args: str) -> str | None:
 async def capture_recorded_turn(
     receipts, directory: Path, *, worker=None, context=False, http=False, http_bodies=None, notice=None,
     opened: Callable[[Path | None], None] | None = None,
-    draft_context=None,
+    draft_context=None, worker_opening=False,
 ):
     from wairu.sessions.trace import TraceRecorder
 
@@ -76,15 +76,15 @@ async def capture_recorded_turn(
 
     exit_code = 1
     try:
-        if worker is not None:
+        if worker is not None and not worker_opening:
             from wairu.sessions.trace_catalog import index_worker_capture
 
             await index_worker_capture(receipts, path, recorder, worker)
-        elif receipts.interactive:
+        elif worker is None and receipts.interactive:
             from wairu.sessions.trace_catalog import index_capture
 
             await asyncio.to_thread(index_capture, receipts, path, recorder)
-        if notice is not None:
+        if notice is not None and not worker_opening:
             notice(f"Private trace {shlex.quote(str(path))}")
         if opened is not None:
             opened(path)
@@ -115,6 +115,22 @@ class WorkerCapture:
             receipts, self.directory, worker=receipts.trace_scope(),
             context=self.context, http=self.http, http_bodies=self.http_bodies, notice=self.notice,
         )
+
+    def announce(self, recorder):
+        if recorder is not None and self.notice is not None:
+            self.notice(f"Private trace {shlex.quote(str(recorder.path))}")
+
+    @asynccontextmanager
+    async def opening(self, receipts):
+        from wairu.sessions.trace_catalog import register_capture_at_worker_open
+
+        worker = {**receipts.trace_scope(), "after": 1}
+        async with capture_recorded_turn(
+            receipts, self.directory, worker=worker, context=self.context, http=self.http,
+            http_bodies=self.http_bodies, notice=self.notice, worker_opening=True,
+        ) as recorder:
+            register = register_capture_at_worker_open(receipts, recorder, worker) if recorder else None
+            yield recorder, register
 
 
 def operator_worker_capture(directory, http_bodies=None):

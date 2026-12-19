@@ -7,6 +7,7 @@ import logging
 import re
 import sqlite3
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from wairu.sessions.conversation_index import conversation_parent
@@ -56,11 +57,28 @@ def index_capture(receipts, path, recorder):
         logger.warning("Could not index private turn trace (%s)", type(exc).__name__)
 
 
+def _worker_capture_append(receipts, path, recorder, worker):
+    run, device, inode = recorder.capture_identity()
+    return partial(
+        receipts.journal.append_in_transaction, stream=run, workspace=receipts.workspace,
+        parent=worker["batch"], category=_WORKER_CATEGORY, expected_tail=0, command="open", kind=_OPENED,
+        body={"path": str(Path(path).absolute()), "turn": receipts.id, "device": device, "inode": inode, "worker": worker},
+    )
+
+
+def register_capture_at_worker_open(receipts, recorder, worker):
+    """Bind a trace prepared for the exact opening after its worker fence passes."""
+    worker = _worker_scope(worker)
+    if receipts.tail != 0 or worker != {**receipts.trace_scope(), "after": 1}:
+        raise ValueError("Trace capture differs from the pending worker opening")
+    return _worker_capture_append(receipts, recorder.path, recorder, worker)
+
+
 async def index_worker_capture(receipts, path, recorder, worker):
     """Bind a worker capture to its original workspace, turn and admitted generation."""
     try:
         worker = _worker_scope(worker)
-        run, device, inode = recorder.capture_identity()
+        append = _worker_capture_append(receipts, path, recorder, worker)
         journal = receipts.journal
 
         def write(db):
@@ -80,12 +98,7 @@ async def index_worker_capture(receipts, path, recorder, worker):
                         worker["member"], worker["origin"], worker["generation"],
                     )):
                 raise ValueError("Trace capture differs from its worker admission")
-            journal.append_in_transaction(
-                db, stream=run, workspace=receipts.workspace, parent=worker["batch"], category=_WORKER_CATEGORY,
-                expected_tail=0, command="open", kind=_OPENED,
-                body={"path": str(Path(path).absolute()), "turn": receipts.id, "device": device, "inode": inode,
-                      "worker": worker},
-            )
+            append(db)
 
         await journal.commit_receipt(write)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:

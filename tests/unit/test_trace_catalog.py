@@ -2,13 +2,19 @@
 
 import os
 import shutil
+import sqlite3
+import time
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.trace_capture import capture_recorded_turn
-from wairu.sessions.trace_catalog import conversation_trace
+from wairu.sessions.swarm_control import ensure_stop_table
+from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.sessions.swarm_streams import RecordedWorker
+from wairu.sessions.trace_capture import WorkerCapture, capture_recorded_turn
+from wairu.sessions.trace_catalog import conversation_trace, recorded_worker_captures
 
 
 async def capture(journal, directory, workspace, parent, turn):
@@ -21,6 +27,57 @@ async def capture(journal, directory, workspace, parent, turn):
         run, _, _ = recorder.capture_identity()
     assert len(journal.events(str(workspace), "coding", turn)) == 1
     return run
+
+
+@pytest.mark.parametrize("reject_opening", [False, True])
+async def test_native_worker_publishes_capture_and_opening_in_one_transaction(tmp_path, monkeypatch, reject_opening):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    batch = SwarmReceipts(journal, workspace, "parent")
+    capture = WorkerCapture(tmp_path / "traces")
+    with batch.claim():
+        await batch.record("open", "batch.opened", {
+            "version": 1, "description": "Review", "session_id": "parent", "items": ["alpha"],
+            "generation_deadline": time.time() + 900,
+        })
+        await batch.member_event(1, None, stream_origin=1)
+        worker = RecordedWorker(journal, workspace, "parent", batch.id, 1, 1, 1, None, None)
+        turn = worker.turn(0)
+        with journal.transaction(write=True) as db:
+            ensure_stop_table(db)
+            if reject_opening:
+                db.execute("""CREATE TRIGGER reject_opening BEFORE INSERT ON events
+                              WHEN NEW.kind='turn.opened'
+                              BEGIN SELECT RAISE(ABORT, 'opening rejected'); END""")
+
+        commits = 0
+        write_receipts = journal.write_receipts
+
+        @contextmanager
+        def count_commits(*args, **kwargs):
+            nonlocal commits
+            with write_receipts(*args, **kwargs) as db:
+                yield db
+            commits += 1
+
+        monkeypatch.setattr(journal, "write_receipts", count_commits)
+        async with turn.coordinate_interactive(keep_wal=None), capture.opening(turn) as (recorder, register):
+            run, _, _ = recorder.capture_identity()
+            assert not recorded_worker_captures(journal, workspace, batch.id)
+            outcome = pytest.raises(sqlite3.IntegrityError, match="opening rejected") if reject_opening else nullcontext()
+            with outcome:
+                await turn.open("Review alpha", "Review independently", 3, send_system=True,
+                                input_pin={"session": {"session_id": worker.session, "digest": None}, "store": "a" * 64},
+                                register_capture=register)
+            records = journal.streams(workspace, "swarm-turn")
+            found = recorded_worker_captures(journal, workspace, batch.id)
+            if reject_opening:
+                assert not records and not found and commits == 0
+            else:
+                assert len(records) == len(found) == commits == 1
+                [saved] = found
+                assert saved.binding.run_id == run and saved.binding.turn_id == turn.id
+                assert saved.binding.worker == turn.trace_scope()
 
 
 async def test_lookup_scopes_recent_and_exact_captures_and_keeps_receipt_cursors(tmp_path, monkeypatch):

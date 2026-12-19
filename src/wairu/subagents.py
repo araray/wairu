@@ -1237,6 +1237,7 @@ class SubagentRunner:
             require_repair_checkpoint,
         )
         from wairu.sessions.swarm_required_paths import worker_turn_path_images
+        from wairu.sessions.trace_capture import WorkerCapture
 
         receipts = self._recorded_worker.turn(iteration)
         def path_images():
@@ -1244,7 +1245,7 @@ class SubagentRunner:
 
         generation = self._recorded_worker.generation_budget
         receipts.cutoff = self._cutoff
-        async with receipts.coordinate_interactive(keep_wal=None):
+        async with receipts.coordinate_interactive(keep_wal=None), AsyncExitStack() as opening_capture:
             try:
                 exists = await asyncio.to_thread(receipts.load_if_started)
                 if checks_base(receipts):
@@ -1317,6 +1318,8 @@ class SubagentRunner:
                     raise UnsettledTurn("worktree_changed", "The required edit checkout changed before its focused retry")
             if repair_input is not None and not receipts.effects:
                 await asyncio.to_thread(require_repair_checkpoint, self._recorded_worker, repair_input)
+            capture = self._recorded_worker.capture
+            recorder = None
             if not exists:
                 pin = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 if previous_output is not None and pin != previous_output:
@@ -1369,9 +1372,13 @@ class SubagentRunner:
 
                 guarded_context = (dispatcher.worker_guarded_context_policy(protocol)
                                    if self._recorded_worker.guarded and self._recorded_worker.engine is None else {})
+                register_capture = None
+                if isinstance(capture, WorkerCapture):
+                    recorder, register_capture = await opening_capture.enter_async_context(capture.opening(receipts))
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
+                    register_capture=register_capture,
                     feedback_assignment=assignment.strip() if prompt else "",
                     output_limit=output_limit, response_token_reserve=reserve,
                     edit_focus_read_rounds=edit_focus_read_rounds,
@@ -1400,8 +1407,10 @@ class SubagentRunner:
                     ),
                     retry_argument_at_boundary=(False if retrying_boundary_argument else
                                                 (protocol or {}).get("worker_retry_argument_at_boundary", True)))
-            capture = self._recorded_worker.capture
-            async with capture(receipts) if capture else nullcontext() as recorder:
+                if isinstance(capture, WorkerCapture):
+                    capture.announce(recorder)
+                    capture = None
+            async with capture(receipts) if capture else nullcontext(recorder) as recorder:
                 if recorder and prefix:
                     recorder.select_worker_history(prefix)
                 with dispatcher.capture(recorder) if recorder else nullcontext():
