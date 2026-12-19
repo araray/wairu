@@ -1674,7 +1674,11 @@ CodingReceipts.add = stop_after_effect
                 def stopped():
                     result = peer.process.poll()
                     if result is None and select.select([peer.output], [], [], 0)[0]:
-                        peer.read("the pre-edit process cut")
+                        try:
+                            peer.read("the pre-edit process cut")
+                        except ValueError:
+                            # The PTY can close before poll sees the child's exit.
+                            result = peer.process.wait(timeout=2)
                     return None if result is None else (result,)
 
                 assert until(stopped, seconds=25) == (74,), script.failures
