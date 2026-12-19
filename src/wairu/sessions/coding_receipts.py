@@ -4996,7 +4996,9 @@ class CodingReceipts(JournalWriter):
                 or step != max(self.steps) or not check_reminder_needed(self)):
             return None
         finish = settled.get("stream_finish_reason") or settled.get("buffered_finish_reason")
-        if not settled.get("tool_rejection") and finish != "stop":
+        if finish == "length" or settled.get("truncated_tool_stream"):
+            return None
+        if finish != "stop" and not settled.get("tool_rejection"):
             return None
         return {
             "step": step, "model_result_sequence": self.step_sequences[step],
