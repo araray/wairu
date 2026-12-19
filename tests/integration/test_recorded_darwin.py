@@ -2802,7 +2802,8 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
                 assert "import './dependency';" not in current["tool_result"]["content"]
                 return f"Final Answer: {final}"
             assert current["tool_result"]["execution_success"] and new in current["tool_result"]["content"]
-            assert "sha256:" + hashlib.sha256(edited.read_bytes()).hexdigest() in current["tool_result"]["content"]
+            if not (plain and withhold_unverified):
+                assert "sha256:" + hashlib.sha256(edited.read_bytes()).hexdigest() in current["tool_result"]["content"]
             if repeat:
                 return "duplicate", "read_file_lines", current["action"]["arguments"]
             return f"Final Answer: {final}"
@@ -3044,6 +3045,11 @@ main()
     if plain:
         assert read["cursors"] == [{"path": str(edited), "expected_revision": "sha256:" + hashlib.sha256(original_bytes).hexdigest()}]
         assert edited.read_bytes().startswith((new + ending).encode())
+        if withhold_unverified:
+            refreshed = next(receipt for row in checkpoints for receipt in (row.get("numbered_source_history") or [])
+                             if receipt["call"] == "current")
+            assert refreshed["cursors"] == [{"path": str(edited),
+                                             "expected_revision": "sha256:" + hashlib.sha256(edited.read_bytes()).hexdigest()}]
     if retain_raw:
         pending = next(row["pending_read_observation"] for row in checkpoints if row.get("pending_read_observation"))
         assert old in pending["result"]["content"]

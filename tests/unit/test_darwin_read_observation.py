@@ -10,10 +10,12 @@ from llmcore.models import ToolCall, ToolResult
 
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, DarwinReadObservation
 from wairu.sessions.darwin_source_history import (
+    UNVERIFIED_HISTORY_POLICY,
     _bounded_grep_coordinates,
     grep_source_history_enabled,
     plain_source_history_enabled,
     source_history_enabled,
+    withhold_unverified_history,
 )
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.process_jobs import READ_SWARM_RESULT
@@ -39,6 +41,15 @@ def test_explicit_foreground_source_retirement_requires_projection_and_edit_obse
     assert not grep_source_history_enabled({"retire_grep_sources": False}, True)
     with pytest.raises(ValueError, match="requires retire_stale_tool_sources"):
         grep_source_history_enabled({"retire_grep_sources": True}, False)
+
+
+def test_unverified_restored_source_policy_requires_live_checks():
+    assert not withhold_unverified_history({}, live_checks=True)
+    assert withhold_unverified_history({UNVERIFIED_HISTORY_POLICY: True}, live_checks=True)
+    with pytest.raises(ValueError, match=UNVERIFIED_HISTORY_POLICY):
+        withhold_unverified_history({UNVERIFIED_HISTORY_POLICY: True}, live_checks=False)
+    with pytest.raises(ValueError, match=UNVERIFIED_HISTORY_POLICY):
+        withhold_unverified_history({UNVERIFIED_HISTORY_POLICY: "true"}, live_checks=True)
 
 
 def test_clipped_grep_projection_retains_whole_coordinates_within_budget(tmp_path):
