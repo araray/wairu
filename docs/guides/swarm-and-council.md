@@ -231,6 +231,11 @@ wairu swarm brief BATCH_ID               # synthesis prompt with exact receipts
 wairu swarm usage BATCH_ID --text        # tokens, charges, worker tool activity
 ```
 
+For a historical synthesis, `wairu swarm brief BATCH_ID --member 2@2
+--read-bytes 4096` prints the selected report with confirmed archived
+numbered reads and their revision and receipt. `/swarm brief` accepts
+the same options and stages an editable draft in AVUI.
+
 Usage shows recorded tool results and any rejected native tool proposals.
 An inline repair admission means the worker opened a correction in the
 same turn. Read the worker timeline to see how that correction ended.

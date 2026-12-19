@@ -1,12 +1,17 @@
 """Swarm synthesis keeps evidence tied to exact worker generations."""
 
+import json
+from types import SimpleNamespace
+
 import pytest
 from typer.testing import CliRunner
 
 from wairu.cli.commands.swarm import app
+from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_brief import read_swarm_brief, swarm_brief_command
 from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_view import WorkerResultRef
 from wairu.subagents import SubagentResult
 
@@ -78,3 +83,63 @@ async def test_large_swarm_brief_gives_every_worker_an_excerpt(tmp_path):
     assert all(f"Member {number} · generation 1 · completed · receipt #{number + 1}" in brief
                and f"> Finding {number}\n" in brief for number in range(1, 129))
     assert "page 1/2" in brief and "�" not in brief
+
+
+async def test_swarm_brief_attaches_only_confirmed_reads_from_the_selected_generation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr("wairu.sessions.swarm_brief.default_journal", lambda: journal)
+    batch = SwarmReceipts(journal, workspace, "reviewer")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": batch.parent, "description": "Deployment review",
+        "items": ["Release check", "Sibling"], "steering": 1,
+    })
+
+    def save_read(member, name, text, *, delivered=True):
+        path = tmp_path / name
+        path.write_text(text + "\n")
+        inbox = SimpleNamespace(journal=journal, workspace=workspace, batch=batch.id, parent=batch.parent,
+                                member=member, generation=batch.generation)
+        page = {"path": str(path), "offset": 1, "lines": [f"1|{text}"], "revision": byte_revision(path.read_bytes())}
+        result = {"tool_name": "read_file_lines", "success": True, "call_id": name, "result": page}
+        message = SimpleNamespace(id=name, content=json.dumps(page))
+        proof = prepare_reads(inbox, "session", "request", [result], [message])
+        if delivered:
+            [receipt] = proof[name]
+            observed = SimpleNamespace(message_id=name, request_id="request", call_id=name,
+                                       content_sha256=receipt["feedback_sha256"])
+            confirm_reads(inbox, proof, [observed], "response", {"provider": "test", "model": "reviewer"})
+
+    await batch.member_event(1, None)
+    await batch.member_event(2, None)
+    save_read(1, "old.md", "Old evidence")
+    save_read(2, "sibling.md", "Sibling evidence")
+    await batch.member_event(1, SubagentResult(ok=False, summary="Original report."))
+    await batch.member_event(2, SubagentResult(ok=True, summary="Sibling report."))
+    await batch.record("close", "batch.closed", {"state": "partial"})
+
+    batch.generation = 2
+    await batch.record("resume", "batch.resumed", {"ordinals": [1], "steering": 1})
+    await batch.member_event(1, None)
+    save_read(1, "staged.md", "Undelivered evidence", delivered=False)
+    save_read(1, "recovered.md", "Revised gate: déjà vu")
+    await batch.member_event(1, SubagentResult(ok=True, summary="Recovered report."))
+    await batch.record("close", "batch.closed", {"state": "completed"})
+    (tmp_path / "recovered.md").write_text("Changed working copy\n")
+
+    without_sources = read_swarm_brief(journal, workspace, batch.id, ["1@2"])
+    assert "Revised gate" not in without_sources
+    arguments = f'{batch.id} --member 1@2 --read-bytes 4096 --focus "Review the gate"'
+    brief = swarm_brief_command(arguments)
+    assert "> Recovered report." in brief and "> 1|Revised gate: déjà vu" in brief
+    assert all(text not in brief for text in ("Old evidence", "Sibling evidence", "Undelivered evidence", "Changed working copy"))
+    assert "Read ID " in brief and "File revision sha256:" in brief
+    old_brief = read_swarm_brief(journal, workspace, batch.id, ["1@1"], read_bytes=4096)
+    assert "> 1|Old evidence" in old_brief and "Revised gate" not in old_brief
+    too_small = read_swarm_brief(journal, workspace, batch.id, ["1@2"], read_bytes=10)
+    assert "exceed the selected byte budget" in too_small and "Revised gate" not in too_small
+    result = CliRunner().invoke(app, ["brief", batch.id, "--member", "1@2", "--read-bytes", "4096", "--focus", "Review the gate"])
+    assert result.exit_code == 0 and result.output == brief + "\n"
+    with pytest.raises(ValueError, match="0 to 16384"):
+        swarm_brief_command(f"{batch.id} --read-bytes 16385")
