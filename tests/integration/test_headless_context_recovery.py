@@ -2546,17 +2546,19 @@ next_main()
     assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == expected
 
 
-@pytest.mark.parametrize("enum_hints", [True, False], ids=["enum-hint", "legacy-hint"])
-def test_scoped_verifier_rejection_repairs_the_turn_after_restart(tmp_path, enum_hints):
+@pytest.mark.parametrize("policy", ["brief", "verbose", "generic"])
+def test_scoped_verifier_rejection_repairs_the_turn_after_restart(tmp_path, policy):
     from benchmarks import replacement as fixture
     from llmcore import LLMCore
     from wairu.host.service import HostService
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+    from wairu.sessions.tool_outcomes import BRIEF_ENUM_ARGUMENT_REPAIR
 
     if not getattr(LLMCore, "supports_tool_proposal_enum_constraints", False):
         pytest.skip("requires recorded enum-constraint diagnostics")
+    enum_hints = policy != "generic"
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     (workspace / "answer.txt").write_text("seed = 17\n")
@@ -2582,7 +2584,10 @@ def test_scoped_verifier_rejection_repairs_the_turn_after_restart(tmp_path, enum
             if step == 2:
                 correction = messages[-1]["content"]
                 assert ("`command` must be one of" in correction) is enum_hints
-                assert ("Use the advertised file or search tools" in correction) is enum_hints
+                assert ("If you were inspecting source, use `read_file_lines` instead." in correction) == (policy == "brief")
+                assert ("For verification, copy the exact command from the advertised schema." in correction) == (policy == "brief")
+                assert ("Use the advertised file or search tools" in correction) == (policy == "verbose")
+                assert ("To retry this tool" in correction) == (policy == "verbose")
                 assert "bad-shell" not in json.dumps(messages)
                 return "read-seed", "read_file_lines", {"path": "answer.txt", "limit": 1}
             assert "seed = 17" in fixture.native_feedback(messages, "read-seed")[-1][1]
@@ -2593,9 +2598,18 @@ def test_scoped_verifier_rejection_repairs_the_turn_after_restart(tmp_path, enum
 
     crash = """
 import os
+from wairu.cli.commands import print_cmd
 from wairu.cli.main import next_main
 from wairu.sessions.coding_receipts import CodingReceipts
 original = CodingReceipts.add
+
+if os.environ.get('WAIRU_FIXTURE_ENUM_VERBOSE') == '1':
+    options = print_cmd.foreground_argument_repair_options
+
+    def old_options(*args, **kwargs):
+        return {**options(*args, **kwargs), 'native_argument_enum_repair_hint': True}
+
+    print_cmd.foreground_argument_repair_options = old_options
 
 async def cut(self, kind, *args, **fields):
     await original(self, kind, *args, **fields)
@@ -2609,6 +2623,8 @@ next_main()
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
+        if policy == "verbose":
+            env["WAIRU_FIXTURE_ENUM_VERBOSE"] = "1"
         profile = Path(flags[1])
         base = profile.read_text() + "verifier_only_run_command=true\n"
         profile.write_text(base + f"native_argument_enum_repair_hint={str(enum_hints).lower()}\n")
@@ -2633,7 +2649,11 @@ next_main()
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
     turn = CodingReceipts(journal, str(workspace), turn_id)
     turn.load()
-    assert bool(turn.opened.get("native_argument_enum_repair_hint")) is enum_hints
+    opening_policy = turn.opened.get("native_argument_enum_repair_hint")
+    if policy == "brief":
+        assert opening_policy == BRIEF_ENUM_ARGUMENT_REPAIR
+    else:
+        assert opening_policy is (True if enum_hints else None)
     assert turn.steps[0]["calls"] == [] and "unexpected-effect" not in json.dumps(turn.steps)
     service = HostService(journal, str(workspace), read_only=True)
     attempt, = [row["sequence"] for row in read_tool_inventory(journal, str(workspace), turn_id)["attempts"] if row["step"] == 0]

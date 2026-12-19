@@ -153,6 +153,7 @@ MAX_TOOL_PROPOSAL_REPAIRS = 3
 TOOL_DIAGNOSIS_POLICIES = (DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY, *TOOL_SCHEMA_POLICIES)
 TOOL_SCHEMA_BOUND_RULES = ("minimum", "maximum")
 TOOL_SCHEMA_STRING_RULES = ("minLength", "maxLength", "pattern")
+BRIEF_ENUM_ARGUMENT_REPAIR = 2
 EXCLUSIVE_TOOL_REPAIR_POLICIES = (EXCLUSIVE_TOOL_REPAIR_POLICY, *TOOL_DIAGNOSIS_POLICIES)
 FLAT_TOOL_REPAIR_POLICIES = (FLAT_TOOL_REPAIR_POLICY, *EXCLUSIVE_TOOL_REPAIR_POLICIES)
 HOST_TOOL_VALIDATION_POLICIES = (LEGACY_HOST_TOOL_VALIDATION_POLICY, TYPED_HOST_TOOL_VALIDATION_POLICY,
@@ -330,7 +331,7 @@ def foreground_argument_repair_options(section, client=None):
         return {}
     return {"native_argument_repair_hint": hints,
             **({"native_argument_nested_repair_hint": True} if hints and nested else {}),
-            **({"native_argument_enum_repair_hint": True} if hints and enum
+            **({"native_argument_enum_repair_hint": BRIEF_ENUM_ARGUMENT_REPAIR} if hints and enum
                and getattr(client, "supports_tool_proposal_enum_constraints", False) is True else {})}
 
 

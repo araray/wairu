@@ -247,6 +247,7 @@ from wairu.sessions.tool_artifacts import (
 from wairu.sessions.tool_outcomes import (
     RESEARCH_EVIDENCE_FEEDBACK,
     format_research_evidence,
+    BRIEF_ENUM_ARGUMENT_REPAIR,
     CAPTURED_TEST_COUNTS_POLICIES,
     COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
@@ -4386,7 +4387,8 @@ class ToolDispatcher:
         if foreground_hints and getattr(self._llmcore, "supports_tool_proposal_string_constraints", False) is not True:
             raise UnsettledTurn("contract_changed", "The recorded argument diagnostics require a compatible llmcore")
         schema_strings = schema_fields and foreground_hints
-        schema_enums = bool(receipts and receipts.opened.get("native_argument_enum_repair_hint"))
+        enum_repair_policy = receipts.opened.get("native_argument_enum_repair_hint") if receipts else None
+        schema_enums = bool(enum_repair_policy)
         if schema_enums and (not schema_fields or getattr(self._llmcore, "supports_tool_proposal_enum_constraints", False) is not True):
             raise UnsettledTurn("contract_changed", "The recorded enum diagnostics require a compatible llmcore")
         include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, *FLAT_TOOL_REPAIR_POLICIES)
@@ -4491,7 +4493,7 @@ class ToolDispatcher:
                 if receipts.opened.get("native_argument_nested_repair_hint"):
                     runtime["native_argument_nested_repair_hint"] = True
             if schema_enums:
-                runtime["native_argument_enum_repair_hint"] = True
+                runtime["native_argument_enum_repair_hint"] = enum_repair_policy
             if worker_turn and worker_turn.opened.get("focused_revision_read_retry"):
                 runtime["focused_revision_read_retry"] = True
             if worker_turn and worker_turn.opened.get("focused_batch_anchor_read_retry"):
@@ -5504,6 +5506,17 @@ class ToolDispatcher:
                         elif issue := tool_rejection.get("issue"):
                             request_text += "\n" + format_tool_proposal_issue(issue)
                         issue = tool_rejection.get("issue", {})
+                        scoped_verifier_rejection = (
+                            verifier_opening and issue.get("tool") == "run_command"
+                            and any(item["path"] == ["command"] and item["rule"] == "enum"
+                                    for item in issue.get("violations", ()))
+                        )
+                        if scoped_verifier_rejection and enum_repair_policy == BRIEF_ENUM_ARGUMENT_REPAIR:
+                            request_text += "\n"
+                            if any(tool.name == "read_file_lines" for tool in llmcore_tools or ()):
+                                request_text += "If you were inspecting source, use `read_file_lines` instead. "
+                            request_text += "For verification, copy the exact command from the advertised schema."
+                            continue
                         if argument_hints and issue.get("violations"):
                             for tool in llmcore_tools or ():
                                 if tool.name == issue["tool"]:
@@ -5519,9 +5532,7 @@ class ToolDispatcher:
                                             "\nCopy `ref` exactly from a `saved_text` selector in the delivered evidence. "
                                             "If no selector was delivered, answer from the original tool results or read the current source."
                                         )
-                                    if (verifier_opening and tool.name == "run_command"
-                                            and any(item["path"] == ["command"] and item["rule"] == "enum"
-                                                    for item in issue["violations"])):
+                                    if scoped_verifier_rejection:
                                         request_text += (
                                             "\n`run_command` is reserved for the configured verification commands in its schema. "
                                             "Use the advertised file or search tools to inspect the workspace."

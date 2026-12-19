@@ -196,6 +196,7 @@ from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     shell_test_summary_policy,
+    BRIEF_ENUM_ARGUMENT_REPAIR,
     CAPTURED_TEST_COUNTS_POLICIES,
     COMPACT_RANGE_FEEDBACK_POLICIES,
     COMPILER_ERROR_LOCATIONS_POLICIES,
@@ -991,7 +992,11 @@ class CodingReceipts(JournalWriter):
             if "native_argument_enum_repair_hint" in body and (
                 self.stream_category != "coding" or "plan_policy" in body
                 or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
-                or body["native_argument_enum_repair_hint"] is not True or body.get("native_argument_repair_hint") is not True
+                or body.get("native_argument_repair_hint") is not True
+                or (body["native_argument_enum_repair_hint"] is not True and (
+                    type(body["native_argument_enum_repair_hint"]) is not int
+                    or body["native_argument_enum_repair_hint"] != BRIEF_ENUM_ARGUMENT_REPAIR
+                ))
             ):
                 raise ValueError("Invalid foreground enum repair policy")
             if "saved_text_requires_selector" in body and (
