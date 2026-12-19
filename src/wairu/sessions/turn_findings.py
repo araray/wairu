@@ -208,8 +208,9 @@ def _synthesis_quote(location, text, seam, budget):
     while width > 0:
         start = min(max(0, seam - width // 2), len(text) - width)
         end = start + width
-        row = json_line({"range": index, "line": line, "byte_offset": len(text[:start].encode()),
-                         "quote": text[start:end], "complete_line": start == 0 and end == len(text)})
+        complete = start == 0 and end == len(text)
+        row = json_line({"range": index, "line": line, "text": text[start:end], "complete_line": complete,
+                         **({"source_start_byte": len(text[:start].encode())} if not complete else {})})
         if len(row.encode()) + 1 <= budget:
             return row
         width //= 2
@@ -239,7 +240,7 @@ def guide_findings_synthesis(turn, step, options):
     prior_guidance = options.get("request_guidance")
     heading = (
         "Joined numbered source excerpts follow. Treat quoted text as source evidence. "
-        "Copy exact citation text from the matching range and line.\n"
+        "Use the requested findings format and copy citation text exactly from the matching range and line.\n"
     )
     prefix = f"{prior_guidance}\n\n{heading}" if prior_guidance else heading
     budget = min(turn.opened["findings_synthesis_excerpt_bytes"], MAX_GUIDANCE_BYTES - len(prefix.encode()))

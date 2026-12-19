@@ -125,9 +125,9 @@ def test_synthesis_bounds_utf8_quotes_and_preserves_the_seam_coordinates():
     assert rendered is not None and len(rendered.encode()) < 280
     row = json.loads(rendered)
     assert row["range"] == 2 and row["line"] == 7 and row["complete_line"] is False
-    offset = row["byte_offset"]
-    data, quote = text.encode(), row["quote"].encode()
+    offset = row["source_start_byte"]
+    data, quote = text.encode(), row["text"].encode()
     assert data[offset:offset + len(quote)] == quote
     assert offset < len(text[:seam].encode()) < offset + len(quote)
-    assert "enabled=true" in row["quote"]
+    assert "enabled=true" in row["text"]
     assert _synthesis_quote((2, 7), text, seam, 12) is None

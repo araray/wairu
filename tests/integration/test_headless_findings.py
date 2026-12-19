@@ -211,7 +211,7 @@ def test_headless_findings_recover_a_citation_across_observed_pages(tmp_path):
             [joined] = [json.loads(item) for message in body["messages"] if message["role"] == "user"
                         and "Joined numbered source excerpts" in message["content"]
                         for item in message["content"].splitlines() if item.startswith('{"range"')]
-            assert joined == {"range": 1, "line": 1, "byte_offset": 0, "quote": line, "complete_line": True}
+            assert joined == {"range": 1, "line": 1, "text": line, "complete_line": True}
             return json.dumps(response)
 
     crash = """
