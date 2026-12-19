@@ -2607,8 +2607,13 @@ class WairuAvui:
     def _add_swarm_findings(self, pages, hint):
         if any(page.state != "completed" for page in pages):
             return False
+        try:
+            excerpts = tuple(page.quote() for page in pages)
+        except ValueError as exc:
+            hint.set_text(str(exc))
+            return False
         return self._add_swarm_evidence(
-            (page.quote() for page in pages), hint,
+            excerpts, hint,
             "Review the saved swarm findings below and report what action the evidence supports.",
         )
 

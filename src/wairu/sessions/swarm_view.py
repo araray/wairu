@@ -489,6 +489,7 @@ class WorkerResultPage:
     usage_detail: str = ""
     verified_draft: dict | None = None
     worktree_writes: int | None = None
+    owner_only: bool = False
 
     @property
     def label(self) -> str:
@@ -497,6 +498,7 @@ class WorkerResultPage:
     def record(self) -> dict:
         return {"schema": _RESULT_SCHEMA, **self.ref.coordinates(), "state": self.state,
                 "page": self.number, "page_count": self.count, "text": self.text,
+                **({"results_audience": "owner"} if self.owner_only else {}),
                 **({"usage_detail": self.usage_detail} if self.usage_detail else {}),
                 **({"verified_draft": self.verified_draft} if self.verified_draft is not None else {}),
                 **({"worktree_writes": self.worktree_writes} if self.worktree_writes is not None else {})}
@@ -510,10 +512,13 @@ class WorkerResultPage:
         writes = (f"Confirmed worktree write operations · {self.worktree_writes}"
                   if self.worktree_writes is not None else "")
         summary = f"Worker summary\n{self.text}" if evidence or writes else self.text
-        return "\n\n".join(filter(None, (evidence, writes, self.usage_detail, summary)))
+        audience = "Owner-only finding" if self.owner_only else ""
+        return "\n\n".join(filter(None, (audience, evidence, writes, self.usage_detail, summary)))
 
     def quote(self) -> str:
         """Quote the reviewed page as evidence in an operator's draft."""
+        if self.owner_only:
+            raise ValueError("Owner-only findings are available for inspection. Select a shared finding to draft.")
         ref = self.ref
         header = (f"Saved swarm finding · batch {ref.batch} · member {ref.ordinal} · generation {ref.generation} "
                   f"· receipt {ref.receipt} · page {self.number}/{self.count}")
@@ -542,7 +547,10 @@ def decode_worker_result_page(data: dict, ref: WorkerResultRef, page: int) -> Wo
     writes = data.get("worktree_writes")
     if "worktree_writes" in data and (page != 1 or type(writes) is not int or writes < 0):
         raise ValueError("The host returned an invalid worktree write count.")
-    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"], usage, verdict, writes)
+    if "results_audience" in data and data["results_audience"] != "owner":
+        raise ValueError("The host returned an invalid worker result audience.")
+    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"], usage, verdict, writes,
+                            owner_only=data.get("results_audience") == "owner")
 
 
 def worker_result_ref(batch: str, ordinal: int, attempt: dict) -> WorkerResultRef | None:
@@ -588,7 +596,7 @@ def _worker_cost_summary(result: dict) -> str:
     return clip_swarm_text("Worker session · " + " · ".join(parts), 320) if parts else ""
 
 
-def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> WorkerResultPage:
+def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int, *, owner_only=False) -> WorkerResultPage:
     if (ref.generation, ref.receipt) != (attempt.get("generation", 1), attempt.get("result_sequence")):
         raise ValueError("The worker result receipt changed. Inspect the requested generation again.")
     output = worker_result_text(attempt["result"])
@@ -600,7 +608,8 @@ def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> Worker
                             output[offset:offset + _RESULT_PAGE_CHARS] or "The worker saved no report text.",
                             _worker_cost_summary(attempt["result"]) if page == 1 else "",
                             attempt["result"].get("verified_draft") if page == 1 else None,
-                            attempt["result"].get("worktree_writes") if page == 1 else None)
+                            attempt["result"].get("worktree_writes") if page == 1 else None,
+                            owner_only=owner_only)
 
 
 def select_worker_attempt(roster: dict, ordinal: int, generation: int | None) -> tuple[dict, dict]:
@@ -616,8 +625,8 @@ def select_worker_attempt(roster: dict, ordinal: int, generation: int | None) ->
 
 def read_worker_result_page(journal, workspace, ref: WorkerResultRef, page: int) -> WorkerResultPage:
     roster = read_swarm(journal, workspace, ref.batch, include_result_sequences=True)
-    _, attempt = select_worker_attempt(roster, ref.ordinal, ref.generation)
-    return worker_result_page(ref, attempt, page)
+    member, attempt = select_worker_attempt(roster, ref.ordinal, ref.generation)
+    return worker_result_page(ref, attempt, page, owner_only=member.get("results_audience") == "owner")
 
 
 @dataclass(frozen=True)
@@ -658,7 +667,8 @@ def _comparison_result(batch, roster, ordinal, generation, page, *, receipt=None
     route = f"Served by {instance}:{model}" if instance and model else ""
     reads = attempt.get("file_reads") or {}
     return ComparedWorkerResult(
-        worker_result_page(ref, attempt, page), clip_swarm_text(member["item"], 480),
+        worker_result_page(ref, attempt, page, owner_only=member.get("results_audience") == "owner"),
+        clip_swarm_text(member["item"], 480),
         clip_swarm_text(f"Role {role}", 160) if role else "", clip_swarm_text(route, 240),
         f"File reads · {reads['confirmed']} confirmed · {reads['unconfirmed']} unconfirmed" if reads else "",
     )
@@ -895,7 +905,7 @@ def swarm_result_report(journal, workspace, batch, ordinal, *, generation=None, 
             raise ValueError("No worker result recorded for the requested generation.")
         return f"{title}\nNo worker result recorded."
     ref = WorkerResultRef(batch, ordinal, attempt.get("generation", 1), recorded if receipt is None else receipt)
-    result = worker_result_page(ref, attempt, page)
+    result = worker_result_page(ref, attempt, page, owner_only=member.get("results_audience") == "owner")
     follow = None
     if (page == 1 and attempt is member and roster.get("submission") == "operator"
             and (member.get("result") or {}).get("transcript")
@@ -1131,7 +1141,7 @@ def project_swarm_view(batch, roster, *, owner_controls=False):
             if "result_sequence" in member:
                 failed_draft_receipts.append(member["result_sequence"])
         for finding in (member, *history):
-            if "result_sequence" in finding and completed_finding({
+            if member.get("results_audience") != "owner" and "result_sequence" in finding and completed_finding({
                 "state": finding["state"], "summary": (finding.get("result") or {}).get("summary"),
             }):
                 council_receipts.append(finding["result_sequence"])

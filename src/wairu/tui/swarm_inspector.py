@@ -189,7 +189,7 @@ class _WorkerResultView(Stack):
         completed = self.page.state == "completed"
         hints = [prefix, "←/→ pages" if self.page.count > 1 else "",
                  "[/] generations" if len(self.refs) > 1 else "", "p Edits" if self.edits else "",
-                 "a Draft page" if completed and self.stage else "",
+                 "a Draft page" if completed and self.stage and not self.page.owner_only else "",
                  self.review_label if completed and self.review else "",
                  self.checked_review_label if completed and self.page.verified_draft else "",
                  "f Follow up" if self.can_follow else "",

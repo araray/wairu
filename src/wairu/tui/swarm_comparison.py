@@ -64,8 +64,9 @@ class SwarmComparison(Stack):
         view = self.views[index]
         view.set_text(plain_output(self.reports[index].text()))
         view.scroll_to_line(0)
-        review = " · v council" if self.review else ""
-        draft = " · a draft both" if self.stage else ""
+        shareable = all(not report.page.owner_only for report in self.reports)
+        review = " · v council" if self.review and shareable else ""
+        draft = " · a draft both" if self.stage and shareable else ""
         self.hint.set_text(f"Tab switches · ←/→ pages · ↑/↓ scroll{review}{draft} · Esc back")
 
     def _key(self, context):

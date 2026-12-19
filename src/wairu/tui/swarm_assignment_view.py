@@ -10,7 +10,8 @@ from avui.widgets import Label, Stack, TextView, TextWrap
 class SwarmAssignmentView(Stack):
     def __init__(self, assignment, page, close, *, stage=None, finding=None):
         self.assignment, self.page, self.close = assignment, page, close
-        self.stage, self.finding = stage, finding
+        self.stage = stage
+        self.finding = finding if finding is not None and not finding.owner_only else None
         self.router, self.handlers = None, ()
         self.heading = Label("")
         self.body = TextView(WidgetConfig("swarm-assignment-body", focusable=True))
@@ -19,7 +20,7 @@ class SwarmAssignmentView(Stack):
         if stage is None:
             draft = ""
         else:
-            draft = " · a draft both" if finding else " · a draft page"
+            draft = " · a draft both" if self.finding is not None else " · a draft page"
         self.hint = Label(f"←/→ pages · ↑/↓ scroll{draft} · Esc back")
         super().__init__(self.heading, self.body, self.hint, id="swarm-assignment")
         self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])

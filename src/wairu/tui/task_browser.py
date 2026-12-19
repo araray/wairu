@@ -141,7 +141,8 @@ class TaskBrowser(Stack):
             elif key == "x":
                 ref = self.result_page.ref
                 self._start(self._open_worker_assignment, ref.batch, ref.ordinal)
-            elif key == "v" and self.review_result is not None and self.result_page.state == "completed":
+            elif (key == "v" and self.review_result is not None and self.result_page.state == "completed"
+                  and not self.result_page.owner_only):
                 if self.operation is None or self.operation.done():
                     asyncio.get_running_loop().call_soon(self.review_result, self, self.result_page)
             elif key == "V" and self.review_checked_result is not None and self.result_page.verified_draft:
@@ -700,9 +701,10 @@ class TaskBrowser(Stack):
         self.detail.scroll_to_line(0)
         pages = "←/→ pages · [/] saved generations" if len(refs) > 1 else "←/→ pages"
         edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
-        council = " · v council" if self.review_result is not None and result.state == "completed" else ""
+        shareable = result.state == "completed" and not result.owner_only
+        council = " · v council" if self.review_result is not None and shareable else ""
         checked = " · V checked draft" if self.review_checked_result is not None and result.verified_draft else ""
-        draft = " · a draft" if self.draft_findings is not None and result.state == "completed" else ""
+        draft = " · a draft" if self.draft_findings is not None and shareable else ""
         self.hint.set_text(f"{pages}{council}{checked} · x assignment · d compare · t timeline{edits}{draft} · Esc roster")
         self._focus(self.detail)
 
