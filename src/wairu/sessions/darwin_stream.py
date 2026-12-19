@@ -1336,6 +1336,7 @@ async def stream_cognitive_updates(
     before_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     synthesis_on_progress_stall: bool | None = None,
     tool_allow: Iterable[str] | None = None,
+    iteration_tool_scope: Callable[[], Iterable[str] | None] | None = None,
     native_decision_prompt: bool | None = None,
     act_resume: ActResumeCheckpoint | None = None,
     decision_resume: NativeDecisionCheckpoint | None = None,
@@ -1376,6 +1377,7 @@ async def stream_cognitive_updates(
             terminal synthesis policy for progress stalls.
         tool_allow: Admitted persona tool names. An empty iterable admits
             no tools, and `None` leaves the catalog unrestricted.
+        iteration_tool_scope: Optional further narrowing for a single engine update.
         native_decision_prompt: Preferred prompt for native schema requests on this run.
         act_resume: The saved native proposal to continue in the first iteration.
         decision_resume: The saved buffered decision to pass through validation.
@@ -1472,7 +1474,8 @@ async def stream_cognitive_updates(
             mark = trace.mark_darwin_iteration() if trace is not None else None
             with usage.track(agent_state) if usage is not None else nullcontext():
                 try:
-                    with darwin_tool_catalog_scope(manager, admitted_tools):
+                    scope = iteration_tool_scope() if iteration_tool_scope is not None else None
+                    with darwin_tool_catalog_scope(manager, admitted_tools), darwin_tool_catalog_scope(manager, scope):
                         update = await anext(updates)
                 except StopAsyncIteration:
                     return

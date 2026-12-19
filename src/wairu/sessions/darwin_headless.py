@@ -653,6 +653,7 @@ async def run_headless_darwin_turn(
             edit_gate = DarwinEditGate(recording)
             initial_context = "\n\n".join(filter(None, (initial_context, edit_gate.guidance())))
     decision_context = initial_context
+    focused_candidate = None
     if recording is not None and required_check is not None:
         initial_context = "\n\n".join(filter(None, (initial_context, earlier.get("check_feedback"))))
 
@@ -692,14 +693,16 @@ async def run_headless_darwin_turn(
                     if approvals is not None and approvals.recoverable_file_review:
                         raise StaleDarwinFileReview("The reviewed grouped patch targets changed.") from exc
                     raise PermissionError(str(exc)) from exc
-                return preview
+                return edit_gate.focused_replacements(focused_candidate, preview) if focused_candidate else preview
             if local_edit(tool_def):
+                if focused_candidate and not arguments.get("old_string"):
+                    raise PermissionError("The focused repair needs a literal old_string for an existing file.")
                 preview = await asyncio.to_thread(compute_mutation_preview, tool_def.name, arguments, definition=tool_def)
                 if preview is None:
                     if approvals is not None and approvals.recoverable_file_review:
                         raise StaleDarwinFileReview("The saved patch target can no longer be resolved.")
                     raise PermissionError(f"Tool '{tool_def.name}' has no verifiable edit preview.")
-                return preview
+                return edit_gate.focused_replacements(focused_candidate, preview) if focused_candidate else preview
 
     def make_handler(tool_def: Any) -> Any:
         """Bridged llmcore implementation for one Wairu tool.
@@ -826,16 +829,46 @@ async def run_headless_darwin_turn(
     usage.answer_truncated = earlier.get("answer_truncated", False)
     convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)
     finalize_reserve = getattr(convergence, "finalize_when_remaining", 0)
-    checkpoint_room = 2
-    if getattr(convergence, "forced_finalize_enabled", False) and 0 < finalize_reserve < max_iterations:
-        checkpoint_room = max(checkpoint_room, finalize_reserve + 1)
+    reserved_finalize = (finalize_reserve if getattr(convergence, "forced_finalize_enabled", False)
+                         and 0 < finalize_reserve < max_iterations else 0)
+    checkpoint_room = max(2, reserved_finalize + 1)
 
-    from wairu.sessions.darwin_edit_gate import repair_evidence_limit
+    from wairu.sessions.darwin_edit_gate import edit_focus_after, repair_evidence_limit
     from wairu.sessions.saved_commands import approval_evidence_allowed
 
     edit_repair_bytes = repair_evidence_limit(recording.opening["darwin_config"]) if edit_gate is not None else 0
+    focus_after = edit_focus_after(recording.opening["darwin_config"]) if edit_repair_bytes else 0
+    repair_tools = frozenset()
+    if focus_after:
+        from wairu.sessions.coding_receipts import local_edit
+
+        repair_tools = frozenset(tool.name for tool in tools if (
+            (tool.name == "patch_file" and local_edit(tool))
+            or (tool.name == PATCH_FILES and grouped_patch is not None and bound_patch(tool) is grouped_patch)
+        ) and (persona_tool_allow is None or tool.name in persona_tool_allow))
+    last_repair_boundary = max_iterations - reserved_finalize - 1
+
+    def repair_guidance(candidate):
+        return edit_gate.repair_guidance(
+            candidate, limit=edit_repair_bytes, evidence_allowed=partial(approval_evidence_allowed, llmcore),
+        )
+
+    def focus_candidate(iteration, candidate, evidence):
+        report = edit_gate.verdict.get("report") or {}
+        failed_at = report.get("iteration")
+        if (repair_tools and evidence and candidate and report.get("status") == "failed" and type(failed_at) is int
+                and failed_at <= iteration == min(failed_at + focus_after, last_repair_boundary)):
+            return candidate
+        return None
+
+    if repair_tools and (act_resume is not None or decision_resume is not None):
+        if candidate := edit_gate.verdict.get("candidate"):
+            focused_candidate = focus_candidate(prior_iterations, candidate, repair_guidance(candidate))
 
     async def verify_edits(iteration: int, *, final: bool = False, restoring_guard: bool = False) -> bool:
+        nonlocal focused_candidate
+
+        focused_candidate = None
         candidate = await edit_gate.candidate()
         candidate_current = candidate is not None
         if restoring_guard and candidate is None:
@@ -866,11 +899,15 @@ async def run_headless_darwin_turn(
         if verdict.get("status") == "passed":
             verdict = {}  # The byte check failed after the shell exit.
         if candidate_current and not final and verdict.get("status") == "failed" and edit_repair_bytes:
+            evidence = repair_guidance(candidate)
+            focused_candidate = focus_candidate(iteration, candidate, evidence)
+            focus = (
+                "Wairu reserved this decision for a reviewed replacement in the named files at their checked revisions. "
+                "Use an available patch tool for the diagnosed failure. Combine fixes with known anchors when appropriate. "
+                "If the evidence is insufficient for a safe edit, report what is missing."
+            ) if focused_candidate is not None else ""
             state.context = "\n\n".join(filter(None, (
-                decision_context, recording.extra.get("check_feedback"),
-                edit_gate.repair_guidance(
-                    candidate, limit=edit_repair_bytes, evidence_allowed=partial(approval_evidence_allowed, llmcore),
-                ),
+                decision_context, recording.extra.get("check_feedback"), evidence, focus,
             )))
         if (candidate_current and not final and verdict.get("status") == "failed"
                 and getattr(state, "plan_repair_evidence", False) is True and usage.has_model_capacity(2)):
@@ -1002,6 +1039,7 @@ async def run_headless_darwin_turn(
                 before_publish=verify_before_publish if required_check is not None or recording is not None else None,
                 synthesis_on_progress_stall=synthesis_on_progress_stall,
                 tool_allow=persona_tool_allow,
+                iteration_tool_scope=(lambda: repair_tools if focused_candidate is not None else None) if repair_tools else None,
                 native_decision_prompt=native_decision_prompt,
                 act_resume=act_resume,
                 decision_resume=decision_resume,

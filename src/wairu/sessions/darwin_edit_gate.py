@@ -12,6 +12,7 @@ from wairu.sessions.required_edits import (
 )
 
 REPAIR_EVIDENCE_LIMIT = "headless_named_edit_repair_bytes"
+REPAIR_FOCUS_AFTER = "headless_named_edit_focus_after"
 DEFAULT_REPAIR_EVIDENCE_BYTES = 1536
 MAX_REPAIR_EVIDENCE_BYTES = 16384
 
@@ -21,6 +22,13 @@ def repair_evidence_limit(config, *, default=0):
     if type(limit) is not int or not 0 <= limit <= MAX_REPAIR_EVIDENCE_BYTES:
         raise ValueError(f"[wairu.darwin].{REPAIR_EVIDENCE_LIMIT} must be an integer from 0 to {MAX_REPAIR_EVIDENCE_BYTES}.")
     return limit
+
+
+def edit_focus_after(config):
+    after = config.get(REPAIR_FOCUS_AFTER, 0)
+    if type(after) is not int or after < 0:
+        raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_AFTER} must be a nonnegative integer.")
+    return after
 
 
 def approved_replacement_text(workspace, effect, review, *, paths, limit):
@@ -206,6 +214,18 @@ class DarwinEditGate:
             if len(instruction) + len(json.dumps([*rows, row])) <= limit:
                 rows.append(row)
         return instruction + json.dumps(rows) if rows else ""
+
+    def focused_replacements(self, candidate, preview):
+        """Bind a focused proposal to existing files in the rejected candidate."""
+        root = Path(self.recording.writer.workspace)
+        revisions = {str(root / name): image["revision"] for name, image in candidate.items()}
+        images = preview.files or [{"path": preview.path, "before": preview.revision, "after": preview.proposed_revision}]
+        if (preview.is_creation or preview.error or any(
+                image["path"] not in revisions or image["before"] != revisions[image["path"]]
+                or image["before"] == "absent" or not image["after"]
+                or image["after"] in ("absent", image["before"]) or image.get("move_to") for image in images)):
+            raise PermissionError("The focused repair must replace existing text in a named file at its checked revision.")
+        return preview
 
     @staticmethod
     def verdict_for(candidate, report, command_sha256):

@@ -2043,7 +2043,8 @@ async def _run_headless(
                     DARWIN_HEADLESS_SWARM_STREAM_VERSION, DARWIN_HEADLESS_SWARM_VERSION,
                 )
                 from wairu.sessions.darwin_edit_gate import (
-                    DEFAULT_REPAIR_EVIDENCE_BYTES, REPAIR_EVIDENCE_LIMIT, repair_evidence_limit,
+                    DEFAULT_REPAIR_EVIDENCE_BYTES, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER,
+                    edit_focus_after, repair_evidence_limit,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_source_history import (
@@ -2089,6 +2090,8 @@ async def _run_headless(
                 edit_progress = recorded_config.pop("headless_named_edit_progress", True)
                 repair_bytes = repair_evidence_limit(recorded_config, default=DEFAULT_REPAIR_EVIDENCE_BYTES)
                 recorded_config.pop(REPAIR_EVIDENCE_LIMIT, None)
+                focus_after = edit_focus_after(recorded_config)
+                recorded_config.pop(REPAIR_FOCUS_AFTER, None)
                 if (darwin_opening or {}).get("verify_after_edits"):
                     if not recorded_config["headless_observe_file_edits"]:
                         raise ValueError("Darwin --require-edit requires native file-edit observation.")
@@ -2098,6 +2101,8 @@ async def _run_headless(
                         recorded_config["headless_named_edit_progress"] = True
                     if repair_bytes:
                         recorded_config[REPAIR_EVIDENCE_LIMIT] = repair_bytes
+                        if focus_after:
+                            recorded_config[REPAIR_FOCUS_AFTER] = focus_after
                 recorded_config["retire_stale_tool_sources"] = source_history_enabled(
                     recorded_config, CognitiveCycle, observe_edits=recorded_config["headless_observe_file_edits"],
                 )

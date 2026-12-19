@@ -3158,6 +3158,111 @@ main()
         assert (tmp_path / "checks").read_text() == "WRONG\nREADY\n"
 
 
+@pytest.mark.parametrize("outside", [False, True], ids=["repair", "out-of-scope"])
+def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_path, outside):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    for name in ("first.txt", "second.txt", "outside.txt"):
+        (workspace / name).write_text("BEFORE\n")
+    (tmp_path / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "values = [Path(name).read_text().strip() for name in ('first.txt', 'second.txt')]\n"
+        "with open('../checks', 'a') as log: print(*values, file=log)\n"
+        "assert values[0] == 'READY', 'REPAIR_FIRST'\n"
+        "assert values[1] == 'READY', 'REPAIR_SECOND'\n"
+    )
+    provider = Script()
+    decisions = []
+    all_tools = {"read_file_lines", "patch_file", "patch_files", "run_command"}
+    patch_tools = {"patch_file", "patch_files"}
+    initial_revision = "sha256:" + hashlib.sha256(b"BEFORE\n").hexdigest()
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+        if "strategic planning agent" in messages:
+            assert outside and decisions[-1] == "focus-first"
+            return "PLAN:\n1. Repair first.txt using the named verifier's evidence."
+        catalog = {tool["function"]["name"] for tool in body["tools"]}
+        focused = "Wairu reserved this decision" in messages
+        assert catalog == (patch_tools if focused else all_tools)
+        if not decisions:
+            assert not focused
+            decisions.append("seed")
+            return "seed", "patch_files", {"files": [
+                {"path": name, "expected_revision": initial_revision, "edits": [{"old": "BEFORE", "new": "WRONG"}]}
+                for name in ("first.txt", "second.txt")
+            ]}
+        if decisions == ["seed"]:
+            assert not focused and "REPAIR_FIRST" in messages
+            decisions.append("read-first")
+            return "read-first", "read_file_lines", {"path": "first.txt", "limit": 1}
+        if decisions == ["seed", "read-first"]:
+            assert focused and "REPAIR_FIRST" in messages
+            decisions.append("focus-first")
+            return "focus-first", "patch_file", {
+                "path": "outside.txt" if outside else "first.txt", "old_string": "BEFORE" if outside else "WRONG",
+                "new_string": "READY",
+            }
+        if outside and decisions[-1] == "focus-first":
+            assert not focused and "REPAIR_FIRST" in messages
+            assert (workspace / "outside.txt").read_text() == "BEFORE\n"
+            decisions.append("recover-first")
+            return "recover-first", "patch_file", {"path": "first.txt", "old_string": "WRONG", "new_string": "READY"}
+        if decisions[-1] in {"focus-first", "recover-first"}:
+            assert not focused and "REPAIR_SECOND" in messages
+            decisions.append("read-second")
+            return "read-second", "read_file_lines", {"path": "second.txt", "limit": 1}
+        assert focused and "REPAIR_SECOND" in messages and decisions[-1] == "read-second"
+        decisions.append("focus-second")
+        return "focus-second", "patch_file", {"path": "second.txt", "old_string": "WRONG", "new_string": "READY"}
+
+    provider.answer = answer
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+save = DarwinRecording.checkpoint
+async def stop(self, *, extra, **options):
+    await save(self, extra=extra, **options)
+    action = (extra.get('pending_native_decision') or {}).get('proposal', {}).get('action', {})
+    if action.get('id') == 'focus-first':
+        os._exit(74)
+
+DarwinRecording.checkpoint = stop
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = profile.read_text().replace("headless_max_iterations = 6", "headless_max_iterations = 8")
+        config = config.replace("[agents.reflection]", '[agents.planning]\nmode = "on_failure"\n[agents.reflection]')
+        persona = ('\n[wairu.persona]\ndefault = "repair"\n[wairu.personas.repair]\n'
+                   'system_prompt = "Repair the named files."\n'
+                   f'tool_allow = {json.dumps(sorted(all_tools))}\n')
+        profile.write_text(config + "headless_named_edit_focus_after = 1\n" + persona)
+        code, expired, output, error = replacement.invoke(launcher[0], [
+            *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
+            "--require-edit", "first.txt", "--require-edit", "second.txt",
+            "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
+            "--allowed-tools", ",".join(sorted(all_tools)), "-p", "Repair first.txt and second.txt.",
+        ], env, workspace, 65)
+        assert (code, expired) == (74, False), (provider.failures, output, error)
+        assert (tmp_path / "checks").read_text() == "WRONG WRONG\n"
+        turn = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        profile.write_text(config + "headless_named_edit_focus_after = 0\n" + persona)
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
+        assert resumed.returncode == 0 and not provider.failures, (provider.failures, resumed.stdout, resumed.stderr)
+        assert json.loads(resumed.stdout)["termination_reason"] == "verified_edits"
+    assert decisions == ["seed", "read-first", "focus-first", *(["recover-first"] if outside else []),
+                         "read-second", "focus-second"]
+    assert (workspace / "outside.txt").read_text() == "BEFORE\n"
+    assert (tmp_path / "checks").read_text() == "WRONG WRONG\nREADY WRONG\nREADY READY\n"
+
+
 @pytest.mark.parametrize(
     "recorded,preference,schemas,single",
     [(True, None, True, True), (True, False, True, True), (True, True, False, True),
