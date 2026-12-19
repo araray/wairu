@@ -422,6 +422,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
 
                 captured = inspect_trace(capture, include_context=True)
                 assert len(captured["provider_attempts"]) == 2 * rounds
+                assert captured["provider_capture"]["missing_observations"] == 0
                 trained = [attempt for attempt in captured["provider_attempts"] if COUNCIL_MEMORY_INPUT in attempt]
                 assert len(trained) == rounds
                 for attempt in trained:
