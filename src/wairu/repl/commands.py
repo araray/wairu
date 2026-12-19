@@ -2274,7 +2274,7 @@ class REPLCommandHandler:
               "/trace find --where CONDITION --save NAME      Save a workspace predicate\n"
               "/trace queries [--forget NAME]                  List or remove predicates\n"
               "/trace tools FILE [ATTEMPT]          Inspect tool declarations and changes\n"
-              "/trace inputs FILE ATTEMPT [--sources]   Inspect council inputs and resolve local grants\n"
+              "/trace inputs FILE ATTEMPT [--sources]   Inspect Council inputs and verify local admission\n"
               "/trace note FILE ATTEMPT CLAIM       Save a private note\n"
               "  --claim-file PATH  --subject TEXT  --hypothesis  --counterexample TEXT  --evidence ATTEMPT\n"
               "/trace notes FILE [ATTEMPT]          List verified notes\n"

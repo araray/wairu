@@ -784,7 +784,7 @@ def trace(
     right: str | None = typer.Argument(None, help="Second comparison attempt, third timeline capture, generation instance, or note claim."),
     more: list[Path] = typer.Argument(None, help="Additional capture paths for find, timeline or metrics."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
-    sources: bool = typer.Option(False, "--sources", help="Verify grants, search ranks and blind findings in the workspace journal."),
+    sources: bool = typer.Option(False, "--sources", help="Verify Council inputs against the recorded workspace admission."),
     host_step: bool = typer.Option(False, "--host", help="Show the linked host attempt and recorded tool outcomes for wire-response."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),

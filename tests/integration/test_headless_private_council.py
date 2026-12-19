@@ -194,8 +194,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     else:
                         assert second_round or not memory_withdrawn
                         [lesson] = brief["private_owner_taught_lessons"]
-                        revised_round = second_round and cut_at_seat_return and not memory_withdrawn
-                        assert lesson["revision"] == (2 if revised_round else 1)
+                        revised_round = second_round and cut_at_seat_return
+                        assert lesson["revision"] == (2 if revised_round and not memory_withdrawn else 1)
                         statement = revised if revised_round else affected
                         assert statement in lesson["text"]
                 elif sourced:
