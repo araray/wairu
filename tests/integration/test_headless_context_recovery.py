@@ -2084,7 +2084,8 @@ main()
 
 @pytest.mark.parametrize("archive", [False, True], ids=["literal-cut", "archive-cut"])
 @pytest.mark.parametrize("indexed", [False, True], ids=["byte-pages", "indexed-pages"])
-def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
+@pytest.mark.parametrize("worker", [False, True], ids=["foreground", "worker"])
+def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed, worker):
     from types import SimpleNamespace
 
     from llmcore.models import Message
@@ -2098,7 +2099,9 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
     name = "read_saved_text"
+    opened = {"worker": {}, "compaction": {"rolling_reopen_text_reads": True}} if worker else {}
     turn = SimpleNamespace(
+        opened=opened,
         steps={}, results={}, saved_text_pages={}, call_key=lambda step, call: (step, call),
         coding_rolling_policy={"rolling_read_evidence": SAVED_BATCH_PAGE_POLICY if indexed
                                else RETAIN_SAVED_TEXT_PAGES_POLICY},
@@ -2134,7 +2137,10 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
     by_source = {row["source"]: row for row in rows}
     for result in (results[0], results[2]):
         assert by_source[result.id]["text"] == result.content
-    turn.coding_rolling_policy["coalesce_saved_text_pages"] = True
+    if worker:
+        opened["compaction"]["rolling_coalesce_saved_text_pages"] = True
+    else:
+        turn.coding_rolling_policy["coalesce_saved_text_pages"] = True
     prefix, _ = _literal_extract(messages[:4], 2400, native_calls=True, head_chars=10, tail_chars=10,
                                   exact_tool_feedback={results[0].id, results[1].id})
     assert quoted_saved_pages(turn, {"text": prefix}) == {8: results[1].id}
@@ -2145,6 +2151,8 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
     assert retained_saved_text_pages(turn, messages[4:], prefix_sources=messages[:4], prefix_text=clipped) == {results[2].id}
     turn.saved_text_pages[2, "reused"]["source_result_sequence"] = 9
     assert retained_saved_text_pages(turn, messages[4:], prefix_sources=messages[:4], prefix_text=prefix) == {results[2].id}
+    if worker:
+        opened["compaction"]["rolling_reopen_text_reads"] = False
     turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_BATCH_READ_POLICY
     assert not retained_saved_text_pages(turn, messages)
 

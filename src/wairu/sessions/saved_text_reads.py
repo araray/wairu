@@ -98,6 +98,12 @@ def worker_saved_text_enabled(turn):
     return "worker" in opened and (opened.get("compaction") or {}).get("rolling_reopen_text_reads") is True
 
 
+def _coalesces_saved_text_pages(turn):
+    if worker_saved_text_enabled(turn):
+        return turn.opened["compaction"].get("rolling_coalesce_saved_text_pages") is True
+    return (turn.coding_rolling_policy or {}).get("coalesce_saved_text_pages") is True
+
+
 def serving_file_feedback_enabled(turn):
     if worker_saved_text_enabled(turn):
         return turn.opened["compaction"].get("rolling_tokenizer_offload_feedback") is True
@@ -447,7 +453,7 @@ def retained_saved_text_pages(turn, covered, *, prefix_sources=(), prefix_text="
             or not turn.saved_text_pages):
         return frozenset()
     candidates = list(covered_tool_results(turn, covered, SAVED_TEXT_READ_TOOL))
-    coalesce = (turn.coding_rolling_policy or {}).get("coalesce_saved_text_pages") is True
+    coalesce = _coalesces_saved_text_pages(turn)
     selected = set()
     seen = set(_exact_saved_page_quotes(turn, prefix_sources, prefix_text)) if coalesce and prefix_text else set()
     remaining = RETAINED_SAVED_PAGE_BYTES
@@ -1194,7 +1200,7 @@ class SavedTextReader:
                   "read, call read_saved_text with its ref before answering. Use match where the tool supports it. "
                   "File names in the list are source labels.")
         already_quoted = {}
-        if (self.turn.coding_rolling_policy or {}).get("coalesce_saved_text_pages"):
+        if _coalesces_saved_text_pages(self.turn):
             already_quoted = quoted_saved_pages(self.turn, cut)
             header = ("Archived file results remain available. Use complete archived pages already returned by "
                       "read_saved_text. quoted_page names a complete handoff row. Open a ref only for missing "

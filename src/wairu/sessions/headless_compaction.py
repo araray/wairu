@@ -236,6 +236,7 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"coalesce_worktree_history": True} if coalesce else {}),
             **({"worktree_archive_overflow": True} if preserve and policy.get("worktree_archive_overflow") else {}),
             **({"reopen_worker_reads": True} if policy.get("rolling_reopen_text_reads") else {}),
+            **({"coalesce_saved_text_pages": True} if policy.get("rolling_coalesce_saved_text_pages") else {}),
             **({"saved_text_guidance_bytes": policy["rolling_saved_text_guidance_bytes"]}
                if not reactive and policy.get("rolling_saved_text_guidance_bytes") else {}),
             **({"research_reference_bytes": policy["research_reference_bytes"]} if "research_reference_bytes" in policy else {}),

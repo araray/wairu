@@ -665,6 +665,21 @@ def test_new_worktree_policy_keeps_old_rolling_admissions_readable():
     assert "coalesce_worktree_history" not in reader and "preserve_worktree_reads" not in reader
 
 
+def test_worker_saved_page_coalescing_policy_is_pinned_and_optional():
+    profile = {"auto": "literal", "keep_recent": 1, "rolling_threshold_bytes": 2000,
+               "rolling_reopen_text_reads": True}
+    admitted = worker_compaction_policy(profile)
+    assert validate_worker_compaction_policy(admitted)["rolling_coalesce_saved_text_pages"] is True
+    for reactive in (False, True):
+        assert worker_rolling_policy({"compaction": admitted}, reactive=reactive)["coalesce_saved_text_pages"] is True
+    disabled = worker_compaction_policy({**profile, "rolling_coalesce_saved_text_pages": False})
+    historic = {key: value for key, value in admitted.items() if key != "rolling_coalesce_saved_text_pages"}
+    assert validate_worker_compaction_policy(disabled) == validate_worker_compaction_policy(historic)
+    assert "coalesce_saved_text_pages" not in worker_rolling_policy({"compaction": historic})
+    with pytest.raises(ValueError, match="rolling_coalesce_saved_text_pages"):
+        worker_compaction_policy({**profile, "rolling_reopen_text_reads": False, "rolling_coalesce_saved_text_pages": True})
+
+
 @pytest.mark.asyncio
 async def test_rolling_writer_archives_a_full_opening_handoff(tmp_path):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES

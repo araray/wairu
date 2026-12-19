@@ -79,6 +79,11 @@ def _base_policy(settings):
                          "and rolling_reopen_text_reads")
     if guidance_bytes:
         policy["rolling_saved_text_guidance_bytes"] = guidance_bytes
+    coalesce_saved_text = settings.get("rolling_coalesce_saved_text_pages", False)
+    if type(coalesce_saved_text) is not bool or (coalesce_saved_text and not reopen):
+        raise ValueError("rolling_coalesce_saved_text_pages requires a boolean and rolling_reopen_text_reads")
+    if coalesce_saved_text:
+        policy["rolling_coalesce_saved_text_pages"] = True
     batch_pages = settings.get("rolling_reopen_batch_pages", False)
     if type(batch_pages) is not bool or (batch_pages and not reopen_batches):
         raise ValueError("rolling_reopen_batch_pages requires a boolean and rolling_reopen_batch_reads")
@@ -225,6 +230,8 @@ def worker_compaction_policy(settings):
         settings = {**settings, "rolling_reopen_batch_match_sources": True}
     if settings.get("rolling_reopen_text_reads") is True and "rolling_saved_text_guidance_bytes" not in settings:
         settings = {**settings, "rolling_saved_text_guidance_bytes": DEFAULT_SAVED_TEXT_GUIDANCE_BYTES}
+    if settings.get("rolling_reopen_text_reads") is True and "rolling_coalesce_saved_text_pages" not in settings:
+        settings = {**settings, "rolling_coalesce_saved_text_pages": True}
     policy = _base_policy(settings)
     share_cursors = settings.get("worktree_coalesce_batch_cursors", True)
     if type(share_cursors) is not bool or (
