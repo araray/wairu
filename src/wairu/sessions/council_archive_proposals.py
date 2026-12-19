@@ -3,7 +3,11 @@
 import re
 
 from wairu.sessions.journal import UninitializedJournal
-from wairu.sessions.process_jobs import COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES, READ_SWARM_RESULT
+from wairu.sessions.process_jobs import (
+    COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
+    FOREGROUND_SWARM_RESULT_SOURCES,
+    READ_SWARM_RESULT,
+)
 
 
 def _selectors(read_id, seats):
@@ -56,8 +60,9 @@ def saved_archive_proposal(journal, workspace, parent, sequence=None):
         row = None
     if row is None:
         raise ValueError("No settled archived Council proposal was found in this conversation.")
+    profile = turn.opened.get("swarm_result_sources")
     if (not turn.interactive or not turn.closed or turn.opened.get("parent_session") != parent
-            or turn.opened.get("swarm_result_sources") != COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES):
+            or profile not in (COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES, FOREGROUND_SWARM_RESULT_SOURCES)):
         raise ValueError("The Council proposal does not belong to a settled native turn in this conversation.")
     key = next((key for key, seq in turn.result_sequences.items() if seq == row["seq"]), None)
     saved = turn.results.get(key, {})
@@ -71,16 +76,18 @@ def saved_archive_proposal(journal, workspace, parent, sequence=None):
     args = call["arguments"]
     selectors = _selectors(args.get("council_read_id"), args.get("council_seats"))
     batch = proposal.get("batch_id")
+    job_id, batch_id = args.get("job_id"), args.get("batch_id")
     if (not isinstance(batch, str) or not re.fullmatch(r"[a-f0-9]{32}", batch)
-            or args.get("job_id") != report.get("job_id")
+            or job_id != report.get("job_id") or (job_id is None) == (batch_id is None)
+            or (batch_id is not None and (profile != FOREGROUND_SWARM_RESULT_SOURCES or batch_id != batch))
             or any(proposal.get(field) != value for field, value in selectors.items())
             or any(proposal.get(field) != report.get(field) for field in ("batch_id", "member", "generation", "receipt"))
             or any(proposal.get(field) != args.get(field) for field in ("member", "generation"))
             or (args.get("receipt") is not None and proposal.get("receipt") != args["receipt"])):
         raise ValueError("The Council proposal differs from the worker result requested by the parent.")
     current = read_job_swarm_result(
-        journal, ProcessJobs(journal, workspace, parent), args["job_id"], args["member"], args["generation"],
-        receipt=report["receipt"], council_read_id=selectors["read_id"], council_seats=selectors["seats"],
+        journal, ProcessJobs(journal, workspace, parent), job_id, args["member"], args["generation"],
+        batch_id=batch_id, receipt=report["receipt"], council_read_id=selectors["read_id"], council_seats=selectors["seats"],
     )
     if current["council_archive_proposal"] != proposal:
         raise ValueError("The saved Council proposal no longer matches the archived worker result.")

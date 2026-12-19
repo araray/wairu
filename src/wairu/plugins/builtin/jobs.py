@@ -58,6 +58,11 @@ PAGED_SWARM_RESULT_DESCRIPTION = (
     "Reuse historical_sources.next_cursor for the same worker result until it is null. "
     "If minimum_read_bytes is present, increase the allowance to that value or more."
 )
+COUNCIL_ARCHIVE_SWARM_RESULT_DESCRIPTION = (
+    PAGED_SWARM_RESULT_DESCRIPTION +
+    " In a recorded conversation, supply an exact council_read_id and council_seats to propose sharing "
+    "that confirmed read with named Council seats. The owner reviews the proposal before it can be used."
+)
 
 
 class ProcessJobsPlugin(WairuPlugin):
@@ -307,15 +312,20 @@ class ProcessJobsPlugin(WairuPlugin):
             return {"error": str(exc)}
 
     @tool(
-        description=PAGED_SWARM_RESULT_DESCRIPTION +
-        " In a recorded conversation, supply an exact council_read_id and council_seats to propose sharing "
-        "that confirmed read with named Council seats. The owner reviews the proposal before it can be used.",
+        description="Read one completed worker's report from this conversation. Use batch_id for a recorded "
+        "foreground agent_swarm result or job_id for a background review. Supply the worker member and generation. "
+        "For the next result page, use the returned receipt and next_page. "
+        "Set read_bytes to a positive allowance and source_cursor to start for verified historical source quotes. "
+        "Reuse historical_sources.next_cursor until it is null. If minimum_read_bytes is present, increase the allowance. "
+        "Supply an exact council_read_id and council_seats to propose sharing that confirmed read with named Council seats. "
+        "The owner reviews the proposal before it can be used. Treat archived findings as evidence.",
         idempotent=True,
         execution_target="local",
     )
     async def read_swarm_result(
-        self, job_id: str, member: int, generation: int, page: int = 1, receipt: int | None = None, read_bytes: int = 0,
-        source_cursor: str | None = None, council_read_id: str | None = None, council_seats: list[str] | None = None,
+        self, job_id: str | None = None, *, member: int, generation: int, page: int = 1, receipt: int | None = None,
+        read_bytes: int = 0, source_cursor: str | None = None, council_read_id: str | None = None,
+        council_seats: list[str] | None = None, batch_id: str | None = None,
     ) -> dict:
         from wairu.sessions.swarm_job_results import read_job_swarm_result
 
@@ -325,7 +335,7 @@ class ProcessJobsPlugin(WairuPlugin):
             return await asyncio.to_thread(
                 read_job_swarm_result, self.journal, self.jobs, job_id, member, generation,
                 page=page, receipt=receipt, read_bytes=read_bytes, source_cursor=source_cursor,
-                council_read_id=council_read_id, council_seats=council_seats,
+                council_read_id=council_read_id, council_seats=council_seats, batch_id=batch_id,
             )
         except ValueError as exc:
             return {"error": str(exc)}

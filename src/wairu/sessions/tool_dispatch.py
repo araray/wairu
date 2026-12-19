@@ -178,6 +178,7 @@ from wairu.sessions.process_jobs import (
     JOB_WAIT_TOOLS,
     MAX_JOB_WAIT_SECONDS,
     COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
+    FOREGROUND_SWARM_RESULT_SOURCES,
     PAGED_SWARM_RESULT_SOURCES,
     ProcessJobs,
     READ_SWARM_RESULT,
@@ -1531,24 +1532,31 @@ def _swarm_review_admitted(definition, receipts):
 def _recorded_swarm_result_definition(definition, receipts):
     profile = receipts.opened.get("swarm_result_sources")
     if (definition.name != READ_SWARM_RESULT or not _native_job_plugin(definition, READ_SWARM_RESULT)
-            or profile == COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES):
+            or profile == FOREGROUND_SWARM_RESULT_SOURCES):
         return definition
     from wairu.plugins.builtin.jobs import (
-        PAGED_SWARM_RESULT_DESCRIPTION, PRE_PAGED_SWARM_RESULT_DESCRIPTION, PRE_SOURCE_SWARM_RESULT_DESCRIPTION,
+        COUNCIL_ARCHIVE_SWARM_RESULT_DESCRIPTION,
+        PAGED_SWARM_RESULT_DESCRIPTION,
+        PRE_PAGED_SWARM_RESULT_DESCRIPTION,
+        PRE_SOURCE_SWARM_RESULT_DESCRIPTION,
     )
 
-    omitted = {"council_read_id", "council_seats"}
-    if profile == PAGED_SWARM_RESULT_SOURCES:
-        description = PAGED_SWARM_RESULT_DESCRIPTION
-    elif profile is True:
-        description = PRE_PAGED_SWARM_RESULT_DESCRIPTION
-        omitted.add("source_cursor")
+    omitted = {"batch_id"}
+    if profile == COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES:
+        description = COUNCIL_ARCHIVE_SWARM_RESULT_DESCRIPTION
     else:
-        description = PRE_SOURCE_SWARM_RESULT_DESCRIPTION
-        omitted.update(("read_bytes", "source_cursor"))
-    return replace(definition, description=description, parameters={
-        name: schema for name, schema in definition.parameters.items() if name not in omitted
-    })
+        omitted.update(("council_read_id", "council_seats"))
+        if profile == PAGED_SWARM_RESULT_SOURCES:
+            description = PAGED_SWARM_RESULT_DESCRIPTION
+        elif profile is True:
+            description = PRE_PAGED_SWARM_RESULT_DESCRIPTION
+            omitted.add("source_cursor")
+        else:
+            description = PRE_SOURCE_SWARM_RESULT_DESCRIPTION
+            omitted.update(("read_bytes", "source_cursor"))
+    parameters = {name: schema for name, schema in definition.parameters.items() if name not in omitted}
+    parameters["job_id"] = {"type": "string", "required": True}
+    return replace(definition, description=description, parameters=parameters)
 
 
 def _recorded_swarm_job_store(definition, receipts, hooks):

@@ -35,6 +35,7 @@ from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.process_jobs import (
     COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
+    FOREGROUND_SWARM_RESULT_SOURCES,
     PAGED_SWARM_RESULT_SOURCES,
     READ_SWARM_RESULT,
     SWARM_REVIEW_TOOLS,
@@ -286,8 +287,12 @@ async def test_background_review_catalog_respects_config_and_recorded_admission(
         assert prior.description == PAGED_SWARM_RESULT_DESCRIPTION and "source_cursor" in prior.parameters
         assert not {"council_read_id", "council_seats"} & prior.parameters.keys()
         latest.opened["swarm_result_sources"] = COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES
+        prior = _recorded_swarm_result_definition(reader, latest)
+        assert "batch_id" not in prior.parameters and prior.parameters["job_id"] == {"type": "string", "required": True}
+        assert {"council_read_id", "council_seats"} <= prior.parameters.keys()
+        latest.opened["swarm_result_sources"] = FOREGROUND_SWARM_RESULT_SOURCES
         assert _recorded_swarm_result_definition(reader, latest) is reader
-        assert {"council_read_id", "council_seats"} <= reader.parameters.keys()
+        assert {"batch_id", "council_read_id", "council_seats"} <= reader.parameters.keys()
 
 
 @pytest.mark.parametrize(("source", "older_unknown", "unknown_step"), [

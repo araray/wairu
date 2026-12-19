@@ -1,8 +1,9 @@
-"""Observe selected, operator-enrolled background reviewers from their parent chat."""
+"""Read worker reports and observe background reviews from their parent chat."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 from contextlib import suppress
 
 from wairu.plugins.swarm import MAX_MEMBERS
@@ -44,8 +45,10 @@ def _admitted_roster(journal, workspace, binding):
 
 
 def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None, read_bytes=0,
-                          source_cursor=None, council_read_id=None, council_seats=None):
+                          source_cursor=None, council_read_id=None, council_seats=None, batch_id=None):
     """Read a completed finding by its original worker generation."""
+    if (job_id is None) == (batch_id is None):
+        raise JobError("Choose exactly one job_id or batch_id for the worker result.")
     if type(member) is not int or not 1 <= member <= MAX_MEMBERS:
         raise JobError("Select a positive swarm member number")
     if type(generation) is not int or not 0 < generation < 2**63:
@@ -57,14 +60,19 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
     if source_cursor is not None and not read_bytes:
         raise JobError("A source cursor requires a positive read_bytes allowance")
 
-    binding = jobs.swarm_review(job_id)
-    roster = _admitted_roster(journal, jobs.workspace, binding)
-    if roster is None:
-        raise JobError("The background review has not been admitted")
+    if batch_id is None:
+        binding = jobs.swarm_review(job_id)
+        roster = _admitted_roster(journal, jobs.workspace, binding)
+        if roster is None:
+            raise JobError("The background review has not been admitted")
+        batch = binding["batch"]
+    else:
+        batch = batch_id
+        roster = _foreground_roster(journal, jobs.workspace, jobs.owner, batch)
     worker, attempt = select_worker_attempt(roster, member, generation)
     if worker.get("results_audience") == "owner":
         raise JobError("This worker's finding is reserved for the owner. Inspect it with wairu swarm result.")
-    ref = worker_result_ref(binding["batch"], member, attempt)
+    ref = worker_result_ref(batch, member, attempt)
     if ref is None or attempt["state"] != "completed":
         raise JobError("This worker generation has no completed finding")
     if receipt is not None and receipt != ref.receipt:
@@ -72,7 +80,8 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
     # Internal errors and transcripts stay in the operator inspection surfaces.
     summary = attempt["result"].get("summary")
     view = worker_result_page(ref, {**attempt, "result": {"summary": summary}}, page)
-    report = {**view.record(), "job_id": job_id, "next_page": page + 1 if page < view.count else None}
+    report = {**view.record(), "next_page": page + 1 if page < view.count else None,
+              **({"job_id": job_id} if job_id is not None else {})}
     if council_read_id is not None or council_seats is not None:
         from wairu.sessions.council_archive_proposals import propose_archived_read
 
@@ -87,6 +96,23 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
         )
         report["historical_sources"] = {"quotes": quotes, "budget_limited": budget_limited, "page_limited": page_limited}
     return report
+
+
+def _foreground_roster(journal, workspace, conversation, batch):
+    from wairu.sessions.swarm_parent import require_foreground_swarm
+    from wairu.sessions.swarm_timeline import swarm_reader
+
+    error = "Select a recorded foreground Swarm launched by this conversation."
+    if not conversation or not isinstance(batch, str) or not re.fullmatch(r"[a-f0-9]{32}", batch):
+        raise JobError(error)
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        opening = next(journal.replay_in(db, workspace, "swarm", batch, through=1), None)
+        if opening is None or opening["kind"] != "batch.opened":
+            raise JobError(error)
+        owner = swarm_reader(journal, db, workspace, batch)
+        require_foreground_swarm(db, owner, opening["body"], conversation)
+    return read_swarm(journal, workspace, batch, include_result_sequences=True)
 
 
 def _selected_status(journal, jobs, job_id, binding, generation, members):
