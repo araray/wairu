@@ -68,7 +68,8 @@ async def test_classic_swarm_picker_grants_the_exact_explorer_role(monkeypatch, 
     assert options == ("--member-timeout", "20")
 
 
-@pytest.mark.parametrize("guarded", [False, True, "owner-memory"], ids=["default-buffered", "mixed-guarded", "owner-memory"])
+@pytest.mark.parametrize("guarded", [False, True, "owner-memory", "owner-memory-no-notice"],
+                         ids=["default-buffered", "mixed-guarded", "owner-memory", "owner-memory-no-notice"])
 def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -76,10 +77,12 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
     import replacement as fixture
     from replacement_swarm import BETA, FINAL, ITEMS, PROMPT, TEMPLATE, Peer, SwarmScript, exchange
 
-    private = guarded == "owner-memory"
+    private = isinstance(guarded, str)
+    notice = guarded == "owner-memory"
     if private:
         pytest.importorskip("semantiscan.memory.persona")
     marker = "VERMILION-DOVE-502"
+    no_lessons = "No owner-taught lessons were supplied for your assignment."
     followup = "Confirm the worker choices available for the next assignment."
     names = (["recovery", "regression", "regression"] if guarded else ["regression"] * len(ITEMS))
     assigned = dict(zip(ITEMS, names, strict=True))
@@ -93,6 +96,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                     "batch_id": aggregate["batch_id"], "generation": 1, "ok": True, "status": "owner_review",
                 }
                 assert marker not in json.dumps(messages)
+                assert no_lessons not in json.dumps(messages)
                 return FINAL
             answer = super().answer_parent(messages, tools)
             if isinstance(answer, tuple):
@@ -140,6 +144,8 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             if private:
                 wire = json.dumps(messages)
                 assert (marker in wire) is (assigned[path] == "regression")
+                latest = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+                assert (no_lessons in latest) is (notice and assigned[path] == "recovery")
                 assert "send_peer_message" not in advertised and "agent_swarm" not in advertised
                 if assigned[path] == "regression" and isinstance(answer, str):
                     return answer.replace("GOAL_COMPLETE", f"{marker}\nGOAL_COMPLETE")
@@ -187,6 +193,8 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 f'\n[wairu.swarm.presets.audit.workers.regression.memory]\nspace="{memory}"\n'
                 f'[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
             )
+            if not notice:
+                memory_config += '\n[wairu.subagents]\nmemory_absence_notice = false\n'
         with path.open("a") as config:
             config.write(
                 f'\n[providers.review-fast]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
@@ -306,6 +314,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
         if private:
             [opened] = journal.events(str(workspace), "swarm", roster["batch_id"], limit=1)
             policy = opened["body"]["policy"]
+            assert opened["body"].get("memory_absence_notice") == (1 if notice else None)
             assert policy["memory_workspace"] == str(workspace)
             assert all(roots == [str(workspace)] for roots in policy["readers"].values())
             private_members = roster["members"][1:]

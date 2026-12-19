@@ -337,6 +337,7 @@ def replay_worker_turn(worker, iteration, manifest, generation):
         nested_peer_group=manifest.get("nested_peer_group"), nested_peer_wakes=manifest.get("nested_peer_wakes"),
         role_reader_tools=tuple(role["reader_tools"]) if role and "reader_tools" in role else None,
         owner_memory=member_memory(manifest, worker.member), generation_budget=manifest.get("worker_generation_budget"),
+        memory_absence_notice=manifest.get("memory_absence_notice"),
         tool_schema=member_tool_schema(manifest["worker_tool_schema"], worker.member) if "worker_tool_schema" in manifest else None,
     ).turn(iteration)
 

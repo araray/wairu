@@ -167,6 +167,7 @@ class RecordedWorker:
     draft_check: dict | None = None
     continued_draft_check: bool = False
     owner_memory: dict | None = None
+    memory_absence_notice: int | None = None
     engine: dict | None = None
     workflow_review_file: dict | None = None
     workflow_stream_idle_seconds: float | None = None
@@ -298,6 +299,8 @@ class RecordedWorker:
 
             if self.owner_memory != member_memory(manifest, self.member):
                 raise ValueError("The worker's persona memory differs from admission.")
+        if self.memory_absence_notice != manifest.get("memory_absence_notice"):
+            raise ValueError("The worker's memory availability guidance differs from admission.")
         if self.draft_check != admitted_draft_check(manifest, self.member):
             raise ValueError("The worker's draft check differs from admission")
         if self.continued_draft_check != (str(self.member) in manifest.get("continued_draft_checks", {})):

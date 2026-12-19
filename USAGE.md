@@ -8413,6 +8413,12 @@ journal and worker session store outside it. The run disables peer
 messaging, delegation, and steering. Launch a fresh review when a change to a pinned lesson
 blocks recovery.
 
+In a batch using persona memory, Wairu tells each worker when no
+owner-taught lesson was supplied for its assignment. This includes
+ordinary profiles and an empty selection for a trained profile. Set
+`[wairu.subagents] memory_absence_notice = false` to omit the notice in
+new batches. Recovery keeps the admitted setting.
+
 To verify delivery, start the recorded session with `--trace-workers
 --trace-context --trace-dir DIRECTORY`, placing the directory outside the
 workspace. Run `wairu swarm timeline BATCH --member N --tree` in the

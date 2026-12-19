@@ -2627,6 +2627,10 @@ class LocalSwarm:
                     **({"member_memory": member_memory_pins} if member_memory_pins else {}),
                     **({"member_engines": engines} if engines else {}),
                 }
+                if member_memory_pins and self.plugin.memory_absence_notice:
+                    from wairu.sessions.swarm_memory import MEMORY_ABSENCE_NOTICE_VERSION
+
+                    launch_manifest["memory_absence_notice"] = MEMORY_ABSENCE_NOTICE_VERSION
                 await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
                 await receipt.record(
                     "open",
@@ -3888,6 +3892,7 @@ class LocalSwarm:
                         isinstance(self.worker_capture, WorkerCapture) and self.worker_capture.context
                     ) else None),
                     owner_memory=memories.get(ordinal),
+                    memory_absence_notice=(memory_manifest or {}).get("memory_absence_notice"),
                     compaction=None if member_engines and member_engines[ordinal - 1] else worker_compaction,
                     required_reads=tuple(member_required_reads[ordinal - 1]) if member_required_reads else (),
                     required_evidence_retry_turns=(

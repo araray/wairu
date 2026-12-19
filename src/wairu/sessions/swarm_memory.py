@@ -13,6 +13,12 @@ from wairu.sessions.participant_memory import (
 
 _SPACE = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+MEMORY_ABSENCE_NOTICE_VERSION = 1
+MEMORY_ABSENCE_NOTICE = (
+    "No owner-taught lessons were supplied for your assignment. "
+    "Wairu delivers these lessons in request guidance. Workspace files are separate task evidence. "
+    "If asked for an owner-taught lesson, report that none was supplied and continue with the available evidence."
+)
 
 
 def worker_memory_policy(policy, role):
@@ -104,6 +110,11 @@ def validate_member_memory(manifest, names, packets, *, continued, workspace):
     if (not isinstance(selected, dict) or selected.keys() != admitted.keys()
             or (not selected and "member_memory" in manifest)):
         raise ValueError("Recorded worker memory differs from the selected profiles.")
+    if "memory_absence_notice" in manifest and (
+        not selected or type(manifest["memory_absence_notice"]) is not int
+        or manifest["memory_absence_notice"] != MEMORY_ABSENCE_NOTICE_VERSION
+    ):
+        raise ValueError("Unsupported Swarm memory absence guidance.")
     if selected and (
         continued or not manifest.get("budget_id") or not manifest.get("worker_transport")
         or any(manifest.get(key) for key in ("steering", "peer_messages", "peer_group", "nested_reviewers",

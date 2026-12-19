@@ -127,6 +127,9 @@ class SubagentsPlugin(WairuPlugin):
         self.journal_append_batch_size = self.config.get("journal_append_batch_size", 1)
         if type(self.journal_append_batch_size) is not int or self.journal_append_batch_size < 1:
             raise ValueError("Set wairu.subagents.journal_append_batch_size to a positive integer")
+        self.memory_absence_notice = self.config.get("memory_absence_notice", True)
+        if type(self.memory_absence_notice) is not bool:
+            raise ValueError("Set wairu.subagents.memory_absence_notice to true or false")
         self.card_settlement_batch_size = self.config.get("card_settlement_batch_size", DEFAULT_CARD_SETTLEMENT_BATCH_SIZE)
         if type(self.card_settlement_batch_size) is not int or self.card_settlement_batch_size < 1:
             raise ValueError("Set wairu.subagents.card_settlement_batch_size to a positive integer")

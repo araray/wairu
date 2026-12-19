@@ -668,6 +668,8 @@ warn_usd = 0.0
 # route_release_batch_size = 8  # defaults to the admission batch size, 1 to settle tickets individually
 # route_wait_batch_size = 8  # defaults to the admission batch size, 1 for one ticket per read snapshot
 # journal_append_batch_size = 1  # maximum ready event appends and receipts per durable Swarm transaction
+# Tell workers when their assignment has no owner-taught lessons in a memory-enabled batch.
+# memory_absence_notice = true
 # card_settlement_batch_size = 8  # maximum ready card-priced Swarm writes per transaction, 1 for individual writes
 # provider_checkpoint_batch_size = 8  # maximum open provider checkpoints per Swarm write transaction, 1 for individual writes
 #

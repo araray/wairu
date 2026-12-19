@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +8,7 @@ from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.participant_memory import create_participant_memory, owner_participant_memory
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import ensure_stop_table
-from wairu.sessions.swarm_memory import member_memory, worker_memory_guidance
+from wairu.sessions.swarm_memory import MEMORY_ABSENCE_NOTICE_VERSION, member_memory, worker_memory_guidance
 from wairu.sessions.swarm_streams import GUARDED_WORKER_TRANSPORT, RecordedWorker
 
 
@@ -33,11 +34,18 @@ async def test_withdrawal_after_swarm_request_preparation_fences_spending(tmp_pa
         "worker_preset": {"workers": [{"name": "reviewer", "memory": {"space": space}}]},
         "member_profiles": ["reviewer"], "member_roles": ["role-pin"],
         "role_bindings": {"role-pin": {"persona": persona}}, "member_memory": {"1": [taught.receipt()]},
+        "memory_absence_notice": MEMORY_ABSENCE_NOTICE_VERSION,
     }
     await writer.record("1:open", "batch.opened", opening)
     await writer.record("1:start-1", "member.started", {"ordinal": 1, "stream_origin": 1})
     memory = member_memory(opening, 1)
-    worker = RecordedWorker(journal, workspace, "owner", writer.id, 1, 1, 1, budget, None, owner_memory=memory)
+    worker = RecordedWorker(
+        journal, workspace, "owner", writer.id, 1, 1, 1, budget, None,
+        owner_memory=memory, memory_absence_notice=MEMORY_ABSENCE_NOTICE_VERSION,
+    )
+    with journal.transaction() as db:
+        with pytest.raises(ValueError, match="memory availability guidance differs from admission"):
+            replace(worker, memory_absence_notice=None).require_memory_dispatch(db)
     assert marker in worker_memory_guidance(journal, workspace, memory)
     with journal.transaction(write=True) as db:
         owner_participant_memory(db, workspace, space).change(

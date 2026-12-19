@@ -6325,20 +6325,26 @@ class ToolDispatcher:
                 if prior_guidance := prepared_options.get("request_guidance"):
                     guidance = f"{prior_guidance}\n\n{guidance}"
                 prepared_options = {**prepared_options, "request_guidance": guidance}
-            if worker_turn and receipts.worker.owner_memory is not None:
-                from wairu.sessions.swarm_memory import worker_memory_guidance
+            if worker_turn and (receipts.worker.owner_memory is not None or receipts.worker.memory_absence_notice):
+                from wairu.sessions.swarm_memory import (
+                    MEMORY_ABSENCE_NOTICE, MEMORY_ABSENCE_NOTICE_VERSION, worker_memory_guidance,
+                )
 
                 if not supports_request_guidance(self._llmcore):
                     raise UnsettledTurn("contract_changed", "Swarm persona memory requires llmcore request-local guidance.")
-                try:
-                    private_guidance = await asyncio.to_thread(
-                        worker_memory_guidance, receipts.journal, receipts.workspace, receipts.worker.owner_memory,
-                    )
-                except ValueError as exc:
-                    raise UnsettledTurn("persona_memory_changed", str(exc)) from exc
-                if private_guidance:
+                if receipts.worker.owner_memory is not None:
+                    try:
+                        private_guidance = await asyncio.to_thread(
+                            worker_memory_guidance, receipts.journal, receipts.workspace, receipts.worker.owner_memory,
+                        )
+                    except ValueError as exc:
+                        raise UnsettledTurn("persona_memory_changed", str(exc)) from exc
+                guidance = private_guidance
+                if not guidance and receipts.worker.memory_absence_notice == MEMORY_ABSENCE_NOTICE_VERSION:
+                    guidance = MEMORY_ABSENCE_NOTICE
+                if guidance:
                     existing = prepared_options.get("request_guidance") or ""
-                    combined = f"{existing}\n\n{private_guidance}" if existing else private_guidance
+                    combined = f"{existing}\n\n{guidance}" if existing else guidance
                     if len(combined.encode()) > MAX_GUIDANCE_BYTES:
                         raise UnsettledTurn("context_instructions_overflow", "Swarm memory exceeds the request guidance limit.")
                     prepared_options = {**prepared_options, "request_guidance": combined}

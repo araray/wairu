@@ -60,6 +60,7 @@ _REVIEWED: dict[tuple[str, ...], _BoundedInt | _Enum | tuple[str]] = {
     ("wairu", "project", "git"): ("bool",),
     ("wairu", "project", "max_chars"): ("int", 0, 10_000_000),
     ("wairu", "project", "workspace_settings"): ("bool",),
+    ("wairu", "subagents", "memory_absence_notice"): ("bool",),
     # A few other clearly useful bounded flags.
     ("wairu", "tui_enabled"): ("bool",),
     ("wairu", "log_level"): ("enum", frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})),
