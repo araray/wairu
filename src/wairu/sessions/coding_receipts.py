@@ -732,7 +732,7 @@ class CodingReceipts(JournalWriter):
         self.response_repair: dict[str, Any] | None = None
         self.findings_repairs: dict[int, dict] = {}
         self.check_reminder_step: int | None = None
-        self.local_verifier_fallback: dict[str, Any] | None = None
+        self.local_verifier_fallbacks: dict[int, dict[str, Any]] = {}
         self.edit_reminder_step: int | None = None
         self.checkpoints: dict[int, int] = {}
         self.before_completion: int | None = None
@@ -1993,7 +1993,7 @@ class CodingReceipts(JournalWriter):
             candidate = self.local_verifier_candidate(step)
             if candidate is None or body != candidate or type(body.get("model_result_sequence")) is not int:
                 raise ValueError("A local verifier needs its original settled verifier request")
-            self.local_verifier_fallback = {**body, "sequence": sequence}
+            self.local_verifier_fallbacks[step] = {**body, "sequence": sequence}
             self.steps[step] = {**self.steps[step], "calls": [body["call"]]}
             self.step_sequences[step] = sequence
         elif kind == "attempt.started":
@@ -4858,6 +4858,8 @@ class CodingReceipts(JournalWriter):
                         check["ready_files_observed"] = len(files)
                     if edits := event.get("ready_edits"):
                         check["ready_edits_observed"] = len(edits)
+                    if fallback := self.local_verifier_fallbacks.get(step):
+                        check["local_verifier_at"] = fallback["sequence"]
                 checks.append(check)
             return {"checkpoints": checks}
         if checkpoint := self.check_checkpoint_status():
@@ -5011,10 +5013,22 @@ class CodingReceipts(JournalWriter):
         check = required_check_report(self)
         return check if check and check["status"] == "passed" and check["step"] == step - 1 else None
 
+    @property
+    def local_verifier_fallback(self) -> dict | None:
+        return self.local_verifier_fallbacks.get(self.check_reminder_step)
+
+    def local_verifier_command(self, step: int | None) -> str | None:
+        if type(step) is not int or self.opened.get("local_verifier_fallback") is not True or not self.step_scoped:
+            return None
+        if step == self.check_reminder_step:
+            return self.opened["required_check"]
+        if any(row["step"] == step and row.get("ready_edits") for row in self.checkpoint_allocations.values()):
+            return self.checkpoint_command(step)
+        return None
+
     def local_verifier_candidate(self, step: int | None) -> dict | None:
-        if (self.opened.get("local_verifier_fallback") is not True or not self.step_scoped
-                or type(step) is not int or step != self.check_reminder_step
-                or self.local_verifier_fallback is not None or self.inflight is not None
+        if (not (command := self.local_verifier_command(step))
+                or step in self.local_verifier_fallbacks or self.inflight is not None
                 or self.closed is not None or self.cancelled or self.paused or self.archive_request or self.archived
                 or not (settled := self.steps.get(step)) or settled["calls"] or not _valid_digest(settled.get("history"))
                 or step != max(self.steps) or not check_reminder_needed(self)):
@@ -5027,7 +5041,7 @@ class CodingReceipts(JournalWriter):
         return {
             "step": step, "model_result_sequence": self.step_sequences[step],
             "call": {"id": f"wairu-verifier-{self.id}-{step}", "name": "run_command",
-                     "arguments": verifier_arguments(self.opened, self.opened["required_check"])},
+                     "arguments": verifier_arguments(self.opened, command)},
         }
 
     @property

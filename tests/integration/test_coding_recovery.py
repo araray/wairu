@@ -1122,8 +1122,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
         if early_case in {"required-edits", "required-edits-subset"}:
-            step = len(feedback)
-            checkpoint = 1 if early_case == "required-edits-subset" else 2
+            local_smoke = next((row.content for row in context
+                                if "Wairu ran the approved smoke checkpoint" in (row.content or "")), None)
+            step = len(feedback) + bool(local_smoke)
+            subset = early_case == "required-edits-subset"
+            checkpoint = 1 if subset else 2
             python = shlex.quote(sys.executable)
             if step in (0, 3 - checkpoint):
                 assert any(tool.name == "patch_file" for tool in tools)
@@ -1133,9 +1136,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 [check] = tools
                 command = f"{python} smoke.py"
                 assert check.name == "run_command" and check.parameters["properties"]["command"]["enum"] == [command]
-                name, args = "run_command", {"command": command}
+                name, args = "run_command", {"command": f"{python} verify.py" if subset else command}
             elif step == 3:
-                assert "Exit code: 1" in feedback[checkpoint].content
+                assert "Exit code: 1" in (local_smoke if subset else feedback[checkpoint].content)
                 name, args = "patch_file", {"path": "answer.py", "old_string": "value = 2", "new_string": "value = 3"}
             elif step == 4:
                 name, args = "run_command", {"command": f"{python} verify.py"}
@@ -1805,6 +1808,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
     if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "check.repair_needed", "second-check-result",
+                 "check.local_fallback",
                  "check-text-read", "edit-reminder"}:
         original_add = CodingReceipts.add
 
@@ -1814,7 +1818,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
                     or (crash == "edit-reminder" and kind == "edit.reminder")
                     or (crash == "check-checkpoint" and kind == "check.checkpoint")
                     or (crash == "check-finish" and kind == "check.finish")
-                    or (crash == "check.repair_needed" and kind == crash)
+                    or (crash in ("check.repair_needed", "check.local_fallback") and kind == crash)
                     or (crash == "check-text-read" and kind == "tool.result" and kwargs["result"].get("local_text_read"))
                     or (kind == "tool.result" and "shell_completion" in kwargs
                         and (crash == "check-result" or (crash == "second-check-result" and kwargs["step"] == 2)))):
@@ -4826,7 +4830,7 @@ def test_required_edit_checkpoint_waits_for_its_paths_and_resumes(workspace, tar
     python = shlex.quote(sys.executable)
     smoke = f"{python} smoke.py"
     ready = '["answer.py"]' if subset else "true"
-    config.write_text(standard + '\n[wairu.protocol]\ncheckpoints=['
+    config.write_text(standard + '\n[wairu.protocol]\nlocal_verifier_fallback=true\ncheckpoints=['
                       + f'{{after_rounds={target}, command={json.dumps(smoke)}, ready_edits={ready}, require_ready=true}}]\n')
     options = ["--require-check", f"{python} verify.py", "--require-edit", "answer.py", "--require-edit", "other.py",
                "--reserve-check-round", "--max-tool-rounds", "8"]
@@ -4839,6 +4843,12 @@ def test_required_edit_checkpoint_waits_for_its_paths_and_resumes(workspace, tar
     assert turn.checkpoint_command(step) == smoke and not (workspace / "smoke-effects").exists()
 
     config.write_text(standard)
+    if subset:
+        run_host(workspace, ["--resume-turn", turn.id], crash="check.local_fallback")
+        turn.load()
+        fallback = turn.local_verifier_fallbacks[step]
+        assert fallback["call"]["arguments"] == {"command": smoke}
+        assert not (workspace / "smoke-effects").exists() and not (workspace / "checks").exists()
     code, result, error = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Repaired and verified the edits.", (result, error)
     turn.load()
@@ -4846,6 +4856,8 @@ def test_required_edit_checkpoint_waits_for_its_paths_and_resumes(workspace, tar
     [checkpoint] = turn.status()["checkpoints"]
     assert checkpoint["ready_edits_count"] == checkpoint["ready_edits_observed"] == len(paths)
     assert f"after verifying {len(paths)} required edit" in _checkpoint_row(checkpoint)[1]
+    if subset:
+        assert checkpoint["local_verifier_at"] == fallback["sequence"]
     assert checkpoint["result"]["status"] == "failed" and result["required_check"]["status"] == "passed"
     assert (workspace / "smoke-effects").read_text() == (workspace / "checks").read_text() == "once\n"
 

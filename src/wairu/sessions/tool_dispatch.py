@@ -4796,8 +4796,8 @@ class ToolDispatcher:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name != "read_file_lines"] or None
             checkpoint_round = check_reminder_enabled and _round in receipts.checkpoints
             verifier_round = checkpoint_round or _round == check_step
-            allow_local_verifier = bool(receipts and _round == check_step and receipts.opened.get("local_verifier_fallback"))
-            local_verifier = bool(allow_local_verifier and receipts.local_verifier_fallback)
+            allow_local_verifier = bool(receipts and receipts.local_verifier_command(_round))
+            local_verifier = bool(allow_local_verifier and _round in receipts.local_verifier_fallbacks)
             if check_step is not None and _round >= check_step:
                 llmcore_tools = None
             ordinary_tools, ordinary_exclusive = llmcore_tools, exclusive
@@ -5942,7 +5942,9 @@ class ToolDispatcher:
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
             if local_verifier:
-                continuation = f"{LOCAL_VERIFIER_FEEDBACK}\n\n{continuation}"
+                local_note = ("Wairu ran the approved smoke checkpoint through its local shell."
+                              if checkpoint_round else LOCAL_VERIFIER_FEEDBACK)
+                continuation = f"{local_note}\n\n{continuation}"
             if worker_turn and not tool_stall and not limit_reached:
                 if worker_turn.settled_focused_patch_read(_round):
                     continuation += (
@@ -7591,6 +7593,7 @@ class ToolDispatcher:
             or step - 1 in receipts.checkpoints
             or previous.get("tool_rejection", {}).get("repair")
         ))
+        continuation = continuation or bool(step - 1 in receipts.checkpoints and step - 1 in receipts.local_verifier_fallbacks)
         if not self._can_pin_provider_input(receipts) or (
             initial is None and (not previous or not previous.get("history")
                                  or not (continuation or options.get("required_tool_result_ids")))
