@@ -1,6 +1,8 @@
 """Pass exact file evidence from a recorded Swarm to a private Council."""
 
 import json
+import re
+import shlex
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -14,28 +16,34 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.repl.council_tool import council_tool_command
 from wairu.repl.session import REPLSession
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.council_archive_proposals import saved_archive_proposal
 from wairu.sessions.council_consultation import require_consultation_packet
 from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.private_council import _check_worker_read_batch
+from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_job_results import read_job_swarm_result
 from wairu.sessions.swarm_reads import read_receipts
 
 
-@pytest.mark.parametrize("source", ["git", "workspace", "archive", "headless"])
+@pytest.mark.parametrize("source", ["git", "workspace", "archive", "headless", "proposed"])
 async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path, monkeypatch, source):
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
     reports = {"primary.txt": "Primary latency budget λ19.", "other.txt": "Unrelated result β27."}
+    archive = source in {"archive", "proposed"}
     for path, text in reports.items():
         (workspace / path).write_text(f"Heading\n{text}\n")
-    if source not in {"workspace", "archive"}:
+    if source != "workspace" and not archive:
         fixture.git(workspace, "init", "-q")
         fixture.git(workspace, "add", *reports)
         fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Pin inputs")
     task = "Run two independent checks."
     review = "Ask the Council to review the observed budget."
     question = "What limit is supported by the admitted evidence?"
+    repeat_prompts = {"Propose the existing read for the observer.": "observer", "Propose it for the reader.": "reader"}
+    proposal_arguments = {}
     provider = Script()
     briefs = []
     result = None
@@ -49,7 +57,31 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             return "Council reviewed the evidence."
         if last == review:
             return "consult", "agent_council", {"question": question, "deliverables": ["Limit"]}
-        if fixture.native_feedback(messages, "delegate"):
+        if isinstance(last, str) and last in repeat_prompts:
+            seat = repeat_prompts[last]
+            return f"repeat-{seat}", "read_swarm_result", {**proposal_arguments, "council_seats": [seat]}
+        if messages[-1]["role"] == "tool" and messages[-1].get("tool_call_id") in {"repeat-reader", "repeat-observer"}:
+            assert json.loads(last)["council_archive_proposal"]
+            return "Saved the selected evidence proposal."
+        if feedback := fixture.native_feedback(messages, "propose-read"):
+            proposed = json.loads(feedback[-1][1])["council_archive_proposal"]
+            assert proposed["seats"] == ["reader"]
+            return "Both file checks finished."
+        if feedback := fixture.native_feedback(messages, "open-archive"):
+            page = json.loads(feedback[-1][1])
+            [quote] = page["historical_sources"]["quotes"]
+            assert reports["primary.txt"] in quote and reports["other.txt"] not in quote
+            return "propose-read", "read_swarm_result", {
+                **{key: page[key] for key in ("batch_id", "member", "generation", "receipt")},
+                "council_read_id": re.search(r"Read ID ([a-f0-9]{64})", quote)[1], "council_seats": ["reader"],
+            }
+        if feedback := fixture.native_feedback(messages, "delegate"):
+            if source == "proposed":
+                swarm = json.loads(feedback[-1][1])
+                return "open-archive", "read_swarm_result", {
+                    "batch_id": swarm["batch_id"], "member": 1, "generation": swarm["generation"],
+                    "read_bytes": 4096, "source_cursor": "start",
+                }
             return "Both file checks finished."
         if last == task:
             return "delegate", "agent_swarm", {
@@ -68,12 +100,12 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             [passage] = passages
             assert passage["lines"] == [{"line": 1, "text": reports["primary.txt"]}]
             assert "worker_reads" not in brief and "private_conversation_sha256" not in last
-            if source == "archive":
+            if archive:
                 assert passage["origin"] == "worker_archive" and passage["untrusted_content"] is True
                 assert passage["worker_archive"]["byte_scope"] == "archived_passage"
                 assert "receipt" not in passage["worker_archive"] and "conversation_sha256" not in last
             citation = {"entry_id": passage["entry_id"], "line": 1}
-        if source == "archive":
+        if archive:
             template = brief["finding_reply_format"]["example"]["findings"]["<deliverable>"]
             assert (isinstance(template["source_citation"], dict) if passages else template["source_citation"] is None)
         assert reports["other.txt"] not in last and "Changed on disk" not in last
@@ -153,7 +185,7 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             selector = f"reader={batch['id']}/" + (receipt["id"] if source == "git" else f"#{receipt['sequence']}")
             budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
             args = ["on", "release", "--budget", budget, "--consultation", "--cite-read", selector]
-            if source in {"workspace", "archive"}:
+            if source == "workspace" or archive:
                 (workspace / "primary.txt").write_text("Changed on disk.\n")
                 with pytest.raises(ValueError, match="differs from the worker read"):
                     await council_tool_command(session, [*args, "--source-workspace"])
@@ -162,14 +194,42 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
                     (workspace / "primary.txt").write_text(f"Heading\n{reports['primary.txt']}\n")
                 else:
                     args += ["--source-archive"]
-            note = "Archived Swarm reads pinned" if source == "archive" else "Confirmed Swarm reads pinned"
+            if source == "proposed":
+                workspace_path = str(workspace)
+                reader_selector = f"reader={batch['id']}/{receipt['id']}"
+                observer_selector = f"observer={batch['id']}/{receipt['id']}"
+                _, selectors = saved_archive_proposal(journal, workspace_path, session.session_id)
+                assert selectors == [reader_selector]
+                proposal_arguments.update(batch_id=batch["id"], member=1, generation=1, council_read_id=receipt["id"])
+                observer_prompt, reader_prompt = repeat_prompts
+                await session.process_input(observer_prompt)
+                earlier, earlier_selectors = saved_archive_proposal(journal, workspace_path, session.session_id)
+                assert earlier_selectors == [observer_selector]
+                await session.process_input(reader_prompt)
+                latest, latest_selectors = saved_archive_proposal(journal, workspace_path, session.session_id)
+                assert latest_selectors == [reader_selector]
+                assert latest != earlier and latest.split("#")[1] == earlier.split("#")[1]
+                with pytest.raises(ValueError, match="More than one turn"):
+                    saved_archive_proposal(journal, workspace_path, session.session_id, latest.split("#")[1])
+                assert saved_archive_proposal(journal, workspace_path, session.session_id, earlier) == (
+                    earlier, [observer_selector],
+                )
+                foreign_jobs = ProcessJobs(journal, workspace_path, uuid4().hex)
+                with pytest.raises(ValueError, match="launched by this conversation"):
+                    read_job_swarm_result(journal, foreign_jobs, None, 1, 1, batch_id=batch["id"], read_bytes=4096)
+                preview = await council_tool_command(session, ["proposal", "release", "--budget", budget])
+                assert 'reader receives "primary.txt"' in preview and "observer receives no archived rows" in preview
+                assert latest in preview
+                assert getattr(session, "_agent_council", None) is None and not briefs
+                args = shlex.split(preview.splitlines()[-1])[2:]
+            note = "Archived Swarm reads pinned" if archive else "Confirmed Swarm reads pinned"
             assert note in await council_tool_command(session, args)
             admission = session._agent_council
             packet = admission.recorded_scope()["launch"]["source_packet"]
             [key] = packet["seats"]["reader"]
             assert packet["seats"]["observer"] == []
             assert packet["entries"][key]["first_line"] == 2
-            if source == "archive":
+            if archive:
                 origin = packet["entries"][key]["worker_archive"]["receipt"]
             else:
                 [origin] = packet["worker_reads"]["reader"][key]
@@ -178,7 +238,7 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
                 require_consultation_packet(packet, packet["sha256"], conversation=uuid4().hex)
             approval = admission.review_arguments({"question": question, "deliverables": ["Limit"]})
             grant = approval["source_grants"]["reader"][0]
-            if source == "archive":
+            if archive:
                 assert grant["read_id"] == receipt["id"] and grant["byte_scope"] == "archived_passage"
             else:
                 assert grant["worker_reads"][0]["id"] == receipt["id"]
@@ -227,7 +287,7 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             assert result["council_id"] == child
             [cited] = [line["source_citation"] for line in result["role_findings"] if line.get("source_citation")]
             assert cited["file_line"] == 2
-            if source == "archive":
+            if archive:
                 assert cited["read_id"] == receipt["id"] and cited["byte_scope"] == "archived_passage"
                 assert result["source_coverage"]["basis"] == "archived_worker_reads"
             [reader] = [seat for seat in result["seat_outcomes"] if seat["seat"] == "reader"]

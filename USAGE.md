@@ -2865,11 +2865,13 @@ and Council source grants.
 In recorded Lite chat with `wait_swarm` available, Wairu also includes recent
 reviewer notices in the next model request. The notice identifies the job,
 member and worker generation.
-The `read_swarm_result` tool opens the exact completed report using the job
-ID, member and worker generation from the notice or a `wait_swarm` member
-row. Pass the returned `receipt` and `next_page` to continue reading the
-same report, even after another worker retries. `wait_swarm` reports the
-current batch generation for waiting or steering.
+The `read_swarm_result` tool opens the exact completed report. For a background
+review, supply `job_id`, member and worker generation from the notice or a
+`wait_swarm` member row. For a foreground review, use `batch_id` from the
+recorded `agent_swarm` result with the member and generation. Pass the
+returned `receipt` and `next_page` to continue reading the same report,
+even after another worker retries. `wait_swarm` reports the current batch
+generation for waiting or steering.
 
 The conversation's agent can pass `read_bytes` to `read_swarm_result` to
 retrieve verified historical source quotes alongside the report. The quotes
@@ -2891,14 +2893,14 @@ for a recorded foreground Swarm and a background review owned by the
 conversation. The Council cites the original file line and read ID.
 
 In recorded Lite chat, you can also ask the agent to propose an archived
-read for named seats of a private Council. For an owned background review,
-the agent uses `read_swarm_result` with `council_read_id` and `council_seats`
-after locating the read. When its turn settles, review the proposal with
+read for named seats of a private Council. After locating the read in a
+foreground or background result, the agent uses `read_swarm_result` with
+`council_read_id` and `council_seats`. When its turn settles, review the proposal with
 `/council tool proposal PRESET --budget ID`. The preview lists the exact
 read and recipients. Press Enter in AVUI to enable the reviewed grant, or
 submit the printed command in the Rich REPL. Approve the subsequent
-`agent_council` request to run the consultation. Add `--archive-proposal SEQ`
-to the preview command to select an earlier proposal by its displayed number.
+`agent_council` request to run the consultation. Add `--archive-proposal TURN#RECEIPT`
+to the preview command to select an earlier proposal by its displayed reference.
 
 Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use
