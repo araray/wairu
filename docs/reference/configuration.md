@@ -243,6 +243,18 @@ instructions and each model attempt keeps the receipt digest.
 | `[wairu.daemon]`, `[wairu.transcript]` | Daemon paths, transcript export. |
 | `[llmcore.*]` | Passed to llmcore: providers, storage, embeddings, agents. |
 
+`wairu.protocol.required_read_tool_opening` defaults to `true` for new
+checked Swarm assignments. An eligible direct buffered vLLM Lite
+reviewer opens with a named numbered reader. When the member has two
+to four required local ranges and the built-in `read_file_ranges` is in
+its tools, `wairu.protocol.required_read_tool_opening_batch` defaults to
+`true` and selects the batch reader. Enable the reader with
+`wairu.plugins.files.batch_reads` and include it in the member's admitted
+tools. Set the opening batch option to `false` to select `read_file_lines`
+for future openings while keeping the batch tool available to the model.
+The Swarm timeline shows the selected reader. An opened turn recovers
+the recorded choice.
+
 `wairu.protocol.required_read_tool_repair` defaults to `true`. After a
 buffered Lite reviewer on a direct vLLM HTTPX route submits a report
 with missing required local reads, the first request of an admitted

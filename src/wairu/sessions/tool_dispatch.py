@@ -3792,9 +3792,11 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
-        required_read_choice = worker_turn and (
-            worker_turn.opened.get("required_read_tool_opening") or worker_turn.opened.get("required_read_tool_repair")
-        )
+        required_read_choice = None
+        if worker_turn and (worker_turn.opened.get("required_read_tool_opening")
+                            or worker_turn.opened.get("required_read_tool_repair")):
+            required_read_choice = ("read_file_ranges" if worker_turn.opened.get("required_read_tool_opening_batch")
+                                    else "read_file_lines")
         live_advice = receipts.opened.get("participant_guidance", {}).get("live") if receipts else None
         owner_inbox = bool(receipts and receipts.steering_enabled)
         follow_input = owner_inbox or bool(live_advice)
@@ -4983,12 +4985,12 @@ class ToolDispatcher:
                     step_route = ({**route_options, "response_format": repair_format}
                                   if _round == repair_step and repair_format is not None else route_options)
                     if _round == 0 and required_read_choice:
-                        if "read_file_lines" not in observe_reads or not any(
-                            tool.name == "read_file_lines" for tool in llmcore_tools or ()
+                        if required_read_choice not in observe_reads or not any(
+                            tool.name == required_read_choice for tool in llmcore_tools or ()
                         ):
                             raise UnsettledTurn("contract_changed", "Restore the admitted numbered reader for the required read")
                         step_route = {**(step_route or {}), "tool_choice": {
-                            "type": "function", "function": {"name": "read_file_lines"},
+                            "type": "function", "function": {"name": required_read_choice},
                         }}
                     chat_options = {
                         "tools": llmcore_tools, "provider": provider, "model": model, **request_options,

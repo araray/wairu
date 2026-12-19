@@ -1382,15 +1382,25 @@ class SubagentRunner:
                     require_repair_read = (protocol or {}).get("required_read_tool_repair", True)
                     if type(require_repair_read) is not bool:
                         raise ValueError("wairu.protocol.required_read_tool_repair must be a boolean")
-                native_required_read = False
+                required_reader = None
                 if (require_opening_read or require_repair_read) and dispatcher.supports_required_read_tool():
                     from wairu.plugins.builtin.files import FilesPlugin
 
-                    native_required_read = any(
-                        source is None and tool.name == "read_file_lines"
-                        and getattr(tool.handler, "__func__", None) is FilesPlugin.read_file_lines
+                    native_readers = {
+                        tool.name
                         for tool, source in self._tool_entries
-                    )
+                        if source is None and tool.name in ("read_file_lines", "read_file_ranges")
+                        and getattr(tool.handler, "__func__", None) is getattr(FilesPlugin, tool.name)
+                    }
+                    if "read_file_lines" in native_readers:
+                        required_reader = "read_file_lines"
+                    if (require_opening_read and "read_file_ranges" in native_readers
+                            and receipts.allows_required_read_batch_opening(self._max_tool_rounds)):
+                        batch_opening = (protocol or {}).get("required_read_tool_opening_batch", True)
+                        if type(batch_opening) is not bool:
+                            raise ValueError("wairu.protocol.required_read_tool_opening_batch must be a boolean")
+                        if batch_opening:
+                            required_reader = "read_file_ranges"
                 scope_darwin_edit = False
                 engine = self._recorded_worker.engine or {}
                 darwin_opening_sources = None
@@ -1437,8 +1447,9 @@ class SubagentRunner:
                     darwin_limit_edit_focus=scope_darwin_edit,
                     darwin_opening_sources=darwin_opening_sources,
                     required_edit_opening_read_rounds=opening_reads,
-                    required_read_tool_repair=require_repair_read and native_required_read,
-                    required_read_tool_opening=require_opening_read and native_required_read,
+                    required_read_tool_repair=require_repair_read and required_reader == "read_file_lines",
+                    required_read_tool_opening=require_opening_read and required_reader is not None,
+                    required_read_tool_opening_batch=required_reader == "read_file_ranges",
                     finding_carry=finding_carry,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)

@@ -725,6 +725,12 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["required_read_tool_opening"] is not True or not self.allows_required_read_opening(body["rounds"])
             ):
                 raise ValueError("A required read opening needs an admitted direct Lite finding assignment")
+            if "required_read_tool_opening_batch" in body and (
+                body["required_read_tool_opening_batch"] is not True
+                or body.get("required_read_tool_opening") is not True
+                or not self.allows_required_read_batch_opening(body["rounds"])
+            ):
+                raise ValueError("A batch read opening needs multiple admitted local ranges")
             if "compact_tool_annotations" in body and self.worker.engine is not None:
                 raise ValueError("Tool annotation recovery requires a recorded Lite worker")
             if "compact_numbered_feedback" in body and self.worker.engine is not None:
@@ -1473,7 +1479,8 @@ class RecordedWorkerTurn(CodingReceipts):
                    compact_tool_annotations=None, compact_numbered_feedback=None, require_guarded_opening_input=False,
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
-                   required_read_tool_repair=False, required_read_tool_opening=False, finding_carry=None) -> None:
+                   required_read_tool_repair=False, required_read_tool_opening=False,
+                   required_read_tool_opening_batch=False, finding_carry=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
@@ -1624,6 +1631,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
             **({"required_read_tool_repair": True} if required_read_tool_repair else {}),
             **({"required_read_tool_opening": True} if required_read_tool_opening else {}),
+            **({"required_read_tool_opening_batch": True} if required_read_tool_opening_batch else {}),
             **({"finding_carry": finding_carry} if finding_carry is not None else {}),
             **({"compact_tool_annotations": compact_tool_annotations}
                if compact_tool_annotations is not None and self.worker.engine is None else {}),
@@ -2203,6 +2211,12 @@ class RecordedWorkerTurn(CodingReceipts):
             self.iteration == 0 and (self.worker.finding_policy or {}).get("require_opening_read") is True
             and self.allows_required_read_tool(rounds)
         )
+
+    def allows_required_read_batch_opening(self, rounds: int) -> bool:
+        from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT
+
+        return (2 <= len(self.worker.required_reads) <= READ_FILE_RANGES_LIMIT
+                and self.allows_required_read_opening(rounds))
 
     def buffered_retry_scope(self, failure) -> bool:
         """Check the opening policy and the replayable, unsettled request."""

@@ -312,24 +312,34 @@ main()
     assert reviewer.calls == {"repair-finding": 2 if policy == "zero" else 3, "still-missing": allowance, "unfinished": 1}
 
 
-@pytest.mark.parametrize("policy", ["default", "disabled", "override"])
+@pytest.mark.parametrize("policy", ["default", "disabled", "override", "batch", "batch-disabled", "batch-restart"])
 def test_swarm_starts_checked_vllm_review_with_the_numbered_reader(tmp_path, policy):
     from benchmarks import replacement as fixture
     from wairu.sessions.swarm_reads import read_receipts
 
     enabled = policy != "disabled"
+    multiple = policy.startswith("batch")
+    grouped = multiple and policy != "batch-disabled"
+    opening_tool = "read_file_ranges" if grouped else "read_file_lines"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "settings.txt").write_text("alpha=1\nbeta=2\n", encoding="utf-8")
+    ranges = [{"path": "settings.txt", "start": 2, "end": 2}]
+    checks = [{"id": "beta", "question": "What is the value of beta?", "ranges": [1], "literal": "beta=2"}]
+    if multiple:
+        (workspace / "extra.txt").write_text("gamma=3\n", encoding="utf-8")
+        ranges.append({"path": "extra.txt", "start": 1, "end": 1})
+        checks.append({"id": "gamma", "question": "What is the value of gamma?", "ranges": [2], "literal": "gamma=3"})
+    requests = [{"path": row["path"], "offset": row["start"], "limit": 1} for row in ranges]
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({
         "description": "Check the beta setting",
         "prompt_template": "Review {{item}} in the admitted range.",
         "items": ["beta"],
         "model": f"review-vllm:{fixture.MODEL}",
-        "member_required_reads": [[{"path": "settings.txt", "start": 2, "end": 2}]],
+        "member_required_reads": [ranges],
         "member_required_findings": [{
-            "checks": [{"id": "beta", "question": "What is the value of beta?", "ranges": [1], "literal": "beta=2"}],
+            "checks": checks,
             "correction_excerpt_bytes": 256,
             **({"require_opening_read": True} if policy == "override" else {}),
         }],
@@ -343,18 +353,26 @@ def test_swarm_starts_checked_vllm_review_with_the_numbered_reader(tmp_path, pol
         def answer(self, body):
             choice = body.get("tool_choice")
             if len(self.requests) == 1 and enabled:
-                assert choice == {"type": "function", "function": {"name": "read_file_lines"}}
-                return "opening-read", "read_file_lines", {"path": "settings.txt", "offset": 2, "limit": 1}
+                assert choice == {"type": "function", "function": {"name": opening_tool}}
+                return "opening-read", opening_tool, {"ranges": requests} if grouped else requests[0]
             assert choice in (None, "auto")
+            if multiple and not grouped and len(self.requests) == 2:
+                return "second-read", "read_file_lines", requests[1]
             if enabled:
                 feedback = fixture.native_feedback(body["messages"], "opening-read")[-1][1]
-                assert "\n" not in feedback
-                page = json.loads(feedback)
-                assert page["lines"] == ["2|beta=2"]
-            return json.dumps({"findings": [{
-                "id": "beta", "claim": "The value of beta is two.", "value": "beta=2",
-                "citation": {"range": 1, "line": 2, "quote": "beta=2"},
-            }]}) + "\nGOAL_COMPLETE"
+                if grouped:
+                    assert "beta=2" in feedback and "gamma=3" in feedback
+                else:
+                    assert "\n" not in feedback
+                    assert json.loads(feedback)["lines"] == ["2|beta=2"]
+                    if multiple:
+                        second = fixture.native_feedback(body["messages"], "second-read")[-1][1]
+                        assert json.loads(second)["lines"] == ["1|gamma=3"]
+            return json.dumps({"findings": [
+                {"id": check["id"], "claim": f"The file sets {check['literal']}.", "value": check["literal"],
+                 "citation": {"range": ordinal, "line": row["start"], "quote": check["literal"]}}
+                for ordinal, (check, row) in enumerate(zip(checks, ranges, strict=True), 1)
+            ]}) + "\nGOAL_COMPLETE"
 
     entry = Path(sys.executable).with_name("wairu")
     with fixture.serve(reviewer := Reviewer()) as endpoint:
@@ -367,14 +385,21 @@ def test_swarm_starts_checked_vllm_review_with_the_numbered_reader(tmp_path, pol
             .replace("[providers.deepseek]", '[providers.review-vllm]\ntype="vllm"\ntransport="httpx"')
             .replace('thinking="disabled"\n', "")
         )
-        subagents = ('\n[wairu.subagents]\nmax_iterations_per_child=1\nmax_tool_rounds_per_iteration=2\n'
-                     'required_evidence_retry_turns=0\nallow_tools=["read_file_lines"]\n')
-        profile.write_text(config + ("required_read_tool_opening=false\n" if policy != "default" else "")
-                           + subagents, encoding="utf-8")
+        if policy in ("disabled", "override"):
+            config += "required_read_tool_opening=false\n"
+        if policy == "batch-disabled":
+            config += "required_read_tool_opening_batch=false\n"
+        tools = ["read_file_lines"]
+        if multiple:
+            config += '\n[wairu.plugins.files]\nbatch_reads=true\n'
+            tools.append("read_file_ranges")
+        profile.write_text(config + '\n[wairu.subagents]\nmax_iterations_per_child=1\n'
+                           f'max_tool_rounds_per_iteration={3 if multiple else 2}\n'
+                           f'required_evidence_retry_turns=0\nallow_tools={json.dumps(tools)}\n', encoding="utf-8")
         common = [*flags[:2], "swarm"]
         launch = [*common, "run", "--require-complete", "--manifest", str(manifest)]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        if policy == "override":
+        if policy in ("override", "batch-restart"):
             cut = """
 import os
 from wairu.cli.main import main
@@ -391,9 +416,13 @@ main()
             code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cut, *launch], env, workspace, 70)
             assert code == 74 and not expired and not reviewer.requests, (output, error)
             [batch] = journal.streams(str(workspace), "swarm")
-            edited = json.loads(manifest.read_text(encoding="utf-8"))
-            edited["member_required_findings"][0]["require_opening_read"] = False
-            manifest.write_text(json.dumps(edited), encoding="utf-8")
+            if policy == "batch-restart":
+                profile.write_text(profile.read_text().replace("[wairu.protocol]", "[wairu.protocol]\n"
+                                                             "required_read_tool_opening_batch=false"), encoding="utf-8")
+            else:
+                edited = json.loads(manifest.read_text(encoding="utf-8"))
+                edited["member_required_findings"][0]["require_opening_read"] = False
+                manifest.write_text(json.dumps(edited), encoding="utf-8")
             launch = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
         code, expired, output, error = fixture.invoke(entry, launch, env, workspace, 70)
         assert code == (0 if enabled else 1) and not expired and not reviewer.failures, (error, reviewer.failures)
@@ -404,16 +433,16 @@ main()
         entry, [*common, "timeline", report["batch_id"], "--member", "1"], env, workspace, 30,
     )
     assert code == 0 and not expired, error
-    choices = [row["required_read_tool_choice"] for row in json.loads(timeline)["worker_events"]
+    choices = [(row["required_read_tool_choice"], row["required_read_tool"]) for row in json.loads(timeline)["worker_events"]
                if "required_read_tool_choice" in row]
-    assert choices == (["opening"] if enabled else [])
+    assert choices == ([("opening", opening_tool)] if enabled else [])
     assert member["result"]["iterations"] == 1
-    assert len(reviewer.requests) == (2 if enabled else 1)
+    assert len(reviewer.requests) == (3 if multiple and not grouped else 2 if enabled else 1)
     if enabled:
-        [proof] = proofs
         assert member["state"] == "completed"
-        [finding] = member["result"]["finding_evidence"]["findings"]
-        assert finding["read_receipts"] == [proof["id"]]
+        assert {row["source"] for row in proofs} == {row["path"] for row in ranges}
+        for finding, row in zip(member["result"]["finding_evidence"]["findings"], ranges, strict=True):
+            assert finding["read_receipts"] == [proof["id"] for proof in proofs if proof["source"] == row["path"]]
     else:
         assert not proofs
         assert member["result"]["error"] == "required_read_evidence_missing"
