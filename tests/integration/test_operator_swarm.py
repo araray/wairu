@@ -105,11 +105,44 @@ def test_swarm_requires_the_numbered_reader_on_a_buffered_vllm_repair(tmp_path, 
         [original] = initial["members"]
         assert original["result"]["error"] == "required_read_evidence_missing"
         batch = initial["batch_id"]
+        generation = 1
+        retry = []
+        if repair_enabled:
+            cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+open_turn = RecordedWorkerTurn.open
+
+async def cut_on_repair(self, *args, **kwargs):
+    await open_turn(self, *args, **kwargs)
+    if self.opened.get("required_read_tool_repair"):
+        os._exit(74)
+
+RecordedWorkerTurn.open = cut_on_repair
+main()
+"""
+            code, expired, _, error = replacement.invoke(
+                sys.executable, ["-B", "-c", cut, *common, "resume", batch, "--generation", "1", "--member", "1"],
+                env, workspace, 70,
+            )
+            assert code == 74 and not expired and len(reviewer.requests) == 1, (error, reviewer.failures)
+            profile.write_text(
+                profile.read_text(encoding="utf-8").replace(
+                    'tool_loop="coding"\n', 'tool_loop="coding"\nrequired_read_tool_repair=false\n',
+                ),
+                encoding="utf-8",
+            )
+            generation = 2
+            retry = ["--retry-unknown"]
         code, expired, output, error = replacement.invoke(
-            entry, [*common, "resume", batch, "--generation", "1", "--member", "1"],
+            entry, [*common, "resume", batch, "--generation", str(generation), "--member", "1", *retry],
             env, workspace, 70,
         )
-        assert code == (0 if repair_enabled else 1) and not expired and not reviewer.failures, (error, reviewer.failures)
+        assert code == (0 if repair_enabled else 1) and not expired and not reviewer.failures, (
+            error.decode(), reviewer.failures,
+        )
         [resumed] = json.loads(output)["members"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         proofs = read_receipts(journal, str(workspace), batch, member=1)
@@ -117,7 +150,7 @@ def test_swarm_requires_the_numbered_reader_on_a_buffered_vllm_repair(tmp_path, 
         if repair_enabled:
             assert resumed["state"] == "completed" and len(reviewer.requests) == 3
             [proof] = proofs
-            assert proof["confirmation"]["confirmed_generation"] == 2
+            assert proof["confirmation"]["confirmed_generation"] == generation + 1
             assert resumed["result"]["read_evidence"]["ranges"][0]["receipts"] == [proof["id"]]
         else:
             assert resumed["result"]["error"] == "required_read_evidence_missing"

@@ -243,6 +243,17 @@ instructions and each model attempt keeps the receipt digest.
 | `[wairu.daemon]`, `[wairu.transcript]` | Daemon paths, transcript export. |
 | `[llmcore.*]` | Passed to llmcore: providers, storage, embeddings, agents. |
 
+`wairu.protocol.required_read_tool_repair` defaults to `true`. After a
+buffered Lite reviewer on a direct vLLM HTTPX route submits a report
+with missing required local reads, the first request of an admitted
+repair turn calls for the scoped numbered reader. The model still
+supplies the read arguments. Wairu requires the exact source revision
+and confirmation that the model received the result. This applies to
+reviewers with the built-in reader, at least two tool rounds and an
+immediately available tool catalog. Set the option to `false` for
+prompt-only repair on future turns. An opened turn recovers its saved
+policy.
+
 For `swarm run --opening-source`, `wairu.subagents.opening_source_max_bytes`
 defaults to 8,192 rendered bytes per writer.
 `opening_source_batch_max_bytes` defaults to 131,072 bytes across the
