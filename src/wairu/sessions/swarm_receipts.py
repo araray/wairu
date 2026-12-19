@@ -1059,7 +1059,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         if (last["kind"] == "turn.opened" and turn.tail == 1) or (
             last["kind"] == "turn.pool_admitted" and not turn.provider_attempt
         ):
-            if pending == SAVED_ARGUMENT_REPAIR or worker.checkout:
+            if pending == SAVED_ARGUMENT_REPAIR or worker.checkout or turn.supports_buffered_retry():
                 return {"dispatch_state": SAVED_WORKER_OPENING}
         if (last["kind"] == "feedback.offloaded" and turn.inflight is None
                 and not (turn.closed or turn.cancelled or turn.pending_provider_retry)

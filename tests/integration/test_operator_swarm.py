@@ -106,7 +106,7 @@ def test_swarm_requires_the_numbered_reader_on_a_buffered_vllm_repair(tmp_path, 
         assert original["result"]["error"] == "required_read_evidence_missing"
         batch = initial["batch_id"]
         generation = 1
-        retry = []
+        resume = [*common, "resume", batch, "--generation", "1", "--member", "1"]
         if repair_enabled:
             cut = """
 import os
@@ -135,9 +135,18 @@ main()
                 encoding="utf-8",
             )
             generation = 2
-            retry = ["--retry-unknown"]
+            code, expired, output, error = replacement.invoke(entry, [*common, "recovery", batch], env, workspace, 70)
+            assert code == 0 and not expired, error.decode()
+            recovery = json.loads(output)
+            [worker] = recovery["workers"]
+            assert worker["action"] == "resume" and not worker["retry_unknown"]
+            assert "before starting its model request" in worker["reason"]
+            [choice] = recovery["choices"]
+            assert choice["members"] == [1] and not choice["retry_unknown"]
+            resume = [*flags[:2], *shlex.split(choice["command"])[1:]]
+            assert len(reviewer.requests) == 1
         code, expired, output, error = replacement.invoke(
-            entry, [*common, "resume", batch, "--generation", str(generation), "--member", "1", *retry],
+            entry, resume,
             env, workspace, 70,
         )
         assert code == (0 if repair_enabled else 1) and not expired and not reviewer.failures, (
