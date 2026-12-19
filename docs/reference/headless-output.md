@@ -196,6 +196,13 @@ The model chooses whether to make the call. Set
 `[wairu.protocol].numbered_read_guidance = false` to disable the hint
 for new recorded turns.
 
+When native pages complete a line needed by the findings manifest, Wairu
+can provide the joined text with its range, line and UTF-8 byte offset
+before the answer. Larger lines can get a bounded excerpt around the
+page boundary. The source receipts still determine the final verdict.
+Set `[wairu.protocol].headless_findings_synthesis_excerpt_bytes` to change
+the 2,048-byte allowance. Zero disables the excerpts for new turns.
+
 When the draft has check failures and Wairu has usable source feedback,
 Wairu can ask the model to correct the answer with tools disabled. The default
 is one correction. Set `--findings-repairs N` on a request or

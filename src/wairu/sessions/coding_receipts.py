@@ -908,11 +908,17 @@ class CodingReceipts(JournalWriter):
                     or type(limit := body["findings_repair_limit"]) is not int or not 0 <= limit < 2**63):
                 raise ValueError("Invalid required findings repair allowance")
             if "findings_repair_excerpt_bytes" in body:
-                from wairu.sessions.turn_findings import valid_findings_repair_excerpt_bytes
+                from wairu.sessions.turn_findings import valid_findings_excerpt_bytes
 
                 if ("findings_repair_limit" not in body
-                        or not valid_findings_repair_excerpt_bytes(body["findings_repair_excerpt_bytes"])):
+                        or not valid_findings_excerpt_bytes(body["findings_repair_excerpt_bytes"])):
                     raise ValueError("Invalid required findings repair excerpt budget")
+            if "findings_synthesis_excerpt_bytes" in body:
+                from wairu.sessions.turn_findings import valid_findings_excerpt_bytes
+
+                if (body.get("findings_join_numbered_fragments") is not True
+                        or not valid_findings_excerpt_bytes(body["findings_synthesis_excerpt_bytes"])):
+                    raise ValueError("Invalid required findings synthesis excerpt budget")
             if "observe_required_check_edits" in body and (
                 body["observe_required_check_edits"] is not True or self.stream_category != "coding"
                 or not body.get("required_check")

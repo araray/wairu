@@ -5,7 +5,13 @@ import pytest
 
 from wairu.plugins.line_reader import numbered_row_fragments, snapshot_line_page
 from wairu.sessions.swarm_findings import check_findings_from_rows, findings_pass
-from wairu.sessions.turn_findings import _available_rows, _observed_ranges, finding_contract
+from wairu.sessions.turn_findings import (
+    _available_rows,
+    _observed_ranges,
+    _synthesis_quote,
+    _synthesis_source_rows,
+    finding_contract,
+)
 
 
 def test_foreground_findings_use_complete_rows_from_returned_requests(tmp_path):
@@ -95,3 +101,33 @@ def test_join_only_consistent_observed_pages_with_complete_line_coverage(tmp_pat
     turn.results["conflict"] = execution(snapshot_line_page(path, [text[:-1] + "!"], revision, 1, 1, column, 14))
     turn.result_sequences["conflict"] = 8
     assert not _available_rows(turn, {**observed, 8: [span]}, ranges, join_fragments=True)
+
+
+def test_synthesis_selects_newly_joined_rows_without_repeating_whole_pages():
+    source = "é prefix enabled=true"
+    seam = 14
+    first = (0, source[:seam], False, 2)
+    second = (seam, source[seam:], True, 6)
+    whole = (0, source, True, 8)
+    addr = (2, 7)
+    assert list(_synthesis_source_rows({addr: [first]}, {addr: [second]})) == [(addr, source, seam)]
+    assert list(_synthesis_source_rows({}, {addr: [first, second]})) == [(addr, source, seam)]
+    assert not list(_synthesis_source_rows({addr: [first]}, {addr: [whole]}))
+    assert not list(_synthesis_source_rows({addr: [first, second]}, {addr: [second]}))
+    assert not list(_synthesis_source_rows({(1, 7): [first]}, {addr: [second]}))
+    assert not list(_synthesis_source_rows({addr: [first]}, {addr: [(seam + 1, source[seam + 1:], True, 6)]}))
+
+
+def test_synthesis_bounds_utf8_quotes_and_preserves_the_seam_coordinates():
+    text = "é" * 300 + "enabled=true" + "🌍" * 300
+    seam = 305
+    rendered = _synthesis_quote((2, 7), text, seam, 280)
+    assert rendered is not None and len(rendered.encode()) < 280
+    row = json.loads(rendered)
+    assert row["range"] == 2 and row["line"] == 7 and row["complete_line"] is False
+    offset = row["byte_offset"]
+    data, quote = text.encode(), row["quote"].encode()
+    assert data[offset:offset + len(quote)] == quote
+    assert offset < len(text[:seam].encode()) < offset + len(quote)
+    assert "enabled=true" in row["quote"]
+    assert _synthesis_quote((2, 7), text, seam, 12) is None

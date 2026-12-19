@@ -6566,6 +6566,11 @@ class ToolDispatcher:
                 from wairu.sessions.numbered_read_guidance import guide_numbered_read_request
 
                 prepared_options = guide_numbered_read_request(receipts, step, prepared_options)
+            if (step and receipts.opened.get("findings_synthesis_excerpt_bytes")
+                    and supports_request_guidance(self._llmcore)):
+                from wairu.sessions.turn_findings import guide_findings_synthesis
+
+                prepared_options = await asyncio.to_thread(guide_findings_synthesis, receipts, step, prepared_options)
             fingerprint_options = (
                 {**prepared_options, "disabled_tool_catalog_sha256": disabled_tool_catalog_sha256}
                 if verifier_cache else prepared_options

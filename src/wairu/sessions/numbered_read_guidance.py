@@ -6,7 +6,7 @@ from pathlib import Path
 from wairu.plugins.line_reader import numbered_row_fragments
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
-from wairu.sessions.worktree_read_context import exact_native_numbered_feedback
+from wairu.sessions.worktree_read_context import visible_native_numbered_pages
 
 NUMBERED_READ_GUIDANCE_VERSION = 1
 
@@ -16,19 +16,6 @@ def numbered_read_guidance_options(protocol):
     if type(enabled) is not bool:
         raise ValueError("[wairu.protocol].numbered_read_guidance must be a boolean.")
     return {"numbered_read_guidance": NUMBERED_READ_GUIDANCE_VERSION} if enabled else {}
-
-
-def _visible_pages(receipts, step, options):
-    required = set(options.get("required_tool_result_ids") or ())
-    for key in ("required_staged_tool_result_projections", "tool_result_projections"):
-        required.difference_update(item.message_id for item in options.get(key) or ())
-    for message in options.get("extra_messages") or ():
-        if message.role != "tool" or message.id not in required or not message.tool_call_id:
-            continue
-        key = receipts.call_key(step - 1, message.tool_call_id)
-        if result := receipts.results.get(key):
-            for _, page in exact_native_numbered_feedback(result, message.content, step_scoped=receipts.step_scoped):
-                yield page
 
 
 def _pending_cursor(pages, workspace, ranges):
@@ -75,7 +62,8 @@ def guide_numbered_read_request(receipts, step, options):
     if not readers:
         return options
     ranges = receipts.opened.get("required_findings", {}).get("ranges", ())
-    cursor = _pending_cursor(_visible_pages(receipts, step, options), Path(receipts.workspace), ranges)
+    pages = (page for _, page in visible_native_numbered_pages(receipts, step, options))
+    cursor = _pending_cursor(pages, Path(receipts.workspace), ranges)
     if cursor is None:
         return options
     if cursor.keys() <= readers.get("read_file_lines", {}).keys():

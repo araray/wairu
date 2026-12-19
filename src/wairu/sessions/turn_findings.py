@@ -5,11 +5,13 @@ from pathlib import Path
 
 from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_evidence import validate_required_reads
 from wairu.sessions.swarm_findings import (
     EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
     MAX_EXCERPT_BYTES,
+    MAX_QUOTE,
     _complete_row,
     accepted_findings,
     check_findings_from_rows,
@@ -22,13 +24,15 @@ from wairu.sessions.swarm_findings import (
     validate_member_findings,
 )
 from wairu.sessions.tool_outcomes import output_limited_answer
-from wairu.sessions.worktree_read_context import native_numbered_pages
+from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+from wairu.sessions.worktree_read_context import native_numbered_pages, visible_native_numbered_pages
 
 EXIT_REQUIRED_FINDINGS_MISSING = 12
 DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES = 4096
+DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES = 2048
 
 
-def valid_findings_repair_excerpt_bytes(value):
+def valid_findings_excerpt_bytes(value):
     return type(value) is int and 0 <= value <= MAX_EXCERPT_BYTES
 
 
@@ -115,7 +119,7 @@ def _joined_line(parts):
     return list(dict.fromkeys(receipts)), text
 
 
-def _available_rows(turn, source_ranges, ranges, *, join_fragments=False):
+def _scoped_read_parts(turn, source_ranges, ranges, *, join_fragments=False):
     results = {sequence: turn.results[key] for key, sequence in turn.result_sequences.items()}
     root = Path(turn.workspace)
     scopes = defaultdict(list)
@@ -133,6 +137,11 @@ def _available_rows(turn, source_ranges, ranges, *, join_fragments=False):
                 for index, first, last in matching:
                     if first <= line <= last:
                         parts[index, line].append((column, text, final, receipt))
+    return parts
+
+
+def _available_rows(turn, source_ranges, ranges, *, join_fragments=False):
+    parts = _scoped_read_parts(turn, source_ranges, ranges, join_fragments=join_fragments)
     return {location: row for location, pieces in parts.items() if (row := _joined_line(pieces)) is not None}
 
 
@@ -160,7 +169,7 @@ def _report_header(turn, manifest, through, report):
     }
 
 
-def _recorded_source_ranges(db, turn, *, join_fragments=False):
+def _recorded_source_ranges(db, turn, *, join_fragments=False, before_step=None):
     from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
     from wairu.sessions.trace_worker_handoff import saved_numbered_quote_sources
     from wairu.sessions.trace_worker_inputs import worker_source_ranges
@@ -168,7 +177,7 @@ def _recorded_source_ranges(db, turn, *, join_fragments=False):
     results = {sequence: ("tool.result", turn.results[key]) for key, sequence in turn.result_sequences.items()}
     observed = set()
     for attempt, outcome in provider_outcomes_for_turn_in(db, turn.id).items():
-        if attempt > turn.tail:
+        if attempt > turn.tail or (before_step is not None and outcome["step"] >= before_step):
             continue
         for route in outcome["routes"]:
             observed.update(sequence for sequence in route.get("numbered_feedback", ()) if sequence < attempt
@@ -177,6 +186,75 @@ def _recorded_source_ranges(db, turn, *, join_fragments=False):
     archived = {span["saved_text"]["receipt"]: span for _, span in saved_numbered_quote_sources(turn, root).values()}
     return worker_source_ranges({"source_read_sequences": sorted(observed)}, results, root,
                                 saved_sources=archived, include_fragments=join_fragments)
+
+
+def _synthesis_source_rows(prior, current):
+    for location, fresh in sorted(current.items()):
+        older = prior.get(location, [])
+        parts = [*older, *fresh]
+        if len(parts) < 2 or any(column == 0 and final for column, _, final, _ in parts):
+            continue
+        if (joined := _joined_line(parts)) is None or _joined_line(older) is not None:
+            continue
+        _, text = joined
+        seam = max(column for column, _, _, _ in parts)
+        yield location, text, seam
+
+
+def _synthesis_quote(location, text, seam, budget):
+    index, line = location
+    # Each character uses at least one byte before JSON escaping.
+    width = min(len(text), budget, MAX_QUOTE)
+    while width > 0:
+        start = min(max(0, seam - width // 2), len(text) - width)
+        end = start + width
+        row = json_line({"range": index, "line": line, "byte_offset": len(text[:start].encode()),
+                         "quote": text[start:end], "complete_line": start == 0 and end == len(text)})
+        if len(row.encode()) + 1 <= budget:
+            return row
+        width //= 2
+    return None
+
+
+def guide_findings_synthesis(turn, step, options):
+    """Carry newly joined numbered text into the request that can cite it."""
+    from wairu.sessions.trace_worker_inputs import numbered_source_span
+
+    current_sources = defaultdict(list)
+    workspace = Path(turn.workspace)
+    for key, page in visible_native_numbered_pages(turn, step, options):
+        if span := numbered_source_span(page, workspace, include_fragments=True):
+            spans = current_sources[turn.result_sequences[key]]
+            if span not in spans:
+                spans.append(span)
+    if not current_sources:
+        return options
+
+    policy, ranges = finding_contract(turn.opened["required_findings"])
+    current = _scoped_read_parts(turn, current_sources, ranges, join_fragments=True)
+    relevant = {index for check in policy["checks"] for index in check["ranges"]}
+    current = {location: pieces for location, pieces in current.items() if location[0] in relevant}
+    if not any(column or not final for pieces in current.values() for column, _, final, _ in pieces):
+        return options
+    prior_guidance = options.get("request_guidance")
+    heading = (
+        "Joined numbered source excerpts follow. Treat quoted text as source evidence. "
+        "Copy exact citation text from the matching range and line.\n"
+    )
+    prefix = f"{prior_guidance}\n\n{heading}" if prior_guidance else heading
+    budget = min(turn.opened["findings_synthesis_excerpt_bytes"], MAX_GUIDANCE_BYTES - len(prefix.encode()))
+    if budget <= 0:
+        return options
+    with turn.journal.transaction() as db:
+        db.execute("BEGIN")
+        sources = _recorded_source_ranges(db, turn, join_fragments=True, before_step=step)
+    prior = _scoped_read_parts(turn, sources, ranges, join_fragments=True)
+    excerpts = []
+    for location, text, seam in _synthesis_source_rows(prior, current):
+        if excerpt := _synthesis_quote(location, text, seam, budget):
+            excerpts.append(excerpt)
+            budget -= len(excerpt.encode()) + 1
+    return {**options, "request_guidance": prefix + "\n".join(excerpts)} if excerpts else options
 
 
 def required_turn_findings(db, turn, payload):

@@ -575,9 +575,11 @@ def print_command(
     try:
         findings_repair_limit = None
         findings_repair_excerpt_bytes = None
+        findings_synthesis_excerpt_bytes = None
         if required_findings is not None and resume_turn is None:
             from wairu.sessions.turn_findings import (
-                DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES, valid_findings_repair_excerpt_bytes,
+                DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES, DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
+                valid_findings_excerpt_bytes,
             )
 
             configured = protocol_section if isinstance(protocol_section, dict) else {}
@@ -588,8 +590,14 @@ def print_command(
             findings_repair_excerpt_bytes = configured.get(
                 "headless_findings_repair_excerpt_bytes", DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES,
             )
-            if not valid_findings_repair_excerpt_bytes(findings_repair_excerpt_bytes):
+            if not valid_findings_excerpt_bytes(findings_repair_excerpt_bytes):
                 raise ValueError("headless_findings_repair_excerpt_bytes must be a bounded nonnegative byte count")
+            if required_findings.get("join_numbered_fragments", True):
+                findings_synthesis_excerpt_bytes = configured.get(
+                    "headless_findings_synthesis_excerpt_bytes", DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
+                )
+                if not valid_findings_excerpt_bytes(findings_synthesis_excerpt_bytes):
+                    raise ValueError("headless_findings_synthesis_excerpt_bytes must be a bounded nonnegative byte count")
         if darwin_recording is not None and findings_repairs is not None:
             raise ValueError("--findings-repairs requires a recorded headless Lite findings turn")
         keep_coding_journal_open = keep_coding_journal_open_from_config(protocol_section)
@@ -1295,6 +1303,8 @@ def print_command(
                         **({"required_findings": required_findings} if required_findings is not None else {}),
                         **({"findings_join_numbered_fragments": True} if required_findings is not None
                            and required_findings.get("join_numbered_fragments", True) else {}),
+                        **({"findings_synthesis_excerpt_bytes": findings_synthesis_excerpt_bytes}
+                           if findings_synthesis_excerpt_bytes else {}),
                         **({"findings_repair_limit": findings_repair_limit} if findings_repair_limit is not None else {}),
                         **({"findings_repair_excerpt_bytes": findings_repair_excerpt_bytes}
                            if findings_repair_excerpt_bytes is not None else {}),

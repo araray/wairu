@@ -48,6 +48,20 @@ def exact_native_numbered_feedback(execution, content, *, step_scoped):
     return pages if content == format_tool_result_content(result) else ()
 
 
+def visible_native_numbered_pages(receipts, step, options):
+    """Select exact native tool pages pinned in this prepared request."""
+    required = set(options.get("required_tool_result_ids") or ())
+    for key in ("required_staged_tool_result_projections", "tool_result_projections"):
+        required.difference_update(item.message_id for item in options.get(key) or ())
+    for message in options.get("extra_messages") or ():
+        if message.role != "tool" or message.id not in required or not message.tool_call_id:
+            continue
+        key = receipts.call_key(step - 1, message.tool_call_id)
+        if result := receipts.results.get(key):
+            for _, page in exact_native_numbered_feedback(result, message.content, step_scoped=receipts.step_scoped):
+                yield key, page
+
+
 def _native_results(messages):
     from llmcore.context.tool_feedback import response_tool_calls
 

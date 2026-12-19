@@ -208,6 +208,10 @@ def test_headless_findings_recover_a_citation_across_observed_pages(tmp_path):
             assert page["lines"] == ["1|" + line[20:]] and not page.get("next_read")
             assert all("The numbered source page stopped mid-line." not in message.get("content", "")
                        for message in body["messages"] if message["role"] == "user")
+            [joined] = [json.loads(item) for message in body["messages"] if message["role"] == "user"
+                        and "Joined numbered source excerpts" in message["content"]
+                        for item in message["content"].splitlines() if item.startswith('{"range"')]
+            assert joined == {"range": 1, "line": 1, "byte_offset": 0, "quote": line, "complete_line": True}
             return json.dumps(response)
 
     crash = """
@@ -220,6 +224,8 @@ async def stop(self, kind, *args, **body):
     await add(self, kind, *args, **body)
     if kind == "tool.result" and body["step"] == 0 and os.environ.get("WAIRU_TEST_CUT_FRAGMENT"):
         os._exit(73)
+    if kind == "tool.result" and body["step"] == 1 and os.environ.get("WAIRU_TEST_CUT_SUFFIX"):
+        os._exit(75)
     if kind == "attempt.settled" and body["step"] == 2:
         os._exit(74)
 CodingReceipts.add = stop
@@ -245,7 +251,11 @@ main()
         [stream] = journal.streams(str(checkout), "coding")
         resumed = [*common, "--resume-turn", stream["id"]]
         with config.open("a") as file:
-            file.write("numbered_read_guidance=false\n")
+            file.write("numbered_read_guidance=false\nheadless_findings_synthesis_excerpt_bytes=0\n")
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-c", crash, *resumed], {**env, "WAIRU_TEST_CUT_SUFFIX": "1"}, checkout, 45,
+        )
+        assert code == 75 and not expired and not script.failures and len(script.requests) == 2, (output, error)
         code, expired, output, error = fixture.invoke(sys.executable, ["-c", crash, *resumed], env, checkout, 45)
         assert code == 74 and not expired and not script.failures, (output, error, script.failures)
         assert len(script.requests) == 3
