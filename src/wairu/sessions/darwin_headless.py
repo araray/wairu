@@ -828,6 +828,9 @@ async def run_headless_darwin_turn(
             if not await edit_gate.confirm(candidate):
                 feedback += "\nThe named file images changed during verification. The saved result does not cover the current files."
             state.context = "\n\n".join(filter(None, (decision_context, feedback)))
+        elif candidate is None and not final and darwin_config.get("headless_named_edit_progress") is True:
+            progress = await edit_gate.progress_guidance()
+            state.context = "\n\n".join(filter(None, (decision_context, recording.extra.get("check_feedback"), progress)))
         if await edit_gate.close_from_pass():
             settled = recording.extra
             state.final_answer = settled["state"]["final_answer"]

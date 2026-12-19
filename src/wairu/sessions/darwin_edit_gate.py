@@ -6,7 +6,8 @@ from pathlib import Path
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_edits import (
-    inspect_native_edits, latest_workspace_edit_images, net_native_edits, valid_edit_paths, verifier_edit_plan_for_images,
+    inspect_native_edits, latest_workspace_edit_images, net_native_edits, observe_edit_images, valid_edit_paths,
+    verifier_edit_plan_for_images,
 )
 
 
@@ -64,6 +65,17 @@ class DarwinEditGate:
         sequences = self.recording.file_edit_sequences
         return {path: (image, sequences[effect_id], size)
                 for path, (image, effect_id, size) in self._net_images().items()}
+
+    async def progress_guidance(self) -> str:
+        observations = await asyncio.to_thread(observe_edit_images, self.result_images())
+        confirmed = [row["path"] for row in observations if row["state"] == "after"]
+        pending = [path for path in self.paths if path not in confirmed]
+        return (
+            "Use confirmed native edits as evidence for those files. Focus the next action on pending files. "
+            "Use existing source evidence to propose the remaining edits. "
+            "Wairu will run the check when every named edit is confirmed.\n"
+            + json.dumps({"confirmed_edits": confirmed, "pending_edits": pending})
+        )
 
     @staticmethod
     def _candidate(images):

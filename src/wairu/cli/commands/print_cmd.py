@@ -2083,8 +2083,14 @@ async def _run_headless(
                     enabled = recorded_config.setdefault(setting, effect_recovery)
                     if type(enabled) is not bool or (enabled and not effect_recovery):
                         raise ValueError(f"{setting} requires a boolean and a supporting Darwin runtime.")
-                if (darwin_opening or {}).get("verify_after_edits") and not recorded_config["headless_observe_file_edits"]:
-                    raise ValueError("Darwin --require-edit requires native file-edit observation.")
+                edit_progress = recorded_config.pop("headless_named_edit_progress", True)
+                if (darwin_opening or {}).get("verify_after_edits"):
+                    if not recorded_config["headless_observe_file_edits"]:
+                        raise ValueError("Darwin --require-edit requires native file-edit observation.")
+                    if type(edit_progress) is not bool:
+                        raise ValueError("[wairu.darwin].headless_named_edit_progress must be a boolean.")
+                    if edit_progress:
+                        recorded_config["headless_named_edit_progress"] = True
                 recorded_config["retire_stale_tool_sources"] = source_history_enabled(
                     recorded_config, CognitiveCycle, observe_edits=recorded_config["headless_observe_file_edits"],
                 )

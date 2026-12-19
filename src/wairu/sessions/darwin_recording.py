@@ -93,10 +93,11 @@ _DARWIN_UNVERIFIED_HISTORY_OFFSET = 4096
 _DARWIN_TYPED_HISTORY_OFFSET = 8192
 _DARWIN_HEADLESS_PROMPT_OFFSET = 16384
 _DARWIN_HEADLESS_EDIT_GATE_OFFSET = 32768
+_DARWIN_EDIT_PROGRESS_OFFSET = 65536
 _DARWIN_RECORDING_FEATURE_BITS = (
     _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET | _DARWIN_LIVE_SOURCE_OFFSET
     | _DARWIN_UNVERIFIED_HISTORY_OFFSET | _DARWIN_TYPED_HISTORY_OFFSET | _DARWIN_HEADLESS_PROMPT_OFFSET
-    | _DARWIN_HEADLESS_EDIT_GATE_OFFSET
+    | _DARWIN_HEADLESS_EDIT_GATE_OFFSET | _DARWIN_EDIT_PROGRESS_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -532,6 +533,10 @@ class DarwinRecording:
             named_edits = "verify_after_edits" in body
             if bool(body["version"] & _DARWIN_HEADLESS_EDIT_GATE_OFFSET) != (named_edits and not interactive):
                 raise ValueError("The Darwin recording version and named edit policy disagree.")
+            progress = "headless_named_edit_progress" in config
+            if (bool(body["version"] & _DARWIN_EDIT_PROGRESS_OFFSET) != progress
+                    or (progress and (interactive or not named_edits or config["headless_named_edit_progress"] is not True))):
+                raise ValueError("Invalid recorded headless Darwin edit progress policy.")
             if named_edits:
                 from wairu.sessions.required_edits import valid_edit_paths
 
@@ -1134,6 +1139,8 @@ class DarwinRecording:
             version += _DARWIN_HEADLESS_PROMPT_OFFSET
         if self.writer.category == DARWIN_RECORDING and "verify_after_edits" in body:
             version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
+        if body.get("darwin_config", {}).get("headless_named_edit_progress") is True:
+            version += _DARWIN_EDIT_PROGRESS_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

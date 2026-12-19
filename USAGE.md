@@ -150,7 +150,10 @@ In headless Darwin, combine `--require-edit PATH` with
 `--require-check COMMAND` to finish as soon as the exact named edits pass
 the host verifier. Wairu runs the check after all named files have
 approved edits. A failed check supplies the repair diagnostic before
-the model decides what to do next.
+the model decides what to do next. Subsequent decisions identify the
+named files that still need confirmed edits. Set
+`[wairu.darwin].headless_named_edit_progress = false` to omit that
+guidance from new turns.
 
 When a tool group settles at the limit, Wairu asks for a final answer with
 tools disabled. That request asks the model to report verified results and

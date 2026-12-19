@@ -2690,7 +2690,9 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
             """, (turn,)).fetchall() == [(attempt,)]
 
 
-@pytest.mark.parametrize("boundary", ["repair", "queued", "passed-exit", "failed-exit", "stale-final", "missing", "bad-check"])
+@pytest.mark.parametrize("boundary", [
+    "repair", "partial-edit", "queued", "guarded-queued", "passed-exit", "failed-exit", "stale-final", "missing", "bad-check",
+])
 def test_headless_darwin_stops_at_the_named_edit_verifier(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -2708,7 +2710,8 @@ def test_headless_darwin_stops_at_the_named_edit_verifier(tmp_path, boundary):
         "    raise SystemExit(7)\n"
     )
     repairing = boundary in {"repair", "failed-exit"}
-    cut = boundary in {"queued", "passed-exit", "failed-exit", "stale-final"}
+    queued = boundary in {"queued", "guarded-queued"}
+    cut = queued or boundary in {"partial-edit", "passed-exit", "failed-exit", "stale-final"}
     expected_exit = "failed" if repairing else "passed"
     provider = Script()
     decisions = []
@@ -2726,6 +2729,8 @@ def test_headless_darwin_stops_at_the_named_edit_verifier(tmp_path, boundary):
             return "first", "patch_file", {"path": "first.txt", "old_string": "BEFORE", "new_string": "READY"}
         if decisions == ["first"]:
             assert (workspace / "first.txt").read_text() == "READY\n" and not ledger.exists()
+            assert any(json.dumps({"confirmed_edits": ["first.txt"], "pending_edits": ["second.txt"]})
+                       in (message["content"] or "") for message in body["messages"])
             if boundary == "missing":
                 return "Final Answer: Finished."
             decisions.append("second")
@@ -2750,7 +2755,9 @@ async def stop(self, *, extra, **options):
     if {boundary in {"passed-exit", "failed-exit"}!r} and extra.get("edit_verdict", {{}}).get("report", {{}}).get("status") == {expected_exit!r}:
         os._exit(74)
     await saved(self, extra=extra, **options)
-    if {boundary == "queued"!r} and EDIT_VERIFIER_JOB in extra:
+    if {boundary == "partial-edit"!r} and extra.get("iteration") == 1:
+        os._exit(74)
+    if {queued!r} and EDIT_VERIFIER_JOB in extra:
         os._exit(74)
     if {boundary == "stale-final"!r} and extra.get("final_ready") and extra["state"]["termination_reason"] == "verified_edits":
         os._exit(74)
@@ -2762,11 +2769,19 @@ main()
         env, profile = profile_for(tmp_path, endpoint)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
+        budget = None
+        if boundary == "guarded-queued":
+            from wairu.sessions.journal import SessionJournal
+            from wairu.sessions.spending import BudgetLedger
+
+            spending = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+            budget = spending.create(500_000_000, 256)
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
             "--require-edit", "first.txt", "--require-edit", "second.txt",
             "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
-            "--allowed-tools", "patch_file,run_command", "-p", "Change both files to READY and verify.",
+            "--allowed-tools", "patch_file,run_command", *(["--budget", budget] if budget else []),
+            "-p", "Change both files to READY and verify.",
         ], env, workspace, 65)
         expected_code = {"missing": 11, "bad-check": 9}.get(boundary, 74 if cut else 0)
         assert (code, expired) == (expected_code, False), (
@@ -2775,16 +2790,18 @@ main()
         rows = [json.loads(line) for line in output.splitlines()]
         turn = next(row["turn_id"] for row in rows if row["type"] == "turn.opened")
         if cut:
-            assert decisions == ["first", "second"]
-            if boundary == "queued":
+            assert decisions == (["first"] if boundary == "partial-edit" else ["first", "second"])
+            if queued or boundary == "partial-edit":
                 assert not ledger.exists()
             else:
                 assert ledger.read_text() == ("WRONG\n" if repairing else "READY\n")
             if boundary == "stale-final":
                 (workspace / "second.txt").write_text("EXTERNAL\n")
             initial = len(provider.requests)
-            if boundary in {"queued", "passed-exit", "stale-final"}:
+            if queued or boundary in {"passed-exit", "stale-final"}:
                 profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+            elif boundary == "partial-edit":
+                profile.write_text(profile.read_text() + "headless_named_edit_progress = false\n")
             continued = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
             if boundary == "stale-final":
                 assert continued.returncode and "verified edit images changed" in continued.stderr
@@ -2793,7 +2810,7 @@ main()
                 return
             assert continued.returncode == 0, (provider.failures, continued.stdout, continued.stderr)
             payload = json.loads(continued.stdout)
-            if not repairing:
+            if not repairing and boundary != "partial-edit":
                 assert len(provider.requests) == initial
         else:
             payload = next(row["result"] for row in rows if row["type"] == "result")
@@ -2818,6 +2835,10 @@ main()
         assert ledger.read_text().splitlines() == (["WRONG", "READY"] if repairing else ["READY"])
         assert [call["name"] for call in payload["tool_calls"]].count("run_command") == (2 if repairing else 1)
         assert (workspace / "second.txt").read_text() == "READY\n"
+        if budget:
+            attempts = spending.status(budget, attempts=True)["attempts"]
+            assert len(attempts) == len(provider.requests) == 3
+            assert all(attempt["state"] == "settled" for attempt in attempts)
 
 
 @pytest.mark.parametrize(
