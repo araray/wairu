@@ -15419,9 +15419,10 @@ verifier receipt. A normal `--resume-turn` reopens the new repair if it
 is interrupted.
 
 Set `[wairu.protocol].repair_verify_after_edit = true` to run the exact
-required verifier after the first settled repair tool group with a
-verified workspace edit. Wairu checks the live postimages, records the
-check and keeps an ordinary correction round and the final reserve.
+required verifier after settled repair tool groups with verified
+workspace edits. Wairu checks the live postimages, records each check
+and keeps an ordinary correction round and the final reserve. The
+`repair_edit_check_limit` setting defaults to two early checks.
 This needs at least four tool rounds. The verifier retains its recorded
 timeout and normal approval policy. `turn repair --plan` shows the
 latest round eligible for the early check. A fresh passing result can

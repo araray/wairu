@@ -1122,6 +1122,12 @@ class CodingReceipts(JournalWriter):
                 or {"checkpoints", "check_checkpoint_command"} & body.keys()
             ):
                 raise ValueError("Post-edit repair verification needs room for the exact check and a correction")
+            if "repair_edit_check_limit" in body:
+                from wairu.sessions.headless_repair import repair_edit_check_limit
+
+                repair_edit_check_limit(body)
+                if body.get("repair_verify_after_edit") is not True:
+                    raise ValueError("A repair check limit requires post-edit verification")
             if "local_verifier_fallback" in body and (
                 self.stream_category != "coding" or version not in RESERVED_CHECK_TURN_VERSIONS
                 or body["local_verifier_fallback"] is not True
@@ -4880,6 +4886,8 @@ class CodingReceipts(JournalWriter):
     def checkpoint_command(self, step: int) -> str | None:
         if step == self.check_checkpoint_step:
             return self.opened.get("check_checkpoint_command") or self.opened["required_check"]
+        if "repair_edit_check_limit" in self.opened and step in self.checkpoint_allocations:
+            return self.opened["required_check"]
         if step == self.before_completion:
             return self.opened["required_check"]
         return next((row["command"] for row in self.opened.get("checkpoints", ())
@@ -4899,6 +4907,13 @@ class CodingReceipts(JournalWriter):
         return None
 
     def checkpoint_status_fields(self) -> dict[str, Any]:
+        if "repair_edit_check_limit" in self.opened:
+            return {"checkpoints": [
+                {"step": step, "sequence": self.checkpoints[step], "after_rounds": self.opened["check_after_rounds"],
+                 "ready_on_edit": True, "ready_edits_observed": len(event["ready_edits"]),
+                 "result": smoke_check_report(self, step, self.opened["required_check"])}
+                for step, event in sorted(self.checkpoint_allocations.items())
+            ]}
         if schedule := self.opened.get("checkpoints"):
             checks = []
             for row in schedule:
@@ -4948,19 +4963,23 @@ class CodingReceipts(JournalWriter):
             return None
         if (schedule := self.opened.get("checkpoints")) is None:
             deadline = self.opened.get("check_after_rounds")
-            if deadline is None or deadline in self.checkpoint_allocations:
+            if deadline is None:
                 return None
             if self.opened.get("repair_verify_after_edit") is True:
-                if not 0 < step <= deadline or not check_reminder_needed(self):
+                multi_limit = self.opened.get("repair_edit_check_limit")
+                if (len(self.checkpoint_allocations) >= (multi_limit or 1)
+                        or not 0 < step <= deadline or not check_reminder_needed(self)):
                     return None
                 from wairu.sessions.required_edits import repair_checkpoint_edit_readiness
 
                 if edits := repair_checkpoint_edit_readiness(
                     self, step, observe=observe_files, recorded=recorded.get("ready_edits") if recorded else None,
                 ):
-                    return {"step": step, "after_rounds": deadline, "ready_edits": edits}
+                    return {"step": step, "ready_edits": edits,
+                            **({"after_rounds": deadline} if multi_limit is None else {})}
                 return None
-            if not (step == deadline or (deferred and deadline < step)) or not check_reminder_needed(self):
+            if (deadline in self.checkpoint_allocations
+                    or not (step == deadline or (deferred and deadline < step)) or not check_reminder_needed(self)):
                 return None
             return {"step": step, **({"after_rounds": deadline} if step != deadline else {})}
         pending = (row for row in schedule if (deferred or row["after_rounds"] >= step)
@@ -5068,7 +5087,8 @@ class CodingReceipts(JournalWriter):
                 or step != max(self.steps, default=-1) + 1
                 or (step - 1 in self.checkpoints and self.before_completion != step - 1
                     and not (self.opened.get("repair_verify_after_edit") is True
-                             and self.check_checkpoint_step == step - 1))
+                             and any(row["step"] == step - 1 and row.get("ready_edits")
+                                     for row in self.checkpoint_allocations.values())))
                 or not self._settled_tool_group(step - 1)):
             return None
         if (edits := required_edits_report(self)) and edits["missing"]:

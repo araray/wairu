@@ -234,7 +234,7 @@ def test_repair_checks_the_first_verified_edit_and_has_time_to_fix_a_timeout(tmp
             count = len(self.requests)
             if count == 3:
                 return "partial", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "partial"}
-            if count == 4:
+            if count in (4, 6):
                 assert [tool["function"]["name"] for tool in body["tools"]] == ["run_command"]
                 assert "Run the early verification checkpoint now" in json.dumps(body["messages"])
             if count == 5:
@@ -265,11 +265,12 @@ def test_repair_checks_the_first_verified_edit_and_has_time_to_fix_a_timeout(tmp
         source = json.loads(output)["turn_id"]
         plan = json.loads(run(["turn", "repair", source, "--max-tool-rounds", "6", "--plan"], 0))
         assert plan["repair_verify_after_edit"] is True and plan["check_after_rounds"] == 3
+        assert plan["repair_edit_check_limit"] == 2
         frames = [json.loads(line) for line in run(
             ["turn", "repair", source, "--max-tool-rounds", "6", "--output-format", "jsonl"], 0,
         ).splitlines()]
-        [checkpoint] = [row for row in frames if row["type"] == "check.checkpoint"]
-        assert checkpoint["step"] == 1 and checkpoint["after_rounds"] == 3 and checkpoint["ready_edits_observed"] == 1
+        checkpoints = [row for row in frames if row["type"] == "check.checkpoint"]
+        assert [(row["step"], row["ready_edits_observed"]) for row in checkpoints] == [(1, 1), (3, 1)]
         checks = [row for row in frames if row["type"] == "tool.settled" and row.get("name") == "run_command"]
         assert [row["timed_out"] for row in checks] == [True, False]
         assert target.read_text() == "fixed\n" and len(script.requests) == 7

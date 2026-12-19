@@ -659,6 +659,7 @@ def print_command(
                 )
                 if repair_plan is not None and repair_plan.get("repair_verify_after_edit") is True:
                     check_fields["repair_verify_after_edit"] = True
+                    check_fields["repair_edit_check_limit"] = repair_plan["repair_edit_check_limit"]
             check_fields["reserved_check_guidance"] = True
         if check_tail_lines is not None and resume_turn is None:
             check_fields["required_check_tail_lines"] = check_tail_lines
