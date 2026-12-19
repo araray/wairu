@@ -302,7 +302,8 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
                                               retain_verified_findings=retain_findings,
                                               record_prior_findings=retain_findings and limits["council_tool_record_prior_findings"],
                                               require_source_citations=require_citations,
-                                              prompt_finding_words=limits["council_tool_prompt_finding_words"] if require_citations else 0)
+                                              prompt_finding_words=limits["council_tool_prompt_finding_words"] if require_citations else 0,
+                                              repair_finding_brace=limits["council_tool_repair_finding_brace"])
                         if limits["council_tool_mode"] == "consultation" else None)
     inspection = await run_options("Inspect the private Council admission.", ("proceed", "reconsider"), preview_contract)
     preview = await consult_options(**inspection, preview_only=True)

@@ -3435,8 +3435,8 @@ async def deliberate(
             if not recovered and catalog_policy == VLLM_IDENTITY_POLICY:
                 attach_vllm_identity(reply, seat, catalog_identities)
             if consultation:
-                repair_trailing_brace = bool(consultation.get("prompt_finding_words")
-                                             and not _structured_ballot_for(generation_policy, seat.name))
+                repair_trailing_brace = (consultation.get("repair_finding_brace", bool(consultation.get("prompt_finding_words")))
+                                         and not _structured_ballot_for(generation_policy, seat.name))
                 record = {"seat": seat.name, **_record_findings(
                     reply, consultation, question, admitted, repair_trailing_brace=repair_trailing_brace,
                 )}

@@ -55,6 +55,7 @@ class CouncilConsultAdmission:
     record_prior_findings: bool = False
     require_source_citations: bool = False
     prompt_finding_words: int = 0
+    repair_finding_brace: bool | None = None
     parent_evidence_bytes: int = 0
     parent_evidence_context_lines: int = 0
 
@@ -88,6 +89,10 @@ class CouncilConsultAdmission:
         if (type(self.prompt_finding_words) is not int or self.prompt_finding_words < 0
                 or (self.prompt_finding_words and not self.require_source_citations)):
             raise ValueError("Prompt finding word guidance needs required source citations and a nonnegative word count.")
+        if self.repair_finding_brace is not None and (
+            type(self.repair_finding_brace) is not bool or self.mode != "consultation"
+        ):
+            raise ValueError("Finding format repair requires a boolean consultation policy.")
         if (type(self.parent_evidence_bytes) is not int or not 0 <= self.parent_evidence_bytes <= 65_536
                 or type(self.parent_evidence_context_lines) is not int or self.parent_evidence_context_lines < 0
                 or (self.parent_evidence_bytes and (not self.source_projection or self.owner_memory))):
@@ -122,6 +127,8 @@ class CouncilConsultAdmission:
             fields.pop("require_source_citations")
         if not self.prompt_finding_words:
             fields.pop("prompt_finding_words")
+        if self.repair_finding_brace is None:
+            fields.pop("repair_finding_brace")
         if not self.parent_evidence_bytes:
             fields.pop("parent_evidence_bytes")
             fields.pop("parent_evidence_context_lines")
@@ -135,6 +142,7 @@ class CouncilConsultAdmission:
                 record_prior_findings=self.record_prior_findings,
                 require_source_citations=self.require_source_citations,
                 prompt_finding_words=self.prompt_finding_words,
+                repair_finding_brace=self.repair_finding_brace,
             )
         return None
 

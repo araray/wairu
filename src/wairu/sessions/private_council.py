@@ -73,6 +73,8 @@ def private_council_limits(config, preset):
     prompt_finding_words = limits["council_tool_prompt_finding_words"]
     if type(prompt_finding_words) is not int or prompt_finding_words < 0:
         raise ValueError("council_tool_prompt_finding_words must be a nonnegative integer")
+    if type(limits["council_tool_repair_finding_brace"]) is not bool:
+        raise ValueError("council_tool_repair_finding_brace must be a boolean")
     ref = limits["council_tool_source_ref"]
     source_bytes = limits["council_tool_source_bytes"]
     if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
@@ -245,6 +247,7 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         record_prior_findings=retain_findings and limits["council_tool_record_prior_findings"],
         require_source_citations=require_citations,
         prompt_finding_words=limits["council_tool_prompt_finding_words"] if require_citations else 0,
+        repair_finding_brace=(limits["council_tool_repair_finding_brace"] if limits["council_tool_mode"] == "consultation" else None),
         parent_evidence_bytes=limits["council_tool_parent_evidence_bytes"],
         parent_evidence_context_lines=limits["council_tool_parent_evidence_context_lines"],
     )

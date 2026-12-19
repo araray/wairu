@@ -902,6 +902,8 @@ council_tool_draft_repair_only = false
 council_tool_require_source_citations = false
 # Prompt-only guidance for required citations. Zero leaves the standard prompt in place.
 council_tool_prompt_finding_words = 0
+# Accept one extra closing brace after a complete unstructured finding object.
+council_tool_repair_finding_brace = true
 council_tool_source_ref = "HEAD"
 council_tool_source_bytes = 16384
 # Quote selected citations to the parent. Zero keeps source text in the Council.
