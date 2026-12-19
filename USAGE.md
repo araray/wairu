@@ -15274,7 +15274,14 @@ wairu --resume-turn TURN_ID --output-format jsonl
 
 Resume uses the original task, route, approval policy and saved limits. A
 settled edit can supply recovery context and is protected from an identical
-tool invocation. `turn recovery` reads the journal and prints the next
+tool invocation. New recorded Darwin turns preserve JSON argument types
+in decision history on compatible llmcore versions. This keeps an integer
+such as a range offset usable when Darwin copies the arguments into a
+corrected call. Set `[wairu.darwin].typed_history_arguments = false` to
+select the earlier history projection for new recordings. Existing turns
+use the policy saved at admission.
+
+`turn recovery` reads the journal and prints the next
 available action. Use `--json` for the action kind and argument list. If a
 provider attempt has no confirmed outcome, its action uses the attempt
 number with `--retry-provider-at`. Wairu saves

@@ -2690,6 +2690,88 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
             """, (turn,)).fetchall() == [(attempt,)]
 
 
+@pytest.mark.parametrize("typed", [False, True], ids=["legacy-history", "typed-history"])
+def test_darwin_grouped_argument_repair_keeps_types_across_process_loss(tmp_path, typed):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "source.txt").write_text("heading\nverified-second-line\n")
+    repaired = {"path": "source.txt", "offset": 2, "limit": 1}
+    decisions = []
+    provider = Script()
+
+    def answer(body):
+        messages = body["messages"]
+        text = json.dumps(messages)
+        if "strategic planning agent" in text:
+            return "1. Read the second line.\n2. Report what it says."
+        if "You are a reflective AI agent" in text:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+        if replacement.TITLE in text and not body.get("tools"):
+            return "Grouped argument recovery"
+        if not decisions:
+            decisions.append("malformed")
+            return "malformed", "read_file_ranges", {"ranges": [{"file": "source.txt", "offset": 2, "limit": 1}]}
+
+        prefix = '{"recent_iterations"'
+        history, = [content[content.index(prefix):] for message in messages
+                    if prefix in (content := message.get("content") or "")]
+        iterations, _ = json.JSONDecoder().raw_decode(history)
+        by_call = {(row.get("action") or {}).get("id"): row for row in iterations["recent_iterations"]}
+        if "copy" not in by_call:
+            [previous] = by_call["malformed"]["action"]["arguments"]["ranges"]
+            assert by_call["malformed"]["tool_result"]["is_error"]
+            assert [type(previous[key]) for key in ("offset", "limit")] == [int if typed else str] * 2
+            decisions.append("copy")
+            return "copy", "read_file_ranges", {"ranges": [{"path": previous["file"], "offset": previous["offset"],
+                                                           "limit": previous["limit"]}]}
+        if not typed and "retry" not in by_call:
+            assert by_call["copy"]["tool_result"]["is_error"]
+            assert "JSON type `integer`" in by_call["copy"]["tool_result"]["content"]
+            decisions.append("retry")
+            return "retry", "read_file_ranges", {"ranges": [repaired]}
+        last = by_call["copy" if typed else "retry"]["tool_result"]
+        assert not last["is_error"] and "verified-second-line" in last["content"]
+        decisions.append("finished")
+        return "Final Answer: verified-second-line"
+
+    provider.answer = answer
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+saved = DarwinRecording.checkpoint
+async def stop(self, *, extra, **options):
+    await saved(self, extra=extra, **options)
+    if any((row.get("action") or {}).get("id") == "malformed"
+           for row in (extra.get("state") or {}).get("iterations", ())):
+        os._exit(74)
+
+DarwinRecording.checkpoint = stop
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = profile.read_text()
+        files = "\n[wairu.plugins.files]\nbatch_reads = true\n"
+        profile.write_text(config + f"typed_history_arguments = {str(typed).lower()}\n" + files)
+        code, expired, output, error = replacement.invoke(launcher[0], [
+            *launcher[1:], "--config", str(profile), "--engine", "darwin", "--record-turn",
+            "--output-format", "jsonl", "--allowed-tools", "read_file_ranges", "-p", "Read line 2 and give its exact text.",
+        ], env, workspace, 50)
+        assert (code, expired) == (74, False), (provider.failures, output, error)
+        turn = next(row["turn_id"] for line in output.splitlines()
+                    if (row := json.loads(line))["type"] == "turn.opened")
+        assert decisions == ["malformed"]
+        profile.write_text(config + f"typed_history_arguments = {str(not typed).lower()}\n" + files)
+        outcome = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=60)
+        assert outcome.returncode == 0 and not provider.failures, (provider.failures, outcome.stdout, outcome.stderr)
+        assert json.loads(outcome.stdout)["response"] == "verified-second-line"
+        assert decisions == (["malformed", "copy", "finished"] if typed else ["malformed", "copy", "retry", "finished"])
+
+
 @pytest.mark.parametrize(("surface", "reader"), [
     ("headless", "numbered"), ("interactive", "numbered"),
     ("headless", "plain"), ("interactive", "plain"), ("headless", "plain-recovered"),

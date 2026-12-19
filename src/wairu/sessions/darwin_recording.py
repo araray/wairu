@@ -89,9 +89,10 @@ _DARWIN_READ_POST_HOOK_OFFSET = 512
 _DARWIN_UNITTEST_OUTPUT_OFFSET = 1024
 _DARWIN_LIVE_SOURCE_OFFSET = 2048
 _DARWIN_UNVERIFIED_HISTORY_OFFSET = 4096
-_DARWIN_READ_OFFSETS = (
+_DARWIN_TYPED_HISTORY_OFFSET = 8192
+_DARWIN_RECORDING_FEATURE_BITS = (
     _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET | _DARWIN_LIVE_SOURCE_OFFSET
-    | _DARWIN_UNVERIFIED_HISTORY_OFFSET
+    | _DARWIN_UNVERIFIED_HISTORY_OFFSET | _DARWIN_TYPED_HISTORY_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -116,7 +117,7 @@ _SKIPPED_UNSTARTED_HOOK_GUIDANCE = (
 def _base_recording_version(version: int | None) -> int | None:
     if type(version) is not int:
         return version
-    version &= ~(_DARWIN_READ_OFFSETS | _DARWIN_UNITTEST_OUTPUT_OFFSET)
+    version &= ~(_DARWIN_RECORDING_FEATURE_BITS | _DARWIN_UNITTEST_OUTPUT_OFFSET)
     if version >= _DARWIN_INPUT_LIMIT_OFFSET:
         version -= _DARWIN_INPUT_LIMIT_OFFSET
     for guarded in _EXTENDED_GUARDED_VERSIONS:
@@ -304,7 +305,7 @@ class DarwinRecording:
     def verifier_test_policy(self):
         from wairu.sessions.required_check import ShellTestPolicy
 
-        version = self.opening.get("version", 0) & ~_DARWIN_READ_OFFSETS
+        version = self.opening.get("version", 0) & ~_DARWIN_RECORDING_FEATURE_BITS
         if version & _DARWIN_UNITTEST_OUTPUT_OFFSET:
             return ShellTestPolicy.UNITTEST
         if version >= _DARWIN_INPUT_LIMIT_OFFSET:
@@ -393,7 +394,7 @@ class DarwinRecording:
             version = _base_recording_version(body.get("version"))
             if type(version) is not int or version not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
-            recorded_version = body["version"] & ~_DARWIN_READ_OFFSETS
+            recorded_version = body["version"] & ~_DARWIN_RECORDING_FEATURE_BITS
             if bool(body["version"] & _DARWIN_READ_DECISION_OFFSET) != recover_read_decisions(body.get("darwin_config", {})):
                 raise ValueError("The Darwin opening has an invalid read-decision recovery policy.")
             hook_scope = body.get("darwin_config", {}).get("read_post_hook_scope")
@@ -434,6 +435,9 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
+            typed_history = config.get("typed_history_arguments", False)
+            if type(typed_history) is not bool or typed_history != bool(body["version"] & _DARWIN_TYPED_HISTORY_OFFSET):
+                raise ValueError("The Darwin recording version and typed history policy disagree.")
             if "repl_swarm_result_observation_bytes" in config and (
                 not interactive or not swarm_result_observation_limit(config)
             ):
@@ -624,6 +628,11 @@ class DarwinRecording:
                     validate_source_history,
                 )
 
+                if isinstance(snapshot := body.get("state"), dict) and (
+                    snapshot.get("typed_history_arguments", False)
+                    is not self.opening["darwin_config"].get("typed_history_arguments", False)
+                ):
+                    raise ValueError("The Darwin snapshot and typed history policy disagree.")
                 observation = body.get(READ_OBSERVATION)
                 plain_read = isinstance(observation, dict) and "plain" in observation
                 if SOURCE_HISTORY in body or plain_read:
@@ -1092,6 +1101,8 @@ class DarwinRecording:
 
         if body.get("darwin_config", {}).get(UNVERIFIED_HISTORY_POLICY) is True:
             version += _DARWIN_UNVERIFIED_HISTORY_OFFSET
+        if body.get("darwin_config", {}).get("typed_history_arguments") is True:
+            version += _DARWIN_TYPED_HISTORY_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

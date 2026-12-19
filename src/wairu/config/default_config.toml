@@ -137,6 +137,8 @@ resource_throttle_wait_seconds = 0.0
 # Darwin engine (F4) — only relevant when execution_engine is "darwin"/"auto"
 # -----------------------------------------------------------------------------
 [wairu.darwin]
+# Preserve JSON types in recorded decision history on compatible llmcore versions.
+# typed_history_arguments = true
 # Store prepared HTTP input counts alongside settled recorded Darwin phases.
 native_context_receipts = true
 # Estimated serialized input ceiling per standalone REPL or headless Darwin phase. Zero disables.

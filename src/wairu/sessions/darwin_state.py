@@ -19,6 +19,16 @@ _LEGACY_ACTIVITY_KEYS = frozenset({
 _WORKSPACE_READS = frozenset({"read_file", "read_file_lines", "read_file_ranges", "list_dir", "glob", "grep", "search_code"})
 
 
+def typed_history_arguments_enabled(config: dict) -> bool:
+    supported = "typed_history_arguments" in EnhancedAgentState.model_fields
+    enabled = config.get("typed_history_arguments", supported)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.darwin].typed_history_arguments must be a boolean.")
+    if enabled and not supported:
+        raise ValueError("The installed llmcore cannot preserve typed Darwin history arguments.")
+    return enabled
+
+
 class WairuDarwinState(EnhancedAgentState):
     """Allow text proposals translated to tools, and guard the legacy ACT branch.
 

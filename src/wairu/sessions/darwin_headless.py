@@ -716,15 +716,22 @@ async def run_headless_darwin_turn(
         )
         logger.info("Headless Darwin: bridged %d tool(s)", count)
 
-    try:
-        from wairu.sessions.darwin_state import WairuDarwinState, bind_darwin_state
+    from wairu.sessions.darwin_state import WairuDarwinState, bind_darwin_state, typed_history_arguments_enabled
 
+    typed_history = recording is not None and recording.opening["darwin_config"].get("typed_history_arguments") is True
+    if typed_history:
+        typed_history_arguments_enabled({"typed_history_arguments": True})
+
+    try:
         if snapshot := earlier.get("state"):
             state = bind_darwin_state(WairuDarwinState.from_resume_snapshot(snapshot), goal=prompt, session_id=session_id)
             state.goal, state.context = prompt, initial_context
             state.invalidate_workspace_reads()
         else:
-            state = WairuDarwinState(goal=prompt, session_id=session_id, context=initial_context)
+            state = WairuDarwinState(
+                goal=prompt, session_id=session_id, context=initial_context,
+                **({"typed_history_arguments": True} if typed_history else {}),
+            )
     except Exception as e:
         raise DarwinUnavailable("llmcore EnhancedAgentState unavailable") from e
 

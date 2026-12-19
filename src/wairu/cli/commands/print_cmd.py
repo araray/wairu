@@ -2045,6 +2045,7 @@ async def _run_headless(
                     source_history_enabled,
                     withhold_unverified_history,
                 )
+                from wairu.sessions.darwin_state import typed_history_arguments_enabled
                 from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
                 from wairu.sessions.darwin_workspace_search import SEARCH_POLICY, search_history_enabled
                 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
@@ -2082,6 +2083,10 @@ async def _run_headless(
                     recorded_config[LIVE_SOURCE_LIMITS] = source_limits
                 if not withhold_unverified_history(recorded_config, live_checks=bool(source_limits)):
                     recorded_config.pop(UNVERIFIED_HISTORY_POLICY, None)
+                if typed_history_arguments_enabled(recorded_config):
+                    recorded_config["typed_history_arguments"] = True
+                else:
+                    recorded_config.pop("typed_history_arguments", None)
                 recorded_config[SEARCH_POLICY] = search_history_enabled(recorded_config, bool(source_limits))
                 grouped = recorded_config.setdefault("headless_grouped_patches", recorded_config["headless_observe_file_edits"])
                 if type(grouped) is not bool or (grouped and not recorded_config["headless_observe_file_edits"]):
