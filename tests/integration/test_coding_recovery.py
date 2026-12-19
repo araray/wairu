@@ -1121,20 +1121,21 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": text}}
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
-        if early_case == "required-edits":
+        if early_case in {"required-edits", "required-edits-subset"}:
             step = len(feedback)
+            checkpoint = 1 if early_case == "required-edits-subset" else 2
             python = shlex.quote(sys.executable)
-            if step < 2:
+            if step in (0, 3 - checkpoint):
                 assert any(tool.name == "patch_file" for tool in tools)
-                name, args = "patch_file", {"path": ("answer.py", "other.py")[step],
+                name, args = "patch_file", {"path": "other.py" if step else "answer.py",
                                             "old_string": "value = 1", "new_string": "value = 2"}
-            elif step == 2:
+            elif step == checkpoint:
                 [check] = tools
                 command = f"{python} smoke.py"
                 assert check.name == "run_command" and check.parameters["properties"]["command"]["enum"] == [command]
                 name, args = "run_command", {"command": command}
             elif step == 3:
-                assert "Exit code: 1" in feedback[-1].content
+                assert "Exit code: 1" in feedback[checkpoint].content
                 name, args = "patch_file", {"path": "answer.py", "old_string": "value = 2", "new_string": "value = 3"}
             elif step == 4:
                 name, args = "run_command", {"command": f"{python} verify.py"}
@@ -4801,16 +4802,16 @@ def test_artifact_readiness_schedules_and_recovers_the_original_checkpoint(
     assert all(name not in json.dumps(boundary) for name in names)
 
 
-@pytest.mark.parametrize("target", [1, 4])
-def test_required_edit_checkpoint_runs_after_both_edits_and_resumes(workspace, target):
+@pytest.mark.parametrize(("target", "subset"), [(1, False), (4, False), (4, True)])
+def test_required_edit_checkpoint_waits_for_its_paths_and_resumes(workspace, target, subset):
     from wairu.repl.usage_stats import _checkpoint_row
 
-    (workspace / "early-check").write_text("required-edits")
+    (workspace / "early-check").write_text("required-edits-subset" if subset else "required-edits")
     (workspace / "other.py").write_text("value = 1\n")
     (workspace / "smoke.py").write_text(
         'from pathlib import Path\n'
         'assert Path("answer.py").read_text() == "value = 2\\n"\n'
-        'assert Path("other.py").read_text() == "value = 2\\n"\n'
+        f'assert Path("other.py").read_text() == "value = {1 if subset else 2}\\n"\n'
         'with Path("smoke-effects").open("a") as out: out.write("once\\n")\n'
         'print("The answer needs one more repair")\n'
         'raise SystemExit(1)\n'
@@ -4824,15 +4825,18 @@ def test_required_edit_checkpoint_runs_after_both_edits_and_resumes(workspace, t
     standard = config.read_text()
     python = shlex.quote(sys.executable)
     smoke = f"{python} smoke.py"
+    ready = '["answer.py"]' if subset else "true"
     config.write_text(standard + '\n[wairu.protocol]\ncheckpoints=['
-                      + f'{{after_rounds={target}, command={json.dumps(smoke)}, ready_edits=true, require_ready=true}}]\n')
+                      + f'{{after_rounds={target}, command={json.dumps(smoke)}, ready_edits={ready}, require_ready=true}}]\n')
     options = ["--require-check", f"{python} verify.py", "--require-edit", "answer.py", "--require-edit", "other.py",
                "--reserve-check-round", "--max-tool-rounds", "8"]
     turn = interrupted(workspace, "check-checkpoint", launch_options=options)
     receipt = turn.checkpoint_allocations[target]
-    assert receipt["step"] == 2 and list(turn.checkpoints) == [2]
-    assert [(row["path"], row["state"]) for row in receipt["ready_edits"]] == [("answer.py", "after"), ("other.py", "after")]
-    assert turn.checkpoint_command(2) == smoke and not (workspace / "smoke-effects").exists()
+    step = 1 if subset else 2
+    paths = ["answer.py"] if subset else ["answer.py", "other.py"]
+    assert receipt["step"] == step and list(turn.checkpoints) == [step]
+    assert [(row["path"], row["state"]) for row in receipt["ready_edits"]] == [(path, "after") for path in paths]
+    assert turn.checkpoint_command(step) == smoke and not (workspace / "smoke-effects").exists()
 
     config.write_text(standard)
     code, result, error = run_host(workspace, ["--resume-turn", turn.id])
@@ -4840,8 +4844,8 @@ def test_required_edit_checkpoint_runs_after_both_edits_and_resumes(workspace, t
     turn.load()
     assert turn.checkpoint_allocations[target] == receipt
     [checkpoint] = turn.status()["checkpoints"]
-    assert checkpoint["ready_edits_count"] == checkpoint["ready_edits_observed"] == 2
-    assert "after verifying 2 required edits" in _checkpoint_row(checkpoint)[1]
+    assert checkpoint["ready_edits_count"] == checkpoint["ready_edits_observed"] == len(paths)
+    assert f"after verifying {len(paths)} required edit" in _checkpoint_row(checkpoint)[1]
     assert checkpoint["result"]["status"] == "failed" and result["required_check"]["status"] == "passed"
     assert (workspace / "smoke-effects").read_text() == (workspace / "checks").read_text() == "once\n"
 

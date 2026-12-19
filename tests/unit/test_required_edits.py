@@ -61,7 +61,8 @@ def test_required_edit_completion_binds_live_images_to_the_settled_result(tmp_pa
     assert passed["required_edit_observations"] == [{"path": "answer.py", "result_sequence": 8, "state": "after"}]
     assert valid_required_edit_completion(turn, passed)
     ready = passed["required_edit_observations"]
-    assert checkpoint_edit_readiness(turn, observe=True) == ready
+    paths = ["answer.py"]
+    assert checkpoint_edit_readiness(turn, paths, observe=True) == ready
 
     renamed = tmp_path / "replacement.py"
     target.rename(renamed)
@@ -70,11 +71,11 @@ def test_required_edit_completion_binds_live_images_to_the_settled_result(tmp_pa
     assert replaced["required_edits"]["unconfirmed"] == ["answer.py"]
     assert replaced["required_edit_observations"] == [{"path": "answer.py", "result_sequence": 8, "state": "diverged"}]
     assert valid_required_edit_completion(turn, replaced)
-    assert checkpoint_edit_readiness(turn, observe=True) is None
-    assert checkpoint_edit_readiness(turn, observe=False, recorded=ready) == ready
-    assert checkpoint_edit_readiness(turn, observe=False, recorded=replaced["required_edit_observations"]) is None
+    assert checkpoint_edit_readiness(turn, paths, observe=True) is None
+    assert checkpoint_edit_readiness(turn, paths, observe=False, recorded=ready) == ready
+    assert checkpoint_edit_readiness(turn, paths, observe=False, recorded=replaced["required_edit_observations"]) is None
     turn.result_sequences["edit"] += 1
-    assert checkpoint_edit_readiness(turn, observe=False, recorded=ready) is None
+    assert checkpoint_edit_readiness(turn, paths, observe=False, recorded=ready) is None
     turn.result_sequences["edit"] -= 1
     assert not valid_required_edit_completion(turn, {**replaced, "required_edits": passed["required_edits"]})
     replaced["required_edit_observations"][0]["result_sequence"] += 1

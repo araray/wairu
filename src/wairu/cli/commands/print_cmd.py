@@ -641,7 +641,7 @@ def print_command(
                 check_fields.update(local_verifier_fallback_fields(protocol_section, scoped=True))
             else:
                 check_fields = reserved_check_fields(
-                    protocol_section, max_tool_rounds, require_check, required_edits=bool(required_edit_paths),
+                    protocol_section, max_tool_rounds, require_check, required_edit_paths=required_edit_paths or (),
                 )
             check_fields["reserved_check_guidance"] = True
         if check_tail_lines is not None and resume_turn is None:

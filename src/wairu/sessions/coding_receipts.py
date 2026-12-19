@@ -117,6 +117,7 @@ from wairu.sessions.required_check import (
     check_follows_rejected_proposal,
     check_follows_tool_stall,
     check_reminder_needed,
+    checkpoint_ready_edit_paths,
     matches_scoped_verifier_call,
     matches_verifier_call,
     observe_ready_files,
@@ -1117,7 +1118,8 @@ class CodingReceipts(JournalWriter):
                 evidence_policy = base_check_evidence_policy(body)
                 if (version not in CHECKPOINTS_TURN_VERSIONS
                         or not valid_checkpoints(body.get("checkpoints"), limit, body.get("required_check"),
-                                                 required_edits="required_edit_version" in body)
+                                                 required_edit_paths=body.get("required_edit_paths", ())
+                                                 if "required_edit_version" in body else ())
                         or (version in READY_CHECKPOINTS_TURN_VERSIONS) != any(
                             READY_CHECKPOINT_FIELDS & row.keys() for row in body["checkpoints"]
                         ) or (any(row.get("independent") for row in body["checkpoints"])
@@ -4846,8 +4848,8 @@ class CodingReceipts(JournalWriter):
                     check["ready_command_sha256"] = contract_digest({"command": row["ready_after"]})
                 if "ready_files" in row:
                     check["ready_files_count"] = len(row["ready_files"])
-                if row.get("ready_edits") is True:
-                    check["ready_edits_count"] = len(self.opened["required_edit_paths"])
+                if paths := checkpoint_ready_edit_paths(row.get("ready_edits"), self.opened.get("required_edit_paths", ())):
+                    check["ready_edits_count"] = len(paths)
                 if step is not None:
                     check.update(step=step, sequence=self.checkpoints[step])
                     if ready := event.get("ready_result_sequence"):
@@ -4943,10 +4945,11 @@ class CodingReceipts(JournalWriter):
                     return None
                 candidate["ready_files"] = evidence
             candidate["after_rounds"] = deadline
-        elif row.get("ready_edits") is True:
+        elif "ready_edits" in row:
             if needs_readiness:
                 saved = recorded.get("ready_edits") if recorded and recorded.get("after_rounds") == deadline else None
-                edits = checkpoint_edit_readiness(self, observe=observe_files, recorded=saved)
+                paths = checkpoint_ready_edit_paths(row["ready_edits"], self.opened["required_edit_paths"])
+                edits = checkpoint_edit_readiness(self, paths, observe=observe_files, recorded=saved)
                 if edits is None:
                     return None
                 candidate["ready_edits"] = edits

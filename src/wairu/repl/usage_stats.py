@@ -1859,7 +1859,7 @@ def _checkpoint_row(checkpoint):
                 summary += f" or after {checkpoint['after_rounds']} tool rounds"
     elif count := checkpoint.get("ready_edits_count"):
         if observed := checkpoint.get("ready_edits_observed"):
-            summary = f"at step {step} after verifying {observed} required edits"
+            summary = f"at step {step} after verifying {observed} required edit{'s' if observed != 1 else ''}"
         elif step is not None:
             summary = f"at round deadline {checkpoint['after_rounds']}"
         else:

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import stat
+from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import IntEnum
@@ -364,7 +365,17 @@ def valid_ready_file_evidence(evidence: object, names: list[str]) -> bool:
     )
 
 
-def valid_checkpoints(value: object, tool_round_limit: int, required_command: object, *, required_edits=False) -> bool:
+def checkpoint_ready_edit_paths(value: object, required_edit_paths: Sequence[str]) -> tuple[str, ...]:
+    if value is True:
+        return tuple(required_edit_paths)
+    if _valid_ready_files(value) and set(value) <= set(required_edit_paths):
+        return tuple(value)
+    return ()
+
+
+def valid_checkpoints(
+    value: object, tool_round_limit: int, required_command: object, *, required_edit_paths: Sequence[str] = (),
+) -> bool:
     if not isinstance(value, list) or not 1 <= len(value) <= 8:
         return False
     required = {"after_rounds", "command"}
@@ -388,7 +399,7 @@ def valid_checkpoints(value: object, tool_round_limit: int, required_command: ob
             return False
         if "ready_files" in row and (not step or not _valid_ready_files(row["ready_files"])):
             return False
-        if "ready_edits" in row and (not step or row["ready_edits"] is not True or not required_edits):
+        if "ready_edits" in row and (not step or not checkpoint_ready_edit_paths(row["ready_edits"], required_edit_paths)):
             return False
         previous = step
     return True
@@ -412,7 +423,8 @@ def local_verifier_fallback_fields(protocol: object, *, scoped: bool) -> dict:
 
 
 def reserved_check_fields(
-    protocol: object, tool_round_limit: int, required_command: str | None = None, *, required_edits: bool = False,
+    protocol: object, tool_round_limit: int, required_command: str | None = None, *,
+    required_edit_paths: Sequence[str] = (),
 ) -> dict:
     if not isinstance(protocol, dict):
         protocol = {}
@@ -421,12 +433,12 @@ def reserved_check_fields(
         if _SINGLE_CHECKPOINT_FIELDS & protocol.keys():
             raise ValueError("Use [wairu.protocol] checkpoints or the single-checkpoint settings.")
         if not valid_checkpoints(protocol["checkpoints"], tool_round_limit, required_command,
-                                 required_edits=required_edits):
+                                 required_edit_paths=required_edit_paths):
             raise ValueError(
                 "[wairu.protocol] checkpoints needs one to eight entries with after_rounds and a smoke command "
                 "distinct from the required check. Leave an ordinary round between deadlines and before the final check. "
                 "Optional ready_after needs a distinct readiness command. Optional ready_files needs one to eight "
-                "unique relative file paths. Optional ready_edits=true requires named required edits. "
+                "unique relative file paths. Optional ready_edits requires true or a subset of named required edit paths. "
                 "Readiness options need a positive after_rounds value. "
                 "Use require_ready=true with one readiness option to wait for that evidence. "
                 "Use independent=true to allow a check to run ahead of an earlier pending checkpoint."
@@ -449,7 +461,7 @@ def reserved_check_fields(
         fields["check_checkpoint_command"] = command
     # A required edit gives the verifier a concrete completion target. An
     # unscoped check can also be a baseline for work the model has yet to do.
-    finish = protocol.get("finish_after_check", required_edits)
+    finish = protocol.get("finish_after_check", bool(required_edit_paths))
     if type(finish) is not bool:
         raise ValueError("[wairu.protocol] finish_after_check must be true or false.")
     if finish:

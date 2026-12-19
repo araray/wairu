@@ -15368,7 +15368,9 @@ goes through the normal approval path.
 
 Use `ready_edits = true` with `--require-edit` to trigger a checkpoint
 when all required paths have accepted native edits and the files still
-match those edits. Existing files alone do not trigger the check. The
+match those edits. Set `ready_edits` to a list of required paths to
+check one component while edits to other required paths are pending.
+Existing files alone do not trigger the check. The
 checkpoint uses the recorded edit receipts, so an interrupted turn can
 reopen the same check and keep the reserved final verifier.
 
