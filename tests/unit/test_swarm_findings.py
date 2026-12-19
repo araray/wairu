@@ -207,6 +207,18 @@ def test_finding_envelope_with_preface_and_completion_note_requires_admission(fe
     assert _report(f"{answer}\nUnexpected trailing text", policy) is None
 
 
+@pytest.mark.parametrize("completion_required", [False, True])
+def test_findings_use_the_final_json_fence_after_an_earlier_source_example(completion_required):
+    finding = {"id": "limit", "claim": "Verified limit.", "value": "100",
+               "citation": {"range": 2, "line": 40, "quote": "limit = 100"}}
+    report = json.dumps({"findings": [finding]})
+    answer = f"Source example:\n```\nlimit = 100\n```\n\nFindings:\n```json\n{report}\n```"
+    marker = "\nGOAL_COMPLETE" if completion_required else ""
+    assert _report(answer + marker, _POLICY, completion_required=completion_required) == {"limit": finding}
+    assert _report(answer + "\n\n```\nordinary text\n```" + marker, _POLICY,
+                   completion_required=completion_required) is None
+
+
 def test_finding_row_can_be_rebuilt_from_overlapping_confirmed_fragments():
     pieces = [(8, "100)", True, "later"), (0, "limit = 1", False, "first")]
     assert _complete_row(pieces) == (["first", "later"], "limit = 100)")

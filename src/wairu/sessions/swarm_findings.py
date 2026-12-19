@@ -20,7 +20,8 @@ COMPACT_FINDING_PROMPT_VERSION = 3
 FINDING_PROMPT_VERSION = COMPACT_FINDING_PROMPT_VERSION
 _FINDING_PROMPT_VERSIONS = (EXPLICIT_VALUE_FINDING_PROMPT_VERSION, FINDING_PROMPT_VERSION)
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
-_FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n(.*?)\n```\Z", re.MULTILINE | re.DOTALL)
+# Treat earlier code examples as separate blocks when the reply ends with a report.
+_FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n((?:(?!^```).)*?)\n```\Z", re.MULTILINE | re.DOTALL)
 _COMPLETION_NOTE = re.compile(rf"\n[ \t]*{GOAL_COMPLETE}[ \t]*:[ \t]*[^\r\n]+\Z", re.IGNORECASE)
 _VALUE_TYPES = {bool: "boolean", int: "integer", str: "string"}
 _FINDING_ISSUES = frozenset({
