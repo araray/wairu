@@ -28,7 +28,9 @@ from wairu.sessions.saved_text_reads import (
     SAVED_NUMBERED_READ_POLICY,
     SAVED_TEXT_READ_POLICY,
     SAVED_TEXT_READ_TOOL,
+    SavedTextReader,
     match_saved_text_reads,
+    retained_numbered_feedback,
     rendered_saved_text_refs,
     retained_saved_text_pages,
     saved_text_prefix,
@@ -237,6 +239,9 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"worktree_archive_overflow": True} if preserve and policy.get("worktree_archive_overflow") else {}),
             **({"reopen_worker_reads": True} if policy.get("rolling_reopen_text_reads") else {}),
             **({"coalesce_saved_text_pages": True} if policy.get("rolling_coalesce_saved_text_pages") else {}),
+            **({"numbered_read_bytes": policy["rolling_numbered_read_bytes"],
+                "numbered_page_bytes": policy["rolling_numbered_page_bytes"]}
+               if policy.get("rolling_numbered_read_bytes") else {}),
             **({"saved_text_guidance_bytes": policy["rolling_saved_text_guidance_bytes"]}
                if not reactive and policy.get("rolling_saved_text_guidance_bytes") else {}),
             **({"research_reference_bytes": policy["research_reference_bytes"]} if "research_reference_bytes" in policy else {}),
@@ -1016,6 +1021,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     matched_reads = {}
     earlier_reads = {}
     retained_pages = frozenset()
+    numbered_feedback = frozenset()
+    refresh_numbered_prefix = False
     if text_policy and receipts is not None:
         retained_pages = await asyncio.to_thread(
             retained_saved_text_pages, receipts, sources, prefix_sources=prior_sources, prefix_text=prefix,
@@ -1023,6 +1030,12 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         if any(tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()):
             matched_reads = await asyncio.to_thread(match_saved_text_reads, receipts, sources)
             earlier_reads = {entry["source"]: entry for entry in (current or {}).get("saved_text_reads", ())}
+        if (worker and checkout is None and (numbered_bytes := policy.get("numbered_read_bytes"))
+                and isinstance(text_reader, SavedTextReader) and text_reader.allowed("read_file_lines", None)):
+            numbered_feedback, refresh_numbered_prefix = await asyncio.to_thread(
+                retained_numbered_feedback, receipts, covered, text_reader.allowed, numbered_bytes,
+                policy["numbered_page_bytes"], prefix_ids=base.source_message_ids if base else (), prefix_text=prefix,
+            )
     prefix_reads = list(earlier_reads.values()) if base and current and base == _handoff(current) else []
     digest = history_handoff_digest(covered)
     commands = None
@@ -1045,6 +1058,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     candidate_measurements = {}
     footer_bytes = len(research_footer.encode())
     rebuilt_retained_pages = None
+    rebuilt_matched_reads = None
 
     def fits_prompt(decision):
         return prompt_limit is None or decision["after_tokens"] <= prompt_limit
@@ -1058,19 +1072,31 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return byte_policy and reactive_step is None and candidate["after_bytes"] < previous["after_bytes"]
 
     async def attempt(alias_repeated_user_text, omit_tool_roles=False, archive=False, sizes=None, budget=None,
-                      refresh_prefix=False):
-        nonlocal rebuilt_retained_pages
+                      refresh_prefix=False, retain_numbered=True, shorten_archived=False):
+        nonlocal rebuilt_retained_pages, rebuilt_matched_reads
         declined = "compaction_unavailable"
         fallback = None
         retained = retained_pages
+        reopened = matched_reads
         if refresh_prefix:
             candidate_prefix, inherited, selected, earlier_sources, pages = "", [], covered, (), covered_pages
             if policy.get("coalesce_saved_text_pages") and receipts is not None:
                 if rebuilt_retained_pages is None:
                     rebuilt_retained_pages = await asyncio.to_thread(retained_saved_text_pages, receipts, covered)
                 retained = rebuilt_retained_pages
+            if ((numbered_feedback or refresh_numbered_prefix) and receipts is not None
+                    and any(tool.name == SAVED_TEXT_READ_TOOL for tool in tools or ())):
+                if rebuilt_matched_reads is None:
+                    rebuilt_matched_reads = await asyncio.to_thread(match_saved_text_reads, receipts, covered)
+                reopened = rebuilt_matched_reads
         else:
             candidate_prefix, inherited, selected, earlier_sources, pages = prefix, prefix_reads, sources, prior_sources, exact_pages
+        if shorten_archived:
+            if len(retained) < 2:
+                return None, declined
+            largest = max((message for message in selected if message.id in retained),
+                          key=lambda message: len(message.content.encode()))
+            retained = retained - {largest.id}
         if archive and worker and pages and protected_reads:
             pages = {source: page for source, page in pages.items() if source not in protected_reads}
         # The archive rendering ignores optional excerpt sizes, so it is tried
@@ -1080,8 +1106,9 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             for message in selected:
                 if entry := earlier_reads.get(message.id):
                     text_roster.append(entry)
-                elif ((entry := matched_reads.get(message.id)) and len(message.content) > head_chars + tail_chars
-                      and (not worker or message.id not in (pages or ()))):
+                elif ((entry := reopened.get(message.id)) and len(message.content) > head_chars + tail_chars
+                      and (not worker or message.id not in (pages or ()))
+                      and (not retain_numbered or message.id not in numbered_feedback)):
                     text_roster.append(entry)
             text_roster = text_roster[-MAX_SAVED_TEXT_READS:]
             text_refs = {entry["source"]: entry["ref"] for entry in text_roster}
@@ -1099,6 +1126,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                     omit_tool_roles=omit_tool_roles,
                     saved_text_refs=text_refs,
                     exact_tool_feedback=(retained | frozenset(protected_reads or ()) if archive and worker else retained),
+                    exact_numbered_feedback=numbered_feedback if retain_numbered else frozenset(),
                     saved_command_refs={entry["source"]: entry["ref"] for entry in commands or ()},
                     required_check=check_annotation,
                     **({"archive_notice": WORKTREE_ARCHIVE_NOTICE} if archive and worker else {}),
@@ -1152,7 +1180,13 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             declined = "no_reduction"
         return fallback, declined
 
-    decision, declined = await attempt(False, refresh_prefix=same_interval or bool(retired_reads))
+    refresh = same_interval or bool(retired_reads)
+    decision, declined = await attempt(False, refresh_prefix=refresh or refresh_numbered_prefix)
+    if numbered_feedback and (decision is None or not fits_prompt(decision)):
+        # Free space for a recent exact read while keeping earlier archive evidence available.
+        focused, reason = await attempt(False, refresh_prefix=refresh or refresh_numbered_prefix, shorten_archived=True)
+        if focused is not None and prefer(focused, decision):
+            decision, declined = focused, reason
     if decision is None and retrying and base and not (same_interval or retired_reads):
         decision, declined = await attempt(False, refresh_prefix=True)
     remaining_pressure = decision["after_tokens"] if decision else before["tokens"]
@@ -1181,6 +1215,14 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             )
             if archived is not None and prefer(archived, decision):
                 decision = archived
+            if decision is not None and fits_prompt(decision):
+                break
+    if numbered_feedback and (decision is None or not fits_prompt(decision)):
+        for archive in (False, True) if policy.get("worktree_archive_overflow") else (False,):
+            fallback, reason = await attempt(False, archive=archive, refresh_prefix=refresh or archive,
+                                             retain_numbered=False)
+            if fallback is not None and prefer(fallback, decision):
+                decision, declined = fallback, reason
             if decision is not None and fits_prompt(decision):
                 break
     if (decision is None and byte_policy and not interactive and not worker

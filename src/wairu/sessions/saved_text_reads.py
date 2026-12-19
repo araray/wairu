@@ -412,6 +412,46 @@ def _saved_page_quote_rows(text):
             yield row
 
 
+def retained_numbered_feedback(turn, covered, allowed, byte_limit, page_limit, *, prefix_ids=(), prefix_text=""):
+    """Choose recent complete numbered results and detect a prefix that needs rebuilding."""
+    from wairu.plugins.line_reader import numbered_page_handoff
+    from wairu.sessions.worktree_read_context import native_numbered_pages
+
+    latest = {
+        page["path"]: page["revision"]
+        for saved in turn.results.values() for _, page in native_numbered_pages(saved)
+        if isinstance(page, dict) and isinstance(page.get("path"), str) and isinstance(page.get("revision"), str)
+    }
+    exact_prefix = {row["source"]: row["text"] for row in _saved_page_quote_rows(prefix_text)
+                    if isinstance(row.get("text"), str)}
+    eligible = list(covered_tool_results(turn, covered, "read_file_lines"))
+    selected, previous, seen = set(), set(), set()
+    path_allowed = {}
+    for message, _, step, call in reversed(eligible):
+        execution = _verified_result(turn, step, call["id"])
+        if not execution or message.content != _saved_feedback(execution):
+            continue
+        page = execution["result"]
+        if not numbered_page_handoff(page) or page["truncated"] or page.get("column_offset"):
+            continue
+        size = len(json.dumps(message.content, ensure_ascii=False).encode())
+        if size > page_limit:
+            continue
+        if exact_prefix.get(message.id) == message.content:
+            previous.add(message.id)
+        if size > byte_limit or message.content in seen or page["revision"] != latest.get(page["path"]):
+            continue
+        path = execution["local_text_source"]
+        if path not in path_allowed:
+            path_allowed[path] = allowed("read_file_lines", path)
+        if not path_allowed[path]:
+            continue
+        selected.add(message.id)
+        seen.add(message.content)
+        byte_limit -= size
+    return frozenset(selected), previous != selected.intersection(prefix_ids)
+
+
 def _exact_saved_page_quotes(turn, sources, text):
     quoted = {row["source"]: row["text"] for row in _saved_page_quote_rows(text) if isinstance(row.get("text"), str)}
     for message, _, step, call in covered_tool_results(turn, sources, SAVED_TEXT_READ_TOOL):

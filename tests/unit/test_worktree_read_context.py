@@ -680,6 +680,57 @@ def test_worker_saved_page_coalescing_policy_is_pinned_and_optional():
         worker_compaction_policy({**profile, "rolling_reopen_text_reads": False, "rolling_coalesce_saved_text_pages": True})
 
 
+def test_worker_numbered_retention_keeps_old_admissions_and_honors_the_byte_limit():
+    profile = {"auto": "literal", "rolling_threshold_bytes": 5300, "rolling_reopen_text_reads": True}
+    policy = worker_compaction_policy({**profile, "rolling_numbered_read_bytes": 900})
+    assert validate_worker_compaction_policy(policy)["rolling_numbered_page_bytes"] == 900
+    assert worker_rolling_policy({"compaction": policy})["numbered_read_bytes"] == 900
+    legacy = {field: value for field, value in policy.items() if not field.startswith("rolling_numbered_")}
+    disabled = worker_compaction_policy({**profile, "rolling_numbered_read_bytes": 0})
+    assert validate_worker_compaction_policy(legacy) == validate_worker_compaction_policy(disabled)
+    with pytest.raises(ValueError, match="rolling_numbered_page_bytes"):
+        worker_compaction_policy({**profile, "rolling_numbered_read_bytes": 900, "rolling_numbered_page_bytes": 901})
+
+
+def test_short_numbered_feedback_retains_the_middle_and_replaces_an_older_revision(tmp_path):
+    from wairu.sessions.saved_text_reads import _saved_feedback, retained_numbered_feedback
+
+    turn = SimpleNamespace(opened={"worker": {}, "compaction": {"rolling_reopen_text_reads": True}},
+                           steps={}, results={}, call_key=lambda step, call_id: (step, call_id))
+    messages = []
+
+    def read(path, revision, rows):
+        step = len(turn.steps)
+        name, call_id = "read_file_lines", "same-id"
+        call = {"id": call_id, "name": name, "arguments": {"path": path}}
+        assistant = Message(role=Role.ASSISTANT, content="", tool_calls=[{
+            "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(call["arguments"])},
+        }])
+        execution = {"tool_name": name, "success": True, "file_page": True, "local_text_source": path,
+                     "result": {"path": str(tmp_path / path), "revision": "sha256:" + revision * 64,
+                                "offset": 1, "total_lines": len(rows), "truncated": False, "lines": rows}}
+        message = Message(role=Role.TOOL, content=_saved_feedback(execution), tool_call_id=call_id)
+        turn.steps[step] = {"request_id": assistant.id, "calls": [call]}
+        turn.results[step, call_id] = {"executed": True, "result": execution}
+        messages.extend((assistant, message))
+        return message
+
+    original = read("engine.cpp", "a", ["1|" + "left " * 20, "2|void print_state()", "3|" + "right " * 20])
+    prefix, _ = _literal_extract(messages, 3000, native_calls=True, line_evidence=True,
+                                  head_chars=0, tail_chars=0, exact_numbered_feedback={original.id})
+    assert "2|void print_state()" in prefix
+    exact, refresh = retained_numbered_feedback(turn, messages, lambda *_: True, 1600, 1000,
+                                                prefix_ids={original.id}, prefix_text=prefix)
+    assert exact == {original.id} and not refresh
+
+    replacement = read("engine.cpp", "b", ["1|replacement"])
+    read("withdrawn.cpp", "a", ["1|private"])
+    read("large.cpp", "a", ["1|" + "x" * 2000])
+    exact, refresh = retained_numbered_feedback(turn, messages, lambda _, path: path != "withdrawn.cpp", 1600, 1000,
+                                                prefix_ids={original.id}, prefix_text=prefix)
+    assert exact == {replacement.id} and refresh
+
+
 @pytest.mark.asyncio
 async def test_rolling_writer_archives_a_full_opening_handoff(tmp_path):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES

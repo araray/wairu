@@ -173,7 +173,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                      bounded_worktree_evidence=False,
                      saved_text_refs=None, saved_command_refs=None, coalesce_worktree_history=False, prior_sources=(),
                      required_check=None, alias_repeated_user_text=False, omit_tool_roles=False,
-                     archived_notes=(), exact_tool_feedback=frozenset(), required_read_excerpts=None):
+                     archived_notes=(), exact_tool_feedback=frozenset(), required_read_excerpts=None,
+                     exact_numbered_feedback=frozenset()):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -255,7 +256,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
             elif message.role == "tool" and (call_id := message.tool_call_id or message.metadata.get("tool_call_id")):
                 quote["result_for"] = call_id
                 native_name = calls_in_group.pop(call_id, None)
-                if native_name == "read_file_lines" and (
+                if native_name == "read_file_lines" and message.id not in exact_numbered_feedback and (
                     bounded_worktree_evidence or len(content) > head_chars + tail_chars
                 ):
                     read_page = line_page_handoff(content)
@@ -293,7 +294,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         elif read_page and len(json_line(read_page).encode()) < len(content.encode()):
             quote.update(read_page)
             included_read = True
-        elif message.id not in exact_tool_feedback and message.role != "user" and len(content) > head_chars + tail_chars:
+        elif (message.id not in exact_tool_feedback and message.id not in exact_numbered_feedback
+              and message.role != "user" and len(content) > head_chars + tail_chars):
             if head_chars:
                 quote["head"] = content[:head_chars]
             if tail_chars:
@@ -445,7 +447,7 @@ def _archive_extract(
         if message.role == "user":
             first_user.setdefault(message.content, message.id)
     reserved = set(first_user.values())
-    exact_tool_feedback = options.get("exact_tool_feedback", ())
+    exact_tool_feedback = set(options.get("exact_tool_feedback", ())) | set(options.get("exact_numbered_feedback", ()))
     for span in spans:
         if any(message.id in exact_tool_feedback for message in span):
             reserved.update(message.id for message in span)

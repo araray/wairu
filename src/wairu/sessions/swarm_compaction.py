@@ -30,6 +30,8 @@ DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
 DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES = 16384
+DEFAULT_ROLLING_NUMBERED_READ_BYTES = 4096
+DEFAULT_ROLLING_NUMBERED_PAGE_BYTES = 1536
 DEFAULT_OPENING_FIT_ATTEMPTS = 3
 MAX_OPENING_FIT_ATTEMPTS = 8
 _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
@@ -84,6 +86,20 @@ def _base_policy(settings):
         raise ValueError("rolling_coalesce_saved_text_pages requires a boolean and rolling_reopen_text_reads")
     if coalesce_saved_text:
         policy["rolling_coalesce_saved_text_pages"] = True
+    if {"rolling_numbered_read_bytes", "rolling_numbered_page_bytes"} & settings.keys():
+        from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+        numbered_bytes = settings.get("rolling_numbered_read_bytes", 0)
+        if (type(numbered_bytes) is not int or not 0 <= numbered_bytes <= MAX_HANDOFF_BYTES
+                or (numbered_bytes and not reopen)):
+            raise ValueError("rolling_numbered_read_bytes requires a nonnegative handoff byte allowance and rolling_reopen_text_reads")
+        default_page = min(numbered_bytes or DEFAULT_ROLLING_NUMBERED_PAGE_BYTES, DEFAULT_ROLLING_NUMBERED_PAGE_BYTES)
+        page_bytes = settings.get("rolling_numbered_page_bytes", default_page)
+        if (type(page_bytes) is not int or not 0 < page_bytes <= MAX_HANDOFF_BYTES
+                or (numbered_bytes and page_bytes > numbered_bytes)):
+            raise ValueError("rolling_numbered_page_bytes must be positive and fit the numbered read allowance")
+        if numbered_bytes:
+            policy.update(rolling_numbered_read_bytes=numbered_bytes, rolling_numbered_page_bytes=page_bytes)
     batch_pages = settings.get("rolling_reopen_batch_pages", False)
     if type(batch_pages) is not bool or (batch_pages and not reopen_batches):
         raise ValueError("rolling_reopen_batch_pages requires a boolean and rolling_reopen_batch_reads")
@@ -232,6 +248,8 @@ def worker_compaction_policy(settings):
         settings = {**settings, "rolling_saved_text_guidance_bytes": DEFAULT_SAVED_TEXT_GUIDANCE_BYTES}
     if settings.get("rolling_reopen_text_reads") is True and "rolling_coalesce_saved_text_pages" not in settings:
         settings = {**settings, "rolling_coalesce_saved_text_pages": True}
+    if settings.get("rolling_reopen_text_reads") is True and "rolling_numbered_read_bytes" not in settings:
+        settings = {**settings, "rolling_numbered_read_bytes": DEFAULT_ROLLING_NUMBERED_READ_BYTES}
     policy = _base_policy(settings)
     share_cursors = settings.get("worktree_coalesce_batch_cursors", True)
     if type(share_cursors) is not bool or (
