@@ -15409,8 +15409,8 @@ wairu turn repair TURN_ID --output-format jsonl
 ```
 
 Use the same workspace and profile as the failed turn. Repair starts a
-new recorded Lite turn from a sealed, scoped direct turn with a nonzero
-required verifier exit. It carries the original task, the verifier
+new recorded Lite turn from a sealed, scoped direct turn with a failed
+or timed-out required verifier. It carries the original task, the verifier
 result and bounded, redacted diagnostics. Wairu checks the recorded
 route before sending the repair prompt. The new turn uses the original
 tool scope, approval policy and exact verifier. Individual approvals

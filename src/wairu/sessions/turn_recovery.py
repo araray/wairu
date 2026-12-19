@@ -209,7 +209,7 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
 
             if regression := latest_repair_regression(turn, check["step"] + 1):
                 snapshot["repair_regression"] = regression
-        if turn.closed and check["status"] == "failed":
+        if turn.closed and check["status"] in {"failed", "timed_out"}:
             from wairu.sessions.headless_repair import repair_source_in
 
             if source := repair_source_in(db, turn):

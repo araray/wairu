@@ -344,7 +344,7 @@ def repair_turn(
     output_format: str = typer.Option("text", "--output-format", help="Use text, json or jsonl."),
     trace_file: Path | None = typer.Option(None, "--trace-file", help="Save a private trace of the new turn."),
 ) -> None:
-    """Open a new scoped Lite turn to repair a sealed, failed shell check."""
+    """Open a scoped Lite turn after a recorded verifier failure or timeout."""
     from wairu.cli.commands.print_cmd import OUTPUT_FORMATS, print_command
     from wairu.cli.headless_jsonl import jsonl_stdout
     from wairu.sessions.headless_repair import read_headless_repair

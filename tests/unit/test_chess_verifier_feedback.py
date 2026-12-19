@@ -257,6 +257,22 @@ def test_sealed_repair_prefers_the_earlier_exact_check_named_in_its_regression()
     assert sealed_pytest_reference(turn_id, 38, result, policy_version=2)["result_at"] == 38
 
 
+def test_recorded_verifier_timeout_can_parent_repair_only_after_native_completion():
+    from wairu.sessions.headless_repair import _failed_verifier
+
+    check = {"status": "timed_out", "result_sequence": 7, "exit_code": -1}
+    envelope = {"tool_name": "run_command", "success": True,
+                "result": {"status": "timed_out", "returncode": -1, "timed_out": True}}
+    receipt = {"executed": True, "result": envelope, "shell_completion": 6}
+    assert _failed_verifier(check, 7, receipt) == envelope
+    with pytest.raises(ValueError, match="settled shell result"):
+        _failed_verifier(check, 7, {"executed": True, "result": envelope})
+    with pytest.raises(ValueError, match="settled shell result"):
+        _failed_verifier({**check, "status": "failed"}, 7, receipt)
+    with pytest.raises(ValueError, match="verifier failure or timeout"):
+        _failed_verifier({**check, "status": "unconfirmed"}, 7, receipt)
+
+
 def test_repair_count_reference_requires_comparable_completed_pytest_verdicts():
     from wairu.sessions.repair_progress import prefer_reference, pytest_reference
 
