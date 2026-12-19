@@ -10,10 +10,12 @@ import pytest
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_findings import (
     FINDING_PROMPT_VERSION,
+    EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
     MAX_QUOTE,
     _binding,
     _complete_row,
     _report,
+    check_findings_from_rows,
     finding_completion,
     finding_counts,
     finding_prompt,
@@ -44,6 +46,60 @@ def _review(rows):
 def _saved_checks(prompt):
     [line] = [line for line in prompt.splitlines() if line.startswith("Saved checks: ")]
     return json.loads(line.removeprefix("Saved checks: "))
+
+
+def test_focused_correction_prioritizes_failed_citations_within_the_excerpt_budget():
+    ranges = [{"path": "game.py", "revision": "sha256:first", "start": 1, "end": 12},
+              {"path": "rules.py", "revision": "sha256:second", "start": 1, "end": 12}]
+    policy = {"prompt_version": FINDING_PROMPT_VERSION, "correction_excerpt_bytes": 235, "checks": [
+        {"id": "kept", "question": "Is the review enabled?", "ranges": [1]},
+        {"id": "call", "question": "Give the call line.", "ranges": [1], "expected_value": 11},
+        {"id": "condition", "question": "Give the conditional.", "ranges": [2], "literal": "if ready:"},
+    ]}
+    rows = {(index, line): (["source"], f"unrelated row {line} " + "x" * 54)
+            for index in (1, 2) for line in range(1, 13)}
+    rows.update({(1, 1): (["source"], "review = True"), (1, 11): (["source"], "check()"),
+                 (2, 10): (["source"], "if ready:")})
+    report = json.dumps({"findings": [
+        {"id": "kept", "claim": "Enabled", "citation": {"range": 1, "line": 1, "quote": "review = True"}},
+        {"id": "call", "claim": "Call site", "value": 10, "citation": {"range": 1, "line": 11, "quote": "check()"}},
+        {"id": "condition", "claim": "Condition", "value": "if ready:",
+         "citation": {"range": 2, "line": 10, "quote": "inexact"}},
+    ]}) + "\nGOAL_COMPLETE"
+    verdict = check_findings_from_rows(policy, ranges, rows, report)
+    assert [row.get("issue") for row in verdict["findings"]] == [None, "expected_value_mismatch", "quote_not_verified"]
+    assert [(item["range"], item["line"]) for item in verdict["excerpts"][:2]] == [(1, 11), (2, 10)]
+    assert valid_finding_report(verdict, policy, report)
+    prompt = finding_prompt(policy, ranges, verdict)
+    assert "The required reads are confirmed" in prompt
+    assert "Is the review enabled?" not in prompt and '"kept"' not in prompt
+    assert "Give the conditional." in prompt and '"text":"if ready:"' in prompt
+    assert '"text":"check()"' in prompt and "inexact" not in prompt
+    assert '"read_receipts"' not in prompt
+
+    old = {**policy, "prompt_version": EXPLICIT_VALUE_FINDING_PROMPT_VERSION}
+    before = check_findings_from_rows(old, ranges, rows, report)
+    assert [(item["range"], item["line"]) for item in before["excerpts"]] == [(1, 1), (1, 2)]
+    assert "Required reads still have to be confirmed" in finding_prompt(old, ranges, before)
+
+
+def test_focused_fallback_shares_excerpt_budget_across_ranges():
+    ranges = _RANGES
+    policy = {"prompt_version": FINDING_PROMPT_VERSION, "correction_excerpt_bytes": 200, "checks": [
+        {"id": "a", "question": "What is the definition?", "ranges": [1]},
+        {"id": "b", "question": "What is the value?", "ranges": [2]},
+    ]}
+    rows = {(index, line): (["read"], "verified numbered source " + "x" * 17)
+            for index, lines in ((1, (10, 11, 12)), (2, (40, 41))) for line in lines}
+    report = check_findings_from_rows(policy, ranges, rows, '{"findings":[]}\nGOAL_COMPLETE')
+    assert [(item["range"], item["line"]) for item in report["excerpts"]] == [(1, 10), (2, 40)]
+    malformed = "not JSON\nGOAL_COMPLETE"
+    retry = check_findings_from_rows(policy, ranges, rows, malformed, retained_ids=["a"])
+    assert all(row["issue"] == "invalid_report" for row in retry["findings"])
+    assert [(item["range"], item["line"]) for item in retry["excerpts"]] == [(2, 40), (2, 41)]
+    prompt = finding_prompt(policy, ranges, retry, retained_ids=["a"])
+    assert "What is the definition?" not in prompt
+    assert "What is the value?" in prompt
 
 
 def test_finding_prompt_announces_required_citation_and_character_limit():

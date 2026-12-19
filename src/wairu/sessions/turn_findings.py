@@ -8,7 +8,7 @@ from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_evidence import validate_required_reads
 from wairu.sessions.swarm_findings import (
-    FINDING_PROMPT_VERSION,
+    EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
     MAX_EXCERPT_BYTES,
     accepted_findings,
     check_findings_from_rows,
@@ -80,7 +80,8 @@ def _complete_lines(root, result, span):
 
 def required_findings_prompt(manifest):
     policy, ranges = finding_contract(manifest)
-    return finding_prompt({**policy, "prompt_version": FINDING_PROMPT_VERSION}, ranges, completion_required=False)
+    return finding_prompt({**policy, "prompt_version": EXPLICIT_VALUE_FINDING_PROMPT_VERSION}, ranges,
+                          completion_required=False)
 
 
 def _available_rows(turn, source_ranges, ranges):
@@ -196,7 +197,7 @@ def findings_repair_candidate(db, turn):
     available = _available_rows(turn, _recorded_source_ranges(db, turn), ranges)
     if not available:
         return None
-    policy = {**policy, "prompt_version": FINDING_PROMPT_VERSION,
+    policy = {**policy, "prompt_version": EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
               "correction_excerpt_bytes": turn.opened.get("findings_repair_excerpt_bytes", 0)}
     review = check_findings_from_rows(policy, ranges, available, _answer(payload),
                                      completion_required=False, prioritize_cited=True)

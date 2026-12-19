@@ -203,6 +203,8 @@ def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, stop_bef
             else:
                 assert "literal_not_verified" in messages[-1]["content"] and source in messages[-1]["content"]
                 assert "retains the already verified findings" in messages[-1]["content"]
+                assert "The required reads are confirmed" in messages[-1]["content"]
+                assert "Give the line number of the declaration." not in messages[-1]["content"]
             finding = {"id": "declaration", "claim": "The first line declares a function.",
                        "citation": {"range": 1, "line": 1, "quote": source},
                        "value": "fixture_declaration" if step == 3 else source}

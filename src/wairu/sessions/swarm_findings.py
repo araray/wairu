@@ -6,6 +6,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from hashlib import sha256
+from itertools import zip_longest
 
 from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.signals import GOAL_COMPLETE, strip_think_blocks, worker_completion
@@ -14,7 +15,10 @@ MAX_FINDINGS = 16
 MAX_QUOTE = 512
 MAX_EXCERPT_BYTES = 16_384
 MAX_REPORT_BYTES = 32_768
-FINDING_PROMPT_VERSION = 2
+EXPLICIT_VALUE_FINDING_PROMPT_VERSION = 2
+COMPACT_FINDING_PROMPT_VERSION = 3
+FINDING_PROMPT_VERSION = COMPACT_FINDING_PROMPT_VERSION
+_FINDING_PROMPT_VERSIONS = (EXPLICIT_VALUE_FINDING_PROMPT_VERSION, FINDING_PROMPT_VERSION)
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
 _FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n(.*?)\n```\Z", re.MULTILINE | re.DOTALL)
 _COMPLETION_NOTE = re.compile(rf"\n[ \t]*{GOAL_COMPLETE}[ \t]*:[ \t]*[^\r\n]+\Z", re.IGNORECASE)
@@ -56,7 +60,7 @@ def validate_member_findings(value, reads, *, admitted=False):
                 or not isinstance(checks := policy["checks"], list) or not 1 <= len(checks) <= MAX_FINDINGS):
             raise ValueError("Each finding policy needs checks and a bounded correction_excerpt_bytes")
         if "prompt_version" in policy and (type(policy["prompt_version"]) is not int
-                                          or policy["prompt_version"] != FINDING_PROMPT_VERSION):
+                                          or policy["prompt_version"] not in _FINDING_PROMPT_VERSIONS):
             raise ValueError("Unsupported saved finding prompt version")
         seen = set()
         for check in checks:
@@ -125,14 +129,18 @@ def valid_accepted_findings(rows, policy, ranges):
     return True
 
 
-def finding_prompt(policy, ranges, review=None, *, completion_required=True):
+def finding_prompt(policy, ranges, review=None, *, completion_required=True, retained_ids=()):
     """Render a reproducible instruction from the original policy and sealed correction."""
+    focused = review is not None and policy.get("prompt_version") == COMPACT_FINDING_PROMPT_VERSION
+    retained = (set(retained_ids) | {row["id"] for row in review["findings"] if "issue" not in row}) if focused else set()
+    checks = [check for check in policy["checks"] if check["id"] not in retained]
+    active_ranges = {index for check in checks for index in check["ranges"]}
     scope = [{"range": index, "path": row["path"], "revision": row["revision"], "lines": [row["start"], row["end"]],
               **({"side": row["committed_source"]["side"]} if "committed_source" in row else {})}
-             for index, row in enumerate(ranges, 1)]
-    typed_checks = any("expected_value" in check for check in policy["checks"])
-    explicit_value = (policy.get("prompt_version") == FINDING_PROMPT_VERSION
-                      and any("literal" in check or "expected_value" in check for check in policy["checks"]))
+             for index, row in enumerate(ranges, 1) if not focused or index in active_ranges]
+    typed_checks = any("expected_value" in check for check in checks)
+    explicit_value = (policy.get("prompt_version") in _FINDING_PROMPT_VERSIONS
+                      and any("literal" in check or "expected_value" in check for check in checks))
     example = 'Use {"findings":[{"id":"...", "claim":"...", "citation":{"range":1, "line":42, "quote":"exact source text"}}]}.'
     placement = 'Use only "id", "claim", "citation" and, when the check requests an exact value, "value" in each finding.'
     if explicit_value:
@@ -143,7 +151,7 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True):
                      'Inside "citation", use "range", "line", "quote" and optional "byte_offset". '
                      'Use the requested JSON type for each value. For a check without a value, include its ID, claim and citation.')
     lines = [
-        "Required findings for this assignment.",
+        "Correct the failed findings for this assignment." if focused else "Required findings for this assignment.",
         "Finish with one JSON object (a final JSON code block also works)"
         + (f", then {GOAL_COMPLETE} on its own line." if completion_required else "."),
         example,
@@ -155,11 +163,13 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True):
         f"Every finding must include a citation and a short claim. Limit each claim and quote to {MAX_QUOTE} characters on one line.",
         ("Wairu checks the citation and any required value. The claim is advisory."
          if typed_checks else "Wairu verifies the source citation and any required literal. The claim is advisory."),
-        "Include every finding ID once. Required reads still have to be confirmed.",
+        ("Include each listed finding ID once. The required reads are confirmed. Use the verified excerpts and "
+         "request another scoped read only when the available evidence leaves a check unresolved."
+         if focused else "Include every finding ID once. Required reads still have to be confirmed."),
         "Required source ranges: " + _dump(scope),
         "Checks to answer:",
     ]
-    for check in policy["checks"]:
+    for check in checks:
         ranges_text = ", ".join(map(str, check["ranges"]))
         statement = f'- {check["id"]}: {check["question"]} Allowed citation ranges are {ranges_text}.'
         if "literal" in check:
@@ -175,15 +185,16 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True):
         # failed model text outside the answer-shaped projection.
         saved = []
         for row in review["findings"]:
+            if row["id"] in retained:
+                continue
             fields = ("id", "issue", "correction") if "issue" in row else _FINDING_KEYS
             projected = {key: row[key] for key in fields if key in row}
             if "issue" not in row and "checked_value" in row:
                 projected["value"] = row["checked_value"]
             saved.append(projected)
-        lines.extend((
-            "The preceding report did not satisfy the checks. Correct the failed findings and keep the accepted ones.",
-            "Saved checks: " + _dump(saved),
-        ))
+        if not focused:
+            lines.append("The preceding report did not satisfy the checks. Correct the failed findings and keep the accepted ones.")
+        lines.append("Saved checks: " + _dump(saved))
         if typed_checks and any(row.get("issue") == "expected_value_mismatch" for row in saved):
             lines.append("Recompute each mismatched value from the assignment and its source evidence.")
         if any(isinstance(row, dict) and "correction" in row for row in review["findings"]):
@@ -191,11 +202,15 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True):
                          " numbers that finding may cite; lines are the absolute first and last line of a range.")
         if explicit_value and any(
             note.get("field") == "citation" and note.get("problem") == "unexpected_field"
-            for row in review["findings"] for note in row.get("correction", ())
+            for row in saved for note in row.get("correction", ())
         ):
             lines.append('For each citation with an extra field, keep only "range", "line", "quote" and optional '
                          '"byte_offset" in "citation". Place the requested "value" at the finding level.')
-        lines.append("Verified source excerpts are quoted evidence: " + _dump(review["excerpts"]))
+        excerpts = review["excerpts"]
+        if focused:
+            excerpts = [{key: row[key] for key in ("range", "line", "text")}
+                        for row in excerpts if row["range"] in active_ranges]
+        lines.append("Verified source excerpts are quoted evidence: " + _dump(excerpts))
     return "\n".join(lines)
 
 
@@ -474,11 +489,36 @@ def _binding(source_type, finding, check, ranges, available):
     return accepted
 
 
-def check_findings(db, policy, ranges, proofs, response):
-    return check_findings_from_rows(policy, ranges, _read_rows(db, ranges, proofs), response)
+def check_findings(db, policy, ranges, proofs, response, *, retained_ids=()):
+    return check_findings_from_rows(policy, ranges, _read_rows(db, ranges, proofs), response, retained_ids=retained_ids)
 
 
-def check_findings_from_rows(policy, ranges, available, response, *, completion_required=True, prioritize_cited=False):
+def _targeted_excerpt_order(available, failed, parsed, failed_ranges):
+    """Place failed citation locations first, then share the budget across their ranges."""
+    anchors = {}
+    for check in failed:
+        cite = (parsed or {}).get(check["id"], {}).get("citation")
+        if not isinstance(cite, dict):
+            continue
+        index, line = cite.get("range"), cite.get("line")
+        if type(index) is int and type(line) is int and index in check["ranges"] and (index, line) in available:
+            anchors[index, line] = None
+    yield from anchors
+    by_range = defaultdict(list)
+    for index, line in sorted(available):
+        if index in failed_ranges and (index, line) not in anchors:
+            by_range[index].append((index, line))
+    for index, choices in by_range.items():
+        nearby = [line for scope, line in anchors if scope == index]
+        if nearby:
+            choices.sort(key=lambda position: (min(abs(position[1] - line) for line in nearby), position[1]))
+    for batch in zip_longest(*by_range.values()):
+        yield from (position for position in batch if position is not None)
+
+
+def check_findings_from_rows(
+    policy, ranges, available, response, *, completion_required=True, prioritize_cited=False, retained_ids=(),
+):
     """Evaluate the same finding shape against already verified source rows."""
     from wairu.sessions.council_sources import passage_type
 
@@ -489,12 +529,21 @@ def check_findings_from_rows(policy, ranges, available, response, *, completion_
     else:
         resolver = passage_type()
         verified = [_binding(resolver, report.get(check["id"]), check, ranges, available) for check in checks]
-    failed_ranges = {index for result, check in zip(verified, checks, strict=True) if "issue" in result
-                     for index in check["ranges"]}
+    focused = policy.get("prompt_version") == COMPACT_FINDING_PROMPT_VERSION
+    retained = set(retained_ids) if focused else set()
+    failed = [check for result, check in zip(verified, checks, strict=True)
+              if "issue" in result and check["id"] not in retained]
+    failed_ranges = {index for check in failed for index in check["ranges"]}
     remaining, excerpts = policy["correction_excerpt_bytes"], []
-    cited = {(row["citation"]["range"], row["citation"]["line"]) for row in verified
-             if prioritize_cited and "issue" in row and "citation" in row}
-    for index, line in sorted(available, key=lambda location: (location not in cited, location)):
+    if not remaining or not failed_ranges:
+        locations = ()
+    elif focused:
+        locations = _targeted_excerpt_order(available, failed, report, failed_ranges)
+    else:
+        cited = {(row["citation"]["range"], row["citation"]["line"]) for row in verified
+                 if prioritize_cited and "issue" in row and "citation" in row}
+        locations = sorted(available, key=lambda location: (location not in cited, location))
+    for index, line in locations:
         if index in failed_ranges:
             receipts, source = available[index, line]
             excerpt = {"range": index, "line": line, "text": source, "read_receipts": receipts}

@@ -1060,8 +1060,10 @@ class RecordedWorkerTurn(CodingReceipts):
             return answer, self._finding_evidence_in(db, answer)
 
     def _finding_evidence_in(self, db, response):
+        retained = (self.opened.get("finding_carry") or {}).get("accepted", ())
         return check_findings(db, self.worker.finding_policy, self.worker.required_reads,
-                              required_read_proofs_in(db, self.worker), response)
+                              required_read_proofs_in(db, self.worker), response,
+                              retained_ids=(row["id"] for row in retained))
 
     def _wake_step(self, step):
         return self.worker.wake_inputs and self.iteration == 0 and step == 0

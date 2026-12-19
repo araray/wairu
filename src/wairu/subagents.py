@@ -1039,7 +1039,9 @@ class SubagentRunner:
                         result.error = "required_findings_failed"
                         break
                     iteration_limit = max(iteration_limit, turns + 1)
-                    message = finding_prompt(finding_policy, required_reads, result.finding_evidence)
+                    retained = (turn_admission.get("finding_carry") or {}).get("accepted", ())
+                    message = finding_prompt(finding_policy, required_reads, result.finding_evidence,
+                                             retained_ids=(row["id"] for row in retained))
                     finding_repair = finding_repair_guidance(finding_policy, result.finding_evidence, text)
                     continue
             if turn.draft_repair:
@@ -1274,8 +1276,9 @@ class SubagentRunner:
                 if checks_base(receipts):
                     historical = bool(receipts.steps or receipts.inflight is not None or receipts.closed is not None)
                     prompt = await asyncio.to_thread(base_check_prompt, receipts, prompt, historical=historical)
-                finding_carry = (receipts.opened.get("finding_carry") if exists
-                                 else await asyncio.to_thread(receipts.read_finding_carry))
+                finding_carry = receipts.opened.get("finding_carry") if exists else None
+                if not exists and iteration and self._recorded_worker.finding_policy is not None:
+                    finding_carry = await asyncio.to_thread(receipts.read_finding_carry)
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
             retention = (
