@@ -2881,7 +2881,7 @@ next_main()
     assert len(turn.approvals) == 1 and len(turn.results) == 1
 
 
-@pytest.mark.parametrize("mode", ["declined-offer-cut", "wrong-result-cut", "disabled", "native"])
+@pytest.mark.parametrize("mode", ["declined-offer-cut", "wrong-result-cut", "disabled", "native", "no-reply"])
 def test_reserved_check_local_fallback_uses_one_exact_approved_command(tmp_path, mode):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -2897,7 +2897,7 @@ def test_reserved_check_local_fallback_uses_one_exact_approved_command(tmp_path,
     )
     pinned = f"{shlex.quote(sys.executable)} verify.py"
     rejected = f"{shlex.quote(sys.executable)} -c 'open(\"unexpected-effect\", \"w\").close()'"
-    fallback = mode not in {"disabled", "native"}
+    fallback = mode not in {"disabled", "native", "no-reply"}
 
     class Script:
         def __init__(self):
@@ -2909,10 +2909,12 @@ def test_reserved_check_local_fallback_uses_one_exact_approved_command(tmp_path,
             messages = body["messages"]
             if step == 0:
                 return "read-seed", "read_file_lines", {"path": "answer.txt", "limit": 1}
-            if step == 1:
+            if step == 1 or mode == "no-reply":
                 [schema] = [tool["function"] for tool in body["tools"]]
                 assert schema["name"] == "run_command" and schema["parameters"]["properties"]["command"]["enum"] == [pinned]
                 assert "seed = 17" in fixture.native_feedback(messages, "read-seed")[-1][1]
+                if mode == "no-reply":
+                    return None
                 if mode == "declined-offer-cut":
                     return "I will not run the check."
                 return "native-verifier", "run_command", {"command": pinned if mode == "native" else rejected}
@@ -2951,6 +2953,8 @@ next_main()
         env["WAIRU_VERIFIER_CUT"] = mode
         path = Path(flags[1])
         base = path.read_text() + "verifier_only_run_command=true\n"
+        if mode == "no-reply":
+            base = base.replace('thinking="disabled"', 'thinking="disabled"\nmax_retries=0')
         path.write_text(base + ("local_verifier_fallback=false\n" if mode == "disabled" else ""))
         args = [*flags[:2], "--engine", "lite", "--max-tool-rounds", "2", "--output-format", "jsonl",
                 "--allowed-tools", "read_file_lines,run_command", "--tool-scope", "read_file_lines,run_command"]
@@ -2965,6 +2969,16 @@ next_main()
             code, expired, output, error = fixture.invoke(entry, [*args, "--resume-turn", turn_id], env, workspace, 55)
         else:
             code, expired, output, error = fixture.invoke(entry, initial, env, workspace, 55)
+        if mode == "no-reply":
+            assert code != 0 and not expired and not script.failures and len(script.requests) >= 2, (output, error, script.failures)
+            assert all(row["body"] == script.requests[1]["body"] for row in script.requests[2:])
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            [stream] = journal.streams(str(workspace), "coding")
+            turn = CodingReceipts(journal, str(workspace), stream["id"])
+            turn.load()
+            assert turn.inflight == 1 and set(turn.steps) == {0}
+            assert turn.local_verifier_fallback is None and not (workspace / "checks").exists()
+            return
         assert code == (7 if mode == "disabled" else 0) and not expired and not script.failures, (output, error, script.failures)
         assert len(script.requests) == (2 if mode == "disabled" else 3)
 
