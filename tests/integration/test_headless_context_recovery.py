@@ -2546,6 +2546,104 @@ next_main()
     assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == expected
 
 
+@pytest.mark.parametrize("enum_hints", [True, False], ids=["enum-hint", "legacy-hint"])
+def test_scoped_verifier_rejection_repairs_the_turn_after_restart(tmp_path, enum_hints):
+    from benchmarks import replacement as fixture
+    from llmcore import LLMCore
+    from wairu.host.service import HostService
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+
+    if not getattr(LLMCore, "supports_tool_proposal_enum_constraints", False):
+        pytest.skip("requires recorded enum-constraint diagnostics")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("seed = 17\n")
+    (workspace / "verify.py").write_text('from pathlib import Path\nwith Path("checks").open("a") as out: out.write("pass\\n")\n')
+    verifier = f"{shlex.quote(sys.executable)} verify.py"
+    rejected = f"{shlex.quote(sys.executable)} -c 'open(\"unexpected-effect\", \"w\").close()'"
+    diagnostic = {"code": "argument_schema", "call": 1}
+    expected = {**diagnostic, "tool": "run_command", "violations": [{"path": ["command"], "rule": "enum"}]}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests)
+            messages = body["messages"]
+            assert "unexpected-effect" not in json.dumps(body)
+            if step == 1:
+                shell = next(item["function"] for item in body["tools"] if item["function"]["name"] == "run_command")
+                assert shell["parameters"]["properties"]["command"]["enum"] == [verifier]
+                return "bad-shell", "run_command", {"command": rejected}
+            if step == 2:
+                correction = messages[-1]["content"]
+                assert ("`command` must be one of" in correction) is enum_hints
+                assert ("Use the advertised file or search tools" in correction) is enum_hints
+                assert "bad-shell" not in json.dumps(messages)
+                return "read-seed", "read_file_lines", {"path": "answer.txt", "limit": 1}
+            assert "seed = 17" in fixture.native_feedback(messages, "read-seed")[-1][1]
+            if step == 3:
+                return "run-verifier", "run_command", {"command": verifier}
+            assert step == 4 and fixture.native_feedback(messages, "run-verifier")
+            return "Read and verified seed 17."
+
+    crash = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def cut(self, kind, *args, **fields):
+    await original(self, kind, *args, **fields)
+    if kind == 'attempt.settled' and fields.get('tool_rejection'):
+        os._exit(79)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        base = profile.read_text() + "verifier_only_run_command=true\n"
+        profile.write_text(base + f"native_argument_enum_repair_hint={str(enum_hints).lower()}\n")
+        args = [*flags[:2], "--output-format", "jsonl", "--engine", "lite",
+                "--allowed-tools", "read_file_lines,run_command", "--tool-scope", "read_file_lines,run_command"]
+        initial = [*args, "--record-turn", "--require-check", verifier, "--reserve-check-round",
+                   "-p", "Read answer.txt and run the required verifier."]
+        code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", crash, *initial], env, workspace, 45)
+        assert code == 79 and not expired and len(script.requests) == 1, (output, error, script.failures)
+        turn_id = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        assert not any((workspace / name).exists() for name in ("checks", "unexpected-effect"))
+        profile.write_text(base + f"native_argument_enum_repair_hint={str(not enum_hints).lower()}\n")
+        launcher = Path(sys.executable).with_name("wairu-next")
+        code, expired, output, error = fixture.invoke(launcher, [*args, "--resume-turn", turn_id], env, workspace, 45)
+        assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+
+    result = json.loads(output.splitlines()[-1])["result"]
+    assert result["required_check"]["status"] == "passed"
+    assert result["response"] == "Read and verified seed 17."
+    assert (workspace / "checks").read_text() == "pass\n"
+    assert not (workspace / "unexpected-effect").exists()
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    turn = CodingReceipts(journal, str(workspace), turn_id)
+    turn.load()
+    assert bool(turn.opened.get("native_argument_enum_repair_hint")) is enum_hints
+    assert turn.steps[0]["calls"] == [] and "unexpected-effect" not in json.dumps(turn.steps)
+    service = HostService(journal, str(workspace), read_only=True)
+    attempt, = [row["sequence"] for row in read_tool_inventory(journal, str(workspace), turn_id)["attempts"] if row["step"] == 0]
+    scope = {"turn_id": turn_id, "attempt": attempt, "include_issues": True, "include_schema_fields": True}
+    older = service.call("turn.tools", scope)
+    latest = service.call("turn.tools", {**scope, "include_enum_constraints": True})
+    assert json.loads(b64decode(older["data"]))["tool_execution"]["issue"] == diagnostic
+    assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == (expected if enum_hints else diagnostic)
+
+
 @pytest.mark.parametrize("policy", [True, 2, 3], ids=["legacy-offset", "literal-seek", "repeat-seek"])
 def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, policy):
     from benchmarks import replacement as fixture

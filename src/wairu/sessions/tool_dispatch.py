@@ -1640,9 +1640,11 @@ def _declared_schema_path(path):
     return segments
 
 
-def _argument_schema_violations(errors, *, fields, strings):
+def _argument_schema_violations(errors, *, fields, strings, enums):
     if strings:
         from llmcore.context.tool_feedback import supports_schema_issue_pattern
+    if enums:
+        from llmcore.context.tool_feedback import supports_schema_issue_enum
 
     for error in errors:
         rule, constraint = error.validator, error.validator_value
@@ -1654,6 +1656,8 @@ def _argument_schema_violations(errors, *, fields, strings):
             elif strings and rule in ("minLength", "maxLength") and type(constraint) is int:
                 yield {"path": path, "rule": rule, "bound": constraint}
             elif strings and rule == "pattern" and supports_schema_issue_pattern(constraint):
+                yield {"path": path, "rule": rule}
+            elif enums and rule == "enum" and supports_schema_issue_enum(constraint):
                 yield {"path": path, "rule": rule}
             elif fields and rule == "type" and type(constraint) is str:
                 yield {"path": path, "rule": rule, "expected": constraint}
@@ -1671,7 +1675,7 @@ def _argument_schema_violations(errors, *, fields, strings):
 def validate_tool_arguments(
     arguments: dict[str, Any], schema: dict[str, Any], *, label: str, schema_limits: bool = False,
     schema_fields: bool = False,
-    schema_strings: bool = False,
+    schema_strings: bool = False, schema_enums: bool = False,
 ) -> None:
     """Validate JSON arguments without network lookups or echoing argument values."""
     from jsonschema import Draft202012Validator
@@ -1696,7 +1700,8 @@ def validate_tool_arguments(
 
                 by_path = {
                     (json.dumps(item["path"]), item["rule"]): item
-                    for item in _argument_schema_violations(chain((error,), errors), fields=schema_fields, strings=schema_strings)
+                    for item in _argument_schema_violations(chain((error,), errors), fields=schema_fields,
+                                                            strings=schema_strings, enums=schema_enums)
                 }
                 violations = [by_path[key] for key in sorted(by_path)[:MAX_TOOL_SCHEMA_VIOLATIONS]]
             raise _ArgumentSchemaError(message, violations)
@@ -1734,7 +1739,7 @@ def _validate_exclusive_group(calls, exclusive):
 
 def _validate_coding_group(
     calls: list[dict[str, Any]], catalog: dict[str, Any], *, schema_limits: bool = False,
-    schema_fields: bool = False, schema_strings: bool = False,
+    schema_fields: bool = False, schema_strings: bool = False, schema_enums: bool = False,
     verifier_opening: dict | None = None, patch_revision_preflight: bool = False,
     patch_read_paths: tuple[str, ...] = (),
 ) -> None:
@@ -1757,7 +1762,8 @@ def _validate_coding_group(
                 ]}
         try:
             validate_tool_arguments(arguments, schema, label=f"call {position}",
-                                    schema_limits=schema_limits, schema_fields=schema_fields, schema_strings=schema_strings)
+                                    schema_limits=schema_limits, schema_fields=schema_fields, schema_strings=schema_strings,
+                                    schema_enums=schema_enums)
         except ValueError as exc:
             error = _ToolProposalError(str(exc), "argument_schema", position)
             error.issue = argument_schema_issue(exc, call["name"], call=position)
@@ -1784,7 +1790,7 @@ def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _valid_retained_proposal(
-    calls, *, catalog, exclusive, typed=False, schema_limits=False, schema_fields=False, schema_strings=False,
+    calls, *, catalog, exclusive, typed=False, schema_limits=False, schema_fields=False, schema_strings=False, schema_enums=False,
     verifier_opening=None,
     patch_revision_preflight=False,
     patch_read_paths=(),
@@ -1793,7 +1799,7 @@ def _valid_retained_proposal(
         group = extract_tool_calls({"message": {"tool_calls": calls}}, strict=True)
         _validate_exclusive_group(group, exclusive)
         _validate_coding_group(group, catalog, schema_limits=schema_limits, schema_fields=schema_fields,
-                               schema_strings=schema_strings,
+                               schema_strings=schema_strings, schema_enums=schema_enums,
                                verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight,
                                patch_read_paths=patch_read_paths)
     except _ToolProposalError as exc:
@@ -4380,6 +4386,9 @@ class ToolDispatcher:
         if foreground_hints and getattr(self._llmcore, "supports_tool_proposal_string_constraints", False) is not True:
             raise UnsettledTurn("contract_changed", "The recorded argument diagnostics require a compatible llmcore")
         schema_strings = schema_fields and foreground_hints
+        schema_enums = bool(receipts and receipts.opened.get("native_argument_enum_repair_hint"))
+        if schema_enums and (not schema_fields or getattr(self._llmcore, "supports_tool_proposal_enum_constraints", False) is not True):
+            raise UnsettledTurn("contract_changed", "The recorded enum diagnostics require a compatible llmcore")
         include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, *FLAT_TOOL_REPAIR_POLICIES)
         repair_flat_proposal = (self.coding_loop and host_validation_policy in FLAT_TOOL_REPAIR_POLICIES
                                 and not self.supports_native_tool_feedback())
@@ -4481,6 +4490,8 @@ class ToolDispatcher:
                 runtime["native_argument_repair_hint"] = True
                 if receipts.opened.get("native_argument_nested_repair_hint"):
                     runtime["native_argument_nested_repair_hint"] = True
+            if schema_enums:
+                runtime["native_argument_enum_repair_hint"] = True
             if worker_turn and worker_turn.opened.get("focused_revision_read_retry"):
                 runtime["focused_revision_read_retry"] = True
             if worker_turn and worker_turn.opened.get("focused_batch_anchor_read_retry"):
@@ -4944,7 +4955,8 @@ class ToolDispatcher:
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
                         exclusive=round_exclusive if len(focused_read_paths) > 1 else exclusive,
                         typed=sdk_proposal_issues, schema_limits=schema_limits,
-                        schema_fields=schema_fields, schema_strings=schema_strings, verifier_opening=verifier_opening,
+                        schema_fields=schema_fields, schema_strings=schema_strings, schema_enums=schema_enums,
+                        verifier_opening=verifier_opening,
                         patch_revision_preflight=patch_revision_preflight,
                         patch_read_paths=focused_read_paths,
                     )
@@ -5219,7 +5231,7 @@ class ToolDispatcher:
                     if strict and tool_calls:
                         _validate_coding_group(tool_calls, {t.name: t.parameters for t in proposal_tools or ()},
                                                schema_limits=schema_limits, schema_fields=schema_fields,
-                                               schema_strings=schema_strings,
+                                               schema_strings=schema_strings, schema_enums=schema_enums,
                                                verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight,
                                                patch_read_paths=focused_read_paths)
                 except ValueError as exc:
@@ -5506,6 +5518,13 @@ class ToolDispatcher:
                                         request_text += (
                                             "\nCopy `ref` exactly from a `saved_text` selector in the delivered evidence. "
                                             "If no selector was delivered, answer from the original tool results or read the current source."
+                                        )
+                                    if (verifier_opening and tool.name == "run_command"
+                                            and any(item["path"] == ["command"] and item["rule"] == "enum"
+                                                    for item in issue["violations"])):
+                                        request_text += (
+                                            "\n`run_command` is reserved for the configured verification commands in its schema. "
+                                            "Use the advertised file or search tools to inspect the workspace."
                                         )
                                     break
                         continue

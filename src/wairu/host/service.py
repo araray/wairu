@@ -26,6 +26,7 @@ from wairu.host.protocol import (
     TURN_TOOL_PROPOSAL_ISSUES,
     TURN_TOOL_PROPOSAL_SCHEMA_FIELDS,
     TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
+    TURN_TOOL_PROPOSAL_ENUM_CONSTRAINTS,
     TURN_TOOL_PROPOSAL_STRING_CONSTRAINTS,
     VIEW_CHUNK,
     HostError,
@@ -145,7 +146,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          TURN_TOOL_PROPOSAL_ISSUES,
          TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
          TURN_TOOL_PROPOSAL_SCHEMA_FIELDS,
-         TURN_TOOL_PROPOSAL_STRING_CONSTRAINTS,
+         TURN_TOOL_PROPOSAL_STRING_CONSTRAINTS, TURN_TOOL_PROPOSAL_ENUM_CONSTRAINTS,
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
@@ -328,7 +329,7 @@ class HostService:
             case "turn.tools" | "turn.tools.transport":
                 require_fields(params, ("turn_id",), (
                     "attempt", "include_timing", "include_phases", "include_client_timing", "include_issues", "include_schema_limits",
-                    "include_schema_fields", "include_stream_drain", "include_string_constraints",
+                    "include_schema_fields", "include_stream_drain", "include_string_constraints", "include_enum_constraints",
                 ))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 attempt = _number(params["attempt"], "attempt", 1) if "attempt" in params else None
@@ -340,6 +341,7 @@ class HostService:
                 include_schema_limits = _boolean(params.get("include_schema_limits", False), "include_schema_limits")
                 include_schema_fields = _boolean(params.get("include_schema_fields", False), "include_schema_fields")
                 include_string_constraints = _boolean(params.get("include_string_constraints", False), "include_string_constraints")
+                include_enum_constraints = _boolean(params.get("include_enum_constraints", False), "include_enum_constraints")
                 self._scope("coding", turn)
                 view = read_tool_inventory(self.journal, self.workspace, turn, attempt, include_timing=include_timing)
                 if (execution := view.get("tool_execution")) and (issue := execution.get("issue")):
@@ -347,7 +349,9 @@ class HostService:
                         execution.pop("issue")
                     elif "violations" in issue:
                         violations = [row for row in issue["violations"] if (
-                            include_schema_fields and (include_string_constraints or row["rule"] not in TOOL_SCHEMA_STRING_RULES)
+                            include_schema_fields
+                            and (include_string_constraints or row["rule"] not in TOOL_SCHEMA_STRING_RULES)
+                            and (include_enum_constraints or row["rule"] != "enum")
                             or include_schema_limits and row["rule"] in TOOL_SCHEMA_BOUND_RULES
                         )]
                         execution["issue"] = ({**issue, "violations": violations} if violations else

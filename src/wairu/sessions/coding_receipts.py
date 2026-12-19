@@ -988,6 +988,12 @@ class CodingReceipts(JournalWriter):
                             body["native_argument_nested_repair_hint"] is not True or body["native_argument_repair_hint"] is not True
                         ))):
                     raise ValueError("Invalid foreground argument repair policy")
+            if "native_argument_enum_repair_hint" in body and (
+                self.stream_category != "coding" or "plan_policy" in body
+                or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
+                or body["native_argument_enum_repair_hint"] is not True or body.get("native_argument_repair_hint") is not True
+            ):
+                raise ValueError("Invalid foreground enum repair policy")
             if "saved_text_requires_selector" in body and (
                 self.stream_category != "coding" or "plan_policy" in body
                 or type(body["saved_text_requires_selector"]) is not bool
@@ -2687,6 +2693,8 @@ class CodingReceipts(JournalWriter):
                             and any(row["rule"] not in TOOL_SCHEMA_BOUND_RULES for row in issue.get("violations", ())))
                         or (any(row["rule"] in TOOL_SCHEMA_STRING_RULES for row in issue.get("violations", ()))
                             and not (self.stream_category == "coding" and self.opened.get("native_argument_repair_hint") is True))
+                        or (not self.opened.get("native_argument_enum_repair_hint")
+                            and any(row["rule"] == "enum" for row in issue.get("violations", ())))
                     ):
                         raise ValueError("Invalid recorded tool proposal diagnosis")
                 if rejected["reason"] == HOST_TOOL_REJECTION:

@@ -432,6 +432,7 @@ interactive_native_response_repair = false
 # native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite turn retries
 # saved_text_requires_selector = true  # expose the archived text reader once a recorded Lite request has a reference
 # native_argument_nested_repair_hint = true  # include declared objects and arrays implicated by a native argument rejection
+# native_argument_enum_repair_hint = true  # diagnose rejected enumerated arguments without echoing their values
 # worker_retry_argument_at_boundary = true  # a settled argument rejection may use the next admitted Lite iteration
 # native_argument_repair_scope = "selected"  # use "full" to keep other tools in the catalog during a writer correction
 # focused_anchor_read_retry = true  # reopen one bounded read of the rejected edit's file in a focused Lite turn

@@ -319,7 +319,8 @@ def foreground_argument_repair_options(section, client=None):
     section = section if isinstance(section, dict) else {}
     hints = section.get("native_argument_repair_hint", True)
     nested = section.get("native_argument_nested_repair_hint", True)
-    if type(hints) is not bool or type(nested) is not bool:
+    enum = section.get("native_argument_enum_repair_hint", True)
+    if any(type(setting) is not bool for setting in (hints, nested, enum)):
         raise ValueError("Native argument repair settings must be booleans")
     if client is None:
         from llmcore.api import LLMCore
@@ -328,7 +329,9 @@ def foreground_argument_repair_options(section, client=None):
     if getattr(client, "supports_tool_proposal_string_constraints", False) is not True:
         return {}
     return {"native_argument_repair_hint": hints,
-            **({"native_argument_nested_repair_hint": True} if hints and nested else {})}
+            **({"native_argument_nested_repair_hint": True} if hints and nested else {}),
+            **({"native_argument_enum_repair_hint": True} if hints and enum
+               and getattr(client, "supports_tool_proposal_enum_constraints", False) is True else {})}
 
 
 def allow_tool_proposal_repair(policy: int | None, rejections: dict[int, dict], step: int, current: dict) -> bool:
@@ -370,6 +373,8 @@ def format_tool_proposal_issue(issue: dict, *, include_position: bool = True) ->
                 details.append(f"`{path}` must contain {limit} {row['bound']} characters.")
             elif rule == "pattern":
                 details.append(f"`{path}` must match the tool's declared string format.")
+            elif rule == "enum":
+                details.append(f"`{path}` must be one of the values in the advertised tool schema.")
             elif rule == "required":
                 details.append(f"`{path}` is required.")
             elif rule == "type":

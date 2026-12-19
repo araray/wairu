@@ -291,6 +291,12 @@ rejection feedback. Set
 to keep the top-level labels only. The worker's recorded policy
 controls recovery after restart.
 
+Recorded foreground Lite turns can identify the declared field when a
+tool argument falls outside its advertised choices. Set
+`wairu.protocol.native_argument_enum_repair_hint = false` to use the
+earlier diagnostic for that rule. The default is `true` with a compatible
+llmcore. An open turn keeps its recorded policy on resume.
+
 Focused managed writers can reopen the numbered reader after a
 literal replacement is rejected. Set
 `wairu.protocol.focused_anchor_read_retry = false` to disable all
