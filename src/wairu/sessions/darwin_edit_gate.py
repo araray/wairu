@@ -17,8 +17,10 @@ REPAIR_FOCUS_CONTINUE = "headless_named_edit_continue_after_decline"
 REPAIR_FOCUS_RETURN = "headless_named_edit_refocus_after_read"
 REPAIR_FOCUS_SETTLE = "headless_named_edit_checkpoint_decline"
 REPAIR_FOCUS_SCHEMA = "headless_named_edit_scope_schema"
+REPAIR_FOCUS_CORRECTION = "headless_named_edit_correct_rejection"
 FOCUSED_DECLINE = "focused_edit_decline"
 SETTLED_FOCUSED_DECLINE = "settled_focused_edit_decline"
+FOCUSED_CORRECTION = "focused_edit_correction"
 DEFAULT_REPAIR_EVIDENCE_BYTES = 1536
 MAX_REPAIR_EVIDENCE_BYTES = 16384
 
@@ -63,6 +65,17 @@ def scope_focused_patch_schema(config):
     if type(enabled) is not bool:
         raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_SCHEMA} must be a boolean.")
     return enabled
+
+
+def correct_focused_rejection(config):
+    enabled = config.get(REPAIR_FOCUS_CORRECTION, False)
+    if type(enabled) is not bool:
+        raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_CORRECTION} must be a boolean.")
+    return enabled
+
+
+class FocusedPatchRejection(PermissionError):
+    """A focused patch failed a local proposal check before dispatch."""
 
 
 def focused_patch_definition(tool, candidate):
@@ -282,9 +295,10 @@ class DarwinEditGate:
         revisions = {str(root / name): image["revision"] for name, image in candidate.items()}
         images = preview.files or [{"path": preview.path, "before": preview.revision, "after": preview.proposed_revision}]
         if (preview.is_creation or preview.error or any(
-                image["path"] not in revisions or image["before"] != revisions[image["path"]]
-                or image["before"] == "absent" or not image["after"]
+                image["path"] not in revisions or image["before"] == "absent" or not image["after"]
                 or image["after"] in ("absent", image["before"]) or image.get("move_to") for image in images)):
+            raise FocusedPatchRejection("The focused repair must replace existing text in a named file at its checked revision.")
+        if any(image["before"] != revisions[image["path"]] for image in images):
             raise PermissionError("The focused repair must replace existing text in a named file at its checked revision.")
         return preview
 

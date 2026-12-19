@@ -3176,6 +3176,7 @@ def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_
     decisions = []
     all_tools = {"read_file_lines", "patch_file", "patch_files", "run_command"}
     patch_tools = {"patch_file", "patch_files"}
+    correct_rejection = scoped_schema and outside
     initial_revision = "sha256:" + hashlib.sha256(b"BEFORE\n").hexdigest()
     wrong_revision = "sha256:" + hashlib.sha256(b"WRONG\n").hexdigest()
     ready_revision = "sha256:" + hashlib.sha256(b"READY\n").hexdigest()
@@ -3183,9 +3184,10 @@ def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_
     def answer(body):
         messages = json.dumps(body["messages"])
         if "You are a reflective AI agent" in messages:
+            assert not correct_rejection
             return "STEP_COMPLETED: no\nPROGRESS: 0.5"
         if "strategic planning agent" in messages:
-            assert outside and decisions[-1] == "focus-first"
+            assert outside and not correct_rejection and decisions[-1] == "focus-first"
             return "PLAN:\n1. Repair first.txt using the named verifier's evidence."
         catalog = {tool["function"]["name"]: tool["function"] for tool in body["tools"]}
         focused = "Wairu reserved this decision" in messages
@@ -3223,7 +3225,9 @@ def test_named_edit_focus_recovers_one_scoped_decision_per_failed_candidate(tmp_
                 "new_string": "READY", "expected_revision": initial_revision if outside else wrong_revision,
             }
         if outside and decisions[-1] == "focus-first":
-            assert not focused and "REPAIR_FIRST" in messages
+            assert focused == correct_rejection and "REPAIR_FIRST" in messages
+            if correct_rejection:
+                assert "The previous patch was refused before dispatch" in messages
             assert (workspace / "outside.txt").read_text() == "BEFORE\n"
             decisions.append("recover-first")
             return "recover-first", "patch_file", {"path": "first.txt", "old_string": "WRONG", "new_string": "READY"}
@@ -3265,6 +3269,7 @@ main()
                    'system_prompt = "Repair the named files."\n'
                    f'tool_allow = {json.dumps(sorted(all_tools))}\n')
         config += "headless_named_edit_focus_after = 1\n"
+        config += f"headless_named_edit_correct_rejection = {str(correct_rejection).lower()}\n"
         profile.write_text(config + f"headless_named_edit_scope_schema = {str(scoped_schema).lower()}\n" + persona)
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
@@ -3285,7 +3290,9 @@ main()
     assert (tmp_path / "checks").read_text() == "WRONG WRONG\nREADY WRONG\nREADY READY\n"
 
 
-@pytest.mark.parametrize("scenario", ["resume", "settlement", "guarded-settlement", "no-refocus", "last-slot", "last-attempt", "disabled"])
+@pytest.mark.parametrize("scenario", [
+    "resume", "settlement", "guarded-settlement", "guarded-correction", "no-refocus", "last-slot", "last-attempt", "disabled",
+])
 def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_path, scenario):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -3301,8 +3308,9 @@ def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_pat
     provider = Script()
     decisions = []
     all_tools = {"read_file_lines", "patch_file", "run_command"}
-    settlement_cut = scenario in {"settlement", "guarded-settlement"}
-    scoped_schema = scenario == "guarded-settlement"
+    correction = scenario == "guarded-correction"
+    scoped_schema = scenario in {"guarded-settlement", "guarded-correction"}
+    settlement_cut = scoped_schema or scenario == "settlement"
     continues = settlement_cut or scenario in {"resume", "no-refocus"}
 
     def answer(body):
@@ -3328,8 +3336,13 @@ def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_pat
             assert "NEED_POLICY_VALUE" in messages and "ordinary admitted tools are available again" in messages
             decisions.append("read-policy")
             return "read-policy", "read_file_lines", {"path": "policy.txt", "limit": 1}
-        assert decisions[-1] == "read-policy" and "EXPECTED_VALUE=READY" in messages
+        assert decisions[-1] in {"read-policy", "invalid-patch"} and "EXPECTED_VALUE=READY" in messages
         assert names == ({"patch_file"} if scenario != "no-refocus" else all_tools)
+        if correction and decisions[-1] == "read-policy":
+            decisions.append("invalid-patch")
+            return "invalid-patch", "patch_file", {"path": "policy.txt", "old_string": "", "new_string": ""}
+        if correction:
+            assert "The previous patch was refused before dispatch" in messages
         decisions.append("repair")
         return "repair", "patch_file", {"path": "datum.txt", "old_string": "WRONG", "new_string": "READY"}
 
@@ -3344,8 +3357,9 @@ async def stop(self, *, extra, **options):
     await save(self, extra=extra, **options)
     cut = os.environ['WAIRU_TEST_CUT_STEP']
     settled = 'settled_focused_edit_decline' in extra
-    if (cut == 'settlement' and settled or
-            not settled and cut != 'settlement' and extra.get('iteration') == int(cut)):
+    if ((cut == 'settlement' and settled) or
+            (cut == 'correction' and 'focused_edit_correction' in extra) or
+            (cut.isdigit() and not settled and extra.get('iteration') == int(cut))):
         os._exit(74)
 
 DarwinRecording.checkpoint = stop
@@ -3360,6 +3374,8 @@ main()
             config = config.replace("headless_max_iterations = 6", "headless_max_iterations = 3")
         if scenario == "last-attempt":
             config = config.replace("headless_max_model_attempts = 12", "headless_max_model_attempts = 3")
+        if correction:
+            config = config.replace("headless_max_iterations = 6", "headless_max_iterations = 8")
         config += "headless_named_edit_focus_after = 1\n"
         if scenario == "no-refocus":
             config += "headless_named_edit_refocus_after_read = false\n"
@@ -3368,10 +3384,12 @@ main()
                    f'tool_allow = {json.dumps(sorted(all_tools))}\n')
         off = "headless_named_edit_continue_after_decline = false\n"
         schema_option = "headless_named_edit_scope_schema = true\n"
-        profile.write_text(config + (schema_option if scoped_schema else "") + (off if scenario == "disabled" else "") + persona)
+        profile.write_text(config + (schema_option if scoped_schema else "") +
+                           ("headless_named_edit_correct_rejection = true\n" if correction else "") +
+                           (off if scenario == "disabled" else "") + persona)
         env["WAIRU_TEST_CUT_STEP"] = "settlement" if settlement_cut else "3"
         budget_args = []
-        if scenario == "guarded-settlement":
+        if scoped_schema:
             from wairu.sessions.journal import SessionJournal
             from wairu.sessions.spending import BudgetLedger
 
@@ -3396,10 +3414,19 @@ main()
                 ], env, workspace, 65)
                 assert (code, expired) == (74, False), (provider.failures, output, error)
                 assert decisions == ["seed", "initial-read", "decline", "read-policy"]
+            if correction:
+                env["WAIRU_TEST_CUT_STEP"] = "correction"
+                code, expired, output, error = replacement.invoke(launcher[0], [
+                    *launcher[1:], "--config", str(profile), "--resume-turn", turn, "--output-format", "jsonl",
+                ], env, workspace, 65)
+                assert (code, expired) == (74, False), (provider.failures, output, error)
+                assert decisions[-1] == "invalid-patch"
+                assert (workspace / "policy.txt").read_text() == "EXPECTED_VALUE=READY\n"
             result = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
             assert result.returncode == 0, (provider.failures, result.stdout, result.stderr)
             assert json.loads(result.stdout)["termination_reason"] == "verified_edits"
-            assert decisions == ["seed", "initial-read", "decline", "read-policy", "repair"]
+            assert decisions == ["seed", "initial-read", "decline", "read-policy",
+                                 *(["invalid-patch"] if correction else []), "repair"]
             assert (tmp_path / "checks").read_text() == "WRONG\nREADY\n"
             if budget_args:
                 attempts = ledger.status(budget_id, attempts=True)["attempts"]

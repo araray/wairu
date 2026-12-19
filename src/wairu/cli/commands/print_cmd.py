@@ -2044,8 +2044,9 @@ async def _run_headless(
                 )
                 from wairu.sessions.darwin_edit_gate import (
                     DEFAULT_REPAIR_EVIDENCE_BYTES, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE,
-                    REPAIR_FOCUS_RETURN, REPAIR_FOCUS_SCHEMA, REPAIR_FOCUS_SETTLE, checkpoint_focused_decline,
-                    continue_after_focused_decline, edit_focus_after, refocus_after_repair_read,
+                    REPAIR_FOCUS_CORRECTION, REPAIR_FOCUS_RETURN, REPAIR_FOCUS_SCHEMA, REPAIR_FOCUS_SETTLE,
+                    checkpoint_focused_decline, continue_after_focused_decline, correct_focused_rejection,
+                    edit_focus_after, refocus_after_repair_read,
                     repair_evidence_limit, scope_focused_patch_schema,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
@@ -2096,6 +2097,8 @@ async def _run_headless(
                 recorded_config.pop(REPAIR_FOCUS_AFTER, None)
                 focus_schema = scope_focused_patch_schema(recorded_config)
                 recorded_config.pop(REPAIR_FOCUS_SCHEMA, None)
+                focus_correction = correct_focused_rejection(recorded_config)
+                recorded_config.pop(REPAIR_FOCUS_CORRECTION, None)
                 supports_repair_continuation = callable(getattr(CognitiveCycle, "with_final_answer_gate", None))
                 focus_continue = continue_after_focused_decline(recorded_config, default=supports_repair_continuation)
                 recorded_config.pop(REPAIR_FOCUS_CONTINUE, None)
@@ -2115,6 +2118,10 @@ async def _run_headless(
                         recorded_config[REPAIR_EVIDENCE_LIMIT] = repair_bytes
                         if focus_after:
                             recorded_config[REPAIR_FOCUS_AFTER] = focus_after
+                            if focus_correction:
+                                if not callable(getattr(CognitiveCycle, "with_optional_phase_gate", None)):
+                                    raise ValueError("Focused Darwin proposal correction requires llmcore's optional phase gate.")
+                                recorded_config[REPAIR_FOCUS_CORRECTION] = True
                             if focus_schema:
                                 from llmcore.agents.tools import ToolManager
 

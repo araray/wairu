@@ -21,9 +21,10 @@ from wairu.sessions.darwin_attempts import (
     read_fly_attempts,
 )
 from wairu.sessions.darwin_edit_gate import (
-    FOCUSED_DECLINE, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE, REPAIR_FOCUS_RETURN,
-    REPAIR_FOCUS_SCHEMA, REPAIR_FOCUS_SETTLE, SETTLED_FOCUSED_DECLINE, approved_replacement_text,
-    checkpoint_focused_decline, continue_after_focused_decline, edit_focus_after, refocus_after_repair_read,
+    FOCUSED_CORRECTION, FOCUSED_DECLINE, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE,
+    REPAIR_FOCUS_CORRECTION, REPAIR_FOCUS_RETURN, REPAIR_FOCUS_SCHEMA, REPAIR_FOCUS_SETTLE, SETTLED_FOCUSED_DECLINE,
+    approved_replacement_text, checkpoint_focused_decline, continue_after_focused_decline,
+    correct_focused_rejection, edit_focus_after, refocus_after_repair_read,
     repair_evidence_limit, scope_focused_patch_schema,
     terminal_verifier_edit_images, terminal_verifier_edit_plan,
 )
@@ -112,6 +113,7 @@ _DARWIN_NAMED_EDIT_DECLINE_OFFSET = 33554432
 _DARWIN_NAMED_EDIT_RETURN_OFFSET = 67108864
 _DARWIN_NAMED_EDIT_SETTLE_OFFSET = 134217728
 _DARWIN_NAMED_EDIT_SCHEMA_OFFSET = 268435456
+_DARWIN_NAMED_EDIT_CORRECT_OFFSET = 536870912
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -129,6 +131,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET | _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
     | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
+    | _DARWIN_NAMED_EDIT_CORRECT_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -582,6 +585,10 @@ class DarwinRecording:
             if (bool(body["version"] & _DARWIN_NAMED_EDIT_SCHEMA_OFFSET) != scope_schema
                     or (REPAIR_FOCUS_SCHEMA in config and (not scope_schema or not focus_after))):
                 raise ValueError("Invalid recorded headless Darwin scoped repair schema policy.")
+            correction = correct_focused_rejection(config)
+            if (bool(body["version"] & _DARWIN_NAMED_EDIT_CORRECT_OFFSET) != correction
+                    or (REPAIR_FOCUS_CORRECTION in config and (not correction or not focus_after))):
+                raise ValueError("Invalid recorded headless Darwin focused correction policy.")
             continuation = continue_after_focused_decline(config)
             if (bool(body["version"] & _DARWIN_NAMED_EDIT_DECLINE_OFFSET) != continuation
                     or (REPAIR_FOCUS_CONTINUE in config and (not continuation or not focus_after))):
@@ -703,6 +710,8 @@ class DarwinRecording:
             if kind == "darwin.checkpoint":
                 if FOCUSED_DECLINE in body:
                     self._validate_focused_decline(body)
+                if FOCUSED_CORRECTION in body:
+                    self._validate_focused_correction(body)
                 from wairu.sessions.darwin_source_history import (
                     SEARCH_POLICY,
                     SOURCE_HISTORY,
@@ -980,6 +989,34 @@ class DarwinRecording:
                 or (self.extra.get(FOCUSED_DECLINE) or {}).get("candidate") == verdict.get("candidate_sha256")
                 or declined != {"iteration": iteration, "candidate": verdict.get("candidate_sha256"), "tool_calls": len(calls)}):
             raise ValueError("Invalid deferred Darwin repair decision.")
+
+    def _validate_focused_correction(self, body):
+        from wairu.sessions.tool_outcomes import FOCUSED_PATCH_REJECTED
+
+        config = self.opening["darwin_config"]
+        verdict = self.extra.get("edit_verdict") or {}
+        report = verdict.get("report") or {}
+        iteration = body.get("iteration")
+        digest = verdict.get("candidate_sha256")
+        calls = body.get("tool_calls")
+        prior = self.extra.get(FOCUSED_CORRECTION) or {}
+        decline = self.extra.get(FOCUSED_DECLINE) or {}
+        snapshot = body.get("state") or {}
+        failed_at = report.get("iteration")
+        if (not correct_focused_rejection(config) or report.get("status") != "failed" or not digest
+                or type(iteration) is not int or type(failed_at) is not int or prior.get("candidate") == digest
+                or not isinstance(calls, list) or not calls or calls[:-1] != self.extra.get("tool_calls", [])
+                or body.get("final_ready") is not False or snapshot.get("is_finished") is not False
+                or snapshot.get("metrics", {}).get("iteration_count") != iteration
+                or body[FOCUSED_CORRECTION] != {"iteration": iteration, "candidate": digest, "tool_calls": len(calls)}):
+            raise ValueError("Invalid recorded Darwin focused patch correction.")
+        last = calls[-1]
+        if (not isinstance(last, dict) or last.get("name") not in {"patch_file", "patch_files"}
+                or last != {"name": last["name"], "approved": False, "ok": False, "error_code": FOCUSED_PATCH_REJECTED}
+                or (iteration != failed_at + edit_focus_after(config) + 1 and (
+                    decline.get("candidate") != digest or iteration != decline["iteration"] + 2
+                ))):
+            raise ValueError("The Darwin correction requires a refused focused patch with no effect.")
 
     def _validate_settled_focused_decline(self, body, saved):
         config = self.opening["darwin_config"]
@@ -1262,6 +1299,8 @@ class DarwinRecording:
             version += _DARWIN_NAMED_EDIT_FOCUS_OFFSET
         if scope_focused_patch_schema(body.get("darwin_config", {})):
             version += _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
+        if correct_focused_rejection(body.get("darwin_config", {})):
+            version += _DARWIN_NAMED_EDIT_CORRECT_OFFSET
         if continue_after_focused_decline(body.get("darwin_config", {})):
             version += _DARWIN_NAMED_EDIT_DECLINE_OFFSET
         if refocus_after_repair_read(body.get("darwin_config", {})):

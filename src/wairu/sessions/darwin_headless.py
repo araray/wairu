@@ -663,6 +663,18 @@ async def run_headless_darwin_turn(
         if on_tool_outcome is not None:
             on_tool_outcome(outcome)
 
+    def admit_focused_correction(name):
+        nonlocal pending_correction
+        if not focus_correction or focused_candidate is None or name not in repair_tools or pending_correction is not None:
+            return False
+        iteration = state.current_iteration.iteration_number
+        digest = edit_gate.verdict["candidate_sha256"]
+        if (iteration > last_repair_boundary or not usage.has_model_capacity()
+                or (recording.extra.get(FOCUSED_CORRECTION) or {}).get("candidate") == digest):
+            return False
+        pending_correction = {"iteration": iteration, "candidate": digest, "tool_calls": len(executed) + 1}
+        return True
+
     async def _policy_approval_strategy(
         tool_def: Any, arguments: dict[str, Any], *, coordination_review=None, coordination_decision=None,
     ) -> MutationPreview | None:
@@ -697,7 +709,7 @@ async def run_headless_darwin_turn(
                 return edit_gate.focused_replacements(focused_candidate, preview) if focused_candidate else preview
             if local_edit(tool_def):
                 if focused_candidate and not arguments.get("old_string"):
-                    raise PermissionError("The focused repair needs a literal old_string for an existing file.")
+                    raise FocusedPatchRejection("The focused repair needs a literal old_string for an existing file.")
                 preview = await asyncio.to_thread(compute_mutation_preview, tool_def.name, arguments, definition=tool_def)
                 if preview is None:
                     if approvals is not None and approvals.recoverable_file_review:
@@ -730,6 +742,7 @@ async def run_headless_darwin_turn(
             private_council=private_council if tool_def.name == COUNCIL_CONSULT_TOOL else None,
             on_outcome=publish,
             tool_argument_feedback=tool_argument_feedback,
+            focus_rejection=admit_focused_correction,
         )
 
     if tools and interactive is None:
@@ -835,10 +848,13 @@ async def run_headless_darwin_turn(
     checkpoint_room = max(2, reserved_finalize + 1)
 
     from wairu.sessions.darwin_edit_gate import (
+        FOCUSED_CORRECTION,
         FOCUSED_DECLINE,
         SETTLED_FOCUSED_DECLINE,
+        FocusedPatchRejection,
         checkpoint_focused_decline,
         continue_after_focused_decline,
+        correct_focused_rejection,
         edit_focus_after,
         focused_patch_definition,
         refocus_after_repair_read,
@@ -850,10 +866,12 @@ async def run_headless_darwin_turn(
     edit_repair_bytes = repair_evidence_limit(recording.opening["darwin_config"]) if edit_gate is not None else 0
     focus_after = edit_focus_after(recording.opening["darwin_config"]) if edit_repair_bytes else 0
     focus_schema = scope_focused_patch_schema(recording.opening["darwin_config"]) if focus_after else False
+    focus_correction = correct_focused_rejection(recording.opening["darwin_config"]) if focus_after else False
     focus_continue = continue_after_focused_decline(recording.opening["darwin_config"]) if focus_after else False
     focus_return = refocus_after_repair_read(recording.opening["darwin_config"]) if focus_continue else False
     settle_declines = checkpoint_focused_decline(recording.opening["darwin_config"]) if focus_continue else False
     pending_decline = None
+    pending_correction = None
     repair_tools = frozenset()
     if focus_after:
         from wairu.sessions.coding_receipts import local_edit
@@ -869,13 +887,26 @@ async def run_headless_darwin_turn(
             candidate, limit=edit_repair_bytes, evidence_allowed=partial(approval_evidence_allowed, llmcore),
         )
 
+    def correction_due(iteration):
+        correction = recording.extra.get(FOCUSED_CORRECTION) if focus_correction else None
+        return bool(correction and correction["iteration"] == iteration and
+                    correction["candidate"] == edit_gate.verdict.get("candidate_sha256") and
+                    correction["tool_calls"] == len(executed))
+
+    def optional_phase_gate(phase, _state, iteration):
+        if phase == "reflect" and pending_correction is not None and pending_correction["iteration"] == iteration.iteration_number:
+            return "focused patch refused before dispatch"
+        if phase == "plan" and focused_candidate is not None and correction_due(iteration.iteration_number - 1):
+            return "focused correction of the previous proposal"
+        return None
+
     def focus_candidate(iteration, candidate, evidence):
         report = edit_gate.verdict.get("report") or {}
         failed_at = report.get("iteration")
         if (not repair_tools or not evidence or candidate is None or report.get("status") != "failed"
                 or type(failed_at) is not int or not failed_at <= iteration <= last_repair_boundary):
             return None
-        if iteration == min(failed_at + focus_after, last_repair_boundary):
+        if iteration == min(failed_at + focus_after, last_repair_boundary) or correction_due(iteration):
             return candidate
         decline = recording.extra.get(FOCUSED_DECLINE) if focus_return else None
         if (decline and decline["candidate"] == edit_gate.verdict.get("candidate_sha256")
@@ -991,6 +1022,9 @@ async def run_headless_darwin_turn(
                 "Use an available patch tool for the diagnosed failure. Combine fixes with known anchors when appropriate. "
                 "If the evidence is insufficient for a safe edit, report what is missing."
             ) if focused_candidate is not None else ""
+            if focused_candidate is not None and correction_due(iteration):
+                focus += (" The previous patch was refused before dispatch. Correct that proposal's scope or arguments "
+                          "using the current verifier and read evidence.")
             state.context = "\n\n".join(filter(None, (
                 decision_context, recording.extra.get("check_feedback"), evidence, focus,
             )))
@@ -1015,7 +1049,7 @@ async def run_headless_darwin_turn(
         return False
 
     async def verify_before_publish(update: dict[str, Any]) -> None:
-        nonlocal pending_decline
+        nonlocal pending_decline, pending_correction
 
         iteration = prior_iterations + update["darwin_iteration"]
         if recording is not None:
@@ -1030,6 +1064,7 @@ async def run_headless_darwin_turn(
                 "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
                 "final_ready": final_ready,
                 **({FOCUSED_DECLINE: pending_decline} if pending_decline is not None else {}),
+                **({FOCUSED_CORRECTION: pending_correction} if pending_correction is not None and not state.is_finished else {}),
                 **(source_history.observe(state) if source_history is not None else {}),
                 **({"answer_truncated": usage.answer_truncated} if final_ready and response_contract else {}),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
@@ -1040,6 +1075,7 @@ async def run_headless_darwin_turn(
                    if (pending := recording.extra.get(key)) and state.iteration_count >= pending["act"]["iteration"]},
             })
             pending_decline = None
+            pending_correction = None
         if required_check is None:
             return
         if edit_gate is not None:
@@ -1132,6 +1168,7 @@ async def run_headless_darwin_turn(
                 iteration_tool_definition=(
                     (lambda tool: focused_patch_definition(tool, focused_candidate)) if focus_schema and repair_tools else None
                 ),
+                optional_phase_gate=optional_phase_gate if focus_correction else None,
                 final_answer_gate=defer_focused_answer if focus_continue else None,
                 native_decision_prompt=native_decision_prompt,
                 act_resume=act_resume,

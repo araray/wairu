@@ -1351,6 +1351,7 @@ async def stream_cognitive_updates(
     tool_allow: Iterable[str] | None = None,
     iteration_tool_scope: Callable[[], Iterable[str] | None] | None = None,
     iteration_tool_definition: Callable[[Any], Any] | None = None,
+    optional_phase_gate: Callable[[str, Any, Any], str | None] | None = None,
     final_answer_gate: Callable[[Any, Any], str | None] | None = None,
     native_decision_prompt: bool | None = None,
     act_resume: ActResumeCheckpoint | None = None,
@@ -1394,6 +1395,7 @@ async def stream_cognitive_updates(
             no tools, and `None` leaves the catalog unrestricted.
         iteration_tool_scope: Optional further narrowing for a single engine update.
         iteration_tool_definition: Project descriptions and schemas during narrowed updates.
+        optional_phase_gate: Skip an eligible PLAN or REFLECT call for a hosted decision.
         final_answer_gate: Optional host admission for a final THINK decision.
         native_decision_prompt: Preferred prompt for native schema requests on this run.
         act_resume: The saved native proposal to continue in the first iteration.
@@ -1424,6 +1426,11 @@ async def stream_cognitive_updates(
         if not callable(apply_gate):
             raise ValueError("The installed llmcore cannot defer a focused Darwin decision.")
         cycle = apply_gate(final_answer_gate)
+    if optional_phase_gate is not None:
+        apply_gate = getattr(cycle, "with_optional_phase_gate", None)
+        if not callable(apply_gate):
+            raise ValueError("The installed llmcore cannot gate optional Darwin phases.")
+        cycle = apply_gate(optional_phase_gate)
     cycle_config = getattr(cycle, "agents_config", None)
     inventory = getattr(cycle_config, "tool_inventory", None)
     native_override = native_decision_prompt is not None and type(getattr(inventory, "native_decision_prompt", None)) is bool
@@ -1714,6 +1721,7 @@ def build_darwin_tool_handler(
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
     tool_argument_feedback: bool = True,
+    focus_rejection: Callable[[str], bool] | None = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Build THE llmcore implementation for one bridged Wairu tool (W4).
 
@@ -1757,6 +1765,7 @@ def build_darwin_tool_handler(
         recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
             called when the handler returns a payload, before ``post_tool``.
         on_outcome: Optional sink for the redacted outcome of each call.
+        focus_rejection: Admit a correction after a known scoped patch refusal.
 
     Returns:
         The async handler registered into llmcore's ToolManager.
@@ -1767,10 +1776,12 @@ def build_darwin_tool_handler(
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
     from wairu.sessions.darwin_approval import StaleDarwinFileReview, recorded_local_shell
+    from wairu.sessions.darwin_edit_gate import FocusedPatchRejection
     from wairu.sessions.darwin_effects import approved_file_image
     from wairu.sessions.darwin_read_observation import WORKSPACE_SEARCH_READERS, is_observation_reader
     from wairu.sessions.process_jobs import SWARM_ARCHIVE_READERS
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
+    from wairu.sessions.tool_outcomes import FOCUSED_PATCH_REJECTED
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
         _is_builtin_shell,
@@ -2021,6 +2032,12 @@ def build_darwin_tool_handler(
                 elif handoff is not None:
                     raise PermissionError("Editor handoff requires a complete reviewed file preview.")
             except PermissionError as exc:
+                if isinstance(exc, FocusedPatchRejection) and focus_rejection is not None and focus_rejection(name):
+                    from llmcore.models import ToolFailure
+
+                    message = str(exc)
+                    _emit_outcome(on_outcome, name, False, False, tool_failure(FOCUSED_PATCH_REJECTED, message))
+                    return ToolFailure(message, kind=FOCUSED_PATCH_REJECTED)
                 if (isinstance(exc, StaleDarwinFileReview) and approvals is not None
                         and approvals.recoverable_file_review
                         and approvals.matches(state, name, arguments, effective=True)):
