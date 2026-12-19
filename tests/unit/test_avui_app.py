@@ -4893,6 +4893,7 @@ async def test_swarm_owner_only_finding_stays_out_of_chat_drafts(tmp_path, monke
         assert not first.page.owner_only and second.page.owner_only
         assert "a draft both" not in comparison.hint.text
         host.composer.set_text(existing)
+        await wait_for(lambda: comparison.key_handlers and host.surface.tree.focused_widget is comparison.focus)
         key("a")
         await wait_for(lambda: "Owner-only findings" in comparison.hint.text)
         assert host.composer.value == existing
