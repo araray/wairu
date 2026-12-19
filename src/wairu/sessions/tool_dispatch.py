@@ -179,7 +179,9 @@ from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
     FOREGROUND_SWARM_RESULT_SOURCES,
+    GROUPED_COUNCIL_ARCHIVE_SOURCES,
     PAGED_SWARM_RESULT_SOURCES,
+    PROPOSE_COUNCIL_READS,
     ProcessJobs,
     READ_SWARM_RESULT,
     START_CODE_INDEX,
@@ -189,6 +191,7 @@ from wairu.sessions.process_jobs import (
     SWARM_JOB_APPROVAL_TOOLS,
     SWARM_JOB_START_TOOLS,
     SWARM_REVIEW_TOOLS,
+    SWARM_ARCHIVE_READERS,
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
     TERMINAL_CONTROL_ADOPTED,
@@ -1522,6 +1525,9 @@ def _recorded_job_store(definition, receipts, method):
 
 def _swarm_review_admitted(definition, receipts):
     name = definition.name
+    if name == PROPOSE_COUNCIL_READS:
+        return (receipts.opened.get("swarm_result_sources") == GROUPED_COUNCIL_ARCHIVE_SOURCES
+                and _recorded_job_store(definition, receipts, name) is not None)
     if name not in SWARM_REVIEW_TOOLS or not (plugin := _native_job_plugin(definition, name)):
         return True
     if name == READ_SWARM_RESULT and not receipts.opened.get("swarm_result_reader"):
@@ -1532,7 +1538,7 @@ def _swarm_review_admitted(definition, receipts):
 def _recorded_swarm_result_definition(definition, receipts):
     profile = receipts.opened.get("swarm_result_sources")
     if (definition.name != READ_SWARM_RESULT or not _native_job_plugin(definition, READ_SWARM_RESULT)
-            or profile == FOREGROUND_SWARM_RESULT_SOURCES):
+            or profile in (FOREGROUND_SWARM_RESULT_SOURCES, GROUPED_COUNCIL_ARCHIVE_SOURCES)):
         return definition
     from wairu.plugins.builtin.jobs import (
         COUNCIL_ARCHIVE_SWARM_RESULT_DESCRIPTION,
@@ -9988,8 +9994,8 @@ class ToolDispatcher:
             job_wait_until = (repeat_read or {}).get("job_wait_until")
             pure_managed_read = managed_scope and call["name"] in MANAGED_JOB_READS and not has_tool_hooks
             pure_swarm_result_read = (
-                receipts and tool_def.name == READ_SWARM_RESULT and tool_source is None and not has_tool_hooks
-                and _recorded_job_store(tool_def, receipts, READ_SWARM_RESULT)
+                receipts and tool_def.name in SWARM_ARCHIVE_READERS and tool_source is None and not has_tool_hooks
+                and _recorded_job_store(tool_def, receipts, tool_def.name)
             )
             capture_edit = None
             publication = None

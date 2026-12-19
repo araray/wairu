@@ -14,6 +14,7 @@ from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
+    PROPOSE_COUNCIL_READS,
     START_CODE_INDEX,
     START_GRACE,
     START_JOB,
@@ -86,17 +87,25 @@ class ProcessJobsPlugin(WairuPlugin):
         )
 
     def get_tools(self) -> list[ToolDefinition]:
+        from wairu.sessions.council_archive_proposals import grouped_archive_parameters
+
         if not self.enabled or self.jobs is None:
             return []
+        definitions = super().get_tools()
         return [
             replace(definition, description=definition.description + " Runs in the Linux workspace sandbox with network access disabled.")
             if definition.name == START_JOB and self.workspace_shell is not None else definition
-            for definition in super().get_tools()
+            for definition in definitions
+            if definition.name != PROPOSE_COUNCIL_READS
             if (self.background_reviews if definition.name in SWARM_REVIEW_TOOLS else self.commands_enabled)
             and (definition.name != START_CODE_INDEX or self._index_available())
             and (definition.name not in TERMINAL_TOOLS or (
                 self.workspace_shell is None and os.name == "posix" and self.config.get("terminal", True) is True
             ))
+        ] + [
+            replace(definition, parameters=grouped_archive_parameters())
+            for definition in definitions
+            if definition.name == PROPOSE_COUNCIL_READS and self.config.get("council_archive_proposals") is True
         ]
 
     def set_llmcore(self, client) -> None:
@@ -337,6 +346,25 @@ class ProcessJobsPlugin(WairuPlugin):
                 page=page, receipt=receipt, read_bytes=read_bytes, source_cursor=source_cursor,
                 council_read_id=council_read_id, council_seats=council_seats, batch_id=batch_id,
             )
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+    @tool(
+        description="Propose a group of confirmed Swarm reads for selected private Council seats in this conversation. "
+        "Start from verified read_swarm_result receipts. Supply exactly one job_id or batch_id per item, then its "
+        "member, generation, exact read_id and recipient seats. Include the worker result receipt when known. "
+        "List a read once with all its recipients. The owner reviews the group before any Council can receive it.",
+        idempotent=True,
+        execution_target="local",
+    )
+    async def propose_council_reads(self, reads: list[dict]) -> dict:
+        from wairu.sessions.council_archive_proposals import propose_archived_reads
+
+        if self.jobs is None:
+            return {"error": "No active job scope"}
+        try:
+            proposal = await asyncio.to_thread(propose_archived_reads, self.journal, self.jobs, reads)
+            return {"council_archive_proposal": proposal}
         except ValueError as exc:
             return {"error": str(exc)}
 

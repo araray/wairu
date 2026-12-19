@@ -3697,7 +3697,9 @@ class REPLSession:
                 **({"batch_reads_default": True} if self.active_engine == "lite" and self._batch_reads_default else {}),
             )
             if self._record_coding_turns:
-                plugin_config.setdefault("jobs", {}).setdefault("background_reviews", True)
+                jobs = plugin_config.setdefault("jobs", {})
+                jobs.setdefault("background_reviews", True)
+                jobs.setdefault("council_archive_proposals", jobs["background_reviews"] is True or jobs.get("enabled") is True)
             memory_section = self._wairu_config_section("memory")
             if memory_section:
                 plugin_config["memory"] = dict(memory_section)
@@ -4827,11 +4829,11 @@ class REPLSession:
         from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL
         from wairu.plugins.patch_files import PATCH_FILES
         from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL
-        from wairu.sessions.process_jobs import READ_SWARM_RESULT
+        from wairu.sessions.process_jobs import PROPOSE_COUNCIL_READS, READ_SWARM_RESULT
 
         allowed = getattr(self._active_persona, "tool_allow", None)
         registry = getattr(manager, "_tool_manager", None)
-        unavailable = {COUNCIL_CONSULT_TOOL, "agent_swarm", DIALOGUE_LOOKUP_TOOL} - admitted_tools
+        unavailable = {COUNCIL_CONSULT_TOOL, "agent_swarm", DIALOGUE_LOOKUP_TOOL, PROPOSE_COUNCIL_READS} - admitted_tools
         plugins = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
         if READ_SWARM_RESULT not in admitted_tools and not any(tool.name == READ_SWARM_RESULT for tool in plugins):
             unavailable.add(READ_SWARM_RESULT)

@@ -157,6 +157,7 @@ from wairu.sessions.process_jobs import (
     JOB_WAIT_TOOLS,
     COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
     FOREGROUND_SWARM_RESULT_SOURCES,
+    GROUPED_COUNCIL_ARCHIVE_SOURCES,
     PAGED_SWARM_RESULT_SOURCES,
     START_CODE_INDEX,
     START_TERMINAL,
@@ -1635,7 +1636,8 @@ class CodingReceipts(JournalWriter):
                 sources = body["swarm_result_sources"]
                 if body.get("swarm_result_reader") is not True or not (
                     sources is True or (type(sources) is int and sources in (
-                        PAGED_SWARM_RESULT_SOURCES, COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES, FOREGROUND_SWARM_RESULT_SOURCES,
+                        PAGED_SWARM_RESULT_SOURCES, COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
+                        FOREGROUND_SWARM_RESULT_SOURCES, GROUPED_COUNCIL_ARCHIVE_SOURCES,
                     ))
                 ):
                     raise ValueError("Invalid recorded swarm source reader")
@@ -4682,7 +4684,7 @@ class CodingReceipts(JournalWriter):
             shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
             mcp_output=MCP_OUTPUT_VERSION,
             **({"swarm_result_reader": True, "default_swarm_reviews": True,
-                "swarm_result_sources": FOREGROUND_SWARM_RESULT_SOURCES}
+                "swarm_result_sources": GROUPED_COUNCIL_ARCHIVE_SOURCES}
                if "plan_policy" not in body else {}),
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,

@@ -205,24 +205,32 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
     return None
 
 
-async def _swarm_result_reader(session, manager, recording, tools):
+async def _register_swarm_archive_readers(session, manager, recording, tools):
     from wairu.plugins.builtin.jobs import ProcessJobsPlugin
-    from wairu.sessions.process_jobs import READ_SWARM_RESULT
+    from wairu.sessions.process_jobs import PROPOSE_COUNCIL_READS, READ_SWARM_RESULT
     from wairu.sessions.tool_dispatch import _native_job_plugin
 
-    definition = next((tool for tool in tools if tool.name == READ_SWARM_RESULT), None)
-    if definition is None:
-        plugin = ProcessJobsPlugin({"background_reviews": True})
+    names = [READ_SWARM_RESULT]
+    if recording.opening["darwin_config"].get("grouped_council_archive_proposals") is True:
+        names.append(PROPOSE_COUNCIL_READS)
+    allowed = getattr(session._active_persona, "tool_allow", None)
+    names = [name for name in names if allowed is None or name in allowed]
+    definitions = {tool.name: tool for tool in tools if tool.name in names}
+    if any(name not in definitions for name in names):
+        plugin = ProcessJobsPlugin({"background_reviews": True, "council_archive_proposals": True})
         await plugin.initialize()
         await plugin.on_session_start(recording.writer.parent)
-        definition = next((tool for tool in plugin.get_tools() if tool.name == READ_SWARM_RESULT), None)
-    else:
-        plugin = _native_job_plugin(definition, READ_SWARM_RESULT)
-    jobs = plugin.jobs if plugin is not None else None
-    if (definition is None or jobs is None or jobs.workspace != recording.writer.workspace
-            or jobs.owner != recording.writer.parent or not _register_repl_tool(session, manager, definition)):
-        raise ValueError("Restore the native Swarm result reader for this recorded Darwin conversation.")
-    return definition
+        for tool in plugin.get_tools():
+            if tool.name in names:
+                definitions.setdefault(tool.name, tool)
+    for name in names:
+        definition = definitions.get(name)
+        plugin = _native_job_plugin(definition, name)
+        jobs = plugin.jobs if plugin is not None else None
+        if (jobs is None or jobs.workspace != recording.writer.workspace or jobs.owner != recording.writer.parent
+                or not _register_repl_tool(session, manager, definition)):
+            raise ValueError("Restore the native Swarm evidence tools for this recorded Darwin conversation.")
+    return tuple(definitions[name] for name in names)
 
 
 async def start_recorded_darwin(
@@ -306,13 +314,18 @@ async def start_recorded_darwin(
             raise ValueError("The installed llmcore cannot continue a recorded file read at OBSERVE.")
         darwin_config["repl_read_observation_bytes"] = read_bytes
         darwin_config["observe_workspace_searches"] = observe_workspace_searches(cfg, default=True)
-    from wairu.sessions.process_jobs import READ_SWARM_RESULT
+    from wairu.sessions.process_jobs import PROPOSE_COUNCIL_READS, READ_SWARM_RESULT, SWARM_ARCHIVE_READERS
 
+    jobs = session._wairu_config_section("plugins").get("jobs", {})
+    grouped = isinstance(jobs, dict) and jobs.get("council_archive_proposals", True) is True
+    readers = SWARM_ARCHIVE_READERS if grouped else {READ_SWARM_RESULT}
     allowed = getattr(session._active_persona, "tool_allow", None)
-    if (swarm_bytes := swarm_result_observation_limit(cfg)) and (allowed is None or READ_SWARM_RESULT in allowed):
+    if (swarm_bytes := swarm_result_observation_limit(cfg)) and (allowed is None or readers.intersection(allowed)):
         if getattr(cycle, "supports_observe_resume", False) is not True:
             raise ValueError("The installed llmcore cannot recover recorded Darwin Swarm result reads.")
         darwin_config["repl_swarm_result_observation_bytes"] = swarm_bytes
+        if grouped and (allowed is None or PROPOSE_COUNCIL_READS in allowed):
+            darwin_config["grouped_council_archive_proposals"] = True
     if recover_read_decisions(cfg):
         darwin_config["recover_read_decisions"] = True
         check_read_decision_policy(darwin_config, cycle, headless=False)
@@ -780,11 +793,15 @@ async def _drive(session, manager, recording, route, check) -> str:
         )
         coordination = {name for name in (council_name, swarm_name) if name is not None}
         admitted_tools = set(coordination)
+        from wairu.sessions.process_jobs import PROPOSE_COUNCIL_READS
+
+        if not opening["darwin_config"].get("grouped_council_archive_proposals"):
+            tools = tuple(tool for tool in tools if tool.name != PROPOSE_COUNCIL_READS)
         if swarm_result_observation_limit(opening["darwin_config"]):
-            definition = await _swarm_result_reader(session, manager, recording, tools)
-            admitted_tools.add(definition.name)
-            if not any(tool.name == definition.name for tool in tools):
-                tools = (*tools, definition)
+            archive_tools = await _register_swarm_archive_readers(session, manager, recording, tools)
+            registered = {tool.name for tool in tools}
+            admitted_tools.update(tool.name for tool in archive_tools)
+            tools = (*tools, *(tool for tool in archive_tools if tool.name not in registered))
         if opening.get("editor_reader"):
             definition = (
                 session._tool_dispatcher.darwin_editor_reader(recording.writer.workspace)

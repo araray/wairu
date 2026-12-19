@@ -47,8 +47,6 @@ def _admitted_roster(journal, workspace, binding):
 def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None, read_bytes=0,
                           source_cursor=None, council_read_id=None, council_seats=None, batch_id=None):
     """Read a completed finding by its original worker generation."""
-    if (job_id is None) == (batch_id is None):
-        raise JobError("Choose exactly one job_id or batch_id for the worker result.")
     if type(member) is not int or not 1 <= member <= MAX_MEMBERS:
         raise JobError("Select a positive swarm member number")
     if type(generation) is not int or not 0 < generation < 2**63:
@@ -60,23 +58,8 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
     if source_cursor is not None and not read_bytes:
         raise JobError("A source cursor requires a positive read_bytes allowance")
 
-    if batch_id is None:
-        binding = jobs.swarm_review(job_id)
-        roster = _admitted_roster(journal, jobs.workspace, binding)
-        if roster is None:
-            raise JobError("The background review has not been admitted")
-        batch = binding["batch"]
-    else:
-        batch = batch_id
-        roster = _foreground_roster(journal, jobs.workspace, jobs.owner, batch)
-    worker, attempt = select_worker_attempt(roster, member, generation)
-    if worker.get("results_audience") == "owner":
-        raise JobError("This worker's finding is reserved for the owner. Inspect it with wairu swarm result.")
-    ref = worker_result_ref(batch, member, attempt)
-    if ref is None or attempt["state"] != "completed":
-        raise JobError("This worker generation has no completed finding")
-    if receipt is not None and receipt != ref.receipt:
-        raise JobError("The worker result receipt does not match the requested receipt")
+    batch, roster = owned_swarm_result_roster(journal, jobs, job_id, batch_id)
+    ref, attempt = shareable_swarm_result(roster, batch, member, generation, receipt)
     # Internal errors and transcripts stay in the operator inspection surfaces.
     summary = attempt["result"].get("summary")
     view = worker_result_page(ref, {**attempt, "result": {"summary": summary}}, page)
@@ -96,6 +79,30 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
         )
         report["historical_sources"] = {"quotes": quotes, "budget_limited": budget_limited, "page_limited": page_limited}
     return report
+
+
+def owned_swarm_result_roster(journal, jobs, job_id, batch_id):
+    if (job_id is None) == (batch_id is None):
+        raise JobError("Choose exactly one job_id or batch_id for the worker result.")
+    if batch_id is not None:
+        return batch_id, _foreground_roster(journal, jobs.workspace, jobs.owner, batch_id)
+    binding = jobs.swarm_review(job_id)
+    roster = _admitted_roster(journal, jobs.workspace, binding)
+    if roster is None:
+        raise JobError("The background review has not been admitted")
+    return binding["batch"], roster
+
+
+def shareable_swarm_result(roster, batch, member, generation, receipt):
+    worker, attempt = select_worker_attempt(roster, member, generation)
+    if worker.get("results_audience") == "owner":
+        raise JobError("This worker's finding is reserved for the owner. Inspect it with wairu swarm result.")
+    ref = worker_result_ref(batch, member, attempt)
+    if ref is None or attempt["state"] != "completed":
+        raise JobError("This worker generation has no completed finding")
+    if receipt is not None and receipt != ref.receipt:
+        raise JobError("The worker result receipt does not match the requested receipt")
+    return ref, attempt
 
 
 def _foreground_roster(journal, workspace, conversation, batch):

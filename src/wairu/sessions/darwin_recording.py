@@ -434,6 +434,11 @@ class DarwinRecording:
                 not interactive or not swarm_result_observation_limit(config)
             ):
                 raise ValueError("A recorded Swarm result reader requires a positive interactive observation allowance.")
+            if "grouped_council_archive_proposals" in config and (
+                config["grouped_council_archive_proposals"] is not True
+                or not interactive or not swarm_result_observation_limit(config)
+            ):
+                raise ValueError("Grouped Council archive proposals require recorded interactive Swarm reads.")
             if observe_workspace_searches(config) and not read_observation_limit(config, headless=not interactive):
                 raise ValueError("Recorded Darwin workspace searches require a read-observation byte limit.")
             if "retire_stale_tool_sources" in config and (

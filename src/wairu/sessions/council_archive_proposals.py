@@ -3,13 +3,37 @@
 import json
 import re
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.process_jobs import (
     COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES,
     FOREGROUND_SWARM_RESULT_SOURCES,
+    GROUPED_COUNCIL_ARCHIVE_SOURCES,
+    PROPOSE_COUNCIL_READS,
     READ_SWARM_RESULT,
 )
+from wairu.sessions.swarm_member_limits import MAX_MEMBERS
+
+_REVIEW_COMMAND = "/council tool proposal PRESET --budget ID"
+
+
+class ArchiveReadSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    job_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$", description="Owned background job")
+    batch_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$", description="Owned foreground Swarm batch")
+    member: int = Field(ge=1, le=MAX_MEMBERS)
+    generation: int = Field(ge=1, lt=2**63)
+    receipt: int | None = Field(default=None, ge=1, lt=2**63, description="Exact worker result receipt if known")
+    read_id: str = Field(pattern=r"^[a-f0-9]{64}$", description="Exact confirmed read ID")
+    seats: list[str] = Field(min_length=1, description="Council seats that may receive this read")
+
+
+def grouped_archive_parameters():
+    return {"reads": {"type": "array", "items": ArchiveReadSelection.model_json_schema(),
+                      "minItems": 1, "maxItems": MAX_MEMBERS, "required": True}}
 
 
 def _selectors(read_id, seats):
@@ -33,7 +57,37 @@ def propose_archived_read(journal, workspace, ref, read_id, seats):
             or confirmation.get("boundary") != _PAIR_BOUNDARY
             or confirmation.get("confirmed_generation", receipt["generation"]) != ref.generation):
         raise ValueError("Choose an archived read confirmed in this shareable result generation.")
-    return {**selectors, **ref.coordinates(), "review": "/council tool proposal PRESET --budget ID"}
+    return {**selectors, **ref.coordinates(), "review": _REVIEW_COMMAND}
+
+
+def propose_archived_reads(journal, jobs, reads):
+    """Verify all recipients and archived worker receipts before offering a grant."""
+    from wairu.sessions.swarm_job_results import owned_swarm_result_roster, shareable_swarm_result
+
+    if not isinstance(reads, list) or not 1 <= len(reads) <= MAX_MEMBERS:
+        raise ValueError(f"Choose from 1 to {MAX_MEMBERS} archived read selections.")
+    selected = []
+    rosters = {}
+    seen = set()
+    for number, raw in enumerate(reads, 1):
+        try:
+            entry = ArchiveReadSelection.model_validate(raw)
+        except ValidationError:
+            raise ValueError(f"Selection {number} needs a valid worker result and exact archive read ID.") from None
+        if entry.read_id in seen:
+            raise ValueError("List each archived read once and put its recipients in the same seats list.")
+        seen.add(entry.read_id)
+        scope = (entry.job_id, entry.batch_id)
+        try:
+            if scope not in rosters:
+                rosters[scope] = owned_swarm_result_roster(journal, jobs, *scope)
+            batch, roster = rosters[scope]
+            ref, _ = shareable_swarm_result(roster, batch, entry.member, entry.generation, entry.receipt)
+            proposal = propose_archived_read(journal, jobs.workspace, ref, entry.read_id, entry.seats)
+        except ValueError as exc:
+            raise ValueError(f"Selection {number}. {exc}") from exc
+        selected.append({key: value for key, value in proposal.items() if key != "review"})
+    return {"reads": selected, "review": _REVIEW_COMMAND}
 
 
 def parse_archive_proposal_reference(value):
@@ -54,14 +108,17 @@ def saved_archive_proposal(journal, workspace, parent, reference=None):
         with journal.transaction() as db:
             db.execute("BEGIN")
             rows = db.execute(
-                """SELECT e.stream, e.seq, e.body, s.category FROM streams s JOIN events e ON e.stream=s.id
+                """SELECT e.stream, e.seq, e.body, s.category,
+                          CASE s.category WHEN 'coding' THEN json_extract(e.body,'$.result.tool_name')
+                            ELSE json_extract(e.body,'$.pending_read_observation.act.action.name') END AS tool
+                   FROM streams s JOIN events e ON e.stream=s.id
                    WHERE s.workspace=:workspace AND s.parent=:parent
                      AND (:sequence IS NULL OR e.seq=:sequence) AND (:stream IS NULL OR e.stream=:stream)
                      AND ((s.category='coding' AND e.kind='tool.result'
-                           AND json_extract(e.body,'$.result.tool_name')=:reader
+                           AND tool IN (:reader,:grouped)
                            AND json_type(e.body,'$.result.result.council_archive_proposal')='object')
                           OR (s.category=:darwin AND e.kind='darwin.checkpoint'
-                           AND json_extract(e.body,'$.pending_read_observation.act.action.name')=:reader
+                           AND tool IN (:reader,:grouped)
                            AND json_type(CASE WHEN json_valid(json_extract(e.body,'$.pending_read_observation.result.content'))
                                THEN json_extract(e.body,'$.pending_read_observation.result.content') END,
                                '$.council_archive_proposal')='object'))
@@ -69,7 +126,7 @@ def saved_archive_proposal(journal, workspace, parent, reference=None):
                           AND close.kind=CASE s.category WHEN 'coding' THEN 'turn.closed' ELSE 'darwin.completed' END)
                    ORDER BY e.rowid DESC LIMIT 2""",
                 {"workspace": workspace, "parent": parent, "sequence": sequence, "stream": stream,
-                 "reader": READ_SWARM_RESULT, "darwin": INTERACTIVE_DARWIN_RECORDING},
+                 "reader": READ_SWARM_RESULT, "grouped": PROPOSE_COUNCIL_READS, "darwin": INTERACTIVE_DARWIN_RECORDING},
             ).fetchall()
             if sequence is not None and stream is None and len(rows) > 1:
                 raise ValueError("More than one turn has this archived proposal receipt. Use TURN#RECEIPT.")
@@ -81,7 +138,13 @@ def saved_archive_proposal(journal, workspace, parent, reference=None):
         row = None
     if row is None:
         raise ValueError("No settled archived Council proposal was found in this conversation.")
+    address = f"{row['stream']}#{row['seq']}"
+    jobs = ProcessJobs(journal, workspace, parent)
     proposal = report.get("council_archive_proposal") or {}
+    if row["tool"] == PROPOSE_COUNCIL_READS:
+        if propose_archived_reads(journal, jobs, args.get("reads")) != proposal:
+            raise ValueError("The saved Council proposal no longer matches its archived worker results.")
+        return address, [f"{seat}={read['batch_id']}/{read['read_id']}" for read in proposal["reads"] for seat in read["seats"]]
     selectors = _selectors(args.get("council_read_id"), args.get("council_seats"))
     batch = proposal.get("batch_id")
     job_id, batch_id = args.get("job_id"), args.get("batch_id")
@@ -94,12 +157,12 @@ def saved_archive_proposal(journal, workspace, parent, reference=None):
             or (args.get("receipt") is not None and proposal.get("receipt") != args["receipt"])):
         raise ValueError("The Council proposal differs from the worker result requested by the parent.")
     current = read_job_swarm_result(
-        journal, ProcessJobs(journal, workspace, parent), job_id, args["member"], args["generation"],
+        journal, jobs, job_id, args["member"], args["generation"],
         batch_id=batch_id, receipt=report["receipt"], council_read_id=selectors["read_id"], council_seats=selectors["seats"],
     )
     if current["council_archive_proposal"] != proposal:
         raise ValueError("The saved Council proposal no longer matches the archived worker result.")
-    return f"{row['stream']}#{row['seq']}", [f"{seat}={batch}/{selectors['read_id']}" for seat in selectors["seats"]]
+    return address, [f"{seat}={batch}/{selectors['read_id']}" for seat in selectors["seats"]]
 
 
 def _lite_proposal(db, journal, workspace, parent, row):
@@ -108,17 +171,19 @@ def _lite_proposal(db, journal, workspace, parent, row):
     turn = CodingReceipts(journal, workspace, row["stream"], parent=parent)
     turn.load_in(db)
     profile = turn.opened.get("swarm_result_sources")
+    accepts_batch = profile in (FOREGROUND_SWARM_RESULT_SOURCES, GROUPED_COUNCIL_ARCHIVE_SOURCES)
     if (not turn.interactive or not turn.closed or turn.opened.get("parent_session") != parent
-            or profile not in (COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES, FOREGROUND_SWARM_RESULT_SOURCES)):
+            or (profile != COUNCIL_ARCHIVE_SWARM_RESULT_SOURCES and not accepts_batch)
+            or (row["tool"] == PROPOSE_COUNCIL_READS and profile != GROUPED_COUNCIL_ARCHIVE_SOURCES)):
         raise ValueError("The Council proposal does not belong to a settled native turn in this conversation.")
     key = next((key for key, seq in turn.result_sequences.items() if seq == row["seq"]), None)
     saved = turn.results.get(key, {})
     result = saved.get("result", {})
     call = next((call for call in turn.steps.get(saved.get("step"), {}).get("calls", ())
-                 if call["id"] == result.get("call_id") and call["name"] == READ_SWARM_RESULT), None)
+                 if call["id"] == result.get("call_id") and call["name"] == row["tool"]), None)
     if call is None or saved.get("executed") is not True or result.get("success") is not True:
         raise ValueError("The Council proposal has no successful native worker result read.")
-    return call["arguments"], result["result"], profile == FOREGROUND_SWARM_RESULT_SOURCES
+    return call["arguments"], result["result"], accepts_batch
 
 
 def _darwin_proposal(db, journal, workspace, parent, row):
@@ -132,9 +197,12 @@ def _darwin_proposal(db, journal, workspace, parent, row):
     turn = load_darwin_turn_in(db, journal, workspace, row["stream"], parent=parent)
     if turn is None or turn.completed is None:
         raise ValueError("The Council proposal does not belong to a settled Darwin turn in this conversation.")
-    limit = swarm_result_observation_limit(turn.opening["darwin_config"])
+    config = turn.opening["darwin_config"]
+    if row["tool"] == PROPOSE_COUNCIL_READS and config.get("grouped_council_archive_proposals") is not True:
+        raise ValueError("The Darwin turn did not admit a grouped Council proposal.")
+    limit = swarm_result_observation_limit(config)
     checkpoint = DarwinReadObservation(turn, 0, {}, None, swarm_result_bytes=limit).load(
-        json.loads(row["body"])[READ_OBSERVATION], {READ_SWARM_RESULT},
+        json.loads(row["body"])[READ_OBSERVATION], {row["tool"]},
     )
     if checkpoint.result.tool_call_id != checkpoint.action.id:
         raise ValueError("The Council proposal differs from the recorded Darwin tool call.")

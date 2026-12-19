@@ -1603,9 +1603,9 @@ def _argument_retry_message(error: ValueError, issue: dict, schema: dict) -> str
 
 
 def _swarm_archive_proposal(name, arguments):
-    from wairu.sessions.process_jobs import READ_SWARM_RESULT
+    from wairu.sessions.process_jobs import PROPOSE_COUNCIL_READS, READ_SWARM_RESULT
 
-    return name == READ_SWARM_RESULT and (
+    return name == PROPOSE_COUNCIL_READS or name == READ_SWARM_RESULT and (
         arguments.get("council_read_id") is not None or arguments.get("council_seats") is not None
     )
 
@@ -1711,7 +1711,7 @@ def build_darwin_tool_handler(
     from wairu.sessions.darwin_approval import StaleDarwinFileReview, recorded_local_shell
     from wairu.sessions.darwin_effects import approved_file_image
     from wairu.sessions.darwin_read_observation import WORKSPACE_SEARCH_READERS, is_observation_reader
-    from wairu.sessions.process_jobs import READ_SWARM_RESULT
+    from wairu.sessions.process_jobs import SWARM_ARCHIVE_READERS
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
@@ -1776,7 +1776,7 @@ def build_darwin_tool_handler(
         record_plain = plain_reader and usage is not None and usage.source_history is not None and usage.source_history.plain_enabled
         record_source = (source_read and usage is not None and usage.read_observation is not None
                          and (name not in WORKSPACE_SEARCH_READERS or usage.read_observation.workspace_searches)
-                         and (name != READ_SWARM_RESULT or usage.read_observation.swarm_result_bytes))
+                         and (name not in SWARM_ARCHIVE_READERS or usage.read_observation.swarm_result_bytes))
         if usage is not None:
             usage.admit()
         risk = metadata["risk_level"]
@@ -2231,7 +2231,7 @@ def build_darwin_tool_handler(
             from wairu.sessions.swarm_parent import darwin_swarm_tool_return
 
             return darwin_swarm_tool_return(structured)
-        if name == READ_SWARM_RESULT and ok and record_source:
+        if name in SWARM_ARCHIVE_READERS and ok and record_source:
             return json.dumps(structured, ensure_ascii=False)
         if ok or shell_detached(name, result):
             return structured

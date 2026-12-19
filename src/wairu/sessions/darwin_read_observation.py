@@ -2,7 +2,7 @@
 
 from wairu.sessions.editor_line_reader import READ_EDITOR_TOOL, is_editor_line_reader
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.process_jobs import READ_SWARM_RESULT
+from wairu.sessions.process_jobs import SWARM_ARCHIVE_READERS
 
 READ_OBSERVATION = "pending_read_observation"
 READ_POST_HOOK = "pending_read_post_hook"
@@ -14,10 +14,10 @@ _OBSERVATION_READERS = SOURCE_READERS | {READ_EDITOR_TOOL}
 def is_observation_reader(tool, *, workspace_searches: bool = False, swarm_results: bool = False) -> bool:
     from wairu.sessions.darwin_source_guidance import workspace_read_resolver
 
-    if tool.name == READ_SWARM_RESULT and swarm_results:
+    if tool.name in SWARM_ARCHIVE_READERS and swarm_results:
         from wairu.sessions.tool_dispatch import _native_job_plugin
 
-        return _native_job_plugin(tool, READ_SWARM_RESULT) is not None
+        return _native_job_plugin(tool, tool.name) is not None
     if tool.name == READ_EDITOR_TOOL:
         return is_editor_line_reader(tool)
     names = SOURCE_READERS | WORKSPACE_SEARCH_READERS if workspace_searches else SOURCE_READERS
@@ -88,7 +88,7 @@ class DarwinReadObservation:
         self.swarm_result_bytes = swarm_result_bytes
 
     def _limit_for(self, name):
-        return self.swarm_result_bytes if name == READ_SWARM_RESULT else self._limit
+        return self.swarm_result_bytes if name in SWARM_ARCHIVE_READERS else self._limit
 
     async def save(self, state, call, result, *, plain=None, post_hook=None) -> bool:
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
@@ -103,7 +103,7 @@ class DarwinReadObservation:
             return False  # A synthetic action has no native OBSERVE continuation.
         readers = _OBSERVATION_READERS | (WORKSPACE_SEARCH_READERS if self.workspace_searches else set())
         if self.swarm_result_bytes:
-            readers |= {READ_SWARM_RESULT}
+            readers |= SWARM_ARCHIVE_READERS
         eligible = _plain_observation_matches(plain, act, result) if plain is not None else act.action.name in readers
         if act.session_id != self._recording.session_id or act.action != call or not eligible or result.tool_call_id != call.id:
             raise DarwinStop("effect_checkpoint_failed", "The Darwin read result does not match the active action.")

@@ -18,7 +18,7 @@ from wairu.sessions.darwin_recording import (
 )
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
 from wairu.sessions.editor_line_reader import READ_EDITOR_TOOL
-from wairu.sessions.process_jobs import READ_SWARM_RESULT
+from wairu.sessions.process_jobs import SWARM_ARCHIVE_READERS
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_inventory_receipts import (
     DARWIN_TOOL_RECEIPT,
@@ -33,7 +33,7 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _SETTLED = frozenset({"succeeded", "failed", "detached", "skipped"})
 _EFFECT_STATES = {"started": "effect pending", "unknown": "outcome unconfirmed"}
 _CHECKPOINT_STATES = _SETTLED | _EFFECT_STATES.keys()
-_SAVED_READERS = SOURCE_READERS | WORKSPACE_SEARCH_READERS | {"read_file", READ_EDITOR_TOOL, READ_SWARM_RESULT}
+_SAVED_READERS = SOURCE_READERS | WORKSPACE_SEARCH_READERS | SWARM_ARCHIVE_READERS | {"read_file", READ_EDITOR_TOOL}
 
 
 class DarwinToolHistory:
