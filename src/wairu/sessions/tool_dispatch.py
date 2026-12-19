@@ -287,6 +287,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALLED,
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
+    TRUNCATED_TOOL_RETRY_PROMPT,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
     WORKSPACE_PATH_POLICIES,
     allow_tool_proposal_repair,
@@ -4589,7 +4590,8 @@ class ToolDispatcher:
                         or (edit_paths and cached.get("history") is not None)
                         or (check_reminder_enabled and cached.get("history") is not None)
                         or (findings_limit and cached.get("history") is not None)
-                        or cut_off or empty_tool_synthesis(cached, receipts.empty_synthesis_limit,
+                        or cut_off or cached.get("retry_truncated_tool_stream")
+                        or empty_tool_synthesis(cached, receipts.empty_synthesis_limit,
                                                          recognize_cutoff=recognize_cutoff)) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
@@ -5224,6 +5226,13 @@ class ToolDispatcher:
             candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": stream_finish,
                          "buffered_finish_reason": buffered_finish,
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
+            retry_cutoff = cached.get("retry_truncated_tool_stream", False) if cached else bool(
+                receipts and reply and proposal_tools and not rejected_round and not tool_calls
+                and reply.assistant.metadata.get(_TRUNCATED_NATIVE_TOOL_STREAM) is True
+                and receipts.can_retry_truncated_tool_proposal(_round)
+            )
+            if retry_cutoff:
+                candidate["retry_truncated_tool_stream"] = True
             empty_limit = (check_finish_step or limit_reached) if repair_empty else None
             if findings_limit and response_schema is None and receipts.findings_repairs and empty_limit is None:
                 empty_limit = min(receipts.findings_repairs)
@@ -5246,11 +5255,11 @@ class ToolDispatcher:
                 redraft = checked_summary_prompt(checked_summary)
             missing_edits = required_edits_report(receipts)["missing"] if edit_paths else []
             edit_repair = edit_reminder_paths(receipts, _round + 1, candidate) if (
-                missing_edits and llmcore_tools and not verifier_round and not redraft
+                missing_edits and llmcore_tools and not verifier_round and not redraft and not retry_cutoff
             ) else []
             needs_check = (check_tool is not None and not checkpoint_round and not missing_edits
                            and check_step in (None, _round + 1) and not tool_calls
-                           and not rejected_round and not tool_stall and not redraft and not tool_rejection
+                           and not rejected_round and not tool_stall and not redraft and not tool_rejection and not retry_cutoff
                            and llmcore_tools and _round + 1 < max_tool_rounds and check_reminder_needed(receipts))
             if (needs_check and check_step is None and receipts.before_completion != _round + 1
                     and (response_text or "").strip() and not output_limited_answer(candidate)
@@ -5258,7 +5267,7 @@ class ToolDispatcher:
                 # The model already saw the mismatch with repair tools available.
                 # Keep its answer and the unsuccessful verdict instead of forcing another shell pass.
                 needs_check = False
-            if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft
+            if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft or retry_cutoff
                                       or edit_repair or needs_check or checkpoint_round):
                 raise SavedAnswerNeedsReview
             tool_route = None
@@ -5316,6 +5325,8 @@ class ToolDispatcher:
                         binding["buffered_finish_reason"] = buffered_finish
                     if reply.assistant.metadata.get(_TRUNCATED_NATIVE_TOOL_STREAM) is True:
                         binding["truncated_tool_stream"] = True
+                    if retry_cutoff:
+                        binding["retry_truncated_tool_stream"] = True
                 elif receipts.stream_category == "coding" and self._pending_recorded_usage is not None:
                     # A buffered native response can return usage without a
                     # saved-reply lookup. Context-cache fallback is not tied
@@ -5373,7 +5384,7 @@ class ToolDispatcher:
                                 recovered=saved is not None, session=saved_session,
                             )} if worker_turn else {}),
                             runtime=runtime_digest,
-                            history=history if (tool_calls or tool_rejection or worker_turn or follow_input
+                            history=history if (tool_calls or tool_rejection or worker_turn or follow_input or retry_cutoff
                                                 or response_schema or redraft or edit_repair or needs_check
                                                 or findings_limit or checkpoint_round) else None,
                             **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
@@ -5418,6 +5429,9 @@ class ToolDispatcher:
                     proposal_rejections[_round] = tool_rejection
                 recent_reads.clear()
                 recent_rounds.clear()
+                if retry_cutoff:
+                    request_text, request_options = TRUNCATED_TOOL_RETRY_PROMPT, {}
+                    continue
                 if checkpoint_round and not rejected_round and not tool_rejection:
                     llmcore_tools = [tool for tool in ordinary_tools or () if self._is_tool_allowed(tool.name)] or None
                     exclusive = ordinary_exclusive

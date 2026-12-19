@@ -209,7 +209,7 @@ from wairu.sessions.tool_outcomes import (
     LIVE_SUMMARY_SOURCE_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY, SUMMARY_SOURCE_HISTORY_POLICIES,
     WORKSPACE_SEARCH_HISTORY_POLICY, foreground_source_validation,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES, TOOL_SCHEMA_STRING_RULES,
-    OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
+    OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_TOOL_RETRY_POLICY,
     CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     PYTEST_TARGET_FAILURE_POLICY, RETAINED_PYTEST_COLLECTION_FAILURE_POLICY,
@@ -1696,6 +1696,8 @@ class CodingReceipts(JournalWriter):
                 or type(body["output_limit_redraft"]) is not int
                 or body["output_limit_redraft"] not in OUTPUT_LIMIT_REDRAFT_POLICIES
                 or "plan_policy" in body or "response_schema" in body
+                or (body["output_limit_redraft"] == OUTPUT_LIMIT_TOOL_RETRY_POLICY
+                    and (not valid_check_command(body.get("required_check")) or body.get("budget_id") is not None))
             ):
                 raise ValueError("Invalid output limit redraft policy")
             if "attached_steering" in body and (
@@ -2750,6 +2752,11 @@ class CodingReceipts(JournalWriter):
                 or self.opened.get("output_limit_redraft") not in OUTPUT_LIMIT_REDRAFT_POLICIES
             ):
                 raise ValueError("Invalid recorded native tool cutoff")
+            if "retry_truncated_tool_stream" in body and (
+                body["retry_truncated_tool_stream"] is not True or body.get("truncated_tool_stream") is not True
+                or not _valid_digest(body.get("history")) or not self.can_retry_truncated_tool_proposal(body["step"])
+            ):
+                raise ValueError("Invalid recorded native tool cutoff recovery")
             if kind == "attempt.reconciled":
                 attempt = self.recoverable_provider_attempt
                 step, assistant = body["step"], body.get("assistant_id")
@@ -3771,6 +3778,8 @@ class CodingReceipts(JournalWriter):
             raise ValueError("The early verification checkpoint has no settled reply")
         if self.check_finish is not None and self.check_finish["step"] not in self.steps:
             raise ValueError("Verification synthesis has no settled reply")
+        if self.steps.get(max(self.steps, default=-1), {}).get("retry_truncated_tool_stream"):
+            raise ValueError("The native tool cutoff recovery has no settled reply")
         self._check_question_boundary(body)
         if self.response_schema:
             self._check_structured_result(body)
@@ -4520,7 +4529,7 @@ class CodingReceipts(JournalWriter):
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
             host_tool_validation=foreground_source_validation(body),
             **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
-               if "plan_policy" not in body and "response_schema" not in body else {}),
+               if not {"plan_policy", "response_schema", "output_limit_redraft"}.intersection(body) else {}),
             parent_session=self.parent, before_insert=require_idle,
             output_reader=(HANDOFF_SEARCH_OUTPUT_READER_VERSION
                            if (pin or body.get("compaction")) and "plan_policy" not in body
@@ -4933,7 +4942,21 @@ class CodingReceipts(JournalWriter):
 
     @property
     def truncated_tool_stream(self) -> bool:
-        return any(step.get("truncated_tool_stream") is True for step in self.steps.values())
+        return any(
+            row.get("truncated_tool_stream") is True and not (
+                row.get("retry_truncated_tool_stream") and self.steps.get(step + 1, {}).get("calls")
+            )
+            for step, row in self.steps.items()
+        )
+
+    def can_retry_truncated_tool_proposal(self, step: int) -> bool:
+        if (self.opened.get("output_limit_redraft") != OUTPUT_LIMIT_TOOL_RETRY_POLICY or self.budget_id
+                or not self.step_scoped or step + 1 >= self.ordinary_tool_round_limit
+                or step in self.checkpoints or self.check_reminder_step is not None or self.check_finish is not None
+                or self.tool_stall or any(row.get("retry_truncated_tool_stream") for row in self.steps.values())):
+            return False
+        check = required_check_report(self)
+        return check is not None and check["status"] in {"missing", "failed", "superseded", "inconsistent", "timed_out"}
 
     @property
     def reports_output_limit(self) -> bool:

@@ -110,7 +110,8 @@ from wairu.sessions.tool_dispatch import (
 )
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, foreground_argument_repair_options, max_output_tokens_from_config, max_tool_rounds_from_config,
-    offload_shell_feedback_from_config, reasoning_tokens_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
+    offload_shell_feedback_from_config, output_limit_redraft_from_config, reasoning_tokens_from_config,
+    recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
 from wairu.sessions.required_edits import REQUIRED_EDIT_CHECK_GUIDANCE_VERSION, REQUIRED_EDIT_VERSION, required_edit_completion
@@ -2328,6 +2329,10 @@ class REPLSession:
             if "required_check" in response_fields:
                 response_fields.update(verifier_supervision_fields(protocol))
                 response_fields.update(verifier_edit_observation_fields(protocol))
+                if schema is None and self._moderation_guard is None and self._recorded_budget is None:
+                    response_fields["output_limit_redraft"] = output_limit_redraft_from_config(
+                        protocol, required_check=True,
+                    )
             if self._required_edit_paths and "required_check" in response_fields:
                 response_fields["required_edit_version"] = REQUIRED_EDIT_CHECK_GUIDANCE_VERSION
             if planning and not self._tool_dispatcher.supports_planning():

@@ -187,7 +187,6 @@ from wairu.sessions.tool_outcomes import (
     EXIT_TOOL_STALLED,
     HEADLESS_LOCAL_STALL_POLICY,
     OUTPUT_LIMIT_NOTICE,
-    OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
@@ -200,6 +199,7 @@ from wairu.sessions.tool_outcomes import (
     max_output_tokens_from_config,
     max_tool_rounds_from_config,
     offload_shell_feedback_from_config,
+    output_limit_redraft_from_config,
     reasoning_tokens_from_config,
     shell_result_summary,
     source_range_summary,
@@ -1316,7 +1316,9 @@ def print_command(
                         **({**foreground_argument_repair_options(protocol_section),
                             "saved_text_requires_selector": saved_text_requires_selector_from_config(protocol_section)}
                            if run_engine == "lite" else {}),
-                        **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
+                        **({"output_limit_redraft": output_limit_redraft_from_config(
+                            protocol_section, required_check=require_check is not None,
+                        )}
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
                         **context_fields,

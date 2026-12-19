@@ -483,6 +483,9 @@ interactive_native_response_repair = false
 
 # Stream recorded interactive coding turns on supported direct native routes.
 stream_tools = true
+# Permit one smaller proposal within the ordinary tool rounds when a native
+# stream cuts off while a required verifier is still outstanding.
+# retry_truncated_tool_proposal = true
 
 # Stream eligible Lite text replies. Both streaming preferences control new
 # direct Lite requests, while recorded resends retain their original transport.

@@ -482,6 +482,134 @@ def test_capped_native_feedback_stream_summarizes_a_failed_required_check(tmp_pa
     ]
 
 
+@pytest.mark.parametrize(("boundary", "room"), [
+    (None, True), ("saved", True), ("settled", True), (None, False),
+], ids=["live", "provider-save", "journal-save", "reserved-check-boundary"])
+def test_required_check_recovers_a_cutoff_tool_proposal(tmp_path, monkeypatch, boundary, room):
+    pytest.importorskip("openrouter")
+    from inspect import signature
+
+    from llmcore import LLMCore
+    import wairu
+
+    if "accept_truncated_tool_stream" not in signature(LLMCore.chat).parameters:
+        pytest.skip("Requires llmcore native stream cutoff handling")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "completion", lambda body, answer: stream_response(
+        body, answer, fault="truncated-tool" if isinstance(answer, tuple) and answer[0] == "cutoff" else None,
+        repeat_finish=True,
+    ))
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    source = workspace / "quote.py"
+    verify = workspace / "verify_cutoff.py"
+    verify.write_text(
+        "from pathlib import Path\n"
+        "text = Path('quote.py').read_text()\n"
+        "with Path('verifications').open('a') as out: out.write('check\\n')\n"
+        f"if {replacement.NEW!r} not in text:\n"
+        "    print('The quote still needs a correction')\n"
+        "    raise SystemExit(7)\n"
+        "print('Verified the small edit')\n",
+        encoding="utf-8",
+    )
+    command = shlex.join([sys.executable, "-B", verify.name])
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests) - 1
+            if step == 0:
+                return "failed-check", "run_command", {"command": command}
+            assert "The quote still needs a correction" in json.dumps(
+                replacement.native_feedback(body["messages"], "failed-check"),
+            )
+            if step == 1:
+                return "cutoff", "patch_file", {
+                    "path": "quote.py", "old_string": replacement.OLD, "new_string": "discard this edit",
+                }
+            assert not replacement.native_feedback(body["messages"], "cutoff")
+            assert "discard this edit" not in json.dumps(body["messages"])
+            if not room:
+                assert step == 2 and not body.get("tools")
+                return "The verifier failed and the edit remains incomplete."
+            if step == 2:
+                assert any("Wairu discarded it" in (row.get("content") or "") for row in body["messages"])
+                assert "patch_file" in {tool["function"]["name"] for tool in body["tools"]}
+                return "small-edit", "patch_file", {
+                    "path": "quote.py", "old_string": replacement.OLD, "new_string": replacement.NEW,
+                }
+            if step == 3:
+                assert replacement.native_feedback(body["messages"], "small-edit")
+                return "passed-check", "run_command", {"command": command}
+            assert step == 4 and "Verified the small edit" in json.dumps(
+                replacement.native_feedback(body["messages"], "passed-check"),
+            )
+            return "The correction passed the verifier."
+
+    program = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add
+async def interrupt(self, kind, key, **body):
+    cutoff = kind == 'attempt.settled' and body.get('retry_truncated_tool_stream')
+    if cutoff and os.environ['CUTOFF_BOUNDARY'] == 'saved':
+        os._exit(73)
+    await add(self, kind, key, **body)
+    if cutoff:
+        os._exit(73)
+CodingReceipts.add = interrupt
+main()
+"""
+    with replacement.serve(script := Script()) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+        ))
+        base = ["--config", str(profile), "--model", f"openrouter:{MODEL}", "--engine", "lite",
+                "--allowed-tools", "patch_file,run_command", "--tool-scope", "patch_file,run_command",
+                "--output-format", "jsonl"]
+        launch = [*base, "--require-check", command, "--reserve-check-round", "--max-tool-rounds",
+                  "6" if room else "3", "--pin-task", "-p", "Correct the quote and verify the edit."]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+
+        def cli(argv, expected):
+            result = subprocess.run(argv, cwd=workspace, env=env, text=True, capture_output=True, timeout=55)
+            assert result.returncode == expected, (result.stdout[-1500:], result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        if boundary:
+            env["CUTOFF_BOUNDARY"] = boundary
+            cli([sys.executable, "-B", "-c", program, *launch], 73)
+            [turn] = journal.streams(str(workspace), "coding")
+            assert len(script.requests) == 2 and source.read_text() == replacement.ORIGINAL
+            assert (workspace / "verifications").read_text() == "check\n"
+            profile.write_text(profile.read_text().replace(
+                "[wairu.protocol]\n", "[wairu.protocol]\nretry_truncated_tool_proposal=false\n",
+            ))
+            frames = cli([str(entry), *base, "--resume-turn", turn["id"]], 0)
+        else:
+            frames = cli([str(entry), *launch], 0 if room else 8)
+        [cutoff] = [row for row in frames if row["type"] == "model.settled" and row.get("truncated_tool_stream")]
+        assert cutoff["step"] == 1 and bool(cutoff.get("retry_truncated_tool_stream")) is room
+        assert not any(row.get("call_id") == "cutoff" for row in frames)
+        final = frames[-1]["result"]
+        assert bool(final.get("truncated_tool_stream")) is not room
+        assert final["required_check"]["status"] == ("passed" if room else "failed")
+    assert len(script.requests) == (5 if room else 3) and not script.failures
+    assert source.read_text() == (replacement.EXPECTED if room else replacement.ORIGINAL)
+    assert (workspace / "verifications").read_text() == "check\n" * (2 if room else 1)
+
+
 @pytest.mark.parametrize("fault,check_exit", [
     ("valid", 7), ("rejected", 7), ("missing-terminal", 7), ("rejected", 0),
 ])

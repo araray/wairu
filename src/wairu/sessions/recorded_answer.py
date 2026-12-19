@@ -43,7 +43,7 @@ def recorded_answer_attempt(turn, *, category="coding", allow_closed=False):
             or check_follows_rejected_proposal(turn, turn.check_reminder_step)):
         return None
     saved = turn.steps.get(step)
-    if saved is not None and (saved["calls"] or saved.get("tool_round_rejected")):
+    if saved is not None and (saved["calls"] or saved.get("tool_round_rejected") or saved.get("retry_truncated_tool_stream")):
         return None
     if any(turn.call_key(number, call["id"]) not in turn.results
            for number, row in turn.steps.items() for call in row["calls"]):

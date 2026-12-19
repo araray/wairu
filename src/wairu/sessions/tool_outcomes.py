@@ -243,7 +243,10 @@ FINDINGS_SYNTHESIS_REDRAFT = (
 )
 LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY = 1
 OUTPUT_LIMIT_REDRAFT_POLICY = 2
-OUTPUT_LIMIT_REDRAFT_POLICIES = (LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_REDRAFT_POLICY)
+OUTPUT_LIMIT_TOOL_RETRY_POLICY = 3
+OUTPUT_LIMIT_REDRAFT_POLICIES = (
+    LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_TOOL_RETRY_POLICY,
+)
 LEGACY_OUTPUT_LIMIT_REDRAFT = (
     "The previous answer was cut off by the model's output limit. "
     "Write a shorter, complete answer using the settled results already in this conversation. "
@@ -257,6 +260,12 @@ OUTPUT_LIMIT_REDRAFT = (
 )
 OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is incomplete."
 TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool proposal. The turn is incomplete."
+TRUNCATED_TOOL_RETRY_PROMPT = (
+    "The previous native tool proposal hit the output limit. Wairu discarded it and ran none of its tools. "
+    "Continue the existing task with one small native tool call for the next necessary action. "
+    "For an edit, change only the relevant lines. Use the settled results already in this turn. "
+    "Leave earlier completed effects in place."
+)
 FOCUSED_ANCHOR_READ = "focused_anchor_read"
 FOCUSED_REVISION_READ = "focused_revision_read"
 TOOL_APPROVAL_PENDING = "approval_pending"
@@ -462,6 +471,13 @@ def reasoning_tokens_from_config(section: object, output_limit: int | None) -> i
     return value
 
 
+def output_limit_redraft_from_config(section: object, *, required_check: bool) -> int:
+    retry = section.get("retry_truncated_tool_proposal", True) if isinstance(section, dict) else True
+    if type(retry) is not bool:
+        raise ValueError("wairu.protocol.retry_truncated_tool_proposal must be a boolean")
+    return OUTPUT_LIMIT_TOOL_RETRY_POLICY if required_check and retry else OUTPUT_LIMIT_REDRAFT_POLICY
+
+
 def offload_shell_feedback_from_config(section: object) -> int | None:
     policy = section.get("offload_shell_feedback", False) if isinstance(section, dict) else False
     if type(policy) is not bool:
@@ -575,7 +591,8 @@ def rejected_proposal_notice(result: dict) -> str | None:
 def output_limited_answer(step: dict) -> bool:
     finish = step.get("stream_finish_reason") or step.get("buffered_finish_reason")
     return (finish == "length" and not step.get("calls")
-            and not step.get("tool_round_rejected") and not step.get("tool_rejection"))
+            and not step.get("tool_round_rejected") and not step.get("tool_rejection")
+            and not step.get("retry_truncated_tool_stream"))
 
 
 def empty_tool_synthesis(step: dict, limit: int | None, *, recognize_cutoff: bool = False) -> bool:
@@ -598,7 +615,7 @@ def final_redraft_prompt(step: dict, *, output_redraft_policy: int | None, empty
     if findings and (output_limited_answer(step) or empty_tool_synthesis(step, empty_limit)):
         return FINDINGS_SYNTHESIS_REDRAFT
     if output_limited_answer(step):
-        if output_redraft_policy == OUTPUT_LIMIT_REDRAFT_POLICY:
+        if output_redraft_policy in (OUTPUT_LIMIT_REDRAFT_POLICY, OUTPUT_LIMIT_TOOL_RETRY_POLICY):
             return OUTPUT_LIMIT_REDRAFT
         if output_redraft_policy == LEGACY_OUTPUT_LIMIT_REDRAFT_POLICY:
             return LEGACY_OUTPUT_LIMIT_REDRAFT
