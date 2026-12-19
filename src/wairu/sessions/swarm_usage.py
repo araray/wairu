@@ -27,7 +27,7 @@ from wairu.sessions.spending import BudgetLedger, format_usd, managed_charge_opt
 from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start
-from wairu.sessions.swarm_routes import MemberRoute
+from wairu.sessions.swarm_routes import MemberRoute, manifest_routes
 from wairu.sessions.swarm_scheduling import worker_request_waited_without_dispatch
 from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_worker_provider_usage
 from wairu.sessions.swarm_submissions import operator_admission
@@ -122,10 +122,31 @@ def _pool_input_refusal(body):
     }
 
 
-def _ledger_rows(db, receipt, budget, starts):
+def _ledger_route(quote, admitted):
+    route = _route(quote)
+    tariff = route.get("provider")
+    instance, model = route.get("configured_instance"), route.get("model")
+    provider = tariff
+    # A card's pricing namespace can be the instance name. Recover the
+    # adapter from the saved admission so old holds group with later replies.
+    if isinstance(admitted, MemberRoute) and instance is not None:
+        if (instance, model) == (admitted.instance, admitted.model) and tariff in (instance, admitted.provider):
+            provider = admitted.provider
+    elif isinstance(admitted, CodingPool):
+        for offer in admitted.offers:
+            if (instance, model, tariff) == (offer["instance"], offer["model"], offer["quote"]["provider"]):
+                provider = offer["provider"]
+                break
+    if provider != tariff:
+        route.update(provider=provider, tariff_provider=tariff)
+    return route
+
+
+def _ledger_rows(db, receipt, manifest, starts):
     prefix = f"swarm/{receipt.id}/"
     ledger = BudgetLedger(receipt.journal, receipt.workspace)
-    for row in ledger.status_in(db, budget, attempts=True, owner_prefix=prefix)["attempts"]:
+    routes = manifest_routes(manifest)
+    for row in ledger.status_in(db, manifest["budget_id"], attempts=True, owner_prefix=prefix)["attempts"]:
         match = _OWNER.fullmatch(row["owner"].removeprefix(prefix))
         if not match:
             raise ValueError("Invalid swarm spending owner")
@@ -136,7 +157,8 @@ def _ledger_rows(db, receipt, budget, starts):
         yield {
             "member": member, "generation": generation, "source": "ledger",
             "id": row["id"], "batch_start_sequence": starts[member, generation]["sequence"], "state": state,
-            **_route(row["quote"]), "ceiling": row["ceiling"], "settled": row["settled"],
+            **_ledger_route(row["quote"], routes[member - 1] if routes else None),
+            "ceiling": row["ceiling"], "settled": row["settled"],
             "held": row["ceiling"] if state in _HELD else 0,
             "unconfirmed_hold": row["ceiling"] if state in _UNCONFIRMED else 0,
             "usage": _token_pair((row["receipt"] or {}).get("usage"), "prompt_tokens", "completion_tokens"),
@@ -167,7 +189,7 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                   include_unobserved=False):
     journal, workspace = receipt.journal, receipt.workspace
     spending = BudgetLedger(journal, workspace)
-    ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest["budget_id"], starts)}
+    ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest, starts)}
     unsent_phases = []
     for ordinal, origin, _, stream, _, worker in turns:
         managed = isinstance(worker.route, MemberRoute) and worker.route.openrouter_quote is not None
@@ -281,8 +303,6 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                         db, manifest["budget_id"], worker.owner(generation), spend["attempt"], spend["model"],
                         {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}, quote=offer["quote"],
                     )
-                    if charge.get("provider") != serving_provider:
-                        charge.update(provider=serving_provider, tariff_provider=offer["quote"]["provider"])
                 charge.update(turn_id=stream, start_sequence=start["seq"], step=body["step"])
                 if worker.engine is not None:
                     charge.update(phase_state=_BUFFERED_END[kind], end_sequence=event["seq"])
@@ -870,6 +890,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
             label += f" · {route}:{row.get('model', 'default')}"
         if row["source"] == "ledger":
             label += f" · {row['id']}"
+            if tariff := row.get("tariff_provider"):
+                label += f" · tariff {tariff}"
             if row["settled"] is not None:
                 label += f" · {format_usd(row['settled'])} settled"
             if row["held"]:
