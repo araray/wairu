@@ -88,7 +88,11 @@ _DARWIN_READ_DECISION_OFFSET = 256
 _DARWIN_READ_POST_HOOK_OFFSET = 512
 _DARWIN_UNITTEST_OUTPUT_OFFSET = 1024
 _DARWIN_LIVE_SOURCE_OFFSET = 2048
-_DARWIN_READ_OFFSETS = _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET | _DARWIN_LIVE_SOURCE_OFFSET
+_DARWIN_UNVERIFIED_HISTORY_OFFSET = 4096
+_DARWIN_READ_OFFSETS = (
+    _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET | _DARWIN_LIVE_SOURCE_OFFSET
+    | _DARWIN_UNVERIFIED_HISTORY_OFFSET
+)
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
@@ -465,6 +469,12 @@ class DarwinRecording:
 
                 if config.get("retire_stale_tool_sources") is not True or not valid_live_limits(config["live_source_limits"]):
                     raise ValueError("Invalid recorded Darwin live source policy.")
+            from wairu.sessions.darwin_source_history import withhold_unverified_history
+
+            if bool(body["version"] & _DARWIN_UNVERIFIED_HISTORY_OFFSET) != withhold_unverified_history(
+                config, live_checks=checks_sources,
+            ):
+                raise ValueError("The Darwin recording version and unverified history policy disagree.")
             from wairu.sessions.darwin_workspace_search import SEARCH_POLICY, search_history_enabled
 
             if SEARCH_POLICY in config:
@@ -1078,6 +1088,10 @@ class DarwinRecording:
             version += _DARWIN_READ_POST_HOOK_OFFSET
         if "live_source_limits" in body.get("darwin_config", {}):
             version += _DARWIN_LIVE_SOURCE_OFFSET
+        from wairu.sessions.darwin_source_history import UNVERIFIED_HISTORY_POLICY
+
+        if body.get("darwin_config", {}).get(UNVERIFIED_HISTORY_POLICY) is True:
+            version += _DARWIN_UNVERIFIED_HISTORY_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

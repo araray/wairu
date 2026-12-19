@@ -14994,6 +14994,15 @@ new turns. `source_live_max_bytes` and `source_live_max_paths` under
 disable live checks for new turns. Existing turns keep their recorded
 budget.
 
+Set `[wairu.darwin].withhold_unverified_restored_sources = true` to
+require a successful revision check before a resumed turn reuses a saved
+numbered read, plain read or `grep` match in its decision history. If the
+check cannot complete, Darwin sees an unavailable-source notice and can
+read the file again with the current tool grants. A newly performed read
+can still supply evidence when the full file exceeds the check budget.
+The setting defaults to false, requires live checks and applies to new
+recorded turns in either terminal and in headless mode.
+
 Recorded Darwin also rechecks verified workspace `search_code` hits
 and dependency relationships before a new model request. A changed
 hit gets a current read cursor. A changed or shadowed dependency

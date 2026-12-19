@@ -2699,10 +2699,14 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
     ("headless", "numbered-delete-external"), ("headless", "numbered-repeat-external"),
     ("headless", "search-external"), ("interactive", "search-external"),
     ("headless", "search-dependency-external"),
+    ("headless", "numbered-unverified-external"), ("interactive", "numbered-unverified-external"),
+    ("headless", "numbered-preserve-external"), ("headless", "grep-unverified-external"),
+    ("headless", "plain-unverified-external"),
 ], ids=["numbered-headless", "numbered-interactive", "plain-headless", "plain-interactive", "plain-recovered",
         "grep-lines", "grep-grouped", "grep-recovered", "external-headless", "external-avui",
         "external-plain", "external-grep", "external-observe", "external-delete", "external-repeat",
-        "external-search", "external-search-avui", "external-search-dependency"])
+        "external-search", "external-search-avui", "external-search-dependency", "unverified-headless",
+        "unverified-avui", "unverified-legacy", "unverified-grep", "unverified-plain"])
 def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_path, monkeypatch, surface, reader):
     import select
 
@@ -2718,6 +2722,8 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
     recover_read = reader.endswith("-recovered")
     deleted = reader == "numbered-delete-external"
     repeat = reader == "numbered-repeat-external"
+    withhold_unverified = "-unverified-" in reader
+    exhaust_source_budget = withhold_unverified or "-preserve-" in reader
     test_reflection = external and reader == "numbered-external" and not interactive
     retain_raw = recover_read or recover_observe or (grep and external)
     if interactive:
@@ -2823,6 +2829,31 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
                 if recover_read:
                     edited.write_bytes(original_bytes)
             return "edit", "patch_file", {"path": edited.name, "old_string": old, "new_string": new}
+        if exhaust_source_budget:
+            assert step == reread_step
+            if not withhold_unverified:
+                assert old in result and "source_state" not in result
+                return f"Final Answer: {final}"
+            assert old not in json.dumps(read) and nearby not in result
+            marker = {"path": str(edited), "source_state": "unavailable"}
+            report = json.loads(result)
+            if plain:
+                assert report == marker
+                [unaffected] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "neighbor"]
+                assert other in unaffected["tool_result"]["content"]
+            elif grep:
+                assert report["source_verification_incomplete"] and report["rerun_search"]
+                assert report["unverified_or_superseded_files"] == [marker]
+                assert "next_search" not in report
+                assert other in result or report["read_again"][0]["path"] == str(neighbor)
+            else:
+                changed, unaffected = report["results"]
+                assert changed == marker
+                assert other in json.dumps(unaffected) or unaffected["read_again"]["path"] == str(neighbor)
+            assert "read_current" not in result
+            if plain:
+                return "current", "read_file", {"path": edited.name}
+            return "current", "read_file_lines", {"path": edited.name, "limit": 1}
         assert "source_revision_superseded" in result, "Darwin carried stale source through the edit"
         assert old not in json.dumps(read)
         if plain:
@@ -2908,7 +2939,9 @@ main()
         batch = "\n[wairu.plugins.files]\nbatch_reads = true\n"
         if search:
             batch += '\n[wairu.plugins.semantiscan]\nenabled = true\nstrategy = "lexical"\n'
-        profile.write_text(before + batch)
+        source_budget = "source_live_max_bytes = 4096\n" if exhaust_source_budget else ""
+        policy = f"withhold_unverified_restored_sources = {str(withhold_unverified).lower()}\n" if exhaust_source_budget else ""
+        profile.write_text(before + source_budget + policy + batch)
         entry = Path(sys.executable).with_name("wairu")
         common = ["--config", str(profile)]
         initial_env = {**env, "STOP_AFTER_COMPLETED_READ": str(edit_step)} if external else env
@@ -2960,6 +2993,9 @@ main()
                 edited.unlink()
             else:
                 edited.write_bytes(original_bytes.replace(old.encode(), new.encode()))
+                if exhaust_source_budget:
+                    with edited.open("ab") as stream:
+                        stream.write(b"padding beyond the source check budget\n" * 300)
         if dependency:
             assert edited.read_bytes() == original_bytes
         else:
@@ -2967,7 +3003,9 @@ main()
         option = "retire_whole_file_sources" if plain else "retire_grep_sources" if grep else "retire_stale_tool_sources"
         if search:
             option = "retire_workspace_search_sources"
-        profile.write_text(before + f"{option} = false\n" + ("source_live_max_paths = 0\n" if external else "") + batch)
+        resume_policy = "withhold_unverified_restored_sources = false\n" if exhaust_source_budget else ""
+        profile.write_text(before + f"{option} = false\n" + ("source_live_max_paths = 0\n" if external else "")
+                           + resume_policy + batch)
         if interactive:
             with Peer([str(entry), *command], env, workspace, 75, tmp_path / "resumed.log") as peer:
                 peer.terminal(b"Enter sends")
@@ -2981,7 +3019,8 @@ main()
             )
             assert (code, expired) == (0, False), (provider.failures, output, error)
             assert final.encode() in output
-        assert not provider.failures and seen == list(range(reread_step + (1 if deleted else 2 + int(repeat))))
+        finish_steps = 1 if deleted or (exhaust_source_budget and not withhold_unverified) else 2 + int(repeat)
+        assert not provider.failures and seen == list(range(reread_step + finish_steps))
         if recover_observe:
             assert len(observations) >= 2
 

@@ -30,6 +30,7 @@ PLAIN_SOURCE_POLICY = "retire_whole_file_sources"
 GREP_SOURCE_POLICY = "retire_grep_sources"
 PLAIN_READER = "read_file"
 LIVE_SOURCE_LIMITS = "live_source_limits"
+UNVERIFIED_HISTORY_POLICY = "withhold_unverified_restored_sources"
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CURSOR_INTS = {"offset": 1, "column_offset": 0, "limit": 1, "max_chars": 1}
@@ -67,6 +68,13 @@ def darwin_live_source_limits(config, cycle, source_history):
     if source_history and getattr(cycle, "supports_prompt_source_checks", False) is True:
         return live_limits(config, scope="source", section="wairu.darwin")
     return None
+
+
+def withhold_unverified_history(config, *, live_checks):
+    enabled = config.get(UNVERIFIED_HISTORY_POLICY, False)
+    if type(enabled) is not bool or (enabled and not live_checks):
+        raise ValueError(f"[wairu.darwin].{UNVERIFIED_HISTORY_POLICY} requires a boolean and live source checks.")
+    return enabled
 
 
 def _decode(text):
@@ -214,6 +222,9 @@ class DarwinSourceHistory:
         self._source_revisions = {}
         rows = recording.extra.get(SOURCE_HISTORY, ())
         self._reads = {row["iteration"]: row for row in rows if row["tool"] in self._readers}
+        withhold = withhold_unverified_history(config, live_checks=bool(self._limits))
+        self._restored_reads = frozenset(self._reads) if withhold else frozenset()
+        self._unverified_paths = set()
         # Filter a full saved page before applying the model's history excerpt limit.
         self._search_results = {}
         if self._readers & {"grep", SEARCH}:
@@ -229,7 +240,7 @@ class DarwinSourceHistory:
 
     @property
     def checks_live_sources(self):
-        return bool(self._limits and self._resolvers)
+        return bool(self._limits and (self._resolvers or self._restored_reads))
 
     def bind_plain(self, state, call, result, source):
         """Bind the local reader's bytes to the result returned by ToolManager."""
@@ -305,7 +316,7 @@ class DarwinSourceHistory:
         except (OSError, RuntimeError, ValueError):
             return False
 
-    def _snapshot_sources(self, reads):
+    def _snapshot_sources(self, reads, *, restored=False):
         checks = LiveSourceChecks(self._root, self._limits, self._allowed_live_read)
         revisions, superseded, searches = {}, set(), {}
         for read in reads:
@@ -321,7 +332,10 @@ class DarwinSourceHistory:
                     continue
                 path = Path(cursor["path"])
                 revision = checks.revision(read["tool"], path.relative_to(self._root).as_posix())
-                if revision != "unavailable":
+                if revision == "unavailable":
+                    if restored and read["iteration"] in self._restored_reads:
+                        observed[cursor["path"]] = revision
+                else:
                     observed[cursor["path"]] = revision
                     if revision != cursor["expected_revision"]:
                         superseded.add(cursor["path"])
@@ -329,10 +343,11 @@ class DarwinSourceHistory:
                 revisions[read["iteration"]] = observed
         return revisions, superseded, searches
 
-    def _check_read_scope(self, state, revisions, superseded, searches):
-        current = {path: revision for row in revisions.values() for path, revision in row.items()}
+    def _check_read_scope(self, state, revisions, superseded, searches, *, newly_unverified=False):
+        current = {path: revision for row in revisions.values() for path, revision in row.items()
+                   if revision != "unavailable"}
         edges = {(number, rank, position) for number, update in searches.items() for rank, position in update.positions}
-        if edges - self._superseded_edges or any(
+        if newly_unverified or edges - self._superseded_edges or any(
             self._source_revisions.get(path) != revision for path, revision in current.items()
             if path in self._source_revisions or path in superseded
         ):
@@ -346,9 +361,16 @@ class DarwinSourceHistory:
             self._live_revisions = {}
             self._live_searches = {}
             self._source_revisions = {}
+            self._unverified_paths.clear()
             return
-        revisions, superseded, searches = await asyncio.to_thread(self._snapshot_sources, reads)
-        self._source_revisions = self._check_read_scope(state, revisions, superseded, searches)
+        revisions, superseded, searches = await asyncio.to_thread(self._snapshot_sources, reads, restored=True)
+        unverified = {(number, path) for number, row in revisions.items()
+                      for path, revision in row.items() if revision == "unavailable"}
+        newly_unverified = bool(unverified - self._unverified_paths)
+        self._unverified_paths = unverified
+        self._source_revisions = self._check_read_scope(
+            state, revisions, superseded, searches, newly_unverified=newly_unverified,
+        )
         self._live_revisions = revisions
         self._live_searches = searches
 
@@ -395,6 +417,7 @@ class DarwinSourceHistory:
 
     def _project_read(self, summary, result, read, current, live, bound, *, search=None):
         cursors, tool = read["cursors"], read["tool"]
+        unverified = "unavailable" in live.values()
         if tool == "grep":
             raw = self._search_results.get(read["iteration"], result.get("content", ""))
             return _project_grep(summary, result, read, raw, current, bound, live=live)
@@ -409,7 +432,8 @@ class DarwinSourceHistory:
         if not any(markers):
             return summary
         if tool != "read_file_ranges":
-            return _project_summary(summary, result, json_line(markers[0]), bound, source="file")
+            return _project_summary(summary, result, json_line(markers[0]), bound, source="file",
+                                    unverified=unverified)
         fallback = {"results": [marker or ({"read_again": cursor} if cursor else {"range_result_unavailable": True})
                                 for cursor, marker in zip(cursors, markers, strict=True)]}
         text = json_line(fallback)
@@ -418,7 +442,7 @@ class DarwinSourceHistory:
             projected = {**payload, "results": [marker or page for page, marker in zip(payload["results"], markers, strict=True)]}
             if len(rendered := json_line(projected)) <= bound:
                 text = rendered
-        return _project_summary(summary, result, text, bound, source="numbered")
+        return _project_summary(summary, result, text, bound, source="numbered", unverified=unverified)
 
 
 def _cursor_marker(cursor, through, current, live):
@@ -438,11 +462,16 @@ def _cursor_marker(cursor, through, current, live):
 
 def _project_grep(summary, result, read, raw, current, bound, *, live=None):
     payload = _decode(raw) if contract_digest(raw) == read["digest"] else None
-    projected = project_grep_sources(read["cursors"], payload, read["through"], current, live or {}, bound=bound)
-    return _project_summary(summary, result, json_line(projected), bound, source="grep") if projected else summary
+    live = live or {}
+    unverified = "unavailable" in live.values()
+    projected = project_grep_sources(read["cursors"], payload, read["through"], current, live, bound=bound,
+                                     unverified=unverified)
+    if projected is None:
+        return summary
+    return _project_summary(summary, result, json_line(projected), bound, source="grep", unverified=unverified)
 
 
-def project_grep_sources(cursors, payload, through, current, live, *, bound=None):
+def project_grep_sources(cursors, payload, through, current, live, *, bound=None, unverified=False):
     """Keep unchanged matches and drop the continuation of a superseded page."""
     superseded, retained = {}, []
     for cursor in cursors:
@@ -456,10 +485,14 @@ def project_grep_sources(cursors, payload, through, current, live, *, bound=None
 
     # The old continuation depends on the original ordered match prefix.
     affected = list(superseded.values())
-    metadata = {"rerun_search": True, "superseded_files": affected}
-    if bound is not None:
+    if unverified:
+        metadata = {"source_verification_incomplete": True, "unverified_or_superseded_files": affected,
+                    "rerun_search": True}
+    elif bound is not None:
         # Preserve the existing recorded foreground encoding on replay.
         metadata = {"superseded_files": affected, "rerun_search": True}
+    else:
+        metadata = {"rerun_search": True, "superseded_files": affected}
     if payload is not None:
         field, rows = _grep_rows(payload)
         kept = [row for row in rows if (row["file"], row["revision"]) not in superseded]
@@ -471,17 +504,19 @@ def project_grep_sources(cursors, payload, through, current, live, *, bound=None
             return projected
     fallback = metadata | {"read_again": retained}
     if bound is not None and len(json_line(fallback)) > bound:
-        return _bounded_grep_coordinates(affected, retained, bound)
+        return _bounded_grep_coordinates(affected, retained, bound, unverified=unverified)
     return fallback
 
 
-def _bounded_grep_coordinates(affected, retained, bound):
-    signal = {"source_revision_superseded": True, "rerun_search": True}
-    summary = {**signal, "superseded_files": [], "read_again": [], "omitted_file_coordinates": True}
+def _bounded_grep_coordinates(affected, retained, bound, *, unverified=False):
+    state = "source_verification_incomplete" if unverified else "source_revision_superseded"
+    files = "unverified_or_superseded_files" if unverified else "superseded_files"
+    signal = {state: True, "rerun_search": True}
+    summary = {**signal, files: [], "read_again": [], "omitted_file_coordinates": True}
     remaining = bound - len(json_line(summary))
     if remaining <= 0:
         return signal
-    for field, candidates in (("superseded_files", affected), ("read_again", retained)):
+    for field, candidates in ((files, affected), ("read_again", retained)):
         selected = summary[field]
         for cursor in candidates:
             size = len(json_line(cursor)) + bool(selected)
@@ -491,14 +526,21 @@ def _bounded_grep_coordinates(affected, retained, bound):
     return summary
 
 
-def _project_summary(summary, result, text, bound, *, source):
+def _project_summary(summary, result, text, bound, *, source, unverified=False):
+    truncated = len(text) > bound
+    if unverified and truncated:
+        # Keep a complete marker even when long paths cannot fit. The action still identifies the original tool.
+        marker = json_line({"source_verification_incomplete": True})
+        text = marker if len(marker) <= bound else ""
     observation = summary.get("observation")
     if observation is not None:
         note = f"The working copy superseded {source} evidence. The tool result carries the available read coordinates."
+        if unverified:
+            note = "Some source revisions could not be checked. Reopen the affected evidence before relying on it."
         observation = {**observation, "content": note[:bound], "truncated": len(note) > bound,
                        "matches_expectation": None, "insights": [], "follow_up_needed": True}
     reflection = summary.get("reflection")
     if reflection is not None:
         reflection = {**reflection, "next_focus": None}
-    return {**summary, "tool_result": {**result, "content": text[:bound], "truncated": len(text) > bound},
+    return {**summary, "tool_result": {**result, "content": text[:bound], "truncated": truncated},
             "observation": observation, "reflection": reflection}

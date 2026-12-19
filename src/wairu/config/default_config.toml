@@ -234,6 +234,8 @@ repl_history_bytes = 8192
 # Bounds for each live Darwin source check. Either zero disables the live checks on new turns.
 # source_live_max_bytes = 8388608
 # source_live_max_paths = 64
+# When resuming a recorded turn, replace unchecked restored numbered, plain and grep history with a notice.
+# withhold_unverified_restored_sources = false
 # Advertise grouped patches in recorded Darwin terminal turns. Defaults to repl_observe_file_edits.
 # repl_grouped_patches = true
 # Advertise revision-pinned patch_files in recorded headless Darwin when its tool policy approves it.

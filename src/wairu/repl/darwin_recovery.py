@@ -345,10 +345,12 @@ async def start_recorded_darwin(
     darwin_config["repl_observe_file_edits"] = observe_edits
     from wairu.sessions.darwin_source_history import (
         LIVE_SOURCE_LIMITS,
+        UNVERIFIED_HISTORY_POLICY,
         darwin_live_source_limits,
         grep_source_history_enabled,
         plain_source_history_enabled,
         source_history_enabled,
+        withhold_unverified_history,
     )
     from wairu.sessions.darwin_workspace_search import SEARCH_POLICY, search_history_enabled
 
@@ -357,6 +359,8 @@ async def start_recorded_darwin(
     darwin_config["retire_grep_sources"] = grep_source_history_enabled(cfg, darwin_config["retire_stale_tool_sources"])
     if source_limits := darwin_live_source_limits(cfg, cycle, darwin_config["retire_stale_tool_sources"]):
         darwin_config[LIVE_SOURCE_LIMITS] = source_limits
+    if withhold_unverified_history(cfg, live_checks=bool(source_limits)):
+        darwin_config[UNVERIFIED_HISTORY_POLICY] = True
     darwin_config[SEARCH_POLICY] = search_history_enabled(cfg, bool(source_limits))
     grouped = cfg.get("repl_grouped_patches", observe_edits)
     if type(grouped) is not bool or (grouped and not observe_edits):
