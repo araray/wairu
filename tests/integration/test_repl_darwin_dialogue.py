@@ -6,6 +6,7 @@ import shlex
 import sys
 import time
 from pathlib import Path
+from select import select
 
 import pytest
 
@@ -974,12 +975,13 @@ main()
 """]
 
         def settled(peer, expected):
-            peer.terminal(expected.encode())
             while peer.process.poll() is None and time.monotonic() < peer.deadline:
                 latest = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
                 if latest and latest[0]["response"] == expected:
+                    peer.visible(expected)
                     return latest[0]["turn_id"]
-                time.sleep(0.05)
+                if select([peer.output], [], [], 0.05)[0]:
+                    peer.read("settled dialogue")
             pytest.fail("The recorded response did not settle")
 
         def exchange(peer, prompt, expected):
@@ -988,7 +990,8 @@ main()
             peer.send(prompt.encode() + b"\r")
             return settled(peer, expected)
 
-        with Peer([*entry, *command, "--engine", "darwin"], env, workspace, 180, tmp_path / "darwin.log") as peer:
+        with Peer([*entry, *command, "--engine", "darwin"], env, workspace, 180, tmp_path / "darwin.log",
+                  screen=True) as peer:
             peer.terminal(b"Enter sends")
             source_turn = exchange(peer, origin, first)
             exchange(peer, filler, unrelated)
@@ -1007,16 +1010,20 @@ main()
             peer.send(b"/context Inspect an earlier decision.\r")
             peer.terminal(b"recall_conversation")
             peer.send(later.encode() + b"\r")
-            while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
-                time.sleep(0.05)
-            assert barrier.exists(), provider.failures
+            while peer.process.poll() is None and time.monotonic() < peer.deadline:
+                if barrier.exists() and barrier.stat().st_size:
+                    break
+                if select([peer.output], [], [], 0.05)[0]:
+                    peer.read("saved history range")
+            assert barrier.exists() and barrier.stat().st_size, provider.failures
             peer.kill()
         assert seen == {vague}
 
         with profile.open("a") as stream:
             stream.write("\n[wairu.history]\nlookup = false\n")
         continuation = [*entry, *lite, "--resume-turn", barrier.read_text()]
-        with Peer(continuation, env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "lite-resumed.log") as peer:
+        with Peer(continuation, env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "lite-resumed.log",
+                  screen=True) as peer:
             settled(peer, lite_answer)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
