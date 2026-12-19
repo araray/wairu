@@ -8556,6 +8556,13 @@ original results in the operator's memo. Preview the evidence with this
 option before approval. The saved brief keeps the same scope on resume
 or when a named poll reuses its evidence.
 
+In the AVUI Council brief, select **Swarm report delivery** to switch to
+**checked excerpts only**, or start the draft with
+`/council ask --finding BATCH:MEMBER@GENERATION --swarm-passages-only`.
+Use **Browse checked quotations** on a selected finding to grant its
+excerpt to a voter. The picker requires a quotation grant before it
+previews that delivery mode.
+
 A blind council from a budgeted swarm uses that swarm's spending limit.
 The AVUI brief and CLI roster preview show the inherited budget. You can
 omit `--budget` or pass the source budget explicitly. Council seats and the

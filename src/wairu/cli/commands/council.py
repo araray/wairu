@@ -293,11 +293,10 @@ def draft_swarm_findings(batch, members, findings):
     return batch, {row["id"].replace("/", ":", 1): row for row in rows}, budget
 
 
-def read_swarm_evidence(
+def load_swarm_evidence(
     batch: str | None, ordinals: list[int], *, blind: bool = False, saved: list[str] | None = None,
-    passages_only: bool = False,
 ) -> tuple[dict, str | None]:
-    """Read the selected evidence and its budget from the same swarm snapshot."""
+    """Read the original selected reports and budget for owner review."""
     if saved and (ordinals or not blind):
         raise ValueError("Use --finding with --blind-swarm and without --member.")
     if saved:
@@ -322,17 +321,27 @@ def read_swarm_evidence(
         packet = {"batch_id": batch, "through_seq": through, "members": findings,
                   "provenance": "worker-reported; source freshness unverified"}
         budget = roster.get("budget_id")
+    return packet, budget
+
+
+def read_swarm_evidence(
+    batch: str | None, ordinals: list[int], *, blind: bool = False, saved: list[str] | None = None,
+    passages_only: bool = False,
+) -> tuple[dict, str | None]:
+    if passages_only and not blind:
+        raise ValueError("Reviewing checked passages alone requires blind Swarm findings.")
+    packet, budget = load_swarm_evidence(batch, ordinals, blind=blind, saved=saved)
+    return seal_swarm_evidence(packet, passages_only=passages_only), budget
+
+
+def seal_swarm_evidence(packet: dict, *, passages_only: bool = False) -> dict:
     if passages_only:
-        if not blind or not findings or not all(map(completed_finding, findings)):
+        findings = packet["members"]
+        if not findings or not all(map(completed_finding, findings)):
             raise ValueError("Select completed blind Swarm findings to review only their checked passages.")
-        # Keep the anonymous finding IDs and checked-read attribution on replay.
-        # Replace report text before computing the evidence digest or size.
-        packet["members"] = [{**row, "summary": "Swarm report withheld. See granted source passages."}
-                             for row in findings]
-    return _seal_swarm_packet(packet), budget
-
-
-def _seal_swarm_packet(packet: dict) -> dict:
+        # Preserve original result references and omit report text before sizing.
+        members = [{**row, "summary": "Swarm report withheld. See granted source passages."} for row in findings]
+        packet = {**packet, "members": members}
     encoded = json.dumps(packet, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     if len(encoded) > SWARM_EVIDENCE_BYTES:
         raise ValueError("Review evidence exceeds 64 KiB. Select fewer reports.")
@@ -347,7 +356,7 @@ def _legacy_selected_swarm_packet(packet: dict, *, keep_sequences=False) -> dict
     legacy["members"] = [
         {key: value for key, value in row.items() if key not in omitted} for row in packet["members"]
     ]
-    return _seal_swarm_packet(legacy)
+    return seal_swarm_evidence(legacy)
 
 
 def swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False) -> dict:
@@ -359,21 +368,21 @@ def read_swarm_edit_evidence(selector: str, *, receipt=None):
     from wairu.sessions.council_swarm_edit import freeze_swarm_edit
 
     packet, budget = freeze_swarm_edit(selector, receipt=receipt)
-    return _seal_swarm_packet(packet), budget
+    return seal_swarm_evidence(packet), budget
 
 
 def read_spec_draft_evidence(selector: str):
     from wairu.sessions.council_spec_draft import freeze_spec_draft
 
     packet, budget = freeze_spec_draft(selector)
-    return _seal_swarm_packet(packet), budget
+    return seal_swarm_evidence(packet), budget
 
 
 def read_swarm_draft_evidence(selector: str, *, repair_only=False, paths=()):
     from wairu.sessions.council_swarm_draft import freeze_swarm_draft
 
     packet, budget = freeze_swarm_draft(selector, repair_only=repair_only, paths=paths)
-    return _seal_swarm_packet(packet), budget
+    return seal_swarm_evidence(packet), budget
 
 
 def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm: dict | None = None,
@@ -1704,6 +1713,7 @@ async def consult_options(
             **({"preset": selected.snapshot()} if selected is not None else {}),
             **({"preset_sources": origins} if origins else {}),
             **({"evidence_preview": evidence_preview} if evidence_preview else {}),
+            **({"swarm_passages_only": True} if swarm_passages_only else {}),
         }
     if worktrees is not None:
         try:

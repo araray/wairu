@@ -16,7 +16,8 @@ _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option T
           '[--preset NAME | --roster-from ID|latest | --max-rounds N] [--review-between-rounds] '
           '[--cite SEAT=PATH:FIRST-LAST ...] [--require-citations] '
           '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION[#RECEIPT] ...] '
-          '[--budget ID]. To choose findings before writing the question, use /council ask --finding BATCH:MEMBER@GENERATION. '
+          '[--swarm-passages-only] [--budget ID]. '
+          'To choose findings before writing the question, use /council ask --finding BATCH:MEMBER@GENERATION. '
           'For committed work, use /council ask --worktree ID [--verification SEQ]. '
           'For a checked writer, use /council ask --swarm-draft BATCH/MEMBER@GENERATION[#RESULT] '
           '[--repair-only] [--draft-path PATH ...].')
@@ -32,6 +33,7 @@ DRAFT_OPTIONS = {
     "--swarm-evidence": (1, False, "Select completed findings from a saved swarm"),
     "--member": (1, True, "Choose a worker or a saved generation in the selected swarm"),
     "--finding": (1, True, "Select a saved finding as BATCH:MEMBER@GENERATION[#RECEIPT]"),
+    "--swarm-passages-only": (0, False, "Use checked Swarm excerpts and withhold full reports"),
     "--swarm-draft": (1, False, "Review a checked writer as BATCH/MEMBER@GENERATION[#RESULT]"),
     "--repair-only": (0, False, "Review changes since the failed draft check"),
     "--draft-path": (1, True, "Include an exact changed file in the checked draft review"),
@@ -66,6 +68,7 @@ class CouncilDraft:
     swarm_draft: str | None = None
     repair_only: bool = False
     draft_paths: tuple[str, ...] = ()
+    swarm_passages_only: bool = False
 
 
 def swarm_council_draft(refs):
@@ -88,6 +91,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
     cite, require_citations = (), False
     max_rounds, review_between_rounds = None, False
     swarm_draft, repair_only, draft_paths, checked_question = None, False, (), ""
+    swarm_passages_only = False
     pending_question = False
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -103,6 +107,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
             raise ValueError(_USAGE) from exc
         worktree, base, head = args.worktree, args.base, args.head
         swarm_draft, repair_only = args.swarm_draft, args.repair_only
+        swarm_passages_only = args.swarm_passages_only
         draft_paths = tuple(args.draft_path or ())
         if rest or (args.question is not None and args.question_file is not None):
             raise ValueError(_USAGE)
@@ -110,6 +115,8 @@ def parse_council_draft(text: str) -> CouncilDraft:
             raise ValueError("--repair-only requires --swarm-draft.")
         if draft_paths and not swarm_draft:
             raise ValueError("--draft-path requires --swarm-draft.")
+        if swarm_passages_only and (worktree or swarm_draft):
+            raise ValueError("--swarm-passages-only applies to checked Swarm findings.")
         pending_question = args.question is None and args.question_file is None and bool(args.finding)
         if args.question is None and args.question_file is None and not (worktree or swarm_draft or pending_question):
             raise ValueError(_USAGE)
@@ -179,7 +186,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
         swarm_evidence=batch, members=members, findings=findings, worktree=worktree, base=base, head=head,
         verifications=verifications, cite=cite, require_citations=require_citations,
         max_rounds=max_rounds, review_between_rounds=review_between_rounds,
-        swarm_draft=swarm_draft, repair_only=repair_only, draft_paths=draft_paths,
+        swarm_draft=swarm_draft, repair_only=repair_only, draft_paths=draft_paths, swarm_passages_only=swarm_passages_only,
     )
 
 

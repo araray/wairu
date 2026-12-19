@@ -2913,6 +2913,8 @@ main()
                     )
                 ask = (f'/council ask --preset checked --question "Check the default" '
                        f'--option verified --option "needs review" --finding {batch_id}:{selected}')
+                if computed:
+                    ask += " --swarm-passages-only"
                 terminal = [str(cli), *flags[:2], "run", "--tui-backend", "avui", "--engine", "lite"]
                 trace = tmp_path / "checked-quotations.terminal.log"
                 down = b"\x1b[B"
@@ -2920,8 +2922,19 @@ main()
                 with Peer(terminal, {**env, "TERM": "xterm-256color"}, workspace, 65, trace) as peer:
                     peer.terminal(b"Enter sends")
                     peer.send(ask.encode() + b"\r")
-                    peer.terminal(b"Inspect selected findings")
-                    peer.send(down * 2 + b"\r")
+                    if computed:
+                        peer.terminal(b"checked excerpts only")
+                        peer.send(down * 12 + b"\r")
+                        peer.terminal(b"full summaries")
+                        peer.send(down * 12 + b"\r")
+                        peer.terminal(b"checked excerpts only")
+                        peer.send(down * 5 + b"\r")
+                        peer.terminal(b"Grant a checked Swarm quotation")
+                        assert not script.council_briefs
+                        peer.send(down * 8 + b"\r")
+                    else:
+                        peer.terminal(b"Inspect selected findings")
+                        peer.send(down * 2 + b"\r")
                     peer.terminal(f"Worker {selected}".encode())
                     peer.send(b"\r")
                     peer.terminal(b"Browse checked quotations")
@@ -2954,7 +2967,18 @@ main()
                     assert peer.process.wait(timeout=10) == 0
                 second_send, = [brief for brief in script.council_briefs if brief["source_passages"]]
                 second_withheld, = [brief for brief in script.council_briefs if not brief["source_passages"]]
-                assert second_send["checked_findings"] == received["checked_findings"]
+                if computed:
+                    [checked] = second_send["checked_findings"]
+                    assert checked["finding_id"] == second_send["review_evidence"]["findings"][0]["id"]
+                    assert {k: v for k, v in checked.items() if k != "finding_id"} == {
+                        k: v for k, v in received["checked_findings"][0].items() if k != "finding_id"
+                    }
+                    for brief in (second_send, second_withheld):
+                        assert {finding["summary"] for finding in brief["review_evidence"]["findings"]} == {
+                            "Swarm report withheld. See granted source passages.",
+                        }
+                else:
+                    assert second_send["checked_findings"] == received["checked_findings"]
                 assert second_send["source_passages"] == received["source_passages"]
                 assert "checked_findings" not in second_withheld
         else:

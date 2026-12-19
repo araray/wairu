@@ -29,11 +29,12 @@ from wairu.cli.commands.council import (
     SWARM_EVIDENCE_BYTES,
     CouncilEvidenceChanged,
     interactive_council_client,
+    load_swarm_evidence,
     preview_evidence,
     preview_roster,
     read_swarm_draft_evidence,
     read_swarm_edit_evidence,
-    read_swarm_evidence,
+    seal_swarm_evidence,
     swarm_evidence_rows,
     swarm_finding_quotes,
     swarm_source_grants,
@@ -177,6 +178,7 @@ class CouncilPicker:
         self.cite_findings: set[tuple[int | str, str, str]] = set()
         self.research_grants: dict[str, tuple[str, ...]] = {}
         self.require_citations = False
+        self.swarm_passages_only = False
         self.finding_batch = read_batch
         self.finding_budget = finding_budget
         self.saved_findings = saved_findings is not None
@@ -222,6 +224,7 @@ class CouncilPicker:
         self.read_batch, self.source_ref = prior.read_batch, prior.source_ref
         self.source_workspace = prior.source_workspace
         self.require_citations = prior.require_citations
+        self.swarm_passages_only = prior.swarm_passages_only
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
         self.finding_budget = prior.finding_budget
         self.worker_edit = prior.worker_edit
@@ -841,10 +844,17 @@ class CouncilPicker:
         choices.append((passage_label, self.edit_file_passages))
         if not self.worktree_evidence:
             choices.append((f"Research findings · {len(self.research_grants)} selected", self.research_menu))
+        if self.findings or self.swarm_passages_only:
+            delivery = "checked excerpts only" if self.swarm_passages_only else "full summaries"
+            choices.append((f"Swarm report delivery · {delivery}", self.toggle_swarm_report_delivery))
         title = "Council brief"
         if self.recorded_roster is not None:
             title += f" · roster from {self.recorded_roster.council_id[:8]}"
         self.menu(title, choices)
+
+    def toggle_swarm_report_delivery(self):
+        self.swarm_passages_only = not self.swarm_passages_only
+        self.brief()
 
     def show_worker_edit(self):
         edit = self.worker_edit[1]["edit"]
@@ -1448,6 +1458,8 @@ class CouncilPicker:
             source_budget = None
             budget = self.source_budget or self.budget
             names = [seat.name for seat in seats]
+            if self.swarm_passages_only and not (self.findings and self.cite_findings):
+                raise ValueError("Grant a checked Swarm quotation to a voter before previewing excerpts only.")
             if self.research_grants and self.findings:
                 raise ValueError("Use a separate Council for archived research and blind Swarm findings.")
             if self.swarm_draft:
@@ -1462,7 +1474,7 @@ class CouncilPicker:
             elif self.findings:
                 selected_workers = sorted(self.findings)
                 selected, source_budget = await asyncio.to_thread(
-                    read_swarm_evidence, self.finding_batch, [] if self.saved_findings else selected_workers,
+                    load_swarm_evidence, self.finding_batch, [] if self.saved_findings else selected_workers,
                     blind=True, **({"saved": selected_workers} if self.saved_findings else {}),
                 )
                 qualified = self.saved_findings and any(":" in key for key in selected_workers)
@@ -1483,10 +1495,12 @@ class CouncilPicker:
                     _, checked = await asyncio.to_thread(swarm_source_grants, selected["members"], (), grants, set(names))
                     for grant in grants:
                         args.extend(("--cite-finding", grant))
-                swarm, blind = freeze_blind_swarm(selected)
+                swarm, blind = freeze_blind_swarm(seal_swarm_evidence(selected, passages_only=self.swarm_passages_only))
                 if self.finding_batch is not None:
                     args.extend(("--swarm-evidence", self.finding_batch))
                 args.append("--blind-swarm")
+                if self.swarm_passages_only:
+                    args.append("--swarm-passages-only")
                 for selector in selected_workers:
                     args.extend(("--finding" if self.saved_findings else "--member", str(selector)))
             elif self.worker_edit:
@@ -1646,6 +1660,8 @@ class CouncilPicker:
                 lines.extend(["", "Common voting instructions", report["ballot_instructions"]])
             if blind:
                 lines.append("")
+                if self.swarm_passages_only:
+                    lines.append("Swarm report delivery · checked excerpts only")
                 for source in blind.get("sources") or [blind]:
                     lines.append(f"Blind swarm findings · {source['batch_id']} through #{source['through_seq']}")
                 for row in blind["members"]:

@@ -204,6 +204,11 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
     assert parse_council_draft("--finding a:1@2 --finding b:3@4") == (
         CouncilDraft("", findings=("a:1@2", "b:3@4"))
     )
+    assert parse_council_draft("--finding a:1@2 --swarm-passages-only") == (
+        CouncilDraft("", findings=("a:1@2",), swarm_passages_only=True)
+    )
+    with pytest.raises(ValueError, match="applies to checked Swarm findings"):
+        parse_council_draft("--worktree writer --swarm-passages-only")
     assert parse_council_draft("--question Q --finding a:1@2 --max-rounds 50 --review-between-rounds") == (
         CouncilDraft("Q", findings=("a:1@2",), max_rounds=50, review_between_rounds=True)
     )

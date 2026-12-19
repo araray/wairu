@@ -1981,13 +1981,13 @@ def test_checked_finding_keeps_the_previously_approved_blind_brief(tmp_path, mon
         "id": f"{batch}/1@2", "item": "Private task", "state": "completed",
         "generation": 2, "result_sequence": 4, "summary": "The saved read supports this finding.",
     }
-    old = council._seal_swarm_packet({
+    old = council.seal_swarm_evidence({
         "batch_id": batch, "through_seq": 4, "members": [member],
         "provenance": "worker-reported; source freshness unverified",
     })
     evidence, private = freeze_blind_swarm(old)
     reviewed = council.preview_evidence(evidence, None, blind_swarm=private)["sha256"]
-    current = council._seal_swarm_packet({
+    current = council.seal_swarm_evidence({
         **{key: value for key, value in old.items() if key != "sha256"},
         "members": [{**member, "required_read_receipts": ["b" * 64]}],
     })

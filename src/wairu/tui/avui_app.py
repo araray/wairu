@@ -3527,6 +3527,7 @@ class WairuAvui:
                 picker.budget = initial.budget
                 picker.cite = initial.cite
                 picker.require_citations = initial.require_citations
+                picker.swarm_passages_only = initial.swarm_passages_only
                 if initial.max_rounds is not None:
                     picker.set_rounds(initial.max_rounds)
                 picker.pause_rounds = initial.review_between_rounds
@@ -3589,7 +3590,7 @@ class WairuAvui:
             self._mount_view(picker.root, picker.list, covered=origin[0] if origin is not None else None)
             self.picker = picker
             self._council_origin = origin
-            if preview_draft and picker.question:
+            if preview_draft and picker.question and (not picker.swarm_passages_only or picker.cite_findings):
                 picker.start_preview()
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
@@ -5035,6 +5036,9 @@ class WairuAvui:
         ]
         lines.extend(council_generation_lines(roster.get("generation_policy", {})))
         if swarm := evidence.get("swarm"):
+            passages_only = report.get("swarm_passages_only", False)
+            if passages_only:
+                lines.append("Swarm report delivery · checked excerpts only")
             if edit := swarm.get("edit"):
                 lines.append(f"All voters · worker {edit['member']}@{edit['generation']} · result #{edit['receipt']}"
                              f" · operation {edit['operation']} · {edit['state']}")
@@ -5051,7 +5055,8 @@ class WairuAvui:
                         for row in swarm["members"]
                         if "sources" not in swarm or row["id"].partition("/")[0] == source["batch_id"]
                     )
-                    lines.append(f"All voters · swarm {source['batch_id']} through #{source['through_seq']} · members {members}")
+                    audience = "Selected" if passages_only else "All voters"
+                    lines.append(f"{audience} · swarm {source['batch_id']} through #{source['through_seq']} · members {members}")
             if swarm.get("blind"):
                 lines.append("Blind findings · separate order per seat · attribution in the saved memo")
         if worktree := evidence.get("worktree"):
