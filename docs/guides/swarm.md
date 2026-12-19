@@ -80,6 +80,13 @@ wairu swarm timeline "$batch" --member 2
 wairu swarm usage "$batch" --attempts
 ```
 
+Use `--member N` and `--generation G` to compare a retry with its
+original attempt. An unconfirmed hold stays on the generation that
+incurred it. If a named instance uses its own pricing card, the usage
+report groups the attempts by the saved adapter, instance, and model.
+`--attempts --text` also shows the pricing namespace when it differs
+from the adapter name.
+
 `result` is a human-readable, paged report. `reads` is a JSON page.
 If the read is absent, follow `next_before` and check the member and
 generation. A confirmed receipt shows that the material reached the

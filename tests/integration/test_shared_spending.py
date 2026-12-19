@@ -1412,6 +1412,70 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
         await client.close()
 
 
+@pytest.mark.parametrize("pooled", [False, True], ids=["direct", "pool"])
+async def test_swarm_usage_keeps_instance_tariffs_separate_from_the_adapter(pinned_routes, monkeypatch, pooled):
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
+
+    config, calls = pinned_routes
+    instance, model = "review-lane", "deepseek-fixture"
+    route = f"{instance}/{model}"
+    with config.open("a") as settings:
+        settings.write(f'\n[providers.{instance}]\ntype="deepseek"\n')
+        if pooled:
+            settings.write(f'\n[routing.pools.review]\ntargets=["deepseek:{model}#{instance}"]\n')
+            route = "pool:review"
+
+    register = ProviderManager._load_configured_providers
+
+    def register_alias(manager):
+        register(manager)
+        manager._providers[instance] = DeepSeekProvider({
+            "_instance_name": instance, "api_key": "offline-fixture", "base_url": "https://offline.invalid/v1",
+            "default_model": model, "thinking": "disabled",
+        })
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", register_alias)
+    workspace, journal = str(config.parent), default_journal()
+    budget = create("0.001")
+    calls.stream_workers = True
+    calls.http_failure = lambda wire: (401, "auth") if wire["messages"][-1]["content"].endswith("interrupted") else None
+    args = dict(description="Inspect", prompt_template="Review {{item}}", items=["finished", "interrupted"], model=route)
+    submission = OperatorSubmission.bind(workspace, None, args, budget)
+    client = await _create_llmcore(config, "deepseek", model)
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, operator_parent(workspace), "deepseek", 2)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, guarded_streams=True, routes=[route])
+        initial = await swarm.run(**args, _operator_submission=submission)
+        assert [member["ok"] for member in initial["members"]] == [True, False], initial
+        calls.http_failure = None
+        recovered = await swarm.resume(submission.batch, members=[2], generation=1, retry_unknown=True)
+        assert recovered["ok"] and recovered["generation"] == 2, recovered
+    finally:
+        await client.close()
+
+    balance = cli(["budget", "show", budget, "--attempts"])
+    assert all(row["quote"]["provider"] == instance for row in balance["attempts"])
+    command = ["swarm", "usage", submission.batch, "--attempts"]
+    report = cli(command)
+    assert (report["settled"], report["held"], report["unconfirmed_hold"]) == (22, 8217, 8217)
+    assert {row["id"] for row in report["attempts"]} == {row["id"] for row in balance["attempts"]}
+    [route_usage] = report["routes"]
+    assert (route_usage["provider"], route_usage["instance"], route_usage["model"]) == ("deepseek", instance, model)
+    assert {(row["provider"], row["tariff_provider"]) for row in report["attempts"]} == {("deepseek", instance)}
+    original = cli([*command, "--member", "2", "--generation", "1"])
+    retry = cli([*command, "--member", "2", "--generation", "2"])
+    assert original["states"] == {"unknown": 1} and original["unconfirmed_hold"] == 8217
+    assert retry["states"] == {"settled": 1} and retry["settled"] == 11 and retry["held"] == 0
+    terminal = CliRunner().invoke(app, [*command, "--text"], color=False, terminal_width=180)
+    assert terminal.exit_code == 0, terminal.output
+    assert f"Route · {instance}:{model} (deepseek)" in terminal.output and f"tariff {instance}" in terminal.output
+    assert len(calls) == 3
+
+
 @pytest.mark.parametrize(("routes", "guarded"), [("budgeted", True), ("unbudgeted", False)], indirect=["routes"])
 async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_routes, guarded, capsys):
     from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
