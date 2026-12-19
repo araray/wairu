@@ -752,6 +752,8 @@ workflow_seat_seconds = 90
 workflow_wait_for_peer_reservations = true
 # Maximum ready live provider checkpoints per durable Council write. Set 1 to write them individually.
 provider_checkpoint_batch_size = 8
+# Maximum ready seat starts or results per write in an unbudgeted standalone Council.
+seat_receipt_batch_size = 8
 # End automatic rounds after every seat loses its provider connection.
 stop_on_transport_failure = true
 # Stop automatic standalone voting after this many consecutive matching sealed rounds. Zero disables.

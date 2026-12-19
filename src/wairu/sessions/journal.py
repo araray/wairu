@@ -939,3 +939,23 @@ class JournalWriter:
             if cancelled:
                 raise cancelled
             return sequence
+
+    async def record_group(self, events: list[tuple[str, str, dict[str, Any]]]) -> list[int]:
+        """Publish ready events in order under one stream cursor and commit."""
+        async with self._lock:
+            def append(db):
+                sequences = []
+                tail = self.tail
+                for command, kind, body in events:
+                    sequence = self.journal.append_in_transaction(
+                        db, stream=self.id, workspace=self.workspace, parent=self.parent,
+                        category=self.category, expected_tail=tail, command=command, kind=kind, body=body,
+                    )
+                    sequences.append(sequence)
+                    tail = max(tail, sequence)
+                return sequences, tail
+
+            (sequences, self.tail), cancelled = await drain_write(self.journal.commit_receipt(append))
+            if cancelled:
+                raise cancelled
+            return sequences

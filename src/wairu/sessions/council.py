@@ -9,7 +9,7 @@ import json
 import re
 import sqlite3
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, dataclass, replace
 from functools import partial
@@ -109,7 +109,7 @@ from wairu.sessions.council_usage import (
     council_request_owner,
     measured_output_overrun,
 )
-from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
+from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal, drain_write
 from wairu.sessions.participant_engine import AdviceReplayConflict, participant_engine
 from wairu.sessions.provider_failure import provider_failure_metadata
 from wairu.sessions.recorded_provider import (
@@ -1981,6 +1981,7 @@ async def deliberate(
     ballot_retry: dict | None = None,
     max_parallel: int | None = None,
     provider_checkpoint_batch_size: int | None = None,
+    seat_receipt_batch_size: int | None = None,
     private_call=None,
     consultation: dict | None = None,
     capacity_owner: JournalWriter | None = None,
@@ -2042,6 +2043,14 @@ async def deliberate(
         provider_checkpoint_batch_size = DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE
     if type(provider_checkpoint_batch_size) is not int or provider_checkpoint_batch_size < 1:
         raise ValueError("Council provider_checkpoint_batch_size must be a positive integer")
+    if previous:
+        seat_receipt_batch_size = previous.opened.get("seat_receipt_batch_size", 1)
+    if seat_receipt_batch_size is None:
+        seat_receipt_batch_size = 8
+    if type(seat_receipt_batch_size) is not int or seat_receipt_batch_size < 1:
+        raise ValueError("Council seat_receipt_batch_size must be a positive integer")
+    if writer is None or private_call or workflow_effect or budget_id:
+        seat_receipt_batch_size = 1
     if previous:
         quorum = previous.opened.get("quorum")
         require_citations = previous.require_citations
@@ -2732,8 +2741,73 @@ async def deliberate(
     if poll:
         require_poll_voters(poll, seats)
 
-    async def publish(command: str, kind: str, body: dict) -> int | bool:
+    pending_seat_receipts = deque()
+    paused_starts = {"seat.started", "seat.phase_started", "seat.carried", "facilitator.started", "round.sealed"}
+    paused_returns = {"seat.returned", "seat.phase_returned", "facilitator.returned"}
+
+    async def publish_live(events, before_insert=None):
         nonlocal pause_seq
+        while True:
+            ready = [
+                (command, kind, {**body, "late_at": pause_seq} if pause_seq is not None and kind in paused_returns else body)
+                for command, kind, body in events
+                if pause_seq is None or kind not in paused_starts
+            ]
+            if not ready:
+                return [(False, body) for _, _, body in events]
+            tail = writer.tail
+            try:
+                if len(ready) == 1:
+                    sequences = [await writer.record(
+                        *ready[0], **({"before_insert": before_insert} if before_insert else {}),
+                    )]
+                else:
+                    sequences = await writer.record_group(ready)
+            except JournalConflict:
+                snapshot = await asyncio.to_thread(CouncilReview.read, writer)
+                if snapshot.events[-1]["seq"] <= tail or not snapshot.pause:
+                    raise
+                writer.tail = snapshot.events[-1]["seq"]
+                pause_seq = snapshot.pause["seq"]
+                if trace:
+                    trace.council_event(
+                        "owner.paused", number=snapshot.pause["body"]["round"], revision=revision,
+                        journal_seq=pause_seq,
+                    )
+            else:
+                committed = {command: (sequence, body) for (command, _, body), sequence in zip(ready, sequences, strict=True)}
+                return [committed.get(command, (False, body)) for command, _, body in events]
+
+    async def publish_ready_seat(event):
+        ready = asyncio.get_running_loop().create_future()
+        pending_seat_receipts.append((event, ready))
+        try:
+            async with publication:
+                while not ready.done():
+                    selected = []
+                    while pending_seat_receipts and len(selected) < seat_receipt_batch_size:
+                        pending = pending_seat_receipts.popleft()
+                        if not pending[1].cancelled():
+                            selected.append(pending)
+                    try:
+                        results, cancelled = await drain_write(publish_live([event for event, _ in selected]))
+                    except Exception as exc:
+                        for _, waiter in selected:
+                            if not waiter.done():
+                                waiter.set_exception(exc)
+                    else:
+                        for (_, waiter), result in zip(selected, results, strict=True):
+                            if not waiter.done():
+                                waiter.set_result(result)
+                        if cancelled:
+                            raise cancelled
+            return ready.result()
+        except asyncio.CancelledError:
+            if not ready.cancel() and not ready.cancelled():
+                ready.exception()
+            raise
+
+    async def publish(command: str, kind: str, body: dict) -> int | bool:
         sequence = None
         if owner_review and kind != "owner.decided":
             body = {**body, "brief_revision": revision}
@@ -2809,35 +2883,14 @@ async def deliberate(
             if private_call and kind == "council.closed":
                 sequence = await private_call.seal(writer, body, before_insert=before_insert)
             elif live and kind not in {"council.opened", "council.closed"}:
-                async with publication:
-                    while True:
-                        if pause_seq is not None and kind in {
-                            "seat.started", "seat.phase_started", "seat.carried", "facilitator.started", "round.sealed",
-                        }:
-                            return False
-                        stored = body
-                        if pause_seq is not None and kind in {"seat.returned", "seat.phase_returned", "facilitator.returned"}:
-                            stored = {**body, "late_at": pause_seq}
-                        tail = writer.tail
-                        try:
-                            sequence = await writer.record(
-                                command, kind, stored, **({"before_insert": before_insert} if before_insert else {}),
-                            )
-                        except JournalConflict:
-                            snapshot = await asyncio.to_thread(CouncilReview.read, writer)
-                            if snapshot.events[-1]["seq"] <= tail or not snapshot.pause:
-                                raise
-                            writer.tail = snapshot.events[-1]["seq"]
-                            pause = snapshot.pause
-                            pause_seq = pause["seq"]
-                            if trace:
-                                trace.council_event(
-                                    "owner.paused", number=pause["body"]["round"], revision=revision,
-                                    journal_seq=pause_seq,
-                                )
-                        else:
-                            body = stored
-                            break
+                event = (command, kind, body)
+                if seat_receipt_batch_size > 1 and before_insert is None and kind in {"seat.started", "seat.returned"}:
+                    sequence, body = await publish_ready_seat(event)
+                else:
+                    async with publication:
+                        [(sequence, body)] = await publish_live([event], before_insert)
+                if sequence is False:
+                    return False
             elif kind == "council.opened" and (poll or ballot_retry or (source_packet and source_packet.get("search_hits"))):
                 def check_opening(db):
                     if poll:
@@ -2965,6 +3018,7 @@ async def deliberate(
                 **({"roster_preview": preview} if preview is not None else {}),
                 **({"max_parallel": max_parallel} if max_parallel != LEGACY_COUNCIL_PARALLEL else {}),
                 **({"provider_checkpoint_batch_size": provider_checkpoint_batch_size} if writer else {}),
+                **({"seat_receipt_batch_size": seat_receipt_batch_size} if writer else {}),
                 **({"generation_policy": generation_policy, "generation_output_limit": output_limit}
                    if generation_policy else {}),
                 **({"council_output_token_limit": scoped_budget_limit} if scoped_budget_limit is not None else {}),

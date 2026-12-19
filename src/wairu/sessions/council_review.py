@@ -239,6 +239,10 @@ class CouncilReview:
             size = self.opened["provider_checkpoint_batch_size"]
             if type(size) is not int or size < 1:
                 raise ValueError("Invalid recorded council provider checkpoint batch size")
+        if "seat_receipt_batch_size" in self.opened:
+            size = self.opened["seat_receipt_batch_size"]
+            if type(size) is not int or size < 1:
+                raise ValueError("Invalid recorded council seat receipt batch size")
         if "max_parallel" in self.opened:
             from wairu.sessions.council import council_parallelism
 

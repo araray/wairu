@@ -45,12 +45,23 @@ async def consult(seats, trace_file=None, **kwargs):
 
 async def test_concurrent_council_pins_its_configured_width_across_rounds(workspace, monkeypatch):
     from wairu.sessions.council import CouncilRosterChanged
+    from wairu.sessions.journal import JournalWriter
 
     create, _ = install_provider(workspace)
     entered = asyncio.Event()
     release = asyncio.Event()
     in_flight = 0
     peak = 0
+    receipt_groups = []
+    record_group = JournalWriter.record_group
+
+    async def observe_group(self, events):
+        sequences = await record_group(self, events)
+        assert sequences == list(range(sequences[0], sequences[0] + len(sequences)))
+        receipt_groups.append([kind for _, kind, _ in events])
+        return sequences
+
+    monkeypatch.setattr(JournalWriter, "record_group", observe_group)
 
     async def make_client(*args):
         client = await create(*args)
@@ -89,21 +100,27 @@ async def test_concurrent_council_pins_its_configured_width_across_rounds(worksp
         return await asyncio.wait_for(task, 10)
 
     first = await check_wave(asyncio.create_task(consult(
-        seats, max_parallel=4, council_config={"max_parallel": 1}, expected_roster=roster["sha256"],
+        seats, max_parallel=4, council_config={"max_parallel": 1, "seat_receipt_batch_size": 4},
+        expected_roster=roster["sha256"],
     )))
     assert first["status"] == "awaiting_owner" and first["max_parallel"] == 4
     assert len(sent(workspace)) == 6
+    assert any(group.count("seat.started") > 1 for group in receipt_groups)
+    assert any(group.count("seat.returned") > 1 for group in receipt_groups)
 
     entered.clear()
     release.clear()
+    receipt_groups.clear()
     profile = workspace / "updated.toml"
-    profile.write_text("[wairu.council]\nmax_parallel = 1\n")
+    profile.write_text("[wairu.council]\nmax_parallel = 1\nseat_receipt_batch_size = 1\n")
     last = await check_wave(asyncio.create_task(council.review_options(
         council_id=first["council_id"], action="pass", seal=first["boundary"]["seal_seq"],
         revision=1, operation=None, question=None, reason=None, trace_file=None, config=profile,
     )))
     assert last["max_parallel"] == 4 and len(last["rounds"]) == 2
     assert len(sent(workspace)) == 12
+    assert any(len(group) > 1 for group in receipt_groups)
+    assert max(map(len, receipt_groups)) <= 4
 
 
 async def test_live_pause_gates_queued_seats_and_survives_two_continuations(workspace, monkeypatch):
