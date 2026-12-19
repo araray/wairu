@@ -5524,10 +5524,11 @@ the final ordinary round also use normal shell handling.
 
 #### Keep large file reads out of later requests
 
-New headless Lite turns using `--require-edit` can send an excerpt from a
+New headless Lite turns using `--require-edit` can send excerpts from a
 large read of the required file when the prompt names an identifier found
-in that file. The excerpt starts near the exact name and carries the saved
-selector. Set `offload_file_feedback = false` to keep full results inline.
+in that file. Wairu keeps up to four source locations, such as a function's
+definition and call sites, and includes the selector for the full read.
+Set `offload_file_feedback = false` to keep full results inline.
 To use general head and tail excerpts on any eligible recorded Lite turn,
 use this configuration.
 

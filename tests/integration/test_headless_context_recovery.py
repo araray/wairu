@@ -2222,7 +2222,7 @@ def test_saved_batch_source_binding_checks_every_native_windows_path(monkeypatch
             saved_text_reads._read_source_paths(turn, saved, 2)
 
 
-@pytest.mark.parametrize("mode", ["matched-anchor", "unmatched-anchor", "ambiguous-anchor", "explicit-inline"])
+@pytest.mark.parametrize("mode", ["matched-anchor", "unmatched-anchor", "multiple-anchors", "many-anchors", "explicit-inline"])
 def test_required_edit_uses_recoverable_large_file_feedback(tmp_path, mode):
     import wairu
     from benchmarks import replacement as fixture
@@ -2232,10 +2232,12 @@ def test_required_edit_uses_recoverable_large_file_feedback(tmp_path, mode):
     target = workspace / "answer.txt"
     before, after = "selected = before", "selected = after"
     original = "a" * 5000 + "\ndef select_example():\n    " + before + "\n" + "b" * 5000 + "\n"
-    if mode == "ambiguous-anchor":
+    if mode == "multiple-anchors":
         original += "select_example()\n"
+    if mode == "many-anchors":
+        original += "select_example()\n" * 4
     target.write_text(original)
-    offload = mode == "matched-anchor"
+    offload = mode in ("matched-anchor", "multiple-anchors")
 
     class Script:
         def __init__(self):
@@ -2251,7 +2253,12 @@ def test_required_edit_uses_recoverable_large_file_feedback(tmp_path, mode):
                 _, reply = fixture.native_feedback(messages, "source")
                 if offload:
                     data = json.loads(reply[1])
-                    fragment = data["focus"]
+                    if mode == "multiple-anchors":
+                        fragment, call_site = data["focus_windows"]
+                        assert call_site == {"match": "select_example", "first_line": 5, "text": "select_example()\n"}
+                        assert len(fragment["text"].encode()) + len(call_site["text"].encode()) <= 4096
+                    else:
+                        fragment = data["focus"]
                     assert fragment["match"] == "select_example" and fragment["first_line"] == 2
                     assert fragment["text"].startswith(f"def select_example():\n    {before}\n")
                     assert fragment["text"] in original and len(reply[1].encode()) < 5000

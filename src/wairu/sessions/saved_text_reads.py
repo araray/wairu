@@ -29,6 +29,8 @@ SAVED_BATCH_BYTE_POLICY = 9
 SEARCHABLE_FILE_FEEDBACK_POLICY = 2
 COMPACT_FILE_FEEDBACK_POLICY = 3
 ANCHORED_FILE_FEEDBACK_POLICY = 4
+FOCUSED_FILE_FEEDBACK_POLICY = 5
+_REQUIRED_FILE_FEEDBACK_POLICIES = (ANCHORED_FILE_FEEDBACK_POLICY, FOCUSED_FILE_FEEDBACK_POLICY)
 FILE_FEEDBACK_REPEAT_WINDOW = 8
 MAX_SAVED_TEXT_READS = 32
 MAX_SAVED_TEXT_MATCH_CHARS = 128
@@ -39,6 +41,7 @@ DEFAULT_SAVED_TEXT_GUIDANCE_BYTES = 1024
 MAX_SAVED_TEXT_GUIDANCE_BYTES = 4096
 FILE_FEEDBACK_MIN_BYTES = 4096
 FILE_FEEDBACK_EXCERPT_CHARS = 300
+MAX_SOURCE_FOCUS_LINES = 4
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _IDENTIFIER = re.compile(r"\b[A-Za-z_]\w{2,127}\b", re.ASCII)
 _QUOTED_IDENTIFIER = re.compile(r"`([A-Za-z_]\w{2,127})`", re.ASCII)
@@ -47,13 +50,13 @@ _QUOTED_IDENTIFIER = re.compile(r"`([A-Za-z_]\w{2,127})`", re.ASCII)
 def searchable_file_feedback(policy):
     """Whether the policy admits read_saved_text match seeking."""
     return type(policy) is int and policy in (
-        SEARCHABLE_FILE_FEEDBACK_POLICY, COMPACT_FILE_FEEDBACK_POLICY, ANCHORED_FILE_FEEDBACK_POLICY,
+        SEARCHABLE_FILE_FEEDBACK_POLICY, COMPACT_FILE_FEEDBACK_POLICY, *_REQUIRED_FILE_FEEDBACK_POLICIES,
     )
 
 
 def offload_file_feedback_from_config(section, *, required_edits=False):
     if not isinstance(section, dict) or "offload_file_feedback" not in section:
-        return ANCHORED_FILE_FEEDBACK_POLICY if required_edits else False
+        return FOCUSED_FILE_FEEDBACK_POLICY if required_edits else False
     enabled = section["offload_file_feedback"]
     if type(enabled) is not bool:
         raise ValueError("wairu.protocol.offload_file_feedback must be a boolean")
@@ -63,7 +66,7 @@ def offload_file_feedback_from_config(section, *, required_edits=False):
 def file_feedback_policy(opened):
     """Read the file feedback policy admitted by a recorded turn."""
     policy = opened.get("offload_file_feedback")
-    if policy == ANCHORED_FILE_FEEDBACK_POLICY and not opened.get("required_edit_paths"):
+    if policy in _REQUIRED_FILE_FEEDBACK_POLICIES and not opened.get("required_edit_paths"):
         return None
     if policy is True or searchable_file_feedback(policy):
         return policy
@@ -370,8 +373,8 @@ def retained_saved_text_pages(turn, covered):
     return frozenset(selected)
 
 
-def _source_excerpt(prompt, content):
-    """Locate the most specific task identifier when it has one source location."""
+def _source_focus(prompt, content, *, multiple=False):
+    """Keep exact text at the strongest task identifier's source locations."""
     if not isinstance(prompt, str) or not isinstance(content, str):
         return None
     anchors = set(_QUOTED_IDENTIFIER.findall(prompt))
@@ -380,12 +383,24 @@ def _source_excerpt(prompt, content):
         return None
     matches = [item for item in _IDENTIFIER.finditer(content) if item.group() in anchors]
     match = max(matches, key=lambda item: len(item.group()), default=None)
-    if match is None or sum(item.group() == match.group() for item in matches) != 1:
+    if match is None:
         return None
-    line = content.rfind("\n", 0, match.start()) + 1
-    start = max(line, match.start() - FILE_FEEDBACK_EXCERPT_CHARS)
-    excerpt = content[start:start + MODEL_RANGE_LIMIT].encode()[:MODEL_RANGE_LIMIT].decode("utf-8", errors="ignore")
-    return {"match": match.group(), "first_line": content.count("\n", 0, start) + 1, "text": excerpt}
+    locations = [item.start() for item in matches if item.group() == match.group()]
+    if len(locations) != 1 and not multiple:
+        return None
+    lines = {}
+    for position in locations:
+        line_start = content.rfind("\n", 0, position) + 1
+        lines.setdefault(line_start, max(line_start, position - FILE_FEEDBACK_EXCERPT_CHARS))
+        if len(lines) > MAX_SOURCE_FOCUS_LINES:
+            return None
+    starts = list(lines.values())
+    budget = MODEL_RANGE_LIMIT // len(starts)
+    windows = []
+    for start, following in zip(starts, [*starts[1:], len(content)], strict=True):
+        excerpt = content[start:min(following, start + budget)].encode()[:budget].decode("utf-8", errors="ignore")
+        windows.append({"match": match.group(), "first_line": content.count("\n", 0, start) + 1, "text": excerpt})
+    return {"focus": windows[0]} if len(windows) == 1 else {"focus_windows": windows}
 
 
 def _batch_feedback_excerpt(turn, execution, selector, size):
@@ -437,19 +452,20 @@ def offloaded_file_feedback(turn, step, call_id, *, serving=False):
         return (feedback, projected, paths) if len(projected.encode()) < len(full) else None
     path = execution["local_text_source"]
     policy = file_feedback_policy(turn.opened)
-    if policy == ANCHORED_FILE_FEEDBACK_POLICY and path not in turn.opened["required_edit_paths"]:
+    if policy in _REQUIRED_FILE_FEEDBACK_POLICIES and path not in turn.opened["required_edit_paths"]:
         return None
     fields = {"path": path, "saved_text": selector, "available_bytes": len(full)}
     result = execution["result"]
     if result.get("feedback_format") == REVISIONED_TEXT_FEEDBACK:
         fields.update(revision=result["revision"], revision_status=result["revision_status"])
     focus = None
-    if policy == ANCHORED_FILE_FEEDBACK_POLICY:
-        focus = _source_excerpt(turn.opened.get("prompt"), result.get("content"))
+    if policy in _REQUIRED_FILE_FEEDBACK_POLICIES:
+        focus = _source_focus(turn.opened.get("prompt"), result.get("content"),
+                              multiple=policy == FOCUSED_FILE_FEEDBACK_POLICY)
         if focus is None:
             return None
     earlier = (_matching_file_result(turn, step, feedback, path)
-               if policy in (COMPACT_FILE_FEEDBACK_POLICY, ANCHORED_FILE_FEEDBACK_POLICY) else None)
+               if policy in (COMPACT_FILE_FEEDBACK_POLICY, *_REQUIRED_FILE_FEEDBACK_POLICIES) else None)
     if earlier is not None:
         fields.update({
             "unchanged_since_result": earlier,
@@ -458,11 +474,11 @@ def offloaded_file_feedback(turn, step, call_id, *, serving=False):
                            "fragment) or a narrow live line read for more context.",
         })
     elif focus is not None:
-        fields.update(
-            focus=focus,
-            instruction="This excerpt starts near an identifier from the task. Use read_saved_text with the "
-                        "saved_text selector or a narrow live line read for more context.",
-        )
+        fields.update(focus)
+        notice = ("These excerpts start near occurrences of an identifier from the task. "
+                  if "focus_windows" in focus else "This excerpt starts near an identifier from the task. ")
+        fields["instruction"] = (notice + "Use read_saved_text with the saved_text selector "
+                                 "or a narrow live line read for more context.")
     else:
         instruction = (
             "Use read_saved_text with the saved_text selector: pass match for a name or fragment, "
