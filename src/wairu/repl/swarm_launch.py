@@ -198,6 +198,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["stream"] = True
     if flags.member_timeout is not None:
         args["member_timeout_seconds"] = flags.member_timeout
+    if flags.evidence_retry_turns is not None:
+        args["required_evidence_retry_turns"] = flags.evidence_retry_turns
     if flags.worker_generation_budget:
         args["worker_generation_budget"] = flags.worker_generation_budget
     if flags.code_index is not None:
@@ -354,6 +356,7 @@ LAUNCH_OPTIONS = {
     "--budget": (1, False, "Use a workspace spending budget"),
     "--stream": (0, False, "Stream fresh read-only reviewers on exact direct routes"),
     "--member-timeout": (1, False, "Limit the running time of each reviewer in seconds"),
+    "--evidence-retry-turns": (1, False, "Reserve extra turns to repair failed required evidence"),
     "--max-output-tokens": (1, False, "Limit total generation per direct Lite worker request"),
     "--reasoning-tokens": (1, False, "Limit reasoning within that token cap, or use zero to share it"),
     "--code-index": (1, False, "Grant a keyword index as COLLECTION[@GENERATION]"),
@@ -391,7 +394,7 @@ def _launch_flags(arguments):
             options["action"] = "append"
             if arity > 1:
                 options.update(nargs=arity, default=[])
-        elif flag in {"--max-output-tokens", "--reasoning-tokens"}:
+        elif flag in {"--max-output-tokens", "--reasoning-tokens", "--evidence-retry-turns"}:
             options["type"] = int
         parser.add_argument(flag, **options)
     try:
@@ -786,7 +789,8 @@ class OperatorSwarmLaunch:
                 raise ValueError("Choose a regular file for the swarm manifest.")
             args = read_submission(path, preset=self.flags.preset, code_index=self.flags.code_index,
                                    member_timeout=self.flags.member_timeout, stream=self.flags.stream,
-                                   worker_generation_budget=self.flags.worker_generation_budget)
+                                   worker_generation_budget=self.flags.worker_generation_budget,
+                                   evidence_retry_turns=self.flags.evidence_retry_turns)
         else:
             tasks = assignments if self.guided else self.flags.task or self.flags.item or ()
             if self.flags.template is not None and not tasks:

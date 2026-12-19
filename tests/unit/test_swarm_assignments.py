@@ -102,7 +102,7 @@ def test_slash_launch_requires_an_explicit_read_only_scope_for_findings(argument
         _launch_flags(arguments)
 
 
-def test_manifest_job_forwards_the_reviewed_worker_generation_budget(tmp_path):
+def test_manifest_job_forwards_the_reviewed_worker_limits(tmp_path):
     from types import SimpleNamespace
     from uuid import uuid4
 
@@ -113,9 +113,11 @@ def test_manifest_job_forwards_the_reviewed_worker_generation_budget(tmp_path):
 
     path = tmp_path / "swarm.json"
     path.write_text(json.dumps({"description": "Review", "prompt_template": "{{item}}", "items": ["Audit this"],
-                                "model": "vllm:fixture", "worker_generation_budget": {"max_output_tokens": 1024}}))
-    flags = _launch_flags(f'--manifest "{path}" --reasoning-tokens 256')
-    args = read_submission(path, worker_generation_budget=flags.worker_generation_budget)
+                                "model": "vllm:fixture", "worker_generation_budget": {"max_output_tokens": 1024},
+                                "member_required_reads": [[{"path": "settings.txt", "start": 1, "end": 1}]]}))
+    flags = _launch_flags(f'--manifest "{path}" --reasoning-tokens 256 --evidence-retry-turns 0')
+    args = read_submission(path, worker_generation_budget=flags.worker_generation_budget,
+                           evidence_retry_turns=flags.evidence_retry_turns)
     workspace, request = str(tmp_path), uuid4().hex
     submission = OperatorSubmission.bind(workspace, request, args, None)
     launches = []
@@ -129,6 +131,7 @@ def test_manifest_job_forwards_the_reviewed_worker_generation_budget(tmp_path):
     queue_operator_swarm(jobs, args, request, submission, config_path=None, budget=None, path=path)
     [argv] = launches
     assert "--max-output-tokens=1024" in argv and "--reasoning-tokens=256" in argv
+    assert "--evidence-retry-turns=0" in argv
     with pytest.raises(ValueError, match="differ from the swarm manifest"):
         read_submission(path, worker_generation_budget={"max_output_tokens": 2048})
 

@@ -174,7 +174,8 @@ keeps its original deadline and budget.
 
 Use `--evidence-retry-turns 0` to grade within the ordinary iteration
 limit, or pass a positive value to reserve that many turns for members
-with required reads. A manifest can set `required_evidence_retry_turns`
+with required reads. The flag works with `wairu swarm run` and
+`/swarm launch`. A manifest can set `required_evidence_retry_turns`
 instead. In `[wairu.subagents]`, `default_checked_evidence_retry_turns`
 sets the checked-review default. Setting `required_evidence_retry_turns`
 overrides it for eligible reviewers with required reads. Wairu saves

@@ -208,7 +208,7 @@ def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_pa
         env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         profile = tmp_path / "wairu.toml"
         with profile.open("a") as config:
-            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\nrequired_evidence_retry_turns=0\n")
+            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         jobs = ProcessJobs(journal, tmp_path, "owner")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
@@ -217,7 +217,8 @@ def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_pa
             peer.terminal(b"Enter sends")
             selectors = ("--changes HEAD~1..HEAD --together --require-read head:limits.txt:1-1" if scope == "commit"
                          else "--draft --require-workspace-read limits.txt:1-1")
-            peer.send(f'/swarm launch {selectors} --model deepseek:{replacement.MODEL} --findings "{contract.name}"\r'.encode())
+            peer.send(f'/swarm launch {selectors} --model deepseek:{replacement.MODEL} --findings "{contract.name}" '
+                      '--evidence-retry-turns 0\r'.encode())
             peer.terminal(b"Launch review swarm")
             if scope == "workspace":
                 peer.send(b"Check the configured limit")
@@ -240,6 +241,7 @@ def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_pa
             batch = launch["swarm_batch"]
             assert finished(jobs, launch)["state"] == "exited"
             opening = operator_manifest(journal, jobs.workspace, batch)
+            assert "required_evidence_retry_turns" not in opening
             assert opening["member_required_findings"] == [{
                 **policy, "expand_literal_citations": True, "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
                 "require_opening_read": True,
