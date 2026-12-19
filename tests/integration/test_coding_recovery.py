@@ -171,7 +171,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         from wairu.cli.commands import print_cmd
         from wairu.sessions.tool_outcomes import PYTEST_FAILURE_DETAILS_POLICY
 
-        print_cmd.HOST_TOOL_VALIDATION_POLICY = PYTEST_FAILURE_DETAILS_POLICY
+        print_cmd.foreground_source_validation = lambda _: PYTEST_FAILURE_DETAILS_POLICY
     if crash and batch_read == "historical":
         from wairu.plugins.builtin.files import FilesPlugin
 
@@ -2004,7 +2004,9 @@ def test_native_batch_source_read_reopens_one_result_after_process_loss(workspac
     support = workspace / "support.txt"
     support.write_text("first line\noriginal support\n")
     config = workspace / "fixture.toml"
-    config.write_text(config.read_text().replace("[wairu.plugins.files]\n", "[wairu.plugins.files]\nbatch_reads=true\n"))
+    # Exercise the settled feedback format independently of live source retirement.
+    config.write_text(config.read_text().replace("[wairu.plugins.files]\n", "[wairu.plugins.files]\nbatch_reads=true\n")
+                      + "\n[wairu.compaction]\nretire_recent_sources=false\n")
     turn = interrupted(workspace, "tool.result")
     key = turn.call_key(0, "source-batch")
     assert turn.effects[key]["proof"] == {"local_read": True}
