@@ -993,6 +993,11 @@ class CodingReceipts(JournalWriter):
                 or type(body["saved_text_requires_selector"]) is not bool
             ):
                 raise ValueError("Invalid saved text catalog policy")
+            if "compact_numbered_feedback" in body and (
+                self.stream_category not in ("coding", "swarm-turn") or "plan_policy" in body
+                or type(body["compact_numbered_feedback"]) is not bool
+            ):
+                raise ValueError("Invalid numbered feedback policy")
             version = coding_opening_version(body)
             profile_version = coding_opening_profile_version(body)
             if profile_version == DIRECT_INPUT_WINDOW_TURN_VERSION:
@@ -3152,6 +3157,16 @@ class CodingReceipts(JournalWriter):
             if "shell_owner_result" in body or result.get("recovery") == SHELL_OWNER_RESULT:
                 validate_shell_owner_result(self, body, sequence)
             proof = self.effects.get(key, {}).get("proof") or {}
+            if "compact_line_json" in result and (
+                result["compact_line_json"] is not True or self.opened.get("compact_numbered_feedback") is not True
+                or not self.step_scoped or proof != {"local_read": True} or key in self.results
+                or body.get("executed") is not True or body.get("pending") is not None
+                or result.get("tool_name") != "read_file_lines" or result.get("success") is not True
+                or result.get("file_page") is not True or "recovery" in result
+                or not any(call["id"] == result["call_id"] and call["name"] == "read_file_lines"
+                           for call in self.steps.get(body.get("step"), {}).get("calls", ()))
+            ):
+                raise ValueError("Compact line feedback lacks a settled native numbered read")
             if "compact_range_feedback" in result or "classify_source_ranges" in result:
                 call = next((call for call in self.steps.get(body.get("step"), {}).get("calls", ())
                              if call["id"] == result["call_id"] and call["name"] == "read_file_ranges"), None)

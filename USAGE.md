@@ -5554,6 +5554,12 @@ the final ordinary round also use normal shell handling.
 
 #### Keep large file reads out of later requests
 
+New recorded Lite turns send verified native numbered reads as compact
+JSON. Source lines, paths, revision IDs and continuation coordinates stay
+the same. Set `compact_numbered_feedback = false` under
+`[wairu.protocol]` to use indented JSON for new turns. A resumed turn
+keeps the format it originally admitted.
+
 New headless Lite turns using `--require-edit` can send excerpts from a
 large read of the required file when the prompt names an identifier found
 in that file. Wairu keeps up to four source locations, such as a function's

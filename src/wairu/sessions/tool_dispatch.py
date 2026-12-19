@@ -2222,6 +2222,8 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
     """
     tool_name = tool_result.get("tool_name", "unknown")
     if tool_result.get("success", False):
+        if tool_name == "read_file_lines" and tool_result.get("compact_line_json") is True:
+            return json.dumps(tool_result["result"], ensure_ascii=False, separators=(",", ":"))
         if tool_name == "read_file_ranges" and tool_result.get("compact_range_feedback") is True:
             return json.dumps(tool_result["result"], separators=(",", ":"))
         return _format_result_value(tool_name, tool_result.get("result"))
@@ -4436,6 +4438,8 @@ class ToolDispatcher:
                 _shell_advises_native_reads(*self._resolve_tool("run_command", tool_entries))
             ):
                 runtime["native_read_advice"] = SOURCE_READ_ADVICE_VERSION
+            if receipts.opened.get("compact_numbered_feedback") is True:
+                runtime["compact_numbered_feedback"] = True
             if self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding" and any(
                 td.name in {"edit_file", "patch_file"} and source is None and local_edit(td) for td, source in tool_entries
             ):
@@ -10233,6 +10237,10 @@ class ToolDispatcher:
                 and exec_result["success"] and exec_result["result"].get("revision")
             ):
                 exec_result["file_page"] = True
+                if (numbered and receipts.opened.get("compact_numbered_feedback") is True
+                        and self.supports_native_tool_feedback()
+                        and receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") == {"local_read": True}):
+                    exec_result["compact_line_json"] = True
                 source_path = exec_result["result"].get("path")
                 if (numbered and not (has_tool_hooks or planning_read) and receipts.step_scoped
                         and tool_def.execution_target != "remote" and isinstance(source_path, str)

@@ -45,6 +45,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional
 
+from wairu.plugins.line_reader import compact_numbered_feedback_from_config
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.correlation import correlation_scope, current_correlation_id
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
@@ -1442,6 +1443,8 @@ class SubagentRunner:
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)
                                               if self._recorded_worker.engine is None else None),
+                    compact_numbered_feedback=(compact_numbered_feedback_from_config(protocol)
+                                               if self._recorded_worker.engine is None else None),
                     **guarded_context,
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     repair_failed_draft_after_cutoff=(protocol or {}).get("repair_failed_draft_after_cutoff", True),

@@ -27,6 +27,91 @@ from wairu.sessions.journal import JournalWriter
 routes = sdk_routes
 
 
+@pytest.mark.parametrize("compact", [False, True], ids=["legacy-json", "compact-json"])
+def test_native_numbered_feedback_keeps_source_and_cursor_after_restart(tmp_path, compact):
+    import wairu
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    original = ['piece = "♞"  # retain quotes and indentation', '\treturn "é"', *[f"row {n}" for n in range(3, 14)]]
+    (workspace / "source.py").write_text("\n".join(original) + "\n", encoding="utf-8")
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.pages = []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "page-1", "read_file_lines", {"path": "source.py", "limit": 13, "max_chars": 61}
+            messages = body["messages"]
+            [call, reply] = fixture.native_feedback(messages, "page-1")
+            assert call == ("call", "read_file_lines")
+            first = json.loads(reply[1])
+            assert first["lines"] == [f"1|{original[0]}", f"2|{original[1]}"]
+            assert first["next_read"]["expected_revision"] == first["revision"]
+            assert bool("\n" not in reply[1] and "♞" in reply[1]) is compact
+            if len(self.requests) == 2:
+                self.pages.append(reply[1])
+                return "page-2", "read_file_lines", first["next_read"]
+            assert len(self.requests) == 3 and reply[1] == self.pages[0]
+            [_, second] = fixture.native_feedback(messages, "page-2")
+            page = json.loads(second[1])
+            assert page["revision"] == first["revision"] and page["lines"][0] == "3|row 3"
+            return "Read the numbered source and its continuation."
+
+    hold = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add_call
+async def cut(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and wire_id == 'page-1':
+        os._exit(73)
+CodingReceipts.add_call = cut
+main()
+"""
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile = Path(flags[1])
+        base = profile.read_text()
+        profile.write_text(base + f"compact_numbered_feedback={str(compact).lower()}\n")
+        launch = [*flags[:2], "--allowed-tools", "read_file_lines", "--tool-scope", "read_file_lines",
+                  "--engine", "lite", "--model", f"deepseek:{fixture.MODEL}", "--output-format", "jsonl"]
+
+        def cli(argv, expected):
+            result = subprocess.run(argv, cwd=workspace, env=env, text=True, capture_output=True, timeout=40)
+            assert result.returncode == expected, (result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        cli([sys.executable, "-B", "-c", hold, *launch, "--record-turn", "-p", "Read the first two numbered source pages."], 73)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        assert turn.opened["compact_numbered_feedback"] is compact
+        key = turn.call_key(0, "page-1")
+        original_at = turn.result_sequences[key]
+        assert bool(turn.results[key]["result"].get("compact_line_json")) is compact
+        profile.write_text(base + f"compact_numbered_feedback={str(not compact).lower()}\n")
+        frames = cli([str(entry), *launch, "--resume-turn", turn.id], 0)
+        assert frames[-1]["status"] == "ok"
+        turn.load()
+        assert turn.result_sequences[key] == original_at
+        assert len(turn.results) == 2 and not turn.approvals
+        assert len(script.requests) == 3 and not script.failures
+
+
 @pytest.mark.parametrize("mode", ["default", "disabled", "reactive"])
 def test_headless_tool_annotations_compact_after_two_local_refusals(tmp_path, mode):
     from benchmarks import replacement as fixture

@@ -40,6 +40,7 @@ from rich.markup import escape
 
 from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import SessionError
+from wairu.plugins.line_reader import compact_numbered_feedback_from_config
 from wairu.project_context import ProjectContextSnapshot, capture_project_context
 from wairu.repl.command_input import OperatorHistory, SlashCompleter, is_credential_command
 from wairu.repl.commands import REPLCommandHandler
@@ -1768,7 +1769,8 @@ class REPLSession:
             protocol = settings.get("protocol")
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
                            "coding_pool_input_limit", "direct_input_window_preflight",
-                           "compact_tool_annotations", "interactive_native_response_repair", "tool_schema_eager",
+                           "compact_tool_annotations", "compact_numbered_feedback", "interactive_native_response_repair",
+                           "tool_schema_eager",
                            "tool_search_exact_names",
                            *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
@@ -2469,6 +2471,7 @@ class REPLSession:
             file_offload = not planning and offload_file_feedback_from_config(protocol)
             argument_options = foreground_argument_repair_options(protocol, self._llmcore) if not planning else {}
             if not planning:
+                context_options["compact_numbered_feedback"] = compact_numbered_feedback_from_config(protocol)
                 context_options["saved_text_requires_selector"] = saved_text_requires_selector_from_config(protocol)
             if file_offload:
                 context_options["offload_file_feedback"] = file_offload

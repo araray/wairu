@@ -26,6 +26,13 @@ MAX_TAIL_LINES = 10_000
 READ_FILE_RANGES_LIMIT = 4
 
 
+def compact_numbered_feedback_from_config(section: object) -> bool:
+    value = section.get("compact_numbered_feedback", True) if isinstance(section, dict) else True
+    if type(value) is not bool:
+        raise ValueError("wairu.protocol.compact_numbered_feedback must be a boolean")
+    return value
+
+
 @dataclass(frozen=True)
 class LinePageRequest:
     offset: int

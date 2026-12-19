@@ -65,6 +65,7 @@ from wairu.sessions.stream_idle import (
     headless_retry_idle_once_from_config, stream_idle_seconds_from_config,
 )
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+from wairu.plugins.line_reader import compact_numbered_feedback_from_config
 from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 from wairu.provider_status import llmcore_startup_diagnostic
 from wairu.repl.model_catalog import EFFORTS, provider_config_scope
@@ -1314,6 +1315,7 @@ def print_command(
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                         host_tool_validation=foreground_source_validation(source_history),
                         **({**foreground_argument_repair_options(protocol_section),
+                            "compact_numbered_feedback": compact_numbered_feedback_from_config(protocol_section),
                             "saved_text_requires_selector": saved_text_requires_selector_from_config(protocol_section)}
                            if run_engine == "lite" else {}),
                         **({"output_limit_redraft": output_limit_redraft_from_config(protocol_section)}

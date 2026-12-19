@@ -727,6 +727,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("A required read opening needs an admitted direct Lite finding assignment")
             if "compact_tool_annotations" in body and self.worker.engine is not None:
                 raise ValueError("Tool annotation recovery requires a recorded Lite worker")
+            if "compact_numbered_feedback" in body and self.worker.engine is not None:
+                raise ValueError("Compact numbered feedback requires a recorded Lite worker")
         if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
             from wairu.sessions.swarm_nested import TOOL, nested_effect
 
@@ -1468,7 +1470,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    focused_batch_revision_read_retry=True,
                    required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False, darwin_opening_sources=None,
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
-                   compact_tool_annotations=None, require_guarded_opening_input=False,
+                   compact_tool_annotations=None, compact_numbered_feedback=None, require_guarded_opening_input=False,
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
                    required_read_tool_repair=False, required_read_tool_opening=False, finding_carry=None) -> None:
@@ -1625,6 +1627,8 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"finding_carry": finding_carry} if finding_carry is not None else {}),
             **({"compact_tool_annotations": compact_tool_annotations}
                if compact_tool_annotations is not None and self.worker.engine is None else {}),
+            **({"compact_numbered_feedback": compact_numbered_feedback}
+               if compact_numbered_feedback is not None and self.worker.engine is None else {}),
             **({"feedback_assignment_bytes": feedback_assignment_bytes}
                if feedback_assignment_bytes and self.worker.engine is None else {}),
             **({"feedback_guidance_after_bytes": feedback_guidance_after_bytes}
