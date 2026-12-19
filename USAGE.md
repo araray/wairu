@@ -15302,6 +15302,13 @@ notes on compatible llmcore versions. Set
 reader on new foreground turns. Recorded turns retain their admitted
 reader across restarts.
 
+On compatible llmcore versions, foreground Darwin gives the planner the
+remaining action iterations after reserving any configured forced
+synthesis. The planner can focus on the edits needed for a host-run
+verifier. Set `[wairu.darwin].plan_action_budget = false` to omit this
+guidance on new turns. Recorded turns retain their setting on resume and
+calculate the allowance from the remaining segment.
+
 `turn recovery` reads the journal and prints the next
 available action. Use `--json` for the action kind and argument list. If a
 provider attempt has no confirmed outcome, its action uses the attempt

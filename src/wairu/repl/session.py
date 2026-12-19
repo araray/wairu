@@ -4690,12 +4690,12 @@ class REPLSession:
         if context and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True:
             return _UnavailableReply("Interactive Darwin requires compatible llmcore preparation for turn guidance.")
         try:
-            from wairu.sessions.darwin_state import darwin_state_option
+            from wairu.sessions.darwin_state import DARWIN_PLANNING_OPTIONS, darwin_state_option
 
             reflect_context = reflection_context_enabled(
                 section, supported=getattr(cognitive_cycle_of(manager), "supports_initial_context_in_reflection", False) is True,
             )
-            markdown_plan = darwin_state_option(section, "markdown_plan_steps")
+            planning_options = {name: True for name in DARWIN_PLANNING_OPTIONS if darwin_state_option(section, name)}
         except ValueError as exc:
             return _UnavailableReply(str(exc))
 
@@ -4705,7 +4705,7 @@ class REPLSession:
             darwin_session_id = f"repl-darwin-{self.session_id}"
             state = WairuDarwinState(
                 goal=message, session_id=darwin_session_id, context=context,
-                **({"markdown_plan_steps": True} if markdown_plan else {}),
+                **planning_options,
             )
         except Exception as e:
             logger.warning(f"REPL Darwin state unavailable: {e}")

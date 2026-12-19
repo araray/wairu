@@ -139,6 +139,8 @@ resource_throttle_wait_seconds = 0.0
 [wairu.darwin]
 # Preserve blank-separated numbered PLAN steps on compatible llmcore versions.
 # markdown_plan_steps = true
+# Include the remaining action iterations when Darwin makes or revises a plan.
+# plan_action_budget = true
 # Tell headless Darwin which required files still need a confirmed edit.
 # headless_named_edit_progress = true
 # Use the native decision prompt when headless Darwin sends function schemas.

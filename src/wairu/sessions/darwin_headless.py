@@ -172,6 +172,7 @@ async def run_headless_darwin_turn(
     reflect_initial_context: bool | None = None,
     native_decision_prompt: bool | None = None,
     markdown_plan_steps: bool = False,
+    plan_action_budget: bool = False,
     interactive: DarwinInteractiveHost | None = None,
     response_contract: DarwinResponse | None = None,
     response_snapshot_limits: dict | None = None,
@@ -218,6 +219,7 @@ async def run_headless_darwin_turn(
         reflect_initial_context: Include the admitted context in unrecorded reflection requests.
         native_decision_prompt: Select the prompt for schema-bearing decisions in an unrecorded run.
         markdown_plan_steps: Retain a numbered Markdown plan in an unrecorded run.
+        plan_action_budget: Include the remaining action allowance in PLAN for an unrecorded run.
         inline_images: Required local image snapshots on the selected direct vision route.
         required_check: An exact native verifier to run before publishing a final answer.
 
@@ -731,11 +733,13 @@ async def run_headless_darwin_turn(
         )
         logger.info("Headless Darwin: bridged %d tool(s)", count)
 
-    from wairu.sessions.darwin_state import WairuDarwinState, bind_darwin_state, darwin_state_option
+    from wairu.sessions.darwin_state import DARWIN_PLANNING_OPTIONS, WairuDarwinState, bind_darwin_state, darwin_state_option
 
-    selected = recording.opening["darwin_config"] if recording is not None else {"markdown_plan_steps": markdown_plan_steps}
+    selected = recording.opening["darwin_config"] if recording is not None else {
+        "markdown_plan_steps": markdown_plan_steps, "plan_action_budget": plan_action_budget,
+    }
     state_options = {
-        name: darwin_state_option(selected, name) for name in ("typed_history_arguments", "markdown_plan_steps")
+        name: darwin_state_option(selected, name) for name in ("typed_history_arguments", *DARWIN_PLANNING_OPTIONS)
         if selected.get(name) is True
     }
 

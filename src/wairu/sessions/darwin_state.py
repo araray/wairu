@@ -17,6 +17,7 @@ _LEGACY_ACTIVITY_KEYS = frozenset({
     "parsed_activity_requests",
 })
 _WORKSPACE_READS = frozenset({"read_file", "read_file_lines", "read_file_ranges", "list_dir", "glob", "grep", "search_code"})
+DARWIN_PLANNING_OPTIONS = ("markdown_plan_steps", "plan_action_budget")
 
 
 def darwin_state_option(config: dict, name: str) -> bool:
