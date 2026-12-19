@@ -196,11 +196,18 @@ def test_headless_findings_recover_a_citation_across_observed_pages(tmp_path):
                 _, feedback = fixture.native_feedback(body["messages"], "prefix")
                 page = json.loads(feedback[1])
                 assert page["lines"] == ["1|" + line[:20]] and page["revision"] == revision
-                return "suffix", "read_file_lines", page["next_read"]
+                [cue] = [line for message in body["messages"] if message["role"] == "user"
+                         for line in message["content"].splitlines()
+                         if line.startswith("The numbered source page stopped mid-line.")]
+                arguments = json.loads(cue.split("continuation arguments: ", 1)[1])
+                assert arguments == {**page["next_read"], "path": path.name}
+                return "suffix", "read_file_lines", arguments
             assert step == 3
             _, feedback = fixture.native_feedback(body["messages"], "suffix")
             page = json.loads(feedback[1])
             assert page["lines"] == ["1|" + line[20:]] and not page.get("next_read")
+            assert all("The numbered source page stopped mid-line." not in message.get("content", "")
+                       for message in body["messages"] if message["role"] == "user")
             return json.dumps(response)
 
     crash = """
@@ -211,6 +218,8 @@ from wairu.sessions.coding_receipts import CodingReceipts
 add = CodingReceipts.add
 async def stop(self, kind, *args, **body):
     await add(self, kind, *args, **body)
+    if kind == "tool.result" and body["step"] == 0 and os.environ.get("WAIRU_TEST_CUT_FRAGMENT"):
+        os._exit(73)
     if kind == "attempt.settled" and body["step"] == 2:
         os._exit(74)
 CodingReceipts.add = stop
@@ -228,13 +237,19 @@ main()
         common = [*flags[:2], "--model", f"openrouter:{fixture.MODEL}", "--allowed-tools", "read_file_lines",
                   "--max-tool-rounds", "2", "--findings-repairs", "0", "--output-format", "json"]
         launch = [*common, "--require-findings", str(manifest), "-p", "Audit the recorded source."]
-        code, expired, output, error = fixture.invoke(sys.executable, ["-c", crash, *launch], env, checkout, 45)
-        assert code == 74 and not expired and not script.failures, (output, error, script.failures)
-        assert len(script.requests) == 3
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-c", crash, *launch], {**env, "WAIRU_TEST_CUT_FRAGMENT": "1"}, checkout, 45,
+        )
+        assert code == 73 and not expired and not script.failures and len(script.requests) == 1, (output, error)
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [stream] = journal.streams(str(checkout), "coding")
-        path.write_text("unrelated live content\n")
         resumed = [*common, "--resume-turn", stream["id"]]
+        with config.open("a") as file:
+            file.write("numbered_read_guidance=false\n")
+        code, expired, output, error = fixture.invoke(sys.executable, ["-c", crash, *resumed], env, checkout, 45)
+        assert code == 74 and not expired and not script.failures, (output, error, script.failures)
+        assert len(script.requests) == 3
+        path.write_text("unrelated live content\n")
         manifest.write_text(json.dumps({**contract, "join_numbered_fragments": False}))
         code, expired, output, error = fixture.invoke(entry, [*resumed, "--require-findings", str(manifest)],
                                                       env, checkout, 45)

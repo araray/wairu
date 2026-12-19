@@ -885,6 +885,13 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "numbered_read_guidance" in body:
+                from wairu.sessions.numbered_read_guidance import NUMBERED_READ_GUIDANCE_VERSION
+
+                guide = body["numbered_read_guidance"]
+                if (self.stream_category != "coding" or type(guide) is not int
+                        or guide != NUMBERED_READ_GUIDANCE_VERSION):
+                    raise ValueError("Invalid recorded numbered read guidance")
             if "required_findings" in body:
                 from wairu.sessions.turn_findings import finding_contract
 

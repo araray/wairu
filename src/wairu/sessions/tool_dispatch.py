@@ -6562,6 +6562,10 @@ class ToolDispatcher:
                     raise UnsettledTurn("contract_changed", "Live source retirement requires pinned llmcore tool results")
             if step and text_reader and supports_request_guidance(self._llmcore):
                 prepared_options = await guide_saved_text_request(receipts, step, prepared_options, text_reader)
+            if step and receipts.opened.get("numbered_read_guidance") and supports_request_guidance(self._llmcore):
+                from wairu.sessions.numbered_read_guidance import guide_numbered_read_request
+
+                prepared_options = guide_numbered_read_request(receipts, step, prepared_options)
             fingerprint_options = (
                 {**prepared_options, "disabled_tool_catalog_sha256": disabled_tool_catalog_sha256}
                 if verifier_cache else prepared_options

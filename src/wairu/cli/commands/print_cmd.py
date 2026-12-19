@@ -1236,6 +1236,8 @@ def print_command(
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]
                 else:
+                    from wairu.sessions.numbered_read_guidance import numbered_read_guidance_options
+
                     pool_cap = configured_pool_input_limit(protocol_section or {}) if pool is not None else 0
                     version = CODING_RECEIPT_VERSION
                     if pool is not None:
@@ -1315,6 +1317,7 @@ def print_command(
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
                         **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
                         **({"retire_recent_sources": True} if recent_source_retirement else {}),
+                        **(numbered_read_guidance_options(protocol_section or {}) if run_engine == "lite" else {}),
                         **source_history,
                         **({"headless_retry_idle_once": True} if headless_retry_idle_once else {}),
                         **({"output_reader": FLAT_SEARCH_OUTPUT_READER_VERSION,

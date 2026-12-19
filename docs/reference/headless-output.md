@@ -190,6 +190,12 @@ from a single page. The verdict survives a restart and requires no trace
 file. Resume with `--resume-turn TURN_ID` to use the pinned policy. Passing
 `--require-findings` again asserts that the manifest matches.
 
+When a numbered read stops mid-line and the reader is available on the
+next request, Wairu gives the model the continuation's exact arguments.
+The model chooses whether to make the call. Set
+`[wairu.protocol].numbered_read_guidance = false` to disable the hint
+for new recorded turns.
+
 When the draft has check failures and Wairu has usable source feedback,
 Wairu can ask the model to correct the answer with tools disabled. The default
 is one correction. Set `--findings-repairs N` on a request or

@@ -2262,6 +2262,7 @@ class REPLSession:
         from wairu.sessions.headless_compaction import interactive_compaction_policy, interactive_tokenizer_destination
         from wairu.sessions.headless_prompt import CHECK_SPELL, CHECKPOINT_SPELL
         from wairu.sessions.memory_recall import bind_recall
+        from wairu.sessions.numbered_read_guidance import numbered_read_guidance_options
 
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
@@ -2537,6 +2538,7 @@ class REPLSession:
                 **({"llmcore_bootstrap": bootstrap} if valid_llmcore_bootstrap(bootstrap) else {}),
                 **({"interactive_key_route": key_route} if key_route is not None else {}),
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
+                **(numbered_read_guidance_options(protocol) if not planning else {}),
                 **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
                 **({"tool_schema_eager": sorted(self._tool_dispatcher.tool_schema_eager)}
