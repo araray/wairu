@@ -111,7 +111,7 @@ def saved_terminal_answer(turn, reply):
         return None
     structured = None
     if turn.response_schema is not None:
-        check = turn.response_schema.check(answer)
+        check = turn.check_structured_answer({"step": (turn.provider_attempt or {}).get("step"), "text": answer})
         if check.reason is not None and turn.response_repair is None:
             return None
         structured = turn.response_schema.result(check, turn.response_repair is not None)

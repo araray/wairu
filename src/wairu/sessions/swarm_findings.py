@@ -84,6 +84,28 @@ def _dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def accepted_findings(report):
+    """Project only verified entries into the public answer schema."""
+    findings = []
+    for row in report["findings"]:
+        if "issue" in row:
+            continue
+        projected = {key: row[key] for key in _FINDING_KEYS if key in row}
+        if "checked_value" in row:
+            projected["value"] = row["checked_value"]
+        findings.append(projected)
+    return findings
+
+
+def merge_accepted_findings(response, accepted, checks):
+    """Use the draft's verified entries while the provider supplies the failed entries."""
+    if not accepted or (findings := _report(response, completion_required=False)) is None:
+        return response
+    findings.update((row["id"], row) for row in accepted)
+    ordered = [findings.pop(check["id"]) for check in checks if check["id"] in findings]
+    return _dump({"findings": [*ordered, *findings.values()]})
+
+
 def finding_prompt(policy, ranges, review=None, *, completion_required=True):
     """Render a reproducible instruction from the original policy and sealed correction."""
     scope = [{"range": index, "path": row["path"], "revision": row["revision"], "lines": [row["start"], row["end"]],

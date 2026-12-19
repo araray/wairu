@@ -1848,13 +1848,15 @@ class CodingReceipts(JournalWriter):
         elif kind == "findings.repair_requested":
             step = body.get("step")
             previous = self.steps.get(max(self.steps, default=-1))
-            if (set(body) != {"step", "draft_sequence", "issues", "prompt"} or type(step) is not int
+            if (body.keys() - {"accepted"} != {"step", "draft_sequence", "issues", "prompt"} or type(step) is not int
                     or previous is None or step != previous["step"] + 1 or previous["calls"]
                     or previous.get("tool_round_rejected") or not previous.get("history")
                     or type(body["draft_sequence"]) is not int or body["draft_sequence"] != self.step_sequences[step - 1]
                     or step in self.findings_repairs or len(self.findings_repairs) >= self.opened.get("findings_repair_limit", 0)
                     or self.inflight is not None or self.closed or self.cancelled or self.paused or self.archived
                     or not isinstance(body["prompt"], str) or not body["prompt"].strip()
+                    or not isinstance(body.get("accepted", []), list)
+                    or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in body.get("accepted", []))
                     or not isinstance(body["issues"], dict) or not body["issues"]
                     or any(type(count) is not int or count < 1 for count in body["issues"].values())):
                 raise ValueError("Invalid recorded findings repair")
@@ -3721,7 +3723,12 @@ class CodingReceipts(JournalWriter):
     def check_structured_answer(self, step) -> AnswerCheck:
         if self.structured_reports_output_limit and output_limited_answer(step):
             return AnswerCheck(OUTPUT_LIMIT_REASON)
-        return self.response_schema.check(step["text"])
+        response = step["text"]
+        if self.findings_repairs and type(step.get("step")) is int:
+            from wairu.sessions.turn_findings import corrected_findings_answer
+
+            response = corrected_findings_answer(self, step["step"], response)
+        return self.response_schema.check(response)
 
     def _validate_close(self, body, sequence):
         if self.cancelled:
@@ -3813,6 +3820,13 @@ class CodingReceipts(JournalWriter):
 
             if not valid_closed_findings(self, body, sequence - 1):
                 raise ValueError("The findings verdict differs from the recorded contract and response")
+        if self.findings_repairs and not (self.response_schema or expected_stop or truncated):
+            from wairu.repl.session import clean_assistant_text
+            from wairu.sessions.turn_findings import corrected_findings_answer
+
+            raw = clean_assistant_text(final_step["text"].strip())
+            if body.get("response") != corrected_findings_answer(self, final_step["step"], raw):
+                raise ValueError("The closed response differs from the recorded findings correction")
         if "findings_repair_limit" in self.opened:
             count = body.get("findings_repair_attempts")
             if type(count) is not int or count != len(self.findings_repairs) or self.findings_repairs.keys() - self.steps.keys():

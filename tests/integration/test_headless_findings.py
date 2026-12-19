@@ -31,9 +31,13 @@ def test_headless_findings_publish_from_returned_source_and_replay(
         "checks": [{"id": "line", "question": "What line defines answer?", "ranges": [1], "expected_value": expected}],
     }
     manifest = tmp_path / "findings.json"
-    manifest.write_text(json.dumps(contract))
     response = {"findings": [{"id": "line", "claim": "The assignment is on line two.",
                               "value": 2, "citation": {"range": 1, "line": 2, "quote": "answer = 42"}}]}
+    if repairs:
+        contract["checks"].append({"id": "definition", "question": "What is assigned?", "ranges": [1], "literal": "answer = 42"})
+        response["findings"].append({"id": "definition", "claim": "The assignment.",
+                                     "value": "answer = 42", "citation": {"range": 1, "line": 2, "quote": "answer = 42"}})
+    manifest.write_text(json.dumps(contract))
     schema_options = []
     if structured:
         schema = tmp_path / "schema.json"
@@ -70,6 +74,8 @@ def test_headless_findings_publish_from_returned_source_and_replay(
             elif request > draft_request + 1:
                 assert request == draft_request + 2 and blank and not body.get("tools")
                 assert "findings correction returned no complete answer" in prompt
+            if repairs:
+                return json.dumps(response).replace('"The assignment."', '"Changed a verified finding."')
             return json.dumps(response)
 
     entry = ["-c", "from wairu.cli.main import main; main()"]

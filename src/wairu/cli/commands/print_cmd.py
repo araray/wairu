@@ -2607,8 +2607,11 @@ async def _record_headless_result(receipts, payload, *, check_charge=None):
     if "required_edit_paths" in receipts.opened:
         payload.update(await asyncio.to_thread(required_edit_completion, receipts))
     if "required_findings" in receipts.opened:
-        from wairu.sessions.turn_findings import read_required_turn_findings
+        from wairu.sessions.turn_findings import corrected_findings_answer, read_required_turn_findings
 
+        if receipts.findings_repairs and not (receipts.response_schema or payload.get("tool_stop") or payload.get("output_truncated")):
+            final_step = max(receipts.steps)
+            payload["response"] = corrected_findings_answer(receipts, final_step, payload["response"])
         payload["required_findings"] = await asyncio.to_thread(read_required_turn_findings, receipts, payload)
     if "findings_repair_limit" in receipts.opened:
         payload["findings_repair_attempts"] = len(receipts.findings_repairs)
