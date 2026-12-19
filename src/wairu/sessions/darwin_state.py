@@ -19,13 +19,13 @@ _LEGACY_ACTIVITY_KEYS = frozenset({
 _WORKSPACE_READS = frozenset({"read_file", "read_file_lines", "read_file_ranges", "list_dir", "glob", "grep", "search_code"})
 
 
-def typed_history_arguments_enabled(config: dict) -> bool:
-    supported = "typed_history_arguments" in EnhancedAgentState.model_fields
-    enabled = config.get("typed_history_arguments", supported)
+def darwin_state_option(config: dict, name: str) -> bool:
+    supported = name in EnhancedAgentState.model_fields
+    enabled = config.get(name, supported)
     if type(enabled) is not bool:
-        raise ValueError("[wairu.darwin].typed_history_arguments must be a boolean.")
+        raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
     if enabled and not supported:
-        raise ValueError("The installed llmcore cannot preserve typed Darwin history arguments.")
+        raise ValueError(f"The installed llmcore does not support Darwin's {name} option.")
     return enabled
 
 

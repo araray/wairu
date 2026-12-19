@@ -94,10 +94,15 @@ _DARWIN_TYPED_HISTORY_OFFSET = 8192
 _DARWIN_HEADLESS_PROMPT_OFFSET = 16384
 _DARWIN_HEADLESS_EDIT_GATE_OFFSET = 32768
 _DARWIN_EDIT_PROGRESS_OFFSET = 65536
+_DARWIN_MARKDOWN_PLAN_OFFSET = 131072
+_DARWIN_STATE_FEATURES = {
+    "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
+    "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
+}
 _DARWIN_RECORDING_FEATURE_BITS = (
     _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET | _DARWIN_LIVE_SOURCE_OFFSET
     | _DARWIN_UNVERIFIED_HISTORY_OFFSET | _DARWIN_TYPED_HISTORY_OFFSET | _DARWIN_HEADLESS_PROMPT_OFFSET
-    | _DARWIN_HEADLESS_EDIT_GATE_OFFSET | _DARWIN_EDIT_PROGRESS_OFFSET
+    | _DARWIN_HEADLESS_EDIT_GATE_OFFSET | _DARWIN_EDIT_PROGRESS_OFFSET | _DARWIN_MARKDOWN_PLAN_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -444,9 +449,10 @@ class DarwinRecording:
             if (prompt_pinned != bool(body["version"] & _DARWIN_HEADLESS_PROMPT_OFFSET)
                     or (prompt_pinned and (interactive or type(config[HEADLESS_NATIVE_PROMPT]) is not bool))):
                 raise ValueError("Invalid recorded headless Darwin decision prompt preference.")
-            typed_history = config.get("typed_history_arguments", False)
-            if type(typed_history) is not bool or typed_history != bool(body["version"] & _DARWIN_TYPED_HISTORY_OFFSET):
-                raise ValueError("The Darwin recording version and typed history policy disagree.")
+            for name, offset in _DARWIN_STATE_FEATURES.items():
+                enabled = config.get(name, False)
+                if type(enabled) is not bool or enabled != bool(body["version"] & offset):
+                    raise ValueError(f"The Darwin recording version and its {name} policy disagree.")
             if "repl_swarm_result_observation_bytes" in config and (
                 not interactive or not swarm_result_observation_limit(config)
             ):
@@ -650,11 +656,10 @@ class DarwinRecording:
                     validate_source_history,
                 )
 
-                if isinstance(snapshot := body.get("state"), dict) and (
-                    snapshot.get("typed_history_arguments", False)
-                    is not self.opening["darwin_config"].get("typed_history_arguments", False)
-                ):
-                    raise ValueError("The Darwin snapshot and typed history policy disagree.")
+                if isinstance(snapshot := body.get("state"), dict):
+                    for name in _DARWIN_STATE_FEATURES:
+                        if snapshot.get(name, False) is not self.opening["darwin_config"].get(name, False):
+                            raise ValueError(f"The Darwin snapshot and its {name} policy disagree.")
                 observation = body.get(READ_OBSERVATION)
                 plain_read = isinstance(observation, dict) and "plain" in observation
                 if SOURCE_HISTORY in body or plain_read:
@@ -1133,8 +1138,9 @@ class DarwinRecording:
 
         if body.get("darwin_config", {}).get(UNVERIFIED_HISTORY_POLICY) is True:
             version += _DARWIN_UNVERIFIED_HISTORY_OFFSET
-        if body.get("darwin_config", {}).get("typed_history_arguments") is True:
-            version += _DARWIN_TYPED_HISTORY_OFFSET
+        for name, offset in _DARWIN_STATE_FEATURES.items():
+            if body.get("darwin_config", {}).get(name) is True:
+                version += offset
         if HEADLESS_NATIVE_PROMPT in body.get("darwin_config", {}):
             version += _DARWIN_HEADLESS_PROMPT_OFFSET
         if self.writer.category == DARWIN_RECORDING and "verify_after_edits" in body:

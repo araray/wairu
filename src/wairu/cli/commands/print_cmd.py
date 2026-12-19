@@ -2052,7 +2052,7 @@ async def _run_headless(
                     source_history_enabled,
                     withhold_unverified_history,
                 )
-                from wairu.sessions.darwin_state import typed_history_arguments_enabled
+                from wairu.sessions.darwin_state import darwin_state_option
                 from wairu.sessions.darwin_stream import (
                     HEADLESS_NATIVE_PROMPT,
                     headless_native_prompt,
@@ -2107,10 +2107,11 @@ async def _run_headless(
                     recorded_config[LIVE_SOURCE_LIMITS] = source_limits
                 if not withhold_unverified_history(recorded_config, live_checks=bool(source_limits)):
                     recorded_config.pop(UNVERIFIED_HISTORY_POLICY, None)
-                if typed_history_arguments_enabled(recorded_config):
-                    recorded_config["typed_history_arguments"] = True
-                else:
-                    recorded_config.pop("typed_history_arguments", None)
+                for name in ("typed_history_arguments", "markdown_plan_steps"):
+                    if darwin_state_option(recorded_config, name):
+                        recorded_config[name] = True
+                    else:
+                        recorded_config.pop(name, None)
                 recorded_config[SEARCH_POLICY] = search_history_enabled(recorded_config, bool(source_limits))
                 grouped = recorded_config.setdefault("headless_grouped_patches", recorded_config["headless_observe_file_edits"])
                 if type(grouped) is not bool or (grouped and not recorded_config["headless_observe_file_edits"]):
@@ -3057,6 +3058,7 @@ async def _run_headless_darwin(
     from wairu.sessions.darwin_attempts import phase_input_limit
     from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, settle_darwin_pause
     from wairu.sessions.darwin_recording import snapshot_limits
+    from wairu.sessions.darwin_state import darwin_state_option
     from wairu.sessions.darwin_stream import (
         DARWIN_INTERRUPTED_MESSAGE,
         headless_native_prompt,
@@ -3076,6 +3078,7 @@ async def _run_headless_darwin(
     try:
         argument_feedback = tool_argument_feedback_enabled(darwin_config)
         native_prompt = headless_native_prompt(darwin_config) if recording is None else None
+        markdown_plan = recording is None and darwin_state_option(darwin_config, "markdown_plan_steps")
         max_phase_input_tokens = phase_input_limit(darwin_config)
         stall_synthesis = darwin_config.get("headless_synthesis_on_progress_stall", True)
         if type(stall_synthesis) is not bool:
@@ -3140,6 +3143,7 @@ async def _run_headless_darwin(
                 tool_argument_feedback=argument_feedback,
                 synthesis_on_progress_stall=stall_synthesis,
                 **({"native_decision_prompt": native_prompt} if native_prompt is not None else {}),
+                **({"markdown_plan_steps": True} if markdown_plan else {}),
                 **({"reflect_initial_context": darwin_config["reflect_initial_context"]}
                    if "reflect_initial_context" in darwin_config else {}),
                 claim_interrupt=claim_interrupt,

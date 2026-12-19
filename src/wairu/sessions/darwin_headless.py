@@ -171,6 +171,7 @@ async def run_headless_darwin_turn(
     synthesis_on_progress_stall: bool = True,
     reflect_initial_context: bool | None = None,
     native_decision_prompt: bool | None = None,
+    markdown_plan_steps: bool = False,
     interactive: DarwinInteractiveHost | None = None,
     response_contract: DarwinResponse | None = None,
     response_snapshot_limits: dict | None = None,
@@ -216,6 +217,7 @@ async def run_headless_darwin_turn(
         initial_context: Captured workspace guidance carried separately from the goal.
         reflect_initial_context: Include the admitted context in unrecorded reflection requests.
         native_decision_prompt: Select the prompt for schema-bearing decisions in an unrecorded run.
+        markdown_plan_steps: Retain a numbered Markdown plan in an unrecorded run.
         inline_images: Required local image snapshots on the selected direct vision route.
         required_check: An exact native verifier to run before publishing a final answer.
 
@@ -729,11 +731,13 @@ async def run_headless_darwin_turn(
         )
         logger.info("Headless Darwin: bridged %d tool(s)", count)
 
-    from wairu.sessions.darwin_state import WairuDarwinState, bind_darwin_state, typed_history_arguments_enabled
+    from wairu.sessions.darwin_state import WairuDarwinState, bind_darwin_state, darwin_state_option
 
-    typed_history = recording is not None and recording.opening["darwin_config"].get("typed_history_arguments") is True
-    if typed_history:
-        typed_history_arguments_enabled({"typed_history_arguments": True})
+    selected = recording.opening["darwin_config"] if recording is not None else {"markdown_plan_steps": markdown_plan_steps}
+    state_options = {
+        name: darwin_state_option(selected, name) for name in ("typed_history_arguments", "markdown_plan_steps")
+        if selected.get(name) is True
+    }
 
     try:
         if snapshot := earlier.get("state"):
@@ -742,8 +746,7 @@ async def run_headless_darwin_turn(
             state.invalidate_workspace_reads()
         else:
             state = WairuDarwinState(
-                goal=prompt, session_id=session_id, context=initial_context,
-                **({"typed_history_arguments": True} if typed_history else {}),
+                goal=prompt, session_id=session_id, context=initial_context, **state_options,
             )
     except Exception as e:
         raise DarwinUnavailable("llmcore EnhancedAgentState unavailable") from e

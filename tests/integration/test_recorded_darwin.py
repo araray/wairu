@@ -2690,6 +2690,79 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
             """, (turn,)).fetchall() == [(attempt,)]
 
 
+@pytest.mark.parametrize("markdown", [False, True], ids=["legacy", "markdown"])
+def test_headless_darwin_retains_the_next_numbered_plan_step_after_restart(tmp_path, markdown):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "datum.txt"
+    target.write_text("BEFORE\n")
+    verifier = tmp_path / "verify.py"
+    verifier.write_text("from pathlib import Path\nassert Path('datum.txt').read_text() == 'AFTER\\n'\n")
+    provider = Script()
+    decisions = []
+    next_step = "Patch the admitted implementation value."
+
+    def answer(body):
+        messages = "\n".join(item.get("content") or "" for item in body["messages"])
+        if "strategic planning agent" in messages:
+            return (
+                "PLAN:\n1. Read the declaration line.\n\n"
+                "   Use the line returned by the native file tool.\n\n"
+                f"2. {next_step}\n\n3. Deliver the checked change.\n\n"
+                "REASONING:\nThe approved patch must match the current source."
+            )
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+        decision = len(decisions)
+        decisions.append(messages)
+        if decision == 0:
+            assert "Current plan step: Read the declaration line." in messages
+            return "read", "read_file_lines", {"path": "datum.txt", "offset": 1, "limit": 1}
+        if decision == 1:
+            assert (f"Current plan step: {next_step}" in messages) is markdown
+            if not markdown:
+                return "reread", "read_file_lines", {"path": "datum.txt", "offset": 1, "limit": 1}
+        return "patch", "patch_file", {"path": "datum.txt", "old_string": "BEFORE", "new_string": "AFTER"}
+
+    provider.answer = answer
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+saved = DarwinRecording.checkpoint
+async def stop(self, *, extra, **kwargs):
+    await saved(self, extra=extra, **kwargs)
+    if extra.get("iteration") == 1:
+        os._exit(74)
+
+DarwinRecording.checkpoint = stop
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = profile.read_text() + "headless_named_edit_progress = false\n"
+        profile.write_text(config + f"markdown_plan_steps = {str(markdown).lower()}\n")
+        code, expired, output, error = replacement.invoke(launcher[0], [
+            *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
+            "--require-edit", target.name, "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
+            "--allowed-tools", "patch_file,run_command", "-p", "Fix the declaration in datum.txt and verify.",
+        ], env, workspace, 65)
+        assert (code, expired) == (74, False), (provider.failures, output, error)
+        assert len(decisions) == 1
+        turn = next(row["turn_id"] for line in output.splitlines()
+                    if (row := json.loads(line))["type"] == "turn.opened")
+        profile.write_text(config + f"markdown_plan_steps = {str(not markdown).lower()}\n")
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
+        assert resumed.returncode == 0 and not provider.failures, (provider.failures, resumed.stdout, resumed.stderr)
+        outcome = json.loads(resumed.stdout)
+        assert outcome["termination_reason"] == "verified_edits"
+        assert target.read_text() == "AFTER\n"
+        assert len(decisions) == (2 if markdown else 3)
+
+
 @pytest.mark.parametrize("boundary", [
     "repair", "partial-edit", "queued", "guarded-queued", "passed-exit", "failed-exit", "stale-final", "missing", "bad-check",
 ])

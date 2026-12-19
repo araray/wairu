@@ -15296,6 +15296,12 @@ to use the textual ReAct prompt on new turns. A recorded turn keeps its
 preference through restart. Requests without function schemas use the
 textual prompt.
 
+Darwin preserves blank-separated numbered plans and their indented
+notes on compatible llmcore versions. Set
+`[wairu.darwin].markdown_plan_steps = false` to use the earlier plan
+reader on new foreground turns. Recorded turns retain their admitted
+reader across restarts.
+
 `turn recovery` reads the journal and prints the next
 available action. Use `--json` for the action kind and argument list. If a
 provider attempt has no confirmed outcome, its action uses the attempt
