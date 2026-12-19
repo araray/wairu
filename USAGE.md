@@ -2901,9 +2901,19 @@ read and recipients. Press Enter in AVUI to enable the reviewed grant, or
 submit the printed command in the Rich REPL. Approve the subsequent
 `agent_council` request to run the consultation. Add `--archive-proposal TURN#RECEIPT`
 to the preview command to select an earlier proposal by its displayed reference.
+To review several reads together, ask the agent to call `propose_council_reads`.
+One proposal can combine foreground and background reads from this conversation.
+The agent supplies the exact read ID, worker member and generation, and recipient
+seats for each read. The same `/council tool proposal` preview shows the full group.
+`[wairu.plugins.jobs].council_archive_proposals = false` disables the grouped tool.
 For Darwin, `[wairu.darwin].repl_swarm_result_observation_bytes` controls
 how much tool feedback can be retained. It defaults to 24,576 bytes.
 Set it to zero to disable saved Swarm result reads in Darwin.
+
+For private consultations, `[wairu.coordination].council_tool_repair_finding_brace`
+allows one extra closing brace after an otherwise complete unstructured
+finding object. The saved result retains the provider reply and records
+the correction. Set it to `false` for strict parsing.
 
 Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use

@@ -16,7 +16,7 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.repl.council_tool import council_tool_command
 from wairu.repl.session import REPLSession
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.council_archive_proposals import saved_archive_proposal
+from wairu.sessions.council_archive_proposals import propose_archived_reads, saved_archive_proposal
 from wairu.sessions.council_consultation import require_consultation_packet
 from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.private_council import _check_worker_read_batch
@@ -26,13 +26,14 @@ from wairu.sessions.swarm_job_results import read_job_swarm_result
 from wairu.sessions.swarm_reads import read_receipts
 
 
-@pytest.mark.parametrize("source", ["git", "workspace", "archive", "headless", "proposed"])
+@pytest.mark.parametrize("source", ["git", "workspace", "archive", "headless", "proposed", "grouped"])
 async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path, monkeypatch, source):
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
     reports = {"primary.txt": "Primary latency budget λ19.", "other.txt": "Unrelated result β27."}
-    archive = source in {"archive", "proposed"}
+    grouped = source == "grouped"
+    archive = source in {"archive", "proposed", "grouped"}
     for path, text in reports.items():
         (workspace / path).write_text(f"Heading\n{text}\n")
     if source != "workspace" and not archive:
@@ -44,6 +45,8 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
     question = "What limit is supported by the admitted evidence?"
     repeat_prompts = {"Propose the existing read for the observer.": "observer", "Propose it for the reader.": "reader"}
     proposal_arguments = {}
+    proposal_targets = []
+    grouped_prompt = "Propose both source reads for their named Council seats."
     provider = Script()
     briefs = []
     result = None
@@ -57,6 +60,14 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             return "Council reviewed the evidence."
         if last == review:
             return "consult", "agent_council", {"question": question, "deliverables": ["Limit"]}
+        if last == grouped_prompt:
+            assert any(tool["function"]["name"] == "propose_council_reads" for tool in body["tools"])
+            return "propose-group", "propose_council_reads", {"reads": proposal_targets}
+        if feedback := fixture.native_feedback(messages, "propose-group"):
+            group = json.loads(feedback[-1][1])["council_archive_proposal"]
+            assert [row["read_id"] for row in group["reads"]] == [row["read_id"] for row in proposal_targets]
+            assert all(text not in feedback[-1][1] for text in reports.values())
+            return "Saved the grouped proposal."
         if isinstance(last, str) and last in repeat_prompts:
             seat = repeat_prompts[last]
             return f"repeat-{seat}", "read_swarm_result", {**proposal_arguments, "council_seats": [seat]}
@@ -98,7 +109,9 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
         citation = None
         if passages:
             [passage] = passages
-            assert passage["lines"] == [{"line": 1, "text": reports["primary.txt"]}]
+            granted = passage["worker_archive"]["path"] if grouped else "primary.txt"
+            assert passage["lines"] == [{"line": 1, "text": reports[granted]}]
+            assert all(text not in last for path, text in reports.items() if path != granted)
             assert "worker_reads" not in brief and "private_conversation_sha256" not in last
             if archive:
                 assert passage["origin"] == "worker_archive" and passage["untrusted_content"] is True
@@ -108,13 +121,16 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
         if archive:
             template = brief["finding_reply_format"]["example"]["findings"]["<deliverable>"]
             assert (isinstance(template["source_citation"], dict) if passages else template["source_citation"] is None)
-        assert reports["other.txt"] not in last and "Changed on disk" not in last
+        assert "Changed on disk" not in last
+        if not grouped:
+            assert reports["other.txt"] not in last
         briefs.append(passages)
-        return json.dumps({"findings": {"Limit": {
+        reply = json.dumps({"findings": {"Limit": {
             "finding": "The observed limit is recorded." if citation else "No observation was granted.",
             "uncertainty": "The system may have changed.", "objection": "Check runtime configuration.",
             "verification": "Recheck the configured limit.", "brief_quote": "", "source_citation": citation,
         }}})
+        return reply + "}" if grouped and not passages else reply
 
     provider.answer = answer
     with fixture.serve(provider) as endpoint:
@@ -131,12 +147,15 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
             "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
         }))
+        seats = [f"reader=deepseek:{fixture.MODEL}", f"observer=deepseek:{fixture.MODEL}"]
+        if grouped:
+            seats.append(f"witness=deepseek:{fixture.MODEL}")
         with config.open("a") as profile:
             profile.write(
                 f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                 '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
                 '[wairu.council.presets.release]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
-                f'seats=["reader=deepseek:{fixture.MODEL}","observer=deepseek:{fixture.MODEL}"]\n',
+                f"seats={json.dumps(seats)}\n",
             )
         if source == "headless":
             executable = Path(sys.executable).with_name("wairu")
@@ -222,12 +241,35 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
                 assert latest in preview
                 assert getattr(session, "_agent_council", None) is None and not briefs
                 args = shlex.split(preview.splitlines()[-1])[2:]
+            if grouped:
+                (workspace / "other.txt").write_text("Changed on disk.\n")
+                [other] = [row for row in read_receipts(journal, str(workspace), batch["id"]) if row["source"] == "other.txt"]
+                for saved, seat in ((receipt, "reader"), (other, "observer")):
+                    proposal_targets.append({"batch_id": batch["id"], "member": saved["member"],
+                                             "generation": saved["generation"], "read_id": saved["id"], "seats": [seat]})
+                jobs = ProcessJobs(journal, workspace, session.session_id)
+                with pytest.raises(ValueError, match="Selection 2"):
+                    propose_archived_reads(journal, jobs, [proposal_targets[0], {**proposal_targets[1], "member": 1}])
+                with pytest.raises(ValueError, match="List each archived read once"):
+                    propose_archived_reads(journal, jobs, proposal_targets[:1] * 2)
+                await session.process_input(grouped_prompt)
+                assert session.get_transcript()[-1]["content"] == "Saved the grouped proposal."
+                _, selectors = saved_archive_proposal(journal, str(workspace), session.session_id)
+                assert selectors == [f"reader={batch['id']}/{receipt['id']}", f"observer={batch['id']}/{other['id']}"]
+                preview = await council_tool_command(session, ["proposal", "release", "--budget", budget])
+                assert 'reader receives "primary.txt"' in preview and 'observer receives "other.txt"' in preview
+                assert "witness receives no archived rows" in preview
+                args = shlex.split(preview.splitlines()[-1])[2:]
             note = "Archived Swarm reads pinned" if archive else "Confirmed Swarm reads pinned"
             assert note in await council_tool_command(session, args)
             admission = session._agent_council
             packet = admission.recorded_scope()["launch"]["source_packet"]
             [key] = packet["seats"]["reader"]
-            assert packet["seats"]["observer"] == []
+            if grouped:
+                [observer_key] = packet["seats"]["observer"]
+                assert packet["entries"][observer_key]["worker_archive"]["receipt"]["id"] == other["id"]
+            else:
+                assert packet["seats"]["observer"] == []
             assert packet["entries"][key]["first_line"] == 2
             if archive:
                 origin = packet["entries"][key]["worker_archive"]["receipt"]
@@ -242,7 +284,7 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
                 assert grant["read_id"] == receipt["id"] and grant["byte_scope"] == "archived_passage"
             else:
                 assert grant["worker_reads"][0]["id"] == receipt["id"]
-            assert "observer" not in approval["source_grants"]
+            assert ("observer" in approval["source_grants"]) == grouped
 
             class Interrupted(BaseException):
                 pass
@@ -283,9 +325,19 @@ async def test_private_council_uses_confirmed_swarm_bytes_after_reopen(tmp_path,
             session = REPLSession(**opts, session_id=conversation, resume_turn=parent)
             await session.initialize()
             assert await session.resume_recorded_turn()
-            assert not provider.failures and sorted(map(len, briefs)) == [0, 1]
+            assert not provider.failures and sorted(map(len, briefs)) == ([0, 1, 1] if grouped else [0, 1])
             assert result["council_id"] == child
-            [cited] = [line["source_citation"] for line in result["role_findings"] if line.get("source_citation")]
+            cited_by_seat = {line["seat"]: line["source_citation"] for line in result["role_findings"] if line.get("source_citation")}
+            assert set(cited_by_seat) == ({"reader", "observer"} if grouped else {"reader"})
+            cited = cited_by_seat["reader"]
+            if grouped:
+                assert cited_by_seat["observer"]["read_id"] == other["id"]
+                events = journal.events(str(workspace), "council", child)
+                assert events[0]["body"]["consultation"]["repair_finding_brace"] is True
+                [witness] = [e["body"]["record"] for e in events
+                             if e["kind"] == "seat.returned" and e["body"]["record"]["seat"] == "witness"]
+                assert witness["status"] == "consulted" and witness["finding_format_correction"] == "single_trailing_brace"
+                assert witness["source_delivery"]["entries"] == []
             assert cited["file_line"] == 2
             if archive:
                 assert cited["read_id"] == receipt["id"] and cited["byte_scope"] == "archived_passage"

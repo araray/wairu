@@ -519,7 +519,7 @@ def test_terminal_schema_command_publishes_only_valid_darwin_json(tmp_path, monk
 
 @pytest.mark.parametrize("cut", [
     "live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure", "failed-post-hook",
-    "failed-skip-hook", "structured-decision", "archive-proposal",
+    "failed-skip-hook", "structured-decision", "archive-proposal", "archive-group",
 ])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -555,7 +555,8 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
     proposed = False
     verified = False
     phases = []
-    archive = cut == "archive-proposal"
+    grouped_archive = cut == "archive-group"
+    archive = cut in {"archive-proposal", "archive-group"}
     archive_calls = []
 
     def answer(body):
@@ -588,6 +589,19 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
                         return "locate", "read_swarm_result", {**read, "source_cursor": "start", "read_bytes": 4096}
                     [source] = read_receipts(journal, str(workspace), admitted["id"], member=1, confirmed_for=1)
                     assert source["id"] in text
+                    if grouped_archive:
+                        [other] = read_receipts(journal, str(workspace), admitted["id"], member=2, confirmed_for=1)
+                        if other["id"] not in text:
+                            archive_calls.append("locate-second")
+                            return "locate-second", "read_swarm_result", {
+                                **read, "member": 2, "source_cursor": "start", "read_bytes": 4096,
+                            }
+                        assert "propose_council_reads" in names
+                        archive_calls.append("propose-group")
+                        return "propose-group", "propose_council_reads", {"reads": [
+                            {**read, "read_id": source["id"], "seats": ["reader"]},
+                            {**read, "member": 2, "read_id": other["id"], "seats": ["observer"]},
+                        ]}
                     archive_calls.append("propose")
                     return "propose-archive", "read_swarm_result", {
                         **read, "council_read_id": source["id"], "council_seats": ["reader"],
@@ -742,11 +756,15 @@ main()
                 peer.terminal(final.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
-            assert archive_calls == ["locate", "propose"]
+            assert archive_calls == (["locate", "locate-second", "propose-group"] if grouped_archive else ["locate", "propose"])
             [batch] = journal.streams(str(workspace), "swarm")
             [source] = read_receipts(journal, str(workspace), batch["id"], member=1, confirmed_for=1)
             reference, selectors = saved_archive_proposal(journal, str(workspace), "darwin-swarm")
-            assert selectors == [f"reader={batch['id']}/{source['id']}"]
+            expected = [f"reader={batch['id']}/{source['id']}"]
+            if grouped_archive:
+                [other] = read_receipts(journal, str(workspace), batch["id"], member=2, confirmed_for=1)
+                expected.append(f"observer={batch['id']}/{other['id']}")
+            assert selectors == expected
             assert saved_archive_proposal(journal, str(workspace), "darwin-swarm", reference) == (reference, selectors)
             with pytest.raises(ValueError, match="No settled"):
                 saved_archive_proposal(journal, str(workspace), "different-conversation", reference)
