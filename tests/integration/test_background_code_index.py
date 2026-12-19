@@ -566,6 +566,33 @@ async def test_changed_index_profile_is_rejected_before_connecting(tmp_path, mon
         await code_index_job.run_index_build(request)
 
 
+async def test_approved_keyword_index_accepts_identical_reinstalled_defaults(tmp_path, monkeypatch):
+    import wairu.config
+    from wairu.sessions import code_index_job
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    await asyncio.to_thread(subprocess.run, ["git", "init", "--quiet", str(workspace)], check=True)
+    (workspace / "sample.py").write_text("def durable_job(): return 1\n")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    defaults = wairu.config.get_default_config_path().read_bytes()
+    first, reinstalled = tmp_path / "original.toml", tmp_path / "reinstalled.toml"
+    first.write_bytes(defaults)
+    reinstalled.write_bytes(defaults)
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[wairu.plugins.semantiscan]\ncollection="portable_defaults"\n')
+    monkeypatch.setattr(wairu.config, "get_default_config_path", lambda: first)
+    request = code_index_job.prepare_index_request(profile, keyword_only=True)
+    monkeypatch.setattr(wairu.config, "get_default_config_path", lambda: reinstalled)
+    report = await code_index_job.run_index_build(request)
+    assert report["status"] == "success" and report["chunks_stored"] == 1 and report["vector_index"] is False
+
+    reinstalled.write_bytes(defaults + b"\n# Package defaults changed.\n")
+    with pytest.raises(code_index_job.IndexRequestError, match="profile changed"):
+        await code_index_job.run_index_build(request)
+
+
 async def test_session_index_worker_rejects_a_different_backend(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock

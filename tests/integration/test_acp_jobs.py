@@ -311,7 +311,8 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize("stage", ["after-approval", "before-admission", "after-admission"])
+@pytest.mark.parametrize("stage", ["after-approval", "before-admission", "after-admission",
+                                  "reinstalled-defaults", "changed-defaults"])
 async def test_recover_approved_swarm_job_from_the_original_turn(plan_host, stage):
     workspace, connect, model, transport, command, env = plan_host
     profile = Path(command[-1])
@@ -341,9 +342,17 @@ async def test_recover_approved_swarm_job_from_the_original_turn(plan_host, stag
 
     model.answer = answer
     editor = EditorClient(workspace)
-    barrier = {"after-approval": _INDEX_APPROVED, "before-admission": _SWARM_APPROVED, "after-admission": _CUT}[stage]
+    barrier = {"after-approval": _INDEX_APPROVED, "after-admission": _CUT}.get(stage, _SWARM_APPROVED)
     if stage == "before-admission":
         barrier = _PRE_MIXED_SWARM_CATALOG + barrier
+    if stage in {"reinstalled-defaults", "changed-defaults"}:
+        from wairu.config import get_default_config_path
+
+        defaults = workspace.parent / "previous-defaults.toml"
+        packaged = get_default_config_path().read_bytes()
+        defaults.write_bytes(packaged + (b"\n# Prior default revision.\n" if stage == "changed-defaults" else b""))
+        barrier = ("from pathlib import Path\nimport wairu.config\n"
+                   f"wairu.config.get_default_config_path = lambda: Path({str(defaults)!r})\n" + barrier)
     async with acp.spawn_agent_process(
         editor, PYTHON, "-c", barrier, *command[1:], "acp", cwd=workspace, env=env, use_unstable_protocol=True,
     ) as (connection, process):
@@ -373,6 +382,12 @@ async def test_recover_approved_swarm_job_from_the_original_turn(plan_host, stag
     assert job["id"] == admission["job_id"] and job["swarm_batch"] == admission["batch_id"]
     if before:
         assert before[0]["id"] == job["id"] and before[0]["created"] == job["created"]
+    if stage == "changed-defaults":
+        assert (await asyncio.to_thread(settled, jobs, job["id"]))["returncode"] != 0
+        _, error = await asyncio.to_thread(jobs.read, job["id"], "stderr", 0, 4096)
+        assert b"profile changed after approval" in error
+        assert not workers and not journal.streams(str(workspace), "swarm")
+        return
     assert (await asyncio.to_thread(settled, jobs, job["id"]))["returncode"] == 0
     roster = read_swarm(journal, str(workspace), admission["batch_id"])
     assert roster["generation"] == 1 and [row["state"] for row in roster["members"]] == ["completed"] * 2
