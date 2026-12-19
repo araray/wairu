@@ -4,6 +4,7 @@ import pytest
 
 from wairu.plugins.patch_files import MAX_BYTES
 from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.required_check import valid_checkpoints
 from wairu.sessions.required_edits import (
     REQUIRED_EDIT_VERSION, checkpoint_edit_readiness, prepare_edit_paths, required_edit_completion, required_edits_report,
     valid_required_edit_completion,
@@ -41,6 +42,15 @@ def test_required_edit_paths_pin_the_checkout_and_normalize_aliases(tmp_path):
         prepare_edit_paths(workspace, ["../other.py"])
     with pytest.raises(ValueError, match="distinct"):
         prepare_edit_paths(workspace, ["new.py", "./new.py"])
+
+
+def test_checkpoint_readiness_is_limited_to_admitted_required_edits():
+    checkpoint = {"after_rounds": 2, "command": "run smoke", "ready_edits": ["answer.py"], "require_ready": True}
+    paths = ["answer.py", "other.py"]
+    assert valid_checkpoints([checkpoint], 8, "run final", required_edit_paths=paths)
+    assert not valid_checkpoints([checkpoint], 8, "run final")
+    for invalid in ([], ["answer.py", "answer.py"], ["unrelated.py"], "answer.py", False):
+        assert not valid_checkpoints([{**checkpoint, "ready_edits": invalid}], 8, "run final", required_edit_paths=paths)
 
 
 def test_required_edit_completion_binds_live_images_to_the_settled_result(tmp_path):

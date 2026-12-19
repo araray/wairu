@@ -15390,6 +15390,11 @@ and reporting. If readiness never arrives in time for a repair round, the
 final verifier retains its reserved slot. `wairu turn usage ID --json`
 reports `require_ready` and the evidence from any admitted check.
 
+For an edit-triggered checkpoint, `local_verifier_fallback` can offer
+the enrolled smoke command through normal approval after a settled model
+reply omits the call or submits an invalid one. The next edit round uses
+the recorded smoke result. An unconfirmed reply leaves the request open.
+
 Set `independent = true` for a checkpoint with its own prerequisites. For
 example, an engine check can use `ready_files` for the engine binary and
 run while a browser check is still waiting. Wairu checks the first pending entry, then

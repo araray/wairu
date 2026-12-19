@@ -1123,7 +1123,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
         if early_case in {"required-edits", "required-edits-subset"}:
             local_smoke = next((row.content for row in context
-                                if "Wairu ran the approved smoke checkpoint" in (row.content or "")), None)
+                                if "Wairu's local smoke-check proposal" in (row.content or "")), None)
             step = len(feedback) + bool(local_smoke)
             subset = early_case == "required-edits-subset"
             checkpoint = 1 if subset else 2
