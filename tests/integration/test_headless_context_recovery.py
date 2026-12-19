@@ -2092,7 +2092,8 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
     from wairu.sessions.coding_handoff import _archive_extract, _literal_extract
     from wairu.sessions.journal import contract_bytes
     from wairu.sessions.saved_text_reads import (
-        RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY, SAVED_BATCH_READ_POLICY, retained_saved_text_pages,
+        RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY, SAVED_BATCH_READ_POLICY, quoted_saved_pages,
+        retained_saved_text_pages,
     )
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
@@ -2136,9 +2137,11 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
     turn.coding_rolling_policy["coalesce_saved_text_pages"] = True
     prefix, _ = _literal_extract(messages[:4], 2400, native_calls=True, head_chars=10, tail_chars=10,
                                   exact_tool_feedback={results[0].id, results[1].id})
+    assert quoted_saved_pages(turn, {"text": prefix}) == {8: results[1].id}
     assert not retained_saved_text_pages(turn, messages[4:], prefix_sources=messages[:4], prefix_text=prefix)
     clipped, _ = _literal_extract(messages[:4], 2400, native_calls=True, head_chars=10, tail_chars=10,
                                    exact_tool_feedback={results[0].id})
+    assert quoted_saved_pages(turn, {"text": clipped}) == {8: results[0].id}
     assert retained_saved_text_pages(turn, messages[4:], prefix_sources=messages[:4], prefix_text=clipped) == {results[2].id}
     turn.saved_text_pages[2, "reused"]["source_result_sequence"] = 9
     assert retained_saved_text_pages(turn, messages[4:], prefix_sources=messages[:4], prefix_text=prefix) == {results[2].id}

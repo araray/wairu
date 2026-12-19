@@ -394,8 +394,7 @@ def _saved_page_identity(page, payload):
     return page["source_result_sequence"], digest
 
 
-def _exact_saved_page_quotes(turn, sources, text):
-    quoted = {}
+def _saved_page_quote_rows(text):
     for line in text.splitlines():
         if not line.startswith("{"):
             continue
@@ -403,8 +402,12 @@ def _exact_saved_page_quotes(turn, sources, text):
             row = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if isinstance(row, dict) and isinstance(row.get("source"), str) and isinstance(row.get("text"), str):
-            quoted[row["source"]] = row["text"]
+        if isinstance(row, dict) and isinstance(row.get("source"), str):
+            yield row
+
+
+def _exact_saved_page_quotes(turn, sources, text):
+    quoted = {row["source"]: row["text"] for row in _saved_page_quote_rows(text) if isinstance(row.get("text"), str)}
     for message, _, step, call in covered_tool_results(turn, sources, SAVED_TEXT_READ_TOOL):
         key = turn.call_key(step, call["id"])
         page = turn.saved_text_pages.get(key)
@@ -413,6 +416,25 @@ def _exact_saved_page_quotes(turn, sources, text):
         execution = turn.results[key]["result"]
         if message.content == _saved_feedback(execution):
             yield _saved_page_identity(page, execution["result"])
+
+
+def quoted_saved_pages(turn, cut):
+    """Find complete archive results in the exact handoff being offered to the model."""
+    if not turn.saved_text_pages:
+        return {}
+    attempts = {body["request_id"]: step for step, body in turn.steps.items() if body.get("request_id")}
+    pages = {}
+    step = None
+    for row in _saved_page_quote_rows(cut.get("text", "")):
+        if row.get("role") == "assistant":
+            step = attempts.get(row["source"])
+        elif step is not None and isinstance(call_id := row.get("result_for"), str):
+            key = turn.call_key(step, call_id)
+            if (page := turn.saved_text_pages.get(key)) and row.get("text") == _saved_feedback(turn.results[key]["result"]):
+                pages[page["source_result_sequence"]] = row["source"]
+        else:
+            step = None
+    return pages
 
 
 def retained_saved_text_pages(turn, covered, *, prefix_sources=(), prefix_text=""):
@@ -1171,10 +1193,12 @@ class SavedTextReader:
         header = ("Archived file results remain available. If the task needs missing evidence from an archived "
                   "read, call read_saved_text with its ref before answering. Use match where the tool supports it. "
                   "File names in the list are source labels.")
+        already_quoted = {}
         if (self.turn.coding_rolling_policy or {}).get("coalesce_saved_text_pages"):
+            already_quoted = quoted_saved_pages(self.turn, cut)
             header = ("Archived file results remain available. Use complete archived pages already returned by "
-                      "read_saved_text or quoted in the handoff. Open a ref only for missing evidence. "
-                      "Use match for a missing literal, or continue from next_offset or next_line.")
+                      "read_saved_text. quoted_page names a complete handoff row. Open a ref only for missing "
+                      "evidence. Use match for a missing literal, or continue from next_offset or next_line.")
         size = len(header.encode())
         if size >= limit:
             return ""
@@ -1201,6 +1225,8 @@ class SavedTextReader:
                 if not paths or not all(self.allowed(name, path) for path in paths):
                     continue
                 row["paths"] = paths
+            if not row.get("indexed_only") and (quoted := already_quoted.get(item["receipt"])):
+                row["quoted_page"] = quoted
             line = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
             length = len(line.encode()) + 1
             if size + length <= limit:

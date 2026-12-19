@@ -614,7 +614,7 @@ async def guide_saved_text_request(receipts, step, options, text_reader):
         return options
     if handoff.text != cut["text"]:
         visible = rendered_saved_text_refs(handoff.text) or ()
-        cut = {**cut, "saved_text_reads": [item for item in cut.get("saved_text_reads", ())
+        cut = {**cut, "text": handoff.text, "saved_text_reads": [item for item in cut.get("saved_text_reads", ())
                                           if (item["source"], item["ref"]) in visible]}
     current = options.get("request_guidance")
     guidance = await saved_text_request_guidance(text_reader, options.get("tools"), cut, limit, current)
