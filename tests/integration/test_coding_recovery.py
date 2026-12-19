@@ -369,26 +369,23 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         print_cmd.HOST_TOOL_VALIDATION_POLICY = (
             EXCLUSIVE_TOOL_REPAIR_POLICY if reject_case == "exclusive-v4" else FLAT_TOOL_REPAIR_POLICY
         )
-    if reject_case == "limits-legacy" and crash:
+    if crash and reject_case in {"limits-legacy", "fields-legacy", "fields-dictionary", "limits-v7"}:
         from wairu.cli.commands import print_cmd
-        from wairu.sessions.tool_outcomes import DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY
+        from wairu.sessions import swarm_source_retirement
+        from wairu.sessions.tool_outcomes import (
+            BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY,
+            SCHEMA_FIELDS_TOOL_VALIDATION_POLICY, SCHEMA_LIMITS_TOOL_VALIDATION_POLICY,
+        )
 
-        print_cmd.HOST_TOOL_VALIDATION_POLICY = DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY
-    if reject_case == "fields-legacy" and crash:
-        from wairu.cli.commands import print_cmd
-        from wairu.sessions.tool_outcomes import SCHEMA_LIMITS_TOOL_VALIDATION_POLICY
-
-        print_cmd.HOST_TOOL_VALIDATION_POLICY = SCHEMA_LIMITS_TOOL_VALIDATION_POLICY
-    if reject_case == "fields-dictionary" and crash:
-        from wairu.cli.commands import print_cmd
-        from wairu.sessions.tool_outcomes import BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY
-
-        print_cmd.HOST_TOOL_VALIDATION_POLICY = BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY
-    if reject_case == "limits-v7" and crash:
-        from wairu.cli.commands import print_cmd
-        from wairu.sessions.tool_outcomes import SCHEMA_FIELDS_TOOL_VALIDATION_POLICY
-
-        print_cmd.HOST_TOOL_VALIDATION_POLICY = SCHEMA_FIELDS_TOOL_VALIDATION_POLICY
+        legacy_validation = {
+            "limits-legacy": DIAGNOSTIC_HOST_TOOL_VALIDATION_POLICY,
+            "fields-legacy": SCHEMA_LIMITS_TOOL_VALIDATION_POLICY,
+            "fields-dictionary": BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY,
+            "limits-v7": SCHEMA_FIELDS_TOOL_VALIDATION_POLICY,
+        }[reject_case]
+        print_cmd.foreground_source_validation = lambda _options: legacy_validation
+        print_cmd.foreground_argument_repair_options = lambda _profile: {}
+        swarm_source_retirement.source_history_options = lambda *args, **kwargs: {}
     host_proposal = workspace / "host-proposal"
     host_rejection_case = host_proposal.read_text() if host_proposal.exists() else None
     if host_rejection_case == "legacy" and crash:
