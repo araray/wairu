@@ -65,6 +65,9 @@ trace_capture = "off"
 # Extra attempts to read a confirmed peer receipt after a temporary host error.
 peer_receipt_retries = 2
 
+# Archived source bytes offered by the AVUI Swarm roster with Shift+A. Zero hides the action.
+swarm_brief_read_bytes = 4096
+
 # Show welcome banner on start
 show_banner = true
 

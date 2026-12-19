@@ -26,6 +26,12 @@ SYNTHESIS_INSTRUCTION = (
 MAX_BRIEF_READ_BYTES = 16_384
 
 
+def check_brief_read_bytes(value, setting="--read-bytes") -> int:
+    if type(value) is not int or not 0 <= value <= MAX_BRIEF_READ_BYTES:
+        raise ValueError(f"Use {setting} from 0 to {MAX_BRIEF_READ_BYTES}.")
+    return value
+
+
 def read_swarm_brief(journal, workspace, batch: str, members=(), *,
                      refs: tuple[WorkerResultRef, ...] | None = None, read_bytes: int = 0) -> str:
     """Include the selected generations and give each saved report room in the draft."""
@@ -35,8 +41,7 @@ def read_swarm_brief(journal, workspace, batch: str, members=(), *,
         raise ValueError("Use a complete swarm batch ID.") from None
     if len(members) > 128 or (refs is not None and len(refs) > 128):
         raise ValueError("Choose at most 128 member generations.")
-    if type(read_bytes) is not int or not 0 <= read_bytes <= MAX_BRIEF_READ_BYTES:
-        raise ValueError(f"Use --read-bytes from 0 to {MAX_BRIEF_READ_BYTES}.")
+    check_brief_read_bytes(read_bytes)
     roster = read_swarm(journal, workspace, batch, include_result_sequences=True)
     if refs is not None:
         if not refs or members or any(ref.batch != batch for ref in refs):

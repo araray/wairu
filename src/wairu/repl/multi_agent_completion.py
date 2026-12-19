@@ -172,6 +172,8 @@ def _saved_swarm_options(action, completed, fragment):
             options = [("--member", "Choose a worker or a saved generation")]
             if "--focus" not in completed[1::2]:
                 options.append(("--focus", "Set the question for synthesis"))
+            if "--read-bytes" not in completed[1::2]:
+                options.append(("--read-bytes", "Include archived sources within a byte budget"))
             return options
         if completed[-1] == "--member" and re.fullmatch(r"[0-9]{0,3}", fragment):
             selected = {value for option, value in zip(completed[1::2], completed[2::2], strict=False)

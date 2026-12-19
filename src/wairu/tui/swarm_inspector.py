@@ -208,7 +208,7 @@ class SwarmInspector(AgentTaskActionService):
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
                  verifier_follow=None, hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None,
-                 stage_read=None, review_checked_result=None, peer_receipt_retries=None):
+                 stage_read=None, review_checked_result=None, peer_receipt_retries=None, brief_read_bytes=0):
         if socket_path is not None:
             if peer_receipt_retries is None:
                 from wairu.config import load_default_config
@@ -235,6 +235,7 @@ class SwarmInspector(AgentTaskActionService):
         self.follow_result = follow_result
         self.verifier_follow = verifier_follow
         self.stage_brief = stage_brief
+        self.brief_read_bytes = brief_read_bytes
         self.review_findings = review_findings or (self._copy_roster_council if close is None else None)
         self.reuse_roster = reuse_roster
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
@@ -891,14 +892,16 @@ class SwarmInspector(AgentTaskActionService):
         elif (key == "P" and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view, self.graph.detail_view)
               and self._permits(_DISPATCH) and self.last_roster and (action := self.last_roster.get("dispatch_action"))):
             self._queue_dispatch(action, lambda *_: None)
-        elif (self.stage_brief is not None and key == "a" and self.tree_view is None
+        elif (self.stage_brief is not None and (key == "a" or key == "A" and self.brief_read_bytes)
+              and self.tree_view is None
               and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
             try:
                 refs = self.brief_refs()
             except ValueError as exc:
                 self.status.set_text(str(exc))
             else:
-                asyncio.get_running_loop().call_soon(self.stage_brief, self, refs)
+                read_bytes = self.brief_read_bytes if key == "A" else 0
+                asyncio.get_running_loop().call_soon(self.stage_brief, self, refs, read_bytes)
         elif (key == "R" and self._can_reuse(self.last_roster) and self.tree_view is None
               and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
             asyncio.get_running_loop().call_soon(self.reuse_roster, self)
@@ -1766,6 +1769,8 @@ class SwarmInspector(AgentTaskActionService):
             shortcuts.insert(0, f"P {action.capitalize()} dispatch")
         if self.stage_brief is not None:
             shortcuts.append("a Brief to chat (selection)")
+            if self.brief_read_bytes:
+                shortcuts.append("A Brief with sources")
         if self._can_reuse(view):
             shortcuts.insert(0, "R Reuse assignments")
         if self.review_findings is not None and view.get("council_receipts"):

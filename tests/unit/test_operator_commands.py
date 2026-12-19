@@ -576,6 +576,8 @@ def test_saved_swarm_completions_use_workspace_admissions(tmp_path, monkeypatch)
     ]
     assert complete("/council ask --swarm-evidence b") == []
     assert [text for text, _ in complete(f"/swarm brief {batch} --f")] == [f"/swarm brief {batch} --focus"]
+    assert [text for text, _ in complete(f"/swarm brief {batch} --r")] == [f"/swarm brief {batch} --read-bytes"]
+    assert complete(f"/swarm brief {batch} --read-bytes 4096 --r") == []
     assert complete(f"/swarm brief {batch} --member 1 --member ") == [
         (f"/swarm brief {batch} --member 1 --member 2", "Review the tests"),
     ]

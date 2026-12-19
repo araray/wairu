@@ -3969,6 +3969,14 @@ class WairuAvui:
                 operation = await asyncio.to_thread(foreground_retry_mode, *scope, parent)
                 if operation == "recover" or (operation == "resume" and swarm.enabled):
                     stage_retry = partial(self._stage_owned_swarm_retry, operation)
+            from wairu.config import load_default_config
+            from wairu.sessions.swarm_brief import check_brief_read_bytes
+
+            key = "swarm_brief_read_bytes"
+            defaults = load_default_config()["wairu"]["interactive"]
+            config = getattr(self.session, "_config", None) or {}
+            interactive = config.get("wairu", {}).get("interactive", {})
+            read_bytes = check_brief_read_bytes(interactive.get(key, defaults[key]), f"wairu.interactive.{key}")
             view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
                                   close_label="Esc history" if history is not None else "Esc chat",
                                   stage_comparison=self._stage_roster_comparison,
@@ -3979,7 +3987,7 @@ class WairuAvui:
                                   follow_result=follow, hold_background_dispatch=hold_dispatch,
                                   verifier_follow=verifier_follow,
                                   reuse_roster=self._request_swarm_reuse, background_tasks=background_tasks,
-                                  stage_retry=stage_retry, stage_read=self._stage_roster_read)
+                                  stage_retry=stage_retry, stage_read=self._stage_roster_read, brief_read_bytes=read_bytes)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -4254,26 +4262,28 @@ class WairuAvui:
         self.notices.announce("Worker read added to draft · Enter sends")
         return None
 
-    def _request_roster_brief(self, roster, refs):
+    def _request_roster_brief(self, roster, refs, read_bytes):
         if self._closing or self.swarm_roster is not roster:
             return
         if self.inspection is not None and not self.inspection.done():
             roster.status.set_text("Inspection in progress")
             return
-        self.inspection = asyncio.create_task(self._stage_roster_brief(roster, self.composer.value, refs))
+        self.inspection = asyncio.create_task(self._stage_roster_brief(roster, self.composer.value, refs, read_bytes))
 
-    async def _stage_roster_brief(self, roster, draft, refs):
+    async def _stage_roster_brief(self, roster, draft, refs, read_bytes):
         from wairu.sessions.swarm_brief import SYNTHESIS_INSTRUCTION, read_swarm_brief
 
         try:
-            brief = await asyncio.to_thread(read_swarm_brief, roster.journal, roster.workspace, roster.batch, refs=refs)
+            brief = await asyncio.to_thread(
+                read_swarm_brief, roster.journal, roster.workspace, roster.batch, refs=refs, read_bytes=read_bytes,
+            )
         except (OSError, ValueError, sqlite3.Error) as exc:
             roster.status.set_text(plain_output(str(exc)))
             return
         if self._closing or self.swarm_roster is not roster:
             return
         if self.composer.value != draft:
-            roster.status.set_text("The chat draft changed. Press a again to add the brief.")
+            roster.status.set_text("The chat draft changed. Draft the brief again.")
         elif self._add_swarm_evidence((brief,), roster.status, SYNTHESIS_INSTRUCTION):
             self._leave_roster_for_chat(roster)
             self.notices.announce("Swarm brief added to draft · Enter sends")
