@@ -8004,6 +8004,7 @@ class ToolDispatcher:
         provider_usage = []
         observed_activity: list[tuple[ObservedToolArguments, str]] = []
         post_tool = []
+        staged_page_reads: list[str] = []
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
@@ -8499,6 +8500,7 @@ class ToolDispatcher:
                     post_tool=post_tool,
                     native_read_advice_version=native_read_advice_version,
                     verifier_preflight=verifier_preflight,
+                    staged_page_reads=staged_page_reads,
                 )
         instruction_target = {}
         if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
@@ -8568,12 +8570,20 @@ class ToolDispatcher:
                             body["spec_check_inputs"] = observed["inputs"]
                             if observed["tasks_sha256"] is not None:
                                 body["spec_tasks_sha256"] = observed["tasks_sha256"]
-            try:
-                await receipts.add_call("tool.result", step, call_id, **body)
-            except JournalConflict:
-                if not invalidated or edit_request is None or not await receipts.adopt_approval_decision(edit_request):
-                    raise
-                await receipts.add_call("tool.result", step, call_id, **body)
+            if call_id in staged_page_reads:
+                await receipts.add_call("tool.result", step, call_id, paired_page_read=True, **body)
+                if recorder:
+                    recorder.tool_event(
+                        "effect.started", ref, journal_seq=receipts.effect_sequences[key], step=step,
+                        tool=call["name"], proposal_sequence=receipts.step_sequences[step],
+                    )
+            else:
+                try:
+                    await receipts.add_call("tool.result", step, call_id, **body)
+                except JournalConflict:
+                    if not invalidated or edit_request is None or not await receipts.adopt_approval_decision(edit_request):
+                        raise
+                    await receipts.add_call("tool.result", step, call_id, **body)
         if invalidated:
             if recorder:
                 recorder.tool_event("call.blocked", ref)
@@ -8856,6 +8866,7 @@ class ToolDispatcher:
         post_tool: list | None = None,
         native_read_advice_version: int | None = None,
         verifier_preflight: bool = False,
+        staged_page_reads: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -9637,6 +9648,15 @@ class ToolDispatcher:
                     handler = tool_source.direct_handler(call["name"]) if tool_source else tool_def.handler
                     pure_worker_read = type(getattr(handler, "__self__", None)) in (FilesPlugin, ShellPlugin)
             planning_read = participant_read or bool(receipts and receipts.planning)
+            stage_page_read = (
+                staged_page_reads is not None and repeatable_file_read and not repeat_read and not planning_read
+                and isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded
+                and receipts.worker.engine is None and receipts.worker.checkout is None
+                and call["name"] == "read_file_lines" and _direct_numbered_reader(tool_def, tool_source, worker=True)
+                and execution_arguments == call["arguments"]
+                and receipts.call_key(step, call["id"]) not in receipts.requests
+                and receipts.call_key(step, call["id"]) not in receipts.approvals
+            )
             track_whole_file_revision = (
                 receipts is not None and receipts.opened.get("whole_file_source_history") is True
                 and not (has_tool_hooks or planning_read) and _is_repeatable_whole_file_reader(tool_def, tool_source)
@@ -9669,7 +9689,7 @@ class ToolDispatcher:
             file_effect = None
             if receipts and not (
                 pure_output_read or pure_catalog_read or pure_worker_read or pure_managed_read or planning_read or repeat_read
-                or pure_swarm_result_read
+                or pure_swarm_result_read or stage_page_read
             ):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
@@ -9837,6 +9857,13 @@ class ToolDispatcher:
                 })
                 continue
 
+            if stage_page_read:
+                try:
+                    await asyncio.to_thread(receipts.check_local_page_read)
+                except StopBeforeDispatch:
+                    raise asyncio.CancelledError(MEMBER_STOP) from None
+                staged_page_reads.append(call["id"])
+
             def trace_effect_start(started_sequence=None):
                 if recorder is None:
                     return
@@ -9850,7 +9877,7 @@ class ToolDispatcher:
                             "approval_sequence": receipts.approval_sequences.get(key),
                         }
                 recorder.tool_event("effect.started", ref, **link, **pre_trace)
-            if file_effect is None and record_foreground_start is None:
+            if file_effect is None and record_foreground_start is None and not stage_page_read:
                 trace_effect_start()
             file_stage = file_effect.stage(trace_effect_start) if file_effect is not None else nullcontext()
             logger.info("Executing tool %s", tool_def.name)

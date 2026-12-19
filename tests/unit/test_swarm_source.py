@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -11,7 +11,7 @@ from llmcore.models import Message
 
 from benchmarks.replacement import git
 from wairu.sessions.coding_handoff import HandoffSizeExceeded
-from wairu.sessions.coding_receipts import UnsettledTurn
+from wairu.sessions.coding_receipts import CODING_RECEIPT_VERSION, UnsettledTurn
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_evidence import check_required_reads, parse_workspace_read_ranges
 from wairu.sessions.swarm_reads import _read_page_receipt, required_read_excerpts
@@ -101,6 +101,47 @@ def test_workspace_range_parsing_accepts_canonical_relative_paths_only():
     for invalid in ("../outside.py:8-11", "/work/x.py:8-11", "src/x.py:11-8", "src/x.py:0-1"):
         with pytest.raises(ValueError):
             parse_workspace_read_ranges([invalid])
+
+
+async def test_scoped_worker_page_read_rolls_back_both_receipts_and_retries(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    worker = RecordedWorker(journal, str(tmp_path), "parent", "a" * 32, 1, 1, 1, None, None)
+    turn = worker.turn(0)
+    turn.opened = {"version": CODING_RECEIPT_VERSION}
+    turn.steps[0] = {"calls": [{"name": "read_file_lines", "id": "page", "arguments": {"path": "fixture.txt"}}]}
+    checked = []
+    monkeypatch.setattr(RecordedWorker, "require_current", lambda self, db: checked.append(db.in_transaction))
+    body = {"result": {"tool_name": "read_file_lines", "call_id": "page", "success": True,
+                       "result": {"lines": ["1|saved"]}}, "executed": True, "pending": None}
+
+    async with journal.retain_wal(enabled=True):
+        with journal.transaction(write=True) as db:
+            db.execute("""CREATE TRIGGER reject_tool_result BEFORE INSERT ON events WHEN NEW.kind='tool.result'
+                          BEGIN SELECT RAISE(ABORT, 'result rejected'); END""")
+        commits = 0
+        write_receipts = journal.write_receipts
+
+        @contextmanager
+        def count_commits(*args, **kwargs):
+            nonlocal commits
+            with write_receipts(*args, **kwargs) as db:
+                yield db
+            commits += 1
+
+        monkeypatch.setattr(journal, "write_receipts", count_commits)
+        with pytest.raises(sqlite3.IntegrityError, match="result rejected"):
+            await turn.add_call("tool.result", 0, "page", paired_page_read=True, **body)
+        assert turn.tail == commits == 0 and not journal.streams(turn.workspace, "swarm-turn")
+
+        with journal.transaction(write=True) as db:
+            db.execute("DROP TRIGGER reject_tool_result")
+        await turn.add_call("tool.result", 0, "page", paired_page_read=True, **body)
+        assert checked == [True, True] and commits == 1
+        assert turn.effect_sequences == {"0/page": 1} and turn.result_sequences == {"0/page": 2}
+        rows = journal.events(turn.workspace, "swarm-turn", turn.id)
+        assert [row["kind"] for row in rows] == ["effect.started", "tool.result"]
+        assert rows[0]["body"]["proof"] == {"local_read": True}
+        assert rows[1]["body"]["result"] == body["result"]
 
 
 @pytest.mark.parametrize("failures", [1, 2])

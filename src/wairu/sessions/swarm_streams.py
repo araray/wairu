@@ -37,7 +37,7 @@ from wairu.sessions.coding_receipts import (
     guarded_worker_context_version,
 )
 from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_SCHEMA_FIELDS, member_tool_schema
-from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
+from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest, drain_write
 from wairu.sessions.pool_input import coding_opening_profile_version
 from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.signals import worker_escalation
@@ -1568,6 +1568,59 @@ class RecordedWorkerTurn(CodingReceipts):
         if isinstance(self.worker.route, CodingPool) and self.pool is None:
             await self.add("turn.pool_admitted", "", pool=asdict(self.worker.route))
 
+    def check_local_page_read(self) -> None:
+        if self.cutoff is not None:
+            self.cutoff.admit()
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self.worker.require_current(db)
+
+    async def settle_local_page_read(self, step: int, call_id: str, body: dict) -> None:
+        """Publish a scoped read's effect and result under one worker fence."""
+        key = self.call_key(step, call_id)
+        if (self.worker.guarded or self.worker.engine is not None or self.worker.checkout is not None
+                or not self.repeatable_file_reads or body.get("executed") is not True or body.get("pending") is not None
+                or body["result"]["tool_name"] != "read_file_lines" or body["result"]["call_id"] != call_id
+                or not any(call["id"] == call_id and call["name"] == "read_file_lines"
+                           for call in self.steps.get(step, {}).get("calls", ()))):
+            raise ValueError("The result does not belong to a fresh scoped worker page read")
+
+        started = {"step": step, "call_id": call_id, "proof": {"local_read": True}}
+        result = {**body, "step": step}
+        scope = {"stream": self.id, "workspace": self.workspace, "parent": self.parent, "category": self.category}
+
+        def write(db):
+            self.worker.require_current(db)
+            first = self.journal.append_in_transaction(
+                db, **scope, expected_tail=self.tail, command=f"effect.started/{key}", kind="effect.started", body=started,
+            )
+            last = self.journal.append_in_transaction(
+                db, **scope, expected_tail=first, command=f"tool.result/{key}", kind="tool.result", body=result,
+            )
+            return first, last
+
+        async with self._lock:
+            if (key in self.effects or key in self.results or key in self.requests or key in self.approvals
+                    or self.review_invalidation is not None):
+                raise JournalConflict("The scoped worker page read is no longer fresh")
+            try:
+                try:
+                    (first, last), cancelled = await drain_write(self.journal.commit_receipt(write))
+                except sqlite3.OperationalError as exc:
+                    if not _is_contention(exc):
+                        raise
+                    (first, last), cancelled = await drain_write(self.journal.commit_receipt(write))
+            except StopBeforeDispatch:
+                raise asyncio.CancelledError(MEMBER_STOP) from None
+            self.tail = last
+            if cancelled:
+                raise cancelled
+            self._apply("effect.started", started, first)
+            self._apply("tool.result", result, last)
+            if self._on_receipt is not None:
+                self._on_receipt(self.id, "effect.started", started, first)
+                self._on_receipt(self.id, "tool.result", result, last)
+
     async def record(self, command, kind, body, *, before_insert=None):
         try:
             return await super().record(command, kind, body, before_insert=before_insert)
@@ -1578,7 +1631,12 @@ class RecordedWorkerTurn(CodingReceipts):
         # Reuse the command and captured result after that transaction closes.
         return await super().record(command, kind, body, before_insert=before_insert)
 
-    async def add(self, kind, key, *, before_insert=None, **body):
+    async def add(self, kind, key, *, before_insert=None, paired_page_read=False, **body):
+        if paired_page_read:
+            if kind != "tool.result" or before_insert is not None:
+                raise ValueError("A paired page read requires an ordinary tool result")
+            await self.settle_local_page_read(body["step"], body["result"]["call_id"], body)
+            return
         if kind == "attempt.started" and self.review_invalidation is not None:
             raise ValueError("A reviewer cannot dispatch after its approved read was invalidated")
         cutoff = self.cutoff
