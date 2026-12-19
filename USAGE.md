@@ -15418,7 +15418,13 @@ belong to their own turn. The opening identifies the source turn and
 verifier receipt. A normal `--resume-turn` reopens the new repair if it
 is interrupted.
 
-Use `--instruction` to add repair guidance and `--max-tool-rounds` to
+If a repair also fails, use its new turn ID for the next repair. Wairu
+uses the first task in the chain, the latest failure details, and any
+comparable test counts from the preceding verifier. `--plan` shows
+`task_turn_id` for the original task and `source` for the immediate
+failed turn.
+
+Use `--instruction` to add guidance for that attempt and `--max-tool-rounds` to
 change the round cap. `--diagnostic-bytes` controls the excerpt taken
 from each retained verifier stream. Zero carries the structured
 diagnostics alone. `--plan` reads the same evidence

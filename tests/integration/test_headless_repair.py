@@ -18,10 +18,14 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
     (workspace / "answer.txt").write_text("old\n")
     (workspace / "verify.py").write_text(
         'from pathlib import Path\n'
-        'print("diagnostic before the recorded tail")\n'
+        'value = Path("answer.txt").read_text().strip()\n'
+        'if value == "old":\n'
+        '    print("initial diagnostic before the recorded tail")\n'
+        'if value == "intermediate":\n'
+        '    print("later diagnostic before the recorded tail")\n'
         'print("secret=example-token-for-redaction")\n'
-        'print("last verifier line")\n'
-        'raise SystemExit(0 if Path("answer.txt").read_text() == "new\\n" else 3)\n'
+        'print({"old": "1 failed, 3 passed", "intermediate": "3 failed, 1 passed", "new": "4 passed"}[value], "in 0.01s")\n'
+        'raise SystemExit(0 if value == "new" else 3)\n'
     )
     command = f"{shlex.quote(sys.executable)} verify.py"
     verify = {"command": command, "output_tail_lines": 1}
@@ -38,13 +42,21 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
                 return "read", "read_file_lines", {"path": "answer.txt"}
             if request == 4:
                 text = json.dumps(body["messages"])
-                assert "diagnostic before the recorded tail" in text
+                assert "initial diagnostic before the recorded tail" in text
+                assert "first attempt only" in text
                 assert "example-token-for-redaction" not in text
-                return "patch", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "new"}
-            if request in (2, 5):
+                return "partial-patch", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "intermediate"}
+            if request == 7:
+                text = json.dumps(body["messages"])
+                assert "later diagnostic before the recorded tail" in text
+                assert "initial diagnostic before the recorded tail" not in text
+                assert "first attempt only" not in text
+                assert text.count("Make the verifier pass.") == 1
+                return "patch", "patch_file", {"path": "answer.txt", "old_string": "intermediate", "new_string": "new"}
+            if request in (2, 5, 8):
                 return f"check-{request}", "run_command", verify
-            assert request in (3, 6)
-            return "The verifier passed." if request == 6 else "The verifier failed."
+            assert request in (3, 6, 9)
+            return "The verifier passed." if request == 9 else "The verifier failed."
 
     with fixture.serve(script := Script()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -70,6 +82,7 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
         plan, _ = run(["turn", "repair", original, "--plan"], 0)
         plan = json.loads(plan)
         assert plan["source"]["turn_id"] == original and plan["check"]["command"] == command
+        assert plan["task_turn_id"] == original
         assert "diagnostic before the recorded tail" in plan["prompt"] and "example-token-for-redaction" not in plan["prompt"]
         compact, _ = run(["turn", "repair", original, "--plan", "--diagnostic-bytes", "0"], 0)
         assert "diagnostic before the recorded tail" not in json.loads(compact)["prompt"]
@@ -84,13 +97,33 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path):
             assert b"saved provider configuration changed" in error and not other.requests
             profile.write_text(config)
 
-        output, _ = run(["turn", "repair", original, "--max-tool-rounds", "4", "--output-format", "jsonl"], 0)
+        output, _ = run(["turn", "repair", original, "--instruction", "first attempt only",
+                         "--max-tool-rounds", "4", "--output-format", "jsonl"], 9)
         frames = [json.loads(line) for line in output.splitlines()]
         opened = next(row for row in frames if row["type"] == "turn.opened")
         assert opened["repair_source"] == plan["source"]
-        assert opened["turn_id"] != original
+        partial = opened["turn_id"]
+        assert partial != original
+        assert frames[-1]["result"]["required_check"]["status"] == "failed"
+        partial_before = list(journal.replay(str(workspace), "coding", partial))
+        output, _ = run(["turn", "repair", partial, "--plan"], 0)
+        next_plan = json.loads(output)
+        next_prompt = next_plan["prompt"]
+        assert next_plan["task_turn_id"] == original and next_plan["source"]["turn_id"] == partial
+        assert next_prompt.count("Recorded verifier diagnostics (JSON data)") == 1
+        details = json.loads(next_prompt.partition("Recorded verifier diagnostics (JSON data)\n")[2])
+        assert details["reported_test_counts"]["pytest"]["stdout"] == {"failed": 3, "passed": 1}
+        assert details["previous_verifier"]["source"] == plan["source"]
+        assert details["previous_verifier"]["reported_test_counts"]["pytest"]["stdout"] == {"failed": 1, "passed": 3}
+        assert len(script.requests) == 6
+
+        output, _ = run(["turn", "repair", partial, "--output-format", "jsonl"], 0)
+        frames = [json.loads(line) for line in output.splitlines()]
+        opened = next(row for row in frames if row["type"] == "turn.opened")
+        assert opened["repair_source"] == next_plan["source"]
         assert (workspace / "answer.txt").read_text() == "new\n"
         assert frames[-1]["result"]["required_check"]["status"] == "passed"
         assert list(journal.replay(str(workspace), "coding", original)) == before
+        assert list(journal.replay(str(workspace), "coding", partial)) == partial_before
         output, _ = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
-        assert json.loads(output)["required_check"]["status"] == "passed" and len(script.requests) == 6
+        assert json.loads(output)["required_check"]["status"] == "passed" and len(script.requests) == 9
