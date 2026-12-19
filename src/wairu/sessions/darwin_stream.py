@@ -768,9 +768,12 @@ def wrap_wairu_tool_calls(registry: Any) -> bool:
                 elif (call.source_read or plain is not None) and usage.read_observation is not None:
                     saved = await usage.read_observation.save(state, tool_call, result, **({"plain": plain} if plain else {}))
                     if not saved and _swarm_archive_proposal(tool_call.name, tool_call.arguments):
+                        from wairu.sessions.process_jobs import PROPOSE_COUNCIL_READS
+
+                        guidance = ("Try a smaller group of reads and seats." if tool_call.name == PROPOSE_COUNCIL_READS
+                                    else "Propose the receipt in a separate call without returning archived quotes.")
                         return result.model_copy(update={
-                            "content": "Wairu could not retain the Council proposal under this turn's read policy. "
-                                       "Propose the receipt in a separate call without returning archived quotes.",
+                            "content": f"Wairu could not retain the Council proposal under this turn's read policy. {guidance}",
                             "is_error": True, "error_type": "tool_reported",
                         })
             if not call.succeeded and not result.is_error:
