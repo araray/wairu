@@ -11,7 +11,7 @@ import pytest
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_control import ensure_stop_table
-from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.sessions.swarm_receipts import BUFFERED_WORKER_CHECKPOINT, SwarmReceipts
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.trace_capture import WorkerCapture, capture_recorded_turn
 from wairu.sessions.trace_catalog import conversation_trace, recorded_worker_captures
@@ -39,6 +39,8 @@ async def test_native_worker_publishes_capture_and_opening_in_one_transaction(tm
         await batch.record("open", "batch.opened", {
             "version": 1, "description": "Review", "session_id": "parent", "items": ["alpha"],
             "generation_deadline": time.time() + 900,
+            "worker_checkpoint": {"version": BUFFERED_WORKER_CHECKPOINT, "store": "a" * 64,
+                                  "system": "Review independently", "readers": []},
         })
         await batch.member_event(1, None, stream_origin=1)
         worker = RecordedWorker(journal, workspace, "parent", batch.id, 1, 1, 1, None, None)
