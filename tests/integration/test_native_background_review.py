@@ -13,6 +13,7 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, SWARM_REVIEW_TOOLS, ProcessJobs
 from wairu.sessions.spending import format_usd
+from wairu.sessions.swarm_job_results import read_job_swarm_result
 from wairu.sessions.swarm_submissions import operator_manifest
 from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
 from wairu.sessions.trace import inspect_trace
@@ -78,6 +79,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
     slow_finding = "Reviewer two checked the fixture.\n" + "review context " * 160 + "FINAL-SLOW-CHECK."
     notice = "Wairu observed these background reviewer completions."
     own_source = "The parent examined this file while the other reviewer worked."
+    slow_source = "The worker must preserve pending reservations when reconnecting."
     held, release, parent_seen_job = threading.Event(), threading.Event(), threading.Event()
     launches = []
     allowed = decision in {"allow", "allow-budget", "allow-overflow"}
@@ -93,17 +95,27 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert "member 1, generation 1" not in request
                 assert "read_swarm_result" in names and "Use read_swarm_result" in request
                 assert "FINAL-SLOW-CHECK." not in request
-                return "slow-page-one", "read_swarm_result", {"job_id": launch["job_id"], "member": 2, "generation": 1}
+                reader = next(row["function"] for row in body["tools"] if row["function"]["name"] == "read_swarm_result")
+                assert "read_bytes" in reader["parameters"]["properties"]
+                assert slow_source not in json.dumps(messages)
+                return "slow-page-one", "read_swarm_result", {
+                    "job_id": launch["job_id"], "member": 2, "generation": 1, "read_bytes": 4096,
+                }
             if len(second := replacement.native_feedback(messages, "slow-page-two")) == 2:
                 page = json.loads(second[1][1])
                 first = json.loads(replacement.native_feedback(messages, "slow-page-one")[1][1])
                 assert page["receipt"] == first["receipt"] and page["next_page"] is None
                 assert first["text"] + page["text"] == slow_finding
+                assert "historical_sources" not in page
                 return next_response
             if len(first := replacement.native_feedback(messages, "slow-page-one")) == 2:
                 page = json.loads(first[1][1])
                 assert page["state"] == "completed" and "FINAL-SLOW-CHECK." not in page["text"]
                 assert page["next_page"] == 2
+                sources = page["historical_sources"]
+                [quote] = sources["quotes"]
+                assert not sources["budget_limited"] and not sources["page_limited"]
+                assert f"> 1|{slow_source}" in quote and "Source \"slow.txt\"" in quote and "Read ID " in quote
                 return "slow-page-two", "read_swarm_result", {
                     "job_id": page["job_id"], "member": page["member"], "generation": page["generation"],
                     "receipt": page["receipt"], "page": page["next_page"],
@@ -160,11 +172,16 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
             assert allowed
             assert not any(parent_prompt in (message.get("content") or "") for message in messages)
             assert names == {"list_dir", "read_file_lines"}
+            if len(read := replacement.native_feedback(messages, "slow-archive")) == 2:
+                assert slow_source in read[1][1]
+                return slow_finding + " GOAL_COMPLETE"
             if "slow.txt" in request:
                 def finish():
                     held.set()
                     if not release.wait(45):
                         raise ValueError("The test never released the second reviewer")
+                    if decision == "allow":
+                        return "slow-archive", "read_file_lines", {"path": "slow.txt", "limit": 1}
                     return slow_finding + " GOAL_COMPLETE"
 
                 return finish
@@ -187,6 +204,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 settings.write('\n[wairu.plugins.jobs]\nenabled=true\n')
             settings.write('\n[wairu.subagents]\nallow_tools=["list_dir","read_file_lines"]\n')
         (tmp_path / "independent.txt").write_text(own_source + "\n")
+        (tmp_path / "slow.txt").write_text(slow_source + "\n")
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         workspace = str(tmp_path.resolve())
         jobs = ProcessJobs(journal, workspace, "owner")
@@ -303,7 +321,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 usage = read_conversation_swarm_usage(journal, workspace, "owner", turn_id=turn["id"])
                 assert usage["batches"] == 0 and usage["jobs"][0]["recorded_state"] == "exited"
             else:
-                assert job["returncode"] == 0 and len(script.requests) == (7 if decision == "allow-overflow" else 6)
+                assert job["returncode"] == 0 and len(script.requests) == (7 if decision in {"allow", "allow-overflow"} else 6)
                 if budget:
                     closed = read_conversation_swarm_usage(journal, workspace, "owner", turn_id=turn["id"])
                     standalone = read_swarm_usage(journal, workspace, launch["batch_id"])
@@ -316,6 +334,12 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 [proof] = [link for link in results if link["disposition"] == "Swarm review admitted"]
                 assert proof["job_id"] == launch["job_id"] and proof["batch_id"] == launch["batch_id"]
                 if decision == "allow":
+                    small = read_job_swarm_result(journal, jobs, launch["job_id"], 2, 1, read_bytes=10)
+                    assert small["historical_sources"] == {"quotes": [], "budget_limited": True, "page_limited": False}
+                    other = ProcessJobs(journal, workspace, "other")
+                    with pytest.raises(ValueError, match="scope|owned by this conversation"):
+                        read_job_swarm_result(journal, other, launch["job_id"], 2, 1, read_bytes=4096)
+                    (tmp_path / "slow.txt").write_text("Current contents changed after the review.\n")
                     with Peer(command, env, tmp_path, 40, tmp_path / "reopen.log") as peer:
                         peer.terminal(b"Enter sends")
                         peer.send((next_prompt + "\r").encode())
@@ -323,7 +347,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                         peer.terminal(b"turn 2")
                         peer.send(b"/quit\r")
                         assert peer.process.wait(timeout=10) == 0
-                    assert len(script.requests) == 9
+                    assert len(script.requests) == 10
                     latest = journal.streams(workspace, "coding", limit=1)[0]["id"]
                     assert latest != turn["id"]
                     assert read_conversation_swarm_usage(journal, workspace, "owner", turn_id=latest) is None

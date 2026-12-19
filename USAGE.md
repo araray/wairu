@@ -2870,6 +2870,12 @@ ID, member and worker generation from the notice or a `wait_swarm` member
 row. Pass the returned `receipt` and `next_page` to continue reading the
 same report, even after another worker retries. `wait_swarm` reports the
 current batch generation for waiting or steering.
+
+The conversation's agent can pass `read_bytes` to `read_swarm_result` to
+retrieve verified historical source quotes alongside the report. The quotes
+carry the original rows, revision, and read ID. The agent chooses an allowance
+per call and can cite the archived evidence when the question is about what
+the worker saw. Check the current file revision for workspace changes.
 Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use
 normal model steps. If a notice will not fit, Wairu defers it to a later step.

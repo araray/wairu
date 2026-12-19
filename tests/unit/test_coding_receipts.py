@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 from wairu.plugins.builtin.files import FilesPlugin
-from wairu.plugins.builtin.jobs import ProcessJobsPlugin
+from wairu.plugins.builtin.jobs import PRE_SOURCE_SWARM_RESULT_DESCRIPTION, ProcessJobsPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.coding_archive import _archive_outcomes, _prefix
@@ -29,7 +29,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.process_jobs import READ_SWARM_RESULT, SWARM_REVIEW_TOOLS
-from wairu.sessions.tool_dispatch import _swarm_review_admitted, tool_outcome_ok
+from wairu.sessions.tool_dispatch import _recorded_swarm_result_definition, _swarm_review_admitted, tool_outcome_ok
 from wairu.sessions.turn_pausing import HeadlessPauseQueued, pause_headless_turn
 
 
@@ -258,6 +258,13 @@ async def test_background_review_catalog_respects_config_and_recorded_admission(
     assert {name for name in reviews if _swarm_review_admitted(tools[name], legacy)} == (
         reviews - {READ_SWARM_RESULT} if settings.get("enabled") else set()
     )
+    if READ_SWARM_RESULT in reviews:
+        reader = tools[READ_SWARM_RESULT]
+        prior = _recorded_swarm_result_definition(reader, latest)
+        assert prior.description == PRE_SOURCE_SWARM_RESULT_DESCRIPTION and "read_bytes" not in prior.parameters
+        assert prior.handler is reader.handler
+        latest.opened["swarm_result_sources"] = True
+        assert _recorded_swarm_result_definition(reader, latest) is reader and "read_bytes" in reader.parameters
 
 
 @pytest.mark.parametrize(("source", "older_unknown", "unknown_step"), [
