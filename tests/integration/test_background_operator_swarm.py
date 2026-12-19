@@ -146,6 +146,7 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
 def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_path, monkeypatch, scope):
     import re
 
+    from wairu.sessions.swarm_findings import FINDING_PROMPT_VERSION
     from wairu.sessions.swarm_reads import read_receipts
 
     pytest.importorskip("avui")
@@ -238,7 +239,9 @@ def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_pa
             batch = launch["swarm_batch"]
             assert finished(jobs, launch)["state"] == "exited"
             opening = operator_manifest(journal, jobs.workspace, batch)
-            assert opening["member_required_findings"] == [policy]
+            assert opening["member_required_findings"] == [{
+                **policy, "expand_literal_citations": True, "prompt_version": FINDING_PROMPT_VERSION,
+            }]
             [first] = read_swarm(journal, jobs.workspace, batch)["members"]
             assert first["state"] == "failed" and first["result"]["error"] == "required_findings_failed"
             assert len(script.requests) == 2
