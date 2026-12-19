@@ -1852,6 +1852,7 @@ def read_swarm(
         **({"worker_generation_budget": opened["worker_generation_budget"]} if "worker_generation_budget" in opened else {}),
         **({"required_evidence_retry_turns": opened["required_evidence_retry_turns"]}
            if "required_evidence_retry_turns" in opened else {}),
+        **({"required_evidence_retry_findings_only": True} if opened.get("required_evidence_retry_findings_only") else {}),
         **({"worker_tool_schema": opened["worker_tool_schema"]} if "worker_tool_schema" in opened else {}),
         **({"owner_recovery": True} if owner_recovery and state == "open" else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),

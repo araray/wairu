@@ -2371,11 +2371,22 @@ class LocalSwarm:
                         "readers": reader_catalog(scoped),
                         **({"transport": OPERATOR_WORKER_STREAM} if native_stream else {}),
                     }
-                evidence_retries = (
-                    self.plugin.required_evidence_retry_turns
-                    if required_reads and any(required_reads) and not (_parent_effect or checkout_mounts)
-                    and "darwin" not in engine_names and (worker_checkpoint or guarded) else 0
-                )
+                evidence_retries = 0
+                evidence_retries_findings_only = False
+                requested_evidence_retries = _operator_submission.evidence_retry_turns if _operator_submission else None
+                if (required_reads and any(required_reads) and not (_parent_effect or checkout_mounts)
+                        and "darwin" not in engine_names and (worker_checkpoint or guarded)):
+                    if requested_evidence_retries is not None:
+                        evidence_retries = requested_evidence_retries
+                    elif self.plugin.required_evidence_retry_turns is not None:
+                        evidence_retries = self.plugin.required_evidence_retry_turns
+                    elif (worker_checkpoint and not (budget_id or guarded or native_stream)
+                          and member_required_findings and any(member_required_findings)
+                          and all(isinstance(route, MemberRoute) and not route.openrouter_quote for route in routes)):
+                        evidence_retries = self.plugin.default_checked_evidence_retry_turns
+                        evidence_retries_findings_only = bool(evidence_retries)
+                elif requested_evidence_retries is not None:
+                    raise ValueError("Evidence retry turns require a recorded read-only Lite swarm")
                 schedule = self._can_schedule()
                 compaction = None
                 compaction_policy = self.worker_compaction
@@ -2658,6 +2669,7 @@ class LocalSwarm:
                         **({"model_comparison": True} if compare_models else {}),
                         **({"member_required_reads": required_reads} if required_reads else {}),
                         **({"required_evidence_retry_turns": evidence_retries} if evidence_retries else {}),
+                        **({"required_evidence_retry_findings_only": True} if evidence_retries_findings_only else {}),
                         **({"member_required_findings": member_required_findings}
                            if member_required_findings is not None else {}),
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
@@ -2725,6 +2737,7 @@ class LocalSwarm:
                     member_required_reads=required_reads,
                     member_required_findings=member_required_findings,
                     required_evidence_retry_turns=evidence_retries,
+                    evidence_retries_findings_only=evidence_retries_findings_only,
                     nested_reviewers=nested.get("nested_reviewers"),
                     nested_depth=nested.get("nested_depth"),
                     nested_parent=nested_parent,
@@ -3210,6 +3223,7 @@ class LocalSwarm:
                     member_required_reads=manifest.get("member_required_reads"),
                     member_required_findings=manifest.get("member_required_findings"),
                     required_evidence_retry_turns=manifest.get("required_evidence_retry_turns", 0),
+                    evidence_retries_findings_only=manifest.get("required_evidence_retry_findings_only", False),
                     nested_reviewers=manifest.get("nested_reviewers"),
                     nested_depth=manifest.get("nested_depth"),
                     nested_parent=nested_parent,
@@ -3556,6 +3570,7 @@ class LocalSwarm:
         member_required_reads: list | None = None,
         member_required_findings: list | None = None,
         required_evidence_retry_turns: int = 0,
+        evidence_retries_findings_only: bool = False,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
         nested_parent: dict | None = None,
@@ -3873,7 +3888,8 @@ class LocalSwarm:
                     compaction=None if member_engines and member_engines[ordinal - 1] else worker_compaction,
                     required_reads=tuple(member_required_reads[ordinal - 1]) if member_required_reads else (),
                     required_evidence_retry_turns=(
-                        required_evidence_retry_turns if member_required_reads and member_required_reads[ordinal - 1] else 0
+                        required_evidence_retry_turns if member_required_reads and member_required_reads[ordinal - 1]
+                        and (not evidence_retries_findings_only or member_required_findings[ordinal - 1]) else 0
                     ),
                     finding_policy=(member_required_findings[ordinal - 1] if member_required_findings is not None else None),
                     nested_reviewers=nested_reviewers,

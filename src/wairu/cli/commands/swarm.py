@@ -305,6 +305,7 @@ def _submit_operator(
         args.pop("member_required_edits", None)
         args.pop("member_required_edit_paths", None)
         args.pop("worker_generation_budget", None)
+        args.pop("required_evidence_retry_turns", None)
         args.pop("member_tool_schema_eager", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
@@ -419,6 +420,8 @@ def run_swarm(
                                                 help="Choose initial tools for a fresh worker with a Lite schema budget."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                               help="Maximum running time for each reviewer."),
+    evidence_retry_turns: int | None = typer.Option(None, "--evidence-retry-turns", min=0,
+                                                    help="Extra turns to repair failed required evidence. Zero uses the ordinary turn limit."),
     max_output_tokens: int | None = typer.Option(None, "--max-output-tokens", min=1,
                                                   help="Per-request cap for direct Lite. Budgeted workers use the budget's cap."),
     reasoning_tokens: int | None = typer.Option(None, "--reasoning-tokens", min=0,
@@ -496,7 +499,7 @@ def run_swarm(
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None or local_verification is not None or local_recheck:
             if (manifest is not None or preset is not None or code_index is not None or changes is not None
-                    or member_timeout is not None or stream or task or item or generation
+                    or member_timeout is not None or evidence_retry_turns is not None or stream or task or item or generation
                     or not all((local_job, local_owner, request_id, expected_submission))):
                 raise ValueError("Invalid inline swarm launch")
             batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
@@ -514,7 +517,7 @@ def run_swarm(
                 raise ValueError("The inline swarm assignments differ from the original launch")
         elif manifest is not None:
             args = read_submission(manifest, preset=preset, code_index=code_index, member_timeout=member_timeout,
-                                   stream=stream, worker_generation_budget=generation)
+                                   stream=stream, worker_generation_budget=generation, evidence_retry_turns=evidence_retry_turns)
         elif task or item or changes is not None:
             description = "Operator review"
             tasks = item or task
@@ -564,7 +567,7 @@ def run_swarm(
             if check_base:
                 args["check_base"] = True
             args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout,
-                                       stream=stream, worker_generation_budget=generation)
+                                       stream=stream, worker_generation_budget=generation, evidence_retry_turns=evidence_retry_turns)
         else:
             raise ValueError("Use --task, --template with --item, --manifest or --changes.")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,

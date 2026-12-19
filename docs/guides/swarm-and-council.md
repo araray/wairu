@@ -167,8 +167,20 @@ Council. The worker can send a JSON object or a final JSON code block.
 Wairu publishes the checked findings as its summary. When a check fails,
 the next eligible iteration receives the failed checks and approved
 excerpts from recorded reads. `correction_excerpt_bytes` controls those
-excerpts. The worker keeps its original iteration limit, deadline and
-budget. Read `finding_evidence` in the member result or inspect the counts
+excerpts. Direct buffered Lite reviewers with required findings get one
+extra turn by default to correct a completed report that fails its
+evidence checks. Wairu carries forward verified findings. The reviewer
+keeps its original deadline and budget.
+
+Use `--evidence-retry-turns 0` to grade within the ordinary iteration
+limit, or pass a positive value to reserve that many turns for members
+with required reads. A manifest can set `required_evidence_retry_turns`
+instead. In `[wairu.subagents]`, `default_checked_evidence_retry_turns`
+sets the checked-review default. Setting `required_evidence_retry_turns`
+overrides it for eligible reviewers with required reads. Wairu saves
+the admitted allowance with the batch and reuses it after a restart.
+
+Read `finding_evidence` in the member result or inspect the counts
 with `wairu swarm timeline BATCH_ID --member 1`. An exact quote
 with a wrong value counts as cited and leaves the check unverified. A
 passing computed answer appears as `checked_value` in the report.

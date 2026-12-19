@@ -48,6 +48,7 @@ _FIELDS = {
     "compare_models", "expected_destinations", "expected_pool_reviews", "member_required_reads",
     "member_required_findings", "review_commits", "stream",
     "worker_generation_budget", "member_opening_sources", "member_opening_queries", "member_tool_schema_eager",
+    "required_evidence_retry_turns",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -88,13 +89,13 @@ def read_manifest(path: Path, label: str):
 
 def read_submission(path: Path, *, preset: str | None = None, code_index: str | None = None,
                     member_timeout: int | None = None, stream: bool = False,
-                    worker_generation_budget: dict | None = None) -> dict:
+                    worker_generation_budget: dict | None = None, evidence_retry_turns: int | None = None) -> dict:
     args = read_manifest(path, "swarm")
     if isinstance(args, dict) and "review_commits" in args:
         raise ValueError("Use --changes BASE..HEAD to capture the commits for a Git review.")
     return validate_submission(args, preset=preset, code_index=code_index,
                                member_timeout=member_timeout, stream=stream,
-                               worker_generation_budget=worker_generation_budget)
+                               worker_generation_budget=worker_generation_budget, evidence_retry_turns=evidence_retry_turns)
 
 
 def validate_worker_generation_budget(value, *, complete=False) -> None:
@@ -236,7 +237,7 @@ def eager_tool_options(count: int, options: list[str]) -> list[list[str] | None]
 
 def validate_submission(args, *, preset: str | None = None, code_index: str | None = None,
                         member_timeout: int | None = None, minimum_fresh: int = 1, stream: bool = False,
-                        worker_generation_budget: dict | None = None) -> dict:
+                        worker_generation_budget: dict | None = None, evidence_retry_turns: int | None = None) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
     if not isinstance(args, dict) or args.keys() - _FIELDS:
@@ -297,6 +298,14 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError("Required findings need read-only assignments")
         findings = align_member_evidence(args["member_required_findings"], len(items), len(instructions), None)
         validate_member_findings(findings, reads)
+    if evidence_retry_turns is not None:
+        if "required_evidence_retry_turns" in args and args["required_evidence_retry_turns"] != evidence_retry_turns:
+            raise ValueError("The manifest required_evidence_retry_turns differs from --evidence-retry-turns")
+        args.setdefault("required_evidence_retry_turns", evidence_retry_turns)
+    if "required_evidence_retry_turns" in args:
+        turns = args["required_evidence_retry_turns"]
+        if type(turns) is not int or turns < 0 or not reads or "member_worktrees" in args:
+            raise ValueError("Set required_evidence_retry_turns to a nonnegative integer for read-only required ranges")
     compare = "compare_models" in args
     if compare:
         if (args["compare_models"] is not True or len(items) != 1 or minimum_fresh > 1
@@ -487,6 +496,7 @@ class OperatorSubmission:
     member_engines: list[str | None] | None = None
     resume_engines: dict[str, str] | None = None
     worker_generation_budget: dict | None = None
+    evidence_retry_turns: int | None = None
     member_tool_schema_eager: list[list[str] | None] | None = None
     opening_sources: dict | None = None
     opening_queries: dict | None = None
@@ -557,6 +567,7 @@ class OperatorSubmission:
                    member_required_edits=tuple(args.get("member_required_edits", ())),
                    member_required_edit_paths=args.get("member_required_edit_paths"),
                    worker_generation_budget=args.get("worker_generation_budget"),
+                   evidence_retry_turns=args.get("required_evidence_retry_turns"),
                    member_tool_schema_eager=args.get("member_tool_schema_eager"),
                    opening_sources=opening_source_specs(args["member_opening_sources"], args.get("member_worktrees"))
                    if "member_opening_sources" in args else None,
@@ -695,7 +706,8 @@ def operator_admission(body, workspace):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "required_edit_path_progress",
-                          "worker_generation_budget", "opening_sources", "required_evidence_retry_turns"}:
+                          "worker_generation_budget", "opening_sources", "required_evidence_retry_turns",
+                          "required_evidence_retry_findings_only"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "foreground_required_edits" in body:
             member_worktrees(body)
@@ -733,7 +745,8 @@ def operator_admission(body, workspace):
                           "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
                           "required_edit_count_uncapped_turns", "required_edit_path_progress",
-                          "worker_generation_budget", "opening_sources", "required_evidence_retry_turns"}:
+                          "worker_generation_budget", "opening_sources", "required_evidence_retry_turns",
+                          "required_evidence_retry_findings_only"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
@@ -787,6 +800,14 @@ def operator_admission(body, workspace):
                 or "member_worktrees" in body):
             raise ValueError("Required findings need a read-only operator admission")
         validate_member_findings(body.get("member_required_findings"), body.get("member_required_reads"), admitted=True)
+    if "required_evidence_retry_findings_only" in body and (
+        body["required_evidence_retry_findings_only"] is not True or "required_evidence_retry_turns" not in body
+        or not any(body.get("member_required_findings", ()))
+        or not isinstance(checkpoint := body.get("worker_checkpoint"), dict)
+        or checkpoint.get("transport") is not None or body.get("budget_id") is not None
+        or not all(isinstance(route, MemberRoute) and not route.openrouter_quote for route in manifest_routes(body))
+    ):
+        raise ValueError("The default evidence retry allowance needs buffered, direct Lite findings")
     if "key_destination" in marker:
         destination = marker["key_destination"]
         routes = manifest_routes(body)

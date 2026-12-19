@@ -166,8 +166,10 @@ main()
             assert len(reviewer.requests) == 2 and not proofs
 
 
-@pytest.mark.parametrize("stop_before_result", [False, True])
-def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, stop_before_result):
+@pytest.mark.parametrize(("policy", "stop_before_result"), [
+    ("default", False), ("default", True), ("profile", False), ("zero", False), ("manifest", False),
+], ids=["default", "restart", "profile", "cli-zero", "manifest-override"])
+def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, policy, stop_before_result):
     from collections import Counter
 
     from benchmarks import replacement
@@ -191,7 +193,7 @@ def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, stop_bef
                 assert step == 1
                 return "I will investigate the source."
             if assignment == "still-missing":
-                assert step in (1, 2)
+                assert step == 1 or (step == 2 and policy in ("profile", "manifest"))
                 if step == 2:
                     assert "Required evidence is still missing" in messages[-1]["content"]
                 return "The evidence is ready. GOAL_COMPLETE"
@@ -224,6 +226,7 @@ def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, stop_bef
         "prompt_template": "Run {{item}} for the first line of evidence.py.",
         "items": list(assignments),
         "model": f"deepseek:{replacement.MODEL}",
+        **({"required_evidence_retry_turns": 1} if policy == "manifest" else {}),
         "member_required_reads": [[{"path": "evidence.py", "start": 1, "end": 1}]] * len(assignments),
         "member_required_findings": [{
             "checks": [
@@ -243,10 +246,13 @@ def test_swarm_reserves_extra_turns_only_for_checked_evidence(tmp_path, stop_bef
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         profile = Path(flags[1])
         with profile.open("a", encoding="utf-8") as stream:
-            stream.write('\n[wairu.subagents]\nmax_iterations_per_child=1\nrequired_evidence_retry_turns=1\n'
-                         'allow_tools=["read_file_lines"]\n')
+            stream.write('\n[wairu.subagents]\nmax_iterations_per_child=1\nallow_tools=["read_file_lines"]\n')
+            if policy in ("profile", "zero"):
+                stream.write("required_evidence_retry_turns=1\n")
+            elif policy == "manifest":
+                stream.write("required_evidence_retry_turns=0\n")
         common = [*flags[:2], "swarm"]
-        launch = [*common, "run", "--manifest", str(manifest)]
+        launch = [*common, "run", "--manifest", str(manifest), "--request-id", REQUEST_ID]
         if stop_before_result:
             cut = """
 import os
@@ -268,32 +274,42 @@ main()
             assert code == 74 and not expired and reviewer.calls == {"repair-finding": 2}, error.decode()
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
             [batch] = journal.streams(str(workspace), "swarm")
-            profile.write_text(
-                profile.read_text(encoding="utf-8").replace("required_evidence_retry_turns=1",
-                                                             "required_evidence_retry_turns=0"),
-                encoding="utf-8",
-            )
+            with profile.open("a", encoding="utf-8") as stream:
+                stream.write("required_evidence_retry_turns=0\n")
             code, expired, output, error = replacement.invoke(
                 entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 70,
             )
         else:
-            code, expired, output, error = replacement.invoke(entry, launch, env, workspace, 70)
+            extra = ["--evidence-retry-turns", "0"] if policy == "zero" else []
+            code, expired, output, error = replacement.invoke(entry, [*launch, *extra], env, workspace, 70)
+            if policy == "zero":
+                changed, expired_change, _, conflict = replacement.invoke(
+                    entry, [*launch, "--evidence-retry-turns", "1"], env, workspace, 35,
+                )
+                assert changed != 0 and not expired_change and b"already names a different swarm submission" in conflict, conflict
         assert code == 0 and not expired and not reviewer.failures, (error.decode(), reviewer.failures)
 
     report = json.loads(output)
-    assert report["generation"] == (2 if stop_before_result else 1) and report["required_evidence_retry_turns"] == 1
+    assert report["generation"] == (2 if stop_before_result else 1)
+    assert report.get("required_evidence_retry_turns", 0) == (0 if policy == "zero" else 1)
+    assert report.get("required_evidence_retry_findings_only", False) is (policy == "default")
     corrected, *other = report["members"]
-    assert corrected["state"] == "completed" and corrected["result"]["iterations"] == 2
+    if policy == "zero":
+        assert corrected["result"]["error"] == "required_findings_failed" and corrected["result"]["iterations"] == 1
+    else:
+        assert corrected["state"] == "completed" and corrected["result"]["iterations"] == 2
     declaration, location = corrected["result"]["finding_evidence"]["findings"]
-    assert declaration["value"] == "fixture_declaration"
+    if policy != "zero":
+        assert declaration["value"] == "fixture_declaration"
     assert location["checked_value"] == 1 and location["citation"] == {"range": 1, "line": 1, "quote": source}
     if stop_before_result:
         assert not other and reviewer.calls == {"repair-finding": 3}
         return
     missing, unfinished = other
-    assert missing["result"]["error"] == "required_read_evidence_missing" and missing["result"]["iterations"] == 2
+    allowance = 2 if policy in ("profile", "manifest") else 1
+    assert missing["result"]["error"] == "required_read_evidence_missing" and missing["result"]["iterations"] == allowance
     assert unfinished["state"] == "failed" and unfinished["result"]["iterations"] == 1
-    assert reviewer.calls == {"repair-finding": 3, "still-missing": 2, "unfinished": 1}
+    assert reviewer.calls == {"repair-finding": 2 if policy == "zero" else 3, "still-missing": allowance, "unfinished": 1}
 
 
 @pytest.mark.parametrize("policy", ["default", "disabled", "override"])
@@ -3210,7 +3226,8 @@ main()
             budget = ["--budget", budget_id]
         launch = [*common, "run", "--task", "Check the viewer's reported defaults", "--model",
                   f"deepseek:{replacement.MODEL}", "--findings", str(contract),
-                  "--require-workspace-read", "api.txt:1-1", "--require-workspace-read", "api.txt:2-2", *budget]
+                  "--require-workspace-read", "api.txt:1-1", "--require-workspace-read", "api.txt:2-2",
+                  "--evidence-retry-turns", "0", *budget]
         args = ["-B", "-c", crash, *launch] if initial_cut else launch
         code, expired, output, error = replacement.invoke(sys.executable if initial_cut else cli,
                                                            args, env, workspace, 45)

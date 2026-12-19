@@ -139,10 +139,14 @@ class SubagentsPlugin(WairuPlugin):
         if type(retries) is not int or retries < 0:
             raise ValueError("Set wairu.subagents.required_edit_retry_turns to a nonnegative integer")
         self.required_edit_retry_turns = retries
-        evidence_retries = self.config.get("required_evidence_retry_turns", 0)
-        if type(evidence_retries) is not int or evidence_retries < 0:
+        evidence_retries = self.config.get("required_evidence_retry_turns")
+        if evidence_retries is not None and (type(evidence_retries) is not int or evidence_retries < 0):
             raise ValueError("Set wairu.subagents.required_evidence_retry_turns to a nonnegative integer")
         self.required_evidence_retry_turns = evidence_retries
+        default_checked_retries = self.config.get("default_checked_evidence_retry_turns", 1)
+        if type(default_checked_retries) is not int or default_checked_retries < 0:
+            raise ValueError("Set wairu.subagents.default_checked_evidence_retry_turns to a nonnegative integer")
+        self.default_checked_evidence_retry_turns = default_checked_retries
         read_limit_turns = self.config.get("required_edit_read_limit_turns", 2)
         if type(read_limit_turns) is not int or read_limit_turns < 0:
             raise ValueError("Set wairu.subagents.required_edit_read_limit_turns to a nonnegative integer")

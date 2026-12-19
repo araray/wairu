@@ -208,7 +208,7 @@ def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_pa
         env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         profile = tmp_path / "wairu.toml"
         with profile.open("a") as config:
-            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\nrequired_evidence_retry_turns=0\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         jobs = ProcessJobs(journal, tmp_path, "owner")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",

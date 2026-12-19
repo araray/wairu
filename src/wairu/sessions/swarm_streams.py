@@ -311,7 +311,8 @@ class RecordedWorker:
             raise ValueError("The worker's required reads differ from admission")
         if (
             self.required_evidence_retry_turns
-            and self.required_evidence_retry_turns != manifest.get("required_evidence_retry_turns")
+            and (self.required_evidence_retry_turns != manifest.get("required_evidence_retry_turns")
+                 or (manifest.get("required_evidence_retry_findings_only") and self.finding_policy is None))
         ):
             raise ValueError("The worker's evidence repair allowance differs from admission")
         if self.finding_policy != member_finding_policy(manifest, self.member):
