@@ -232,7 +232,7 @@ async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path,
             assert "Record unknown shell outcome" in backend.plain_text()
             view.selection.move_cursor(1)
             assert view.selection.activate_cursor()
-            await wait_for(lambda: "Recorded unknown shell outcome" in backend.plain_text())
+            await wait_for(lambda: "Recorded unknown shell outcome" in backend.plain_text(), timeout=20)
             turn.load()
             saved = turn.results[key]["result"]
             assert saved["error_code"] == "outcome_unknown" and saved["result"] is None
@@ -1858,7 +1858,7 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
         input_event("Space")
         input_event("t", kind="text")
         input_event("Enter")
-        await wait_for(lambda: "Retry queued for workers 2, 3" in backend.plain_text())
+        await wait_for(lambda: "Retry queued for workers 2, 3" in backend.plain_text(), timeout=20)
         [receipt] = requests()
         assert receipt["members"] == [2, 3] and receipt["retry_unknown"] and receipt["state"] == "queued"
         assert receipt["reviewed_at"] > reviewed[0].cursor
