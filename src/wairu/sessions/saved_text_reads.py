@@ -77,6 +77,15 @@ def retains_whole_file_source(turn):
     return file_feedback_policy(turn.opened) is not None or saved_text_reads_enabled(turn.coding_rolling_policy)
 
 
+def saved_grep_reads_enabled(turn):
+    return (turn.coding_rolling_policy or {}).get("reopen_grep") is True
+
+
+def saved_text_matches_enabled(turn):
+    return (worker_saved_text_enabled(turn) or saved_grep_reads_enabled(turn)
+            or searchable_file_feedback(file_feedback_policy(turn.opened)))
+
+
 def worker_saved_text_enabled(turn):
     opened = getattr(turn, "opened", {})
     return "worker" in opened and (opened.get("compaction") or {}).get("rolling_reopen_text_reads") is True
@@ -165,7 +174,9 @@ def _verified_result(turn, step, call_id):
                 and (worker_saved_text_enabled(turn) or saved_numbered_reads_enabled(turn.coding_rolling_policy)))
     batch = (name == "read_file_ranges" and execution.get("compact_range_feedback") is True
              and (worker_saved_batch_reads_enabled(turn) or saved_batch_reads_enabled(turn.coding_rolling_policy)))
-    if saved.get("executed") is not True or not (whole or numbered or batch):
+    grep = (name == "grep" and execution.get("local_grep_observation") is True
+            and execution.get("success") is True and saved_grep_reads_enabled(turn))
+    if saved.get("executed") is not True or not (whole or numbered or batch or grep):
         return None
     if _source_paths(turn, execution):
         return execution
@@ -177,12 +188,44 @@ def _verified_result(turn, step, call_id):
 def _source_paths(turn, execution):
     if "search_index_spans" in execution:
         return execution["local_search_sources"]
+    if execution["tool_name"] == "grep":
+        return _grep_source_paths(turn, execution["result"])
     if execution["tool_name"] != "read_file_ranges":
         source = execution.get("local_text_source")
         return (source,) if valid_saved_text_source(source) else ()
 
     sources = _batch_sources(turn, execution)
     return tuple(dict.fromkeys(sources)) if all(sources) else ()
+
+
+def _grep_source_paths(turn, payload):
+    """A raw grep page is available only with proof for every source it covers."""
+    if not isinstance(payload, dict) or "error" in payload:
+        return ()
+    root = PurePath(saved_text_root(turn))
+    rows = payload.get("files", payload.get("matches"))
+    query = payload.get("path")
+    if (not root.is_absolute() or not isinstance(rows, list) or not rows
+            or not isinstance(query, str) or not (searched := PurePath(query)).is_relative_to(root)
+            or query != str(searched) or ".." in searched.parts):
+        return ()
+    sources = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(path := row.get("file"), str):
+            return ()
+        if (("files" in payload and not isinstance(row.get("matches"), list))
+                or ("context" in row and not isinstance(row["context"], list))):
+            return ()
+        revision = row.get("revision")
+        target = PurePath(path)
+        if (not isinstance(revision, str) or not revision.startswith("sha256:")
+                or not _DIGEST.fullmatch(revision[7:]) or not target.is_relative_to(root)):
+            return ()
+        source = target.relative_to(root).as_posix()
+        if not valid_saved_text_source(source) or path != str(root / source):
+            return ()
+        sources[source] = None
+    return tuple(sources)
 
 
 def _batch_sources(turn, execution):
@@ -306,7 +349,7 @@ def match_saved_text_reads(turn, covered):
 
     matched = {}
     for message, assistant, step, call in covered_tool_results(
-        turn, covered, "read_file", "read_file_lines", "read_file_ranges", *ARCHIVED_SEARCH_TOOLS,
+        turn, covered, "read_file", "read_file_lines", "read_file_ranges", "grep", *ARCHIVED_SEARCH_TOOLS,
     ):
         call_id = call["id"]
         if call["name"] in ARCHIVED_SEARCH_TOOLS:
@@ -358,8 +401,12 @@ def retained_saved_text_pages(turn, covered):
         execution = turn.results[key]["result"]
         if message.content != _saved_feedback(execution):
             continue
-        search_rank = execution["result"].get("rank")
-        span = (page["source_result_sequence"], page.get("batch_index"), search_rank,
+        payload = execution["result"]
+        search_rank = payload.get("rank")
+        # Grep match offsets address a filtered view, so separate queries can
+        # return different text at the same offsets of the same source result.
+        selection = sha256(message.content.encode()).digest() if payload.get("scope") == "historical grep matches" else None
+        span = (page["source_result_sequence"], page.get("batch_index"), search_rank, selection,
                 page["start"], page["end"], "first_line" in page)
         # Price the extra escaping when the stored native JSON becomes a quote.
         size = len(json.dumps(message.content, ensure_ascii=False).encode())
@@ -634,8 +681,11 @@ def valid_saved_text_roster(turn, cut):
             index = saved_search_index(turn, step, call_id)
             if not index or search_index_digest(index) != entry["sha256"]:
                 return False
-        elif not _verified_result(turn, step, call_id):
-            return False
+        else:
+            execution = _verified_result(turn, step, call_id)
+            if not execution or (execution["tool_name"] == "grep"
+                                 and sha256(_saved_feedback(execution).encode()).hexdigest() != entry["sha256"]):
+                return False
         seen.add(sequence)
         last = source
     return rendered == [(entry["source"], entry["ref"]) for entry in roster]
@@ -783,6 +833,23 @@ def _batch_match_source(result, original, match_start, match_end, verified):
     return None
 
 
+def _saved_grep_matches(payload, match):
+    """Render literal matches as complete source records with saved coordinates."""
+    matches = {}
+    grouped = "files" in payload
+    for source in payload["files" if grouped else "matches"]:
+        path, revision = source["file"], source["revision"]
+        hits = source["matches"] if grouped else (source,)
+        for row in (*hits, *source.get("context", ())):
+            if not isinstance(row, dict) or not isinstance(content := row.get("content"), str):
+                continue
+            if match in content and type(line := row.get("line")) is int and line > 0:
+                matches[path, revision, line, content] = {
+                    "path": path, "revision": revision, "line": line, "content": content,
+                }
+    return b"".join(_feedback_json(row) + b"\n" for row in matches.values()), len(matches)
+
+
 def _text_page(
     execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False,
     batch_index=None, batch_pages=False, batch_byte_offset=None, batch_bytes=False, withheld_search_ranks=frozenset(),
@@ -844,6 +911,10 @@ def _text_page(
             raise ValueError("Saved text match is not admitted")
         if not _valid_saved_text_match(match):
             raise ValueError("Invalid saved text match")
+        if execution["tool_name"] == "grep":
+            hits, count = _saved_grep_matches(execution["result"], match)
+            return {"ref": entry["ref"], "scope": "historical grep matches", "match_count": count,
+                    **saved_text_page(hits, offset, limit)}
         page = _saved_text_match_page(text, offset, limit, match)
         if match_source_pages:
             source = _batch_match_source(
@@ -883,7 +954,7 @@ def observe_saved_text_page(turn, body, sequence):
             return None
         page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024),
                           match=arguments.get("match"), line=arguments.get("line"), worker=worker,
-                          searchable=worker or searchable_file_feedback(file_feedback_policy(turn.opened)),
+                          searchable=saved_text_matches_enabled(turn),
                           batch_index=arguments.get("batch_index"), batch_pages=saved_batch_pages_enabled(turn),
                           batch_byte_offset=arguments.get("batch_byte_offset"), batch_bytes=saved_batch_bytes_enabled(turn),
                           withheld_search_ranks=frozenset(withheld),
@@ -936,7 +1007,7 @@ def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
 
 
 def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False,
-                               worker=False, batch_pages=False, partial_batches=False, batch_bytes=False):
+                               worker=False, batch_pages=False, partial_batches=False, batch_bytes=False, grep=False):
     if worker:
         source = "read_file_lines or read_file_ranges" if batches else "read_file_lines"
     elif batches:
@@ -945,6 +1016,8 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
         source = "read_file or read_file_lines"
     else:
         source = "read_file"
+    if grep:
+        source += " or grep"
     selector_source = "this turn's history handoff or compact file feedback" if file_feedback else "this turn's handoff"
     description = f"Reopen bytes of historical {source} feedback using a saved_text selector from {selector_source}."
     if searchable:
@@ -952,6 +1025,9 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
             description += " Pass match to search numbered lines without case or seek an exact literal in saved batch feedback."
         elif worker:
             description += " Pass match for a case-insensitive literal search of the saved lines."
+        elif grep:
+            description += (" Pass match for an exact literal. For grep it returns matching source rows as JSON lines "
+                            "with saved path, line and revision.")
         else:
             description += " Pass match to seek the first literal occurrence in the saved feedback."
     properties = {
@@ -1025,7 +1101,7 @@ class SavedTextReader:
             batches=(worker_saved_batch_reads_enabled(self.turn) or saved_batch_reads_enabled(self.turn.coding_rolling_policy)),
             file_feedback=(file_feedback_policy(self.turn.opened) is not None
                            or serving_file_feedback_enabled(self.turn)),
-            searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)), worker=worker,
+            searchable=saved_text_matches_enabled(self.turn), worker=worker, grep=saved_grep_reads_enabled(self.turn),
             batch_pages=saved_batch_pages_enabled(self.turn), partial_batches=partial_saved_batches_enabled(self.turn),
             batch_bytes=saved_batch_bytes_enabled(self.turn),
         )
@@ -1081,7 +1157,7 @@ class SavedTextReader:
 
         def page(withheld=frozenset()):
             return _text_page(execution, entry, offset, limit, match=match, line=line, worker=worker,
-                              searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)),
+                              searchable=saved_text_matches_enabled(self.turn),
                               batch_index=batch_index, batch_pages=saved_batch_pages_enabled(self.turn),
                               batch_byte_offset=batch_byte_offset, batch_bytes=saved_batch_bytes_enabled(self.turn),
                               withheld_search_ranks=withheld,

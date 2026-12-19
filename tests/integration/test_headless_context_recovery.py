@@ -2958,8 +2958,10 @@ async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind)
     (True, "read_file_ranges", False), (True, "read_file_ranges", True), (True, "read_file_ranges", "mixed"),
     (True, "read_file_ranges", "legacy"), (True, "read_file_ranges", "mixed-v8"),
     (True, "read_file_ranges", "raw-match-source"), (True, "read_file_ranges", "legacy-raw-match"),
+    (True, "grep", False), (True, "grep", "grouped-match"),
 ], ids=["live-only", "whole-file", "numbered-page", "batch-pages", "indexed-batch-page", "mixed-batch-page",
-        "legacy-indexed-batch-page", "version-eight-mixed-batch", "raw-match-source", "legacy-raw-match"])
+        "legacy-indexed-batch-page", "version-eight-mixed-batch", "raw-match-source", "legacy-raw-match",
+        "grep-flat", "grep-grouped-match"])
 def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader, indexed):
     from benchmarks import replacement as fixture
     from benchmarks.chess_observations import report_trial
@@ -2977,9 +2979,11 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
     middle = "ORIGINAL-MIDDLE"
     original = "archived page " * 340 + middle + "-κ" + " archived page" * 330
     batched = reader == "read_file_ranges"
+    grep = reader == "grep"
+    grep_match = indexed == "grouped-match"
     raw_match = indexed in ("raw-match-source", "legacy-raw-match")
     match_source = indexed == "raw-match-source"
-    indexed = False if raw_match else indexed
+    indexed = False if raw_match or grep else indexed
     mixed = indexed in ("mixed", "mixed-v8")
     notes_index = 3 if mixed else 2
     archived_row = "3|Original second α field."
@@ -2991,6 +2995,11 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
             notes_range.update(offset=3, limit=2)
             notes = "first\nsecond\n" + archived_row.split("|", 1)[1] + "\n" + notes
         (workspace / "notes.txt").write_text(notes)
+    if grep:
+        rows = [f"ARCHIVE-MATCH {number}\t" + "prior context " * 22 for number in range(26)]
+        rows[13] += " " + middle + "-κ"
+        original = "\n".join(rows) + "\n"
+        (workspace / "notes.txt").write_text("ARCHIVE-MATCH from a second file.\n")
     (workspace / "evidence.txt").write_text(original)
     (workspace / "task-state.txt").write_text("The historical field is in the middle.\n")
     task = "Read the evidence and locate the recorded middle field. Check whether the working copy changed."
@@ -3019,6 +3028,7 @@ main()
             self.lock = Lock()
             self.requests, self.failures = [], []
             self.selector = self.archived = None
+            self.historical_match = None
 
         def answer(self, body):
             messages = body["messages"]
@@ -3034,6 +3044,15 @@ main()
                     assert page["path"] == str(workspace / "notes.txt")
                     assert page["batch_index"] == notes_index and page["scope"] == "historical numbered lines"
                     assert page["revision"] == json.loads(self.archived)["results"][notes_index - 1]["revision"]
+                elif grep_match:
+                    [hit] = [row for file in json.loads(self.archived)["files"] for row in file["matches"]
+                             if middle in row["content"]]
+                    file = json.loads(self.archived)["files"][0]
+                    expected = {"path": file["file"], "revision": file["revision"], "line": hit["line"],
+                                "content": hit["content"]}
+                    assert json.loads(page["data"]) == expected and page["match_count"] == 1
+                    assert page["scope"] == "historical grep matches" and page["next_offset"] is None
+                    self.historical_match = page
                 else:
                     expected = self.archived.encode()[self.offset:self.offset + 160]
                     assert page["data"].encode() == expected and middle in page["data"]
@@ -3056,11 +3075,12 @@ main()
                 assert invalid[-1][1].startswith("Error:") and middle not in invalid[-1][1]
                 if indexed:
                     selection = {"batch_index": notes_index, "match": "SECOND Α"}
-                elif raw_match:
+                elif raw_match or grep_match:
                     selection = {"match": middle}
                 else:
                     selection = {"offset": self.offset}
-                return "historical-range", "read_saved_text", {"ref": self.selector, **selection, "limit": 160}
+                return "historical-range", "read_saved_text", {"ref": self.selector, **selection,
+                                                                   "limit": 1024 if grep_match else 160}
             if fixture.native_feedback(messages, "latest-read"):
                 assert not fixture.native_feedback(messages, "original-read")
                 handoff, = [message["content"] for message in messages if message["role"] == "assistant"
@@ -3082,6 +3102,8 @@ main()
                             assert cue["ranges"] == [{"batch_index": 1, "path": "evidence.txt"},
                                                     {"batch_index": 2, "path": "notes.txt"}]
                             assert middle not in continuation
+                        if grep:
+                            assert cue["paths"] == ["evidence.txt", "notes.txt"]
                     if indexed:
                         definition, = [tool["function"]["parameters"] for tool in body["tools"]
                                        if tool["function"]["name"] == "read_saved_text"]
@@ -3097,7 +3119,10 @@ main()
                 return "fresh-read", "read_file", {"path": "evidence.txt"}
             if old := fixture.native_feedback(messages, "original-read"):
                 self.archived = old[-1][1]
-                self.offset = self.archived.encode().index(middle.encode()) - (0 if raw_match else 15)
+                self.offset = self.archived.encode().index(middle.encode()) - (0 if raw_match or grep_match else 15)
+                if grep:
+                    payload = json.loads(self.archived)
+                    assert ("files" if grep_match else "matches") in payload and payload["count"] == 27
                 if mixed:
                     first, missing, notes = json.loads(self.archived)["results"]
                     assert "error" in missing and first["lines"] and notes["lines"][0] == archived_row
@@ -3107,6 +3132,9 @@ main()
             }
             if mixed:
                 arguments["ranges"].insert(1, {"path": "missing.txt", "limit": 1})
+            if grep:
+                arguments = {"path": ".", "include": "*.txt", "pattern": "ARCHIVE-MATCH",
+                             "view": "grouped" if grep_match else "lines"}
             return "original-read", reader, arguments
 
     script = Script()
@@ -3118,6 +3146,7 @@ main()
         profile.write_text(profile.read_text() + ('offload_file_feedback=true\n' if raw_match else '')
                            + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
                            f'headless_reopen_text_reads={str(reopen).lower()}\n'
+                           + ('headless_reopen_grep=true\n' if grep else '')
                            + ('headless_reopen_partial_batches=false\n' if indexed == "legacy" else '')
                            + ('headless_reopen_batch_bytes=false\n' if indexed == "mixed-v8" else '')
                            + ('headless_reopen_batch_match_sources=false\nheadless_saved_text_guidance_bytes=0\n'
@@ -3141,8 +3170,10 @@ main()
         assert cut.get("saved_text_read_count") == (1 if reopen else None)
         assert len(script.requests) == 2
         (workspace / "evidence.txt").write_text("CHANGED-WORKING-COPY\n")
-        if batched:
+        if batched or grep:
             (workspace / "notes.txt").write_text("The second file also changed.\n")
+        if grep:
+            profile.write_text(profile.read_text().replace("headless_reopen_grep=true", "headless_reopen_grep=false"))
         if mixed:
             (workspace / "missing.txt").write_text("This file appeared after the original read.\n")
         if indexed:
@@ -3181,7 +3212,11 @@ main()
             available = sum(len(row.encode()) + 1 for row in saved_page["lines"])
             numbered = {"first_line": 3, "last_line": 3, "batch_index": notes_index}
         else:
-            offset, size, available = script.offset, 160, len(script.archived.encode())
+            if grep_match:
+                saved = script.historical_match
+                offset, size, available = 0, saved["end"], saved["available_bytes"]
+            else:
+                offset, size, available = script.offset, 160, len(script.archived.encode())
             numbered = {}
         assert page == {"context_cut_sequence": cut["at"],
                         "source_result_sequence": turn.result_sequences[turn.call_key(0, "original-read")],
@@ -3203,7 +3238,7 @@ main()
         assert {"metric": "Historical text recovered", "value": f"1 page · {size} bytes · 1 source result"} in usage["rows"]
         assert middle.encode() not in stdout and script.selector.encode() not in stdout
         calls = []
-        sources = ["evidence.txt", "notes.txt"] if batched else ["evidence.txt"]
+        sources = ["evidence.txt", "notes.txt"] if batched or grep else ["evidence.txt"]
         if indexed and indexed != "legacy":
             sources = ["notes.txt"]
         expected_calls = [(reader, source) for source in [None, *sources, *sources]]
@@ -3213,7 +3248,7 @@ main()
             return len(calls) < len(expected_calls)
 
         with pytest.raises(ValueError, match="access was withdrawn"):
-            kwargs = {"batch_index": notes_index, "line": 3} if indexed else {}
+            kwargs = {"batch_index": notes_index, "line": 3} if indexed else {"match": middle} if grep_match else {}
             asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, offset, 160, **kwargs))
         assert calls == expected_calls
         if mixed:

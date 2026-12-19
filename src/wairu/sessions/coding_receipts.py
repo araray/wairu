@@ -3113,9 +3113,10 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid local whole-file source observation")
             if "local_grep_observation" in result:
                 from wairu.sessions.darwin_source_history import grep_source_cursors, saved_grep_payload
+                from wairu.sessions.saved_text_reads import saved_grep_reads_enabled
 
                 payload = saved_grep_payload(body)
-                if (self.opened.get("live_grep_source_history") is not True
+                if (not (self.opened.get("live_grep_source_history") is True or saved_grep_reads_enabled(self))
                         or not self.step_scoped or key not in self.effects or key in self.results
                         or (proof and proof != {"local_read": True}) or "recovery" in result
                         or result["local_grep_observation"] is not True or body.get("pending") is not None

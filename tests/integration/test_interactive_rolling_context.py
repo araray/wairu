@@ -935,7 +935,8 @@ next_main()
 
 @pytest.mark.parametrize(("reader", "mixed"), [
     ("read_file", False), ("read_file_lines", False), ("read_file_ranges", False), ("read_file_ranges", True),
-], ids=["whole-file", "numbered-page", "batch-pages", "mixed-batch"])
+    ("grep", False),
+], ids=["whole-file", "numbered-page", "batch-pages", "mixed-batch", "grep"])
 def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch, reader, mixed):
     from benchmarks.chess_observations import report_trial
 
@@ -957,9 +958,14 @@ def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monk
     secret_middle = "Historical middle marker."
     historical = "Old evidence row. " * 210 + secret_middle + " Retired row." * 210
     batched = reader == "read_file_ranges"
+    grep = reader == "grep"
     if batched:
         historical = "Old evidence row. " * 102 + secret_middle + " Retired row." * 102
         (workspace / "other.txt").write_text("The other saved source page. " * 115)
+    if grep:
+        rows = [f"ARCHIVE-MATCH {number} " + "prior context " * 22 for number in range(26)]
+        rows[13] += " " + secret_middle
+        historical = "\n".join(rows) + "\n"
     (workspace / "history.txt").write_text(historical)
     correction = "Keep the existing per-item arithmetic rule."
     verifier = "python3 -B verify.py"
@@ -1015,6 +1021,8 @@ next_main()
                     if mixed:
                         ranges.insert(0, {"path": "missing.txt"})
                     return "old-read", reader, {"ranges": ranges}
+                if grep:
+                    return "old-read", reader, {"path": "history.txt", "pattern": "ARCHIVE-MATCH", "view": "grouped"}
                 return "old-read", reader, {"path": "history.txt"}
             assert correction in messages[-1]["content"]
             if step == 1:
@@ -1037,6 +1045,8 @@ next_main()
                     return "saved-history", "read_saved_text", {
                         "ref": reference["ref"], "batch_index": 2, "batch_byte_offset": 0, "limit": 4096,
                     }
+                if grep:
+                    return "saved-history", "read_saved_text", {"ref": reference["ref"], "match": secret_middle, "limit": 1024}
                 offset = self.archived.encode().index(secret_middle.encode())
                 return "saved-history", "read_saved_text", {"ref": reference["ref"], "offset": offset, "limit": 120}
             if step == 3:
@@ -1045,6 +1055,10 @@ next_main()
                 if mixed:
                     assert result["scope"] == "historical numbered range bytes" and result["batch_index"] == 2
                     assert result["data"] == f"1|{historical}\n" and result["next_offset"] is None
+                elif grep:
+                    hit = json.loads(result["data"])
+                    assert hit["path"] == str(workspace / "history.txt") and hit["line"] == 14
+                    assert secret_middle in hit["content"] and result["scope"] == "historical grep matches"
                 else:
                     assert result["data"].startswith(secret_middle)
                     assert result["scope"] == f"historical {reader} feedback"
@@ -1063,13 +1077,14 @@ next_main()
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = Path(flags[1])
         batch_setting = "batch_reads=true\n" if batched else ""
+        source_settings = "interactive_reopen_grep=true\n" if grep else ""
         # Keep this fixture's original handoff available after the working copy changes.
         settings = ('\n[wairu.project]\nscoped_instructions=true\n'
                     '\n[wairu.plugins.files]\nallowed_dirs=["."]\n'
                     f'{batch_setting}'
                     f'\n[wairu.compaction]\ninteractive_threshold_bytes={watermark}\nkeep_recent=1\n'
                     'interactive_reopen_text_reads=true\n'
-                    'retire_recent_sources=false\ninteractive_retire_stale_sources=false\n')
+                    f'{source_settings}retire_recent_sources=false\ninteractive_retire_stale_sources=false\n')
         profile.write_text(profile.read_text() + settings)
         traces = tmp_path / "trace"
         traces.mkdir()
@@ -1118,7 +1133,7 @@ next_main()
         # The restarted executable must use the admitted policy and exact command.
         profile.write_text(profile.read_text().replace(
             f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=90000",
-        ).replace("keep_recent=1", "keep_recent=12"))
+        ).replace("keep_recent=1", "keep_recent=12").replace("interactive_reopen_grep=true", "interactive_reopen_grep=false"))
         (workspace / "history.txt").write_text("Current working copy.\n")
         with Peer([str(entry), *command, "--resume-turn", turn_id], env, workspace, 55, tmp_path / "resumed.log") as peer:
             peer.terminal(b"/allow 2")

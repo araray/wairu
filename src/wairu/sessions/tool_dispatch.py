@@ -121,7 +121,8 @@ from wairu.sessions.saved_commands import (
 from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_TOOL, SavedTextReader,
     offloaded_file_feedback, searchable_file_feedback,
-    retains_whole_file_source, saved_batch_reads_enabled, saved_numbered_reads_enabled, saved_text_reads_enabled,
+    retains_whole_file_source, saved_batch_reads_enabled, saved_grep_reads_enabled, saved_numbered_reads_enabled,
+    saved_text_reads_enabled,
     saved_text_root, worker_saved_batch_reads_enabled, worker_saved_text_enabled,
     saved_text_tool_definition,
 )
@@ -3214,6 +3215,8 @@ class ToolDispatcher:
                 raise UnsettledTurn("saved_text_reader_unavailable", "Saved text requires the direct native file reader without hooks")
             return None
         reader_types = {} if worker else {"read_file": _is_builtin_whole_file_reader}
+        if not worker and saved_grep_reads_enabled(receipts):
+            reader_types["grep"] = _is_builtin_grep
         if worker or saved_numbered_reads_enabled(policy):
             reader_types["read_file_lines"] = _is_builtin_file_reader
         if (tool_name == READ_WORKER_HISTORY or worker_saved_batch_reads_enabled(receipts)
@@ -3268,6 +3271,7 @@ class ToolDispatcher:
             reader, source = readers.get(name, (None, None))
             if (reader is None or self._session_id != session or not self._is_tool_allowed(name)
                     or not self._is_tool_allowed(tool_name) or reader.execution_target == "remote"
+                    or (name == "grep" and (reader.requires_approval or not self._tool_is_advertisable(reader)))
                     or (archive and not self._tool_is_advertisable(reader))
                     or (source is None and next((tool for tool in self._tools if tool.name == name), None) is not reader)
                     or (source is not None and (source not in self._sources or source.direct_handler(name) is not reader.handler))
@@ -10054,7 +10058,8 @@ class ToolDispatcher:
             if exec_result.get("error_code") == "outcome_unknown":
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 raise _unconfirmed_mcp_tool(call["name"])
-            if (receipts and receipts.opened.get("live_grep_source_history") is True and tool_source is None
+            if (receipts and (receipts.opened.get("live_grep_source_history") is True or saved_grep_reads_enabled(receipts))
+                    and tool_source is None
                     and not (has_tool_hooks or planning_read) and tool_def.execution_target != "remote"
                     and not tool_def.requires_approval and _is_builtin_grep(tool_def) and exec_result["success"]):
                 from wairu.sessions.darwin_source_history import grep_source_cursors

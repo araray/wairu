@@ -109,6 +109,10 @@ def _coding_compaction_policy(settings, scope):
     reopen = settings.get(reopen_setting, False)
     if type(reopen) is not bool or (reopen and not thresholds):
         raise ValueError(f"{reopen_setting} requires a boolean and an enabled {scope} watermark")
+    grep_setting = f"{scope}_reopen_grep"
+    grep = settings.get(grep_setting, False)
+    if type(grep) is not bool or (grep and not reopen):
+        raise ValueError(f"{grep_setting} requires a boolean and {reopen_setting}")
     page_setting = f"{scope}_reopen_batch_pages"
     batch_pages = settings.get(page_setting, reopen)
     if type(batch_pages) is not bool or (batch_pages and not reopen):
@@ -150,6 +154,7 @@ def _coding_compaction_policy(settings, scope):
         read_evidence = SAVED_BATCH_BYTE_POLICY
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
               "rolling_read_evidence": read_evidence,
+              **({"reopen_grep": True} if grep else {}),
               **({"saved_text_guidance_bytes": guidance_bytes} if guidance_bytes else {}),
               **({"reopen_batch_match_sources": True} if match_sources else {}),
               **({"retire_stale_sources": True} if retire else {}),
@@ -175,6 +180,10 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, intera
             if not interactive or not isinstance(destination, str) or not _DIGEST.fullmatch(destination):
                 return False
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
+    if "reopen_grep" in base and (
+        base.pop("reopen_grep") is not True or not saved_text_reads_enabled(policy)
+    ):
+        return False
     if "saved_text_guidance_bytes" in base:
         limit = base.pop("saved_text_guidance_bytes")
         if (type(limit) is not int or not 0 < limit <= MAX_SAVED_TEXT_GUIDANCE_BYTES

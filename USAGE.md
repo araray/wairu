@@ -13972,6 +13972,17 @@ retry that only shortened feedback. A batch gets one reference when every
 page has a verified workspace source. The recorded policy and references
 survive restart.
 
+Set `headless_reopen_grep = true` alongside `headless_reopen_text_reads`
+to reopen a verified built-in `grep` page from a cut. For recorded Lite
+terminal turns, use `interactive_reopen_grep` with
+`interactive_reopen_text_reads`. With a `saved_text` selector from grep,
+pass `match` to read exact, case-sensitive matching source records as
+JSON lines with the saved path, line, revision and text. Follow
+`next_offset` with the same match to continue that result. Omit `match`
+to page the raw original feedback. The current grep grant must cover
+every source in the saved page. Use a live read for the revision needed
+by a new edit.
+
 If Wairu shortens native workspace `search_code` feedback, each eligible
 hit can include a `saved_text` selector for its original excerpt. Pass the
 selector to `read_saved_text` with an optional byte `offset` and `limit`.
