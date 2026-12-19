@@ -129,6 +129,7 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
     )
     from wairu.sessions.council_worker_archive import freeze_worker_archive
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.saved_commands import approval_evidence_allowed
     from wairu.sessions.session_redaction import redact_known_secrets
 
     citations = limits["council_tool_citations"]
@@ -192,6 +193,10 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
         redact_known_secrets(entry["text"]) != entry["text"] for entry in packet["entries"].values()
     ):
         raise ValueError("A selected private Council source contains a recognized credential.")
+    if limits["council_tool_source_archive"] and not approval_evidence_allowed(
+        client, serialized, *(entry["text"] for entry in packet["entries"].values()),
+    ):
+        raise ValueError("A selected archived worker read contains a configured credential.")
     return packet
 
 
