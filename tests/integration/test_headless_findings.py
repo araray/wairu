@@ -11,11 +11,14 @@ from threading import Lock
 import pytest
 
 
-@pytest.mark.parametrize(("output_format", "expected", "repairs", "blank", "exit_code"), [
-    ("json", 2, 0, False, 0), ("jsonl", 3, 0, False, 12),
-    ("jsonl", 2, 1, False, 0), ("jsonl", 2, 1, True, 0),
-], ids=["buffered", "wrong-value", "corrected", "empty-redraft"])
-def test_headless_findings_publish_from_returned_source_and_replay(tmp_path, output_format, expected, repairs, blank, exit_code):
+@pytest.mark.parametrize(("output_format", "expected", "repairs", "blank", "structured", "exit_code"), [
+    ("json", 2, 0, False, False, 0), ("jsonl", 3, 0, False, False, 12),
+    ("jsonl", 2, 1, False, False, 0), ("jsonl", 2, 1, True, False, 0),
+    ("jsonl", 2, 1, False, True, 0),
+], ids=["buffered", "wrong-value", "corrected", "empty-redraft", "after-schema-repair"])
+def test_headless_findings_publish_from_returned_source_and_replay(
+    tmp_path, output_format, expected, repairs, blank, structured, exit_code,
+):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
 
@@ -31,6 +34,13 @@ def test_headless_findings_publish_from_returned_source_and_replay(tmp_path, out
     manifest.write_text(json.dumps(contract))
     response = {"findings": [{"id": "line", "claim": "The assignment is on line two.",
                               "value": 2, "citation": {"range": 1, "line": 2, "quote": "answer = 42"}}]}
+    schema_options = []
+    if structured:
+        schema = tmp_path / "schema.json"
+        schema.write_text(json.dumps({"type": "object", "properties": {"findings": {"type": "array"}},
+                                      "required": ["findings"], "additionalProperties": False}))
+        schema_options = ["--response-schema", str(schema)]
+    draft_request = 3 if structured else 2
 
     class Script:
         def __init__(self):
@@ -38,24 +48,27 @@ def test_headless_findings_publish_from_returned_source_and_replay(tmp_path, out
             self.requests, self.failures = [], []
 
         def answer(self, body):
+            request = len(self.requests)
             assert "What line defines answer?" in body["messages"][0]["content"]
-            if len(self.requests) == 1:
+            if request == 1:
                 return "numbered", "read_file_lines", {"path": "source.py", "offset": 2, "limit": 1}
-            if len(self.requests) == 2:
+            if request == 2:
                 _, feedback = fixture.native_feedback(body["messages"], "numbered")
                 assert json.loads(feedback[1])["lines"] == ["2|answer = 42"]
-                if repairs:
-                    return json.dumps(response).replace('"value": 2', '"value": 7')
+                if structured:
+                    return "The assignment is on line two."
+            if request == draft_request and repairs:
+                return json.dumps(response).replace('"value": 2', '"value": 7')
             prompt = body["messages"][-1]["content"]
-            if len(self.requests) == 3:
+            if request == draft_request + 1:
                 assert repairs and not body.get("tools")
                 assert "expected_value_mismatch" in prompt and "Recompute" in prompt
                 assert '"text":"answer = 42"' in prompt
                 assert '"value":2' not in prompt and '"value": 2' not in prompt
                 if blank:
                     return ""
-            elif len(self.requests) > 3:
-                assert len(self.requests) == 4 and blank and not body.get("tools")
+            elif request > draft_request + 1:
+                assert request == draft_request + 2 and blank and not body.get("tools")
                 assert "findings correction returned no complete answer" in prompt
             return json.dumps(response)
 
@@ -88,14 +101,14 @@ main()
         repair_options = [] if repairs else ["--findings-repairs", "0"]
         code, expired, output, error = fixture.invoke(
             sys.executable, ["-c", crash, *common, "--require-findings", str(manifest),
-                             *repair_options, "-p", "Audit the source."],
+                             *repair_options, *schema_options, "-p", "Audit the source."],
             env, workspace, 40,
         )
         assert code == 74 and not expired and not script.failures, (output, error, script.failures)
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [stream] = journal.streams(str(workspace), "coding")
         resume = ["--resume-turn", stream["id"]]
-        assert len(script.requests) == 2
+        assert len(script.requests) == draft_request
         if output_format == "json":
             from wairu.sessions.coding_receipts import CodingReceipts
             from wairu.sessions.tool_outcomes import TOOL_SYNTHESIS_EMPTY
@@ -129,9 +142,16 @@ main()
                 result = result["result"]
             assert json.loads(result["response"]) == response
             assert result["findings_repair_attempts"] == repairs
+            if structured:
+                assert result["response_validation"]["repair_attempts"] == 1
             verdict = result["required_findings"]
             assert verdict["observed_lines"] == 1
             assert verdict["status"] == ("verified" if not exit_code else "incomplete")
             assert verdict["issue_counts"] == ({"expected_value_mismatch": 1} if exit_code else {})
             verdicts.append(verdict)
-        assert not script.failures and len(script.requests) == 2 + repairs + blank and verdicts[0] == verdicts[1]
+        assert not script.failures and len(script.requests) == draft_request + repairs + blank and verdicts[0] == verdicts[1]
+        if output_format == "json":
+            turn.load()
+            tail = turn.tail
+            asyncio.run(turn.add("turn.closed", "", **turn.closed))
+            assert turn.tail == tail

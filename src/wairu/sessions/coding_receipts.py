@@ -4201,7 +4201,12 @@ class CodingReceipts(JournalWriter):
             self._feedback_offload_record(body)
 
         if kind == "turn.closed":
-            self._validate_close(body, self.tail + 1)
+            prior_validation = before_insert
+
+            def before_insert(db):
+                self._validate_close(body, self.tail + 1)
+                if prior_validation is not None:
+                    prior_validation(db)
         if self.opened.get("editor_buffer_guard") and kind in {"attempt.started", "effect.started", "turn.closed"}:
             body["editor_buffer_guard"] = True
         if self.opened.get("editor_edit_handoff") and kind in _EDITOR_HANDOFF_EVENTS:
