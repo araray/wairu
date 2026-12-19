@@ -169,6 +169,11 @@ decision. If the model needs more evidence and budget remains, it can use
 the ordinary tools before returning to the focused patch. Recorded turns
 keep these settings when they resume.
 
+Add `headless_named_edit_correct_rejection = true` to the same profile to
+give one correction to a focused patch refused before dispatch. When the
+candidate is still current and budget remains, the next model decision
+can correct the patch under the same approval rules.
+
 When a tool group settles at the limit, Wairu asks for a final answer with
 tools disabled. That request asks the model to report verified results and
 any remaining work. The terminal displays the limit when reached. Headless
