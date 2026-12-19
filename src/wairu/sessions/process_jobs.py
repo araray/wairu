@@ -20,6 +20,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.live_process_usage import valid_process_sample
 from wairu.sessions.local_process import shell_command_argv
+from wairu.sessions.workspace_shell import recorded_shell_matches
 from wairu.sessions.process_usage import valid_resource_usage
 
 START_JOB = "start_job"
@@ -418,6 +419,7 @@ class ProcessJobs:
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
         large_swarm_input=False, env=None, _windows_shell=False, defer_supervisor=False, verifier_edit_plan=None,
         spec_verifier_item=None, require_attachment=False, absolute_deadline=None, startup_timeout_seconds=None,
+        workspace_shell=None,
     ):
         if os.name not in ("posix", "nt"):
             raise JobError("Persistent local jobs require a POSIX or Windows supervisor")
@@ -462,6 +464,13 @@ class ProcessJobs:
             raise JobError("Use a one-line job label up to 200 UTF-8 bytes")
         label = label or "".join(char for char in Path(argv[0]).name[:48] if char.isprintable()) or "Command"
         requested = self._checked_cwd(cwd)
+        if workspace_shell is not None:
+            if terminal:
+                raise JobError("Local PTYs are unavailable under workspace shell isolation. Use an isolated shell command or background job.")
+            argv = workspace_shell.process_argv(argv, Path(self.workspace), Path(requested))
+            if len(shlex.join(argv).encode()) > MAX_JOB_ARGUMENT_BYTES:
+                raise JobError("Isolated job arguments exceed 16 KiB")
+            env = {}
         job_id = job_id or uuid4().hex
         if not _ID.fullmatch(job_id):
             raise JobError("Invalid local job identity")
@@ -514,8 +523,9 @@ class ProcessJobs:
             self._launch_supervisor(job_id, env=env, foreground_launch_at=now if foreground_turn is not None else None)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
 
-    def start_shell(self, command, *, pipefail=False, **options):
-        return self.start(shell_command_argv(command, pipefail=pipefail), _windows_shell=os.name == "nt", **options)
+    def start_shell(self, command, *, pipefail=False, workspace_shell=None, **options):
+        return self.start(shell_command_argv(command, pipefail=pipefail), _windows_shell=os.name == "nt",
+                          workspace_shell=workspace_shell, **options)
 
     def _check_start_capacity(self, db, job_id):
         rows = db.execute(
@@ -601,7 +611,8 @@ class ProcessJobs:
         return not self._alive(row["id"])
 
     def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False, before_launch=None,
-                          verifier_edit_plan_sha256=None, spec_verifier_item_sha256=None, automatic=False):
+                          verifier_edit_plan_sha256=None, spec_verifier_item_sha256=None, automatic=False,
+                          workspace_shell=None):
         """Reissue an unstarted job if needed and return its admitted pipefail setting."""
         from wairu.sessions.turn_cancellation import require_no_cancel
         from wairu.sessions.turn_pausing import require_no_pause
@@ -620,18 +631,22 @@ class ProcessJobs:
                 matches = (isinstance(shell, list) and len(shell) == 3 and isinstance(shell[0], str)
                            and Path(shell[0]).is_absolute() and shell[1:] == ["/c", command])
             else:
-                matches = admitted in (shell_command_argv(command, pipefail=False), shell_command_argv(command, pipefail=True))
+                matches = any(recorded_shell_matches(admitted, shell_command_argv(command, pipefail=choice))
+                              for choice in (False, True))
                 shell = admitted
             if not matches:
                 raise JobError("The queued job differs from the approved command")
-            admitted_pipefail = os.name != "nt" and shell == shell_command_argv(command, pipefail=True)
+            admitted_pipefail = os.name != "nt" and recorded_shell_matches(shell, shell_command_argv(command, pipefail=True))
             if not self._foreground_launch_needed(row):
                 return admitted_pipefail
             if automatic and not self._startup_retryable(row):
                 return admitted_pipefail
             if not allow_launch:
                 raise JobError("Current shell policy blocks launching the queued command")
-            if shell != shell_command_argv(command, pipefail=pipefail):
+            expected = shell_command_argv(command, pipefail=pipefail)
+            if workspace_shell is not None:
+                expected = workspace_shell.process_argv(expected, Path(self.workspace), Path(self._checked_cwd(row["cwd"])))
+            if shell != expected:
                 raise JobError("Current shell policy differs from the queued command's shell")
             if automatic and row["startup_retries_used"] >= row["startup_retry_limit"]:
                 raise JobError("Automatic supervisor startup retries are exhausted. Resume the turn to recover the job.")
@@ -645,7 +660,7 @@ class ProcessJobs:
             if automatic:
                 db.execute("UPDATE local_jobs SET startup_retries_used=startup_retries_used+1 WHERE id=?", (job_id,))
         # The lease and the saved launch time let only this launch claim the queued row.
-        self._launch_supervisor(job_id, env=env, foreground_launch_at=launch_at)
+        self._launch_supervisor(job_id, env={} if workspace_shell is not None else env, foreground_launch_at=launch_at)
         return admitted_pipefail
 
     def relaunch_swarm(self, job_id, batch):

@@ -63,7 +63,11 @@ def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None, edit
         fields.add("iteration")
     return (
         isinstance(proof, dict)
-        and proof.keys() - {"absolute_deadline", "pre_hook", "post_hook"} == fields
+        and proof.keys() - {"absolute_deadline", "pre_hook", "post_hook", "isolated_command_sha256"} == fields
+        and ("isolated_command_sha256" not in proof or (
+            isinstance(proof["isolated_command_sha256"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", proof["isolated_command_sha256"])
+        ))
         and all(_valid_hook_binding(proof[key]) for key in ("pre_hook", "post_hook") if key in proof)
         and (iteration is None or (type(proof["iteration"]) is int and proof["iteration"] == iteration
                                    and iteration >= (0 if edit else 1)))
@@ -115,6 +119,7 @@ class DarwinVerifierJob:
             capture_test_counts=True, test_policy=recording.verifier_test_policy,
             defer_supervisor=True, require_attachment=True, absolute_deadline=proof.get("absolute_deadline"),
             verifier_edit_plan=self.edit_plan,
+            workspace_shell=shell.workspace_shell if shell is not None else None,
         )
 
     @classmethod
@@ -154,6 +159,9 @@ class DarwinVerifierJob:
             proof["absolute_deadline"] = deadline
         if not fits_supervised_shell(arguments["command"], timeout_seconds=proof["timeout_seconds"], pipefail=proof["pipefail"]):
             return None
+        if shell.workspace_shell is not None:
+            argv = shell.workspace_shell.argv(arguments["command"], Path(writer.workspace), pipefail=shell.pipefail)
+            proof["isolated_command_sha256"] = job_command_digest(argv, str(writer.workspace), _LABEL, proof["timeout_seconds"])
         return cls(recording, proof, shell)
 
     async def check_pre_hook(self, hooks):
@@ -222,7 +230,7 @@ class DarwinVerifierJob:
     def _verified_job(self):
         command = self.arguments["command"]
         args = shell_command_argv(command, pipefail=self.proof["pipefail"])
-        digest = job_command_digest(
+        digest = self.proof.get("isolated_command_sha256") or job_command_digest(
             {"windows_shell": args} if os.name == "nt" else args,
             str(self.jobs.workspace), _LABEL, self.proof["timeout_seconds"],
         )

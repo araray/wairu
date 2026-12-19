@@ -51,6 +51,7 @@ from wairu.sessions.local_process import (
 from wairu.sessions.local_process import (
     shell_output_sink as shell_output_sink,
 )
+from wairu.sessions.workspace_shell import WorkspaceShell, WorkspaceShellError
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,8 @@ class ShellPlugin(WairuPlugin):
         spill_buffer_bytes = 262144  # pending bytes before pausing both output pipes
         max_read_size = 1000000 # max file read size in chars
         pipefail = false        # opt in to Bash pipeline exit statuses
+        isolation = "host"     # "workspace" enables the local Linux sandbox
+        runtime_read_only = []  # additional absolute runtime paths inside that sandbox
         allowed_dirs = []       # restrict file ops to these dirs (empty = no restriction)
         blocked_commands = ["rm -rf /", ":(){ :|:& };:"]
     """
@@ -130,6 +133,7 @@ class ShellPlugin(WairuPlugin):
         """Read configuration and set up constraints."""
         self._llmcore = None
         self._provider_key_names: set[str] = set()
+        self.workspace_shell = WorkspaceShell.from_config(self.config)
         if type(self.config.get("native_read_advice", False)) is not bool:
             raise ValueError("[wairu.plugins.shell] native_read_advice must be a boolean")
         self.pipefail = self.config.get("pipefail", False)
@@ -165,6 +169,8 @@ class ShellPlugin(WairuPlugin):
         self._provider_key_names.update(provider_command_key_names(config))
 
     def command_environment(self) -> dict[str, str]:
+        if self.workspace_shell is not None:
+            return {}
         env = provider_command_environment(self._llmcore, key_names=self._provider_key_names)
         if self.pipefail:
             # Noninteractive Bash can still source BASH_ENV and import functions.
@@ -183,6 +189,8 @@ class ShellPlugin(WairuPlugin):
         for definition in definitions:
             if definition.name == "run_command" and "output_tail_lines" in definition.parameters:
                 definition.parameters["output_tail_lines"].update(minimum=0, maximum=MAX_OUTPUT_TAIL_LINES)
+                if self.workspace_shell is not None:
+                    definition.description += " Runs in the Linux workspace sandbox with network access disabled."
         return definitions
 
     @tool(
@@ -246,16 +254,23 @@ class ShellPlugin(WairuPlugin):
                 await receipt(record_test_pipeline_exit(result, arguments, pipefail=self.pipefail))
 
         try:
+            cwd = shell_execution_cwd.get()
+            if self.workspace_shell is not None:
+                invocation = self.workspace_shell.argv(command, cwd or Path.cwd(), pipefail=self.pipefail)
+            else:
+                invocation = shell_command_argv(command, pipefail=True) if self.pipefail else command
             result = await run_local_command(
-                shell_command_argv(command, pipefail=True) if self.pipefail else command,
+                invocation,
                 timeout_seconds=effective_timeout, output_limit=self.max_output,
                 output_excerpt=shell_output_excerpt.get(), output_tail_lines=output_tail_lines,
                 spill_buffer_bytes=self.spill_buffer_bytes,
-                cwd=shell_execution_cwd.get(), env=self.command_environment(),
+                cwd=cwd, env=self.command_environment(),
                 on_usage=shell_resource_usage.get(), on_process_sample=shell_process_sample.get(),
                 on_exit=commit_exit if receipt is not None else None,
             )
             return record_test_pipeline_exit(result, arguments, pipefail=self.pipefail)
+        except WorkspaceShellError as exc:
+            return {"status": "blocked", "returncode": -1, "stdout": "", "stderr": str(exc), "timed_out": False}
         except Exception as e:
             if receipt_started:
                 # Let the recorded dispatcher handle an uncommitted receipt.

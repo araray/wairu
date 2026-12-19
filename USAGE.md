@@ -5456,6 +5456,33 @@ environment you supply.
 `run_command` starts with closed stdin. For a command that needs terminal
 input, use a PTY job or an interactive shell.
 
+#### Isolate local build and test commands on Linux
+
+Use this trusted profile setting to run model-requested `run_command`
+and `start_job` inside a Bubblewrap workspace. It applies to direct
+calls, supervised foreground jobs, and built-in local verifiers.
+
+```toml
+[wairu.plugins.shell]
+isolation = "workspace"
+runtime_read_only = []
+```
+
+The checkout is writable at its usual absolute path. The system compiler
+and interpreter paths are read-only, the process gets a private home and
+temporary directory, and it starts in its own IP network namespace. The
+command receives a clean environment with a system `PATH`. For preinstalled
+dependencies outside the checkout, list the required absolute files or
+directories in `runtime_read_only` and invoke their tools by absolute path.
+The sandbox keeps path aliases for the configured runtime mounts.
+
+Wairu uses `/usr/bin/bwrap` as an unprivileged Linux user and requires
+user namespaces. A failed namespace setup fails the command. An unstarted
+recorded job needs its original isolation and invocation to resume.
+Model-controlled local PTYs are unavailable in this profile. Operator jobs
+and separately configured remote or plugin tools have their own policies.
+Use `isolation = "host"` to select the ordinary host shell for future turns.
+
 #### Preserve failures in shell pipelines
 
 In a POSIX profile with `/bin/bash`, enable pipeline failure reporting for

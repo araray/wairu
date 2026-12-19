@@ -372,6 +372,9 @@ def workspace_plugin_config(
         config["lsp"]["files_allowed_dirs"] = config.get("files", {}).get("allowed_dirs", ())
     if "jobs" in config and "blocked_commands" in config.get("shell", {}):
         config["jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
+    if "jobs" in config and "isolation" in config.get("shell", {}):
+        shell = config["shell"]
+        config["jobs"]["_shell_isolation"] = {key: shell[key] for key in ("isolation", "runtime_read_only") if key in shell}
     if isinstance(managed_execution, dict) and managed_execution.get("enabled") is True:
         config["managed_jobs"] = dict(managed_execution)
         config["managed_jobs"]["files_allowed_dirs"] = config.get("files", {}).get("allowed_dirs", ())

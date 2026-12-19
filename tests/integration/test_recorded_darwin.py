@@ -817,7 +817,7 @@ def test_recorded_darwin_recovers_a_clipped_npm_test_with_its_log(tmp_path):
     assert (workspace / "executions").read_text() == "verified\n"
 
 
-@pytest.mark.parametrize("boundary", ["queued", "running", "exited", "failed"])
+@pytest.mark.parametrize("boundary", ["queued", "running", "exited", "failed", "isolated-exited"])
 def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, boundary):
     from base64 import b64decode
 
@@ -829,9 +829,24 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     ledger, barrier, release = (tmp_path / name for name in ("verification", "checkpoint", "release"))
-    (tmp_path / "verify.py").write_text(
+    isolated = boundary == "isolated-exited"
+    if isolated:
+        from wairu.sessions.workspace_shell import BWRAP
+
+        if sys.platform != "linux" or os.geteuid() == 0 or not BWRAP.is_file():
+            pytest.skip("Requires Linux Bubblewrap")
+        probe = subprocess.run([str(BWRAP), "--unshare-user", "--disable-userns", "--unshare-net", "--ro-bind", "/", "/",
+                                "--", "/usr/bin/true"], env={}, capture_output=True, timeout=8)
+        if probe.returncode != 0:
+            pytest.skip("Workspace namespaces unavailable")
+        boundary = "exited"
+        ledger = workspace / "verification"
+    script_path = workspace / "verify.py" if isolated else tmp_path / "verify.py"
+    (tmp_path / "outside").touch()
+    script_path.write_text(
         "import time\nfrom pathlib import Path\n"
         f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
+        + ("assert not Path('../outside').exists()\n" if isolated else "")
         + ("print('before release', flush=True)\n"
            f"deadline = time.monotonic() + 15\nwhile not Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
            "    time.sleep(0.05)\n"
@@ -843,13 +858,20 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
                                     else "Final Answer: The synthesized answer.")
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         if boundary == "queued":
             profile.write_text(profile.read_text() + "headless_cycle_timeout_seconds = 120\n")
+        if isolated:
+            profile.write_text(profile.read_text() + '\n[wairu.plugins.shell]\nisolation = "workspace"\n')
         cli = CLI if boundary == "running" else hold_verifier_job_checkpoint(barrier, queued=boundary == "queued")
+        if isolated and "PYTHONPATH" in env:
+            cli[1] = "-B"
+        command = "/usr/bin/python3 -B verify.py" if isolated else f"{sys.executable} -B ../verify.py"
         try:
             turn = cut(workspace, env, profile, [
                 "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
-                "--require-check", f"{sys.executable} -B ../verify.py", "--check-timeout", "20", "-p", "Answer the fixture.",
+                "--require-check", command, "--check-timeout", "20", "-p", "Answer the fixture.",
             ], (ledger if boundary == "running" else barrier).is_file, cli=cli)
             before = len(provider.requests)
             inspected = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")

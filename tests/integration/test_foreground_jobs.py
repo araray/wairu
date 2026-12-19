@@ -28,6 +28,101 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX proce
 PROFILE = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux Bubblewrap")
+@pytest.mark.parametrize("supervised", [False, True], ids=["direct", "supervised"])
+def test_recorded_workspace_shell_can_build_without_host_access(tmp_path, supervised):
+    import wairu
+    from benchmarks import replacement as fixture
+    from wairu.sessions.workspace_shell import BWRAP
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "tool.txt").write_text("runtime available")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("fixture private bytes")
+    (workspace / "external-link").symlink_to(outside)
+    if not BWRAP.is_file() or os.geteuid() == 0:
+        pytest.skip("Workspace shell needs unprivileged Bubblewrap")
+    probe = subprocess.run([str(BWRAP), "--unshare-user", "--disable-userns", "--unshare-net", "--ro-bind", "/", "/",
+                            "--", "/usr/bin/true"], env={}, capture_output=True, timeout=8)
+    if probe.returncode != 0:
+        pytest.skip("Bubblewrap cannot create the workspace namespace on this host")
+
+    (workspace / "verify_scope.py").write_text(
+        "from pathlib import Path\nimport os, socket\n"
+        f"assert Path.cwd() == Path({str(workspace)!r})\n"
+        f"assert not Path({str(outside)!r}).exists() and not Path('external-link').exists()\n"
+        f"runtime = Path({str(runtime / 'tool.txt')!r})\n"
+        "assert runtime.read_text() == 'runtime available'\n"
+        "try: runtime.write_text('unexpected')\n"
+        "except OSError: pass\n"
+        "else: raise AssertionError('runtime must be read only')\n"
+        "assert 'WAIRU_TEST_PRIVATE_MARKER' not in os.environ\n"
+        "assert {name for _, name in socket.if_nameindex()} == {'lo'}\n"
+        "with Path('build-result').open('a') as file: file.write('one build\\n')\n"
+        "print('Workspace build passed.')\n"
+    )
+    command = "/usr/bin/python3 -B verify_scope.py"
+
+    class Model:
+        def __init__(self):
+            self.lock, self.requests, self.failures = Lock(), [], []
+
+        def answer(self, body):
+            if feedback := fixture.native_feedback(body["messages"], "workspace-verifier"):
+                assert "Workspace build passed." in json.dumps(feedback)
+                return "The isolated build passed."
+            assert any("workspace sandbox" in tool["function"]["description"] for tool in body["tools"])
+            return "workspace-verifier", "run_command", {"command": command}
+
+    with fixture.serve(model := Model()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        env["WAIRU_TEST_PRIVATE_MARKER"] = "synthetic-value"
+        config = Path(flags[1])
+        with config.open("a") as out:
+            out.write(f"\n[wairu.plugins.shell]\nisolation=\"workspace\"\nruntime_read_only=[{json.dumps(str(runtime))}]\n")
+            if supervised:
+                out.write(PROFILE)
+        entry = Path(sys.executable).with_name("wairu")
+        if not entry.is_file():
+            pytest.skip("Requires the installed Wairu entry point")
+        flags[flags.index("--output-format") + 1] = "jsonl"
+        run = subprocess.run([str(entry), *flags], cwd=workspace, env=env, text=True, capture_output=True, timeout=55)
+        assert run.returncode == 0, (run.stderr, model.failures)
+        assert len(model.requests) == 2 and not model.failures
+        [shell] = [row for row in map(json.loads, run.stdout.splitlines()) if row.get("type") == "tool.settled"]
+        assert shell["executed"] and shell["exit_code"] == 0
+        assert (workspace / "build-result").read_text() == "one build\n"
+        assert outside.read_text() == "fixture private bytes" and (runtime / "tool.txt").read_text() == "runtime available"
+        assert "fixture private bytes" not in json.dumps(model.requests)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux Bubblewrap")
+def test_queued_workspace_shell_cannot_restart_as_a_host_command(tmp_path, monkeypatch):
+    from wairu.sessions.workspace_shell import WorkspaceShell, WorkspaceShellError
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    shell = WorkspaceShell(())
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), workspace, "owner")
+    calls = []
+    monkeypatch.setattr(jobs, "_launch_supervisor", lambda job_id, **_: calls.append(job_id))
+    turn = "e" * 32
+    command = "printf ready"
+    try:
+        job = jobs.start_shell(command, workspace_shell=shell, foreground_turn=turn, defer_supervisor=True)["job_id"]
+    except WorkspaceShellError as exc:
+        pytest.skip(str(exc))
+    with pytest.raises(JobError, match="differs from the queued command's shell"):
+        jobs.resume_foreground(job, turn, command, allow_launch=True)
+    assert not calls
+    assert jobs.resume_foreground(job, turn, command, allow_launch=True, workspace_shell=shell) is False
+    assert calls == [job]
+
+
 async def test_editor_recovers_the_saved_shell_feedback_after_a_profile_change(plan_host):
     workspace, connect, model, transport, command, env = plan_host
     profile = Path(command[-1])

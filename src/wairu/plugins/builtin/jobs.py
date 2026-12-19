@@ -6,6 +6,7 @@ import asyncio
 import os
 from collections.abc import Callable
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -14,6 +15,7 @@ from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     START_CODE_INDEX,
+    START_JOB,
     START_GRACE,
     SWARM_REVIEW_TOOLS,
     TERMINAL_TOOLS,
@@ -23,6 +25,7 @@ from wairu.sessions.process_jobs import (
     wait_for_jobs,
 )
 from wairu.sessions.turn_pausing import HeadlessPauseQueued
+from wairu.sessions.workspace_shell import WorkspaceShell, WorkspaceShellError
 
 job_binding: ContextVar[str | None] = ContextVar("background_job_binding", default=None)
 # A recorded coordinator can also stop the observation at its pause boundary.
@@ -46,6 +49,7 @@ class ProcessJobsPlugin(WairuPlugin):
     description = "Persistent local process jobs"
 
     async def initialize(self) -> None:
+        self.workspace_shell = WorkspaceShell.from_config(self.config.get("_shell_isolation", {}))
         self.commands_enabled = self.config.get("enabled") is True
         self.background_reviews = self.config.get("background_reviews", self.commands_enabled) is True
         self.enabled = os.name in ("posix", "nt") and (self.commands_enabled or self.background_reviews)
@@ -63,10 +67,14 @@ class ProcessJobsPlugin(WairuPlugin):
         if not self.enabled or self.jobs is None:
             return []
         return [
-            definition for definition in super().get_tools()
+            replace(definition, description=definition.description + " Runs in the Linux workspace sandbox with network access disabled.")
+            if definition.name == START_JOB and self.workspace_shell is not None else definition
+            for definition in super().get_tools()
             if (self.background_reviews if definition.name in SWARM_REVIEW_TOOLS else self.commands_enabled)
             and (definition.name != START_CODE_INDEX or self._index_available())
-            and (definition.name not in TERMINAL_TOOLS or (os.name == "posix" and self.config.get("terminal", True) is True))
+            and (definition.name not in TERMINAL_TOOLS or (
+                self.workspace_shell is None and os.name == "posix" and self.config.get("terminal", True) is True
+            ))
         ]
 
     def set_llmcore(self, client) -> None:
@@ -103,7 +111,7 @@ class ProcessJobsPlugin(WairuPlugin):
     async def start_job(self, argv: list[str], label: str, cwd: str = ".", timeout_seconds: int = 1800) -> dict:
         try:
             return await self._start(argv, label, cwd, timeout_seconds, terminal=False)
-        except JobError as exc:
+        except (JobError, WorkspaceShellError) as exc:
             return {"error": str(exc)}
 
     @tool(
@@ -128,6 +136,7 @@ class ProcessJobsPlugin(WairuPlugin):
             jobs.start, argv, label=label, cwd=cwd, timeout_seconds=timeout_seconds,
             blocked=self.config.get("blocked_commands", ("rm -rf /", ":(){ :|:& };:")), job_id=job_binding.get(),
             terminal=terminal, env=provider_command_environment(self._llmcore),
+            workspace_shell=self.workspace_shell,
         )
 
     @tool(

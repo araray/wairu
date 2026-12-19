@@ -180,6 +180,7 @@ from wairu.sessions.process_jobs import (
     ProcessJobs,
     READ_SWARM_RESULT,
     START_CODE_INDEX,
+    START_JOB,
     START_TERMINAL,
     STEER_SWARM,
     SWARM_JOB_APPROVAL_TOOLS,
@@ -4417,6 +4418,20 @@ class ToolDispatcher:
                 "exclusive": sorted(exclusive),
                 "tools": _runtime_tool_contract(advertised, host_validation_policy=host_validation_policy),
             }
+            from wairu.sessions.workspace_shell import WorkspaceShellError
+
+            local_shell, source = self._resolve_tool("run_command", tool_entries)
+            background, background_source = self._resolve_tool(START_JOB, tool_entries)
+            owners = (
+                ("workspace_shell", local_shell.handler.__self__ if source is None and _is_builtin_shell(local_shell) else None),
+                ("workspace_background", _native_job_plugin(background, START_JOB) if background_source is None else None),
+            )
+            try:
+                for name, owner in owners:
+                    if owner is not None and owner.workspace_shell is not None:
+                        runtime[name] = owner.workspace_shell.pin(Path(receipts.workspace))
+            except (OSError, WorkspaceShellError) as exc:
+                raise UnsettledTurn("shell_isolation_unavailable", str(exc)) from exc
             if self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding" and (
                 _shell_advises_native_reads(*self._resolve_tool("run_command", tool_entries))
             ):
@@ -8007,6 +8022,7 @@ class ToolDispatcher:
             "shell": 1, "platform": os.name, "timeout": shell.timeout, "pipefail": shell.pipefail,
             "foreground": shell.managed_foreground, "detach_after_seconds": shell.detach_after_seconds,
             "blocked_commands": shell.blocked_commands,
+            **({"workspace_shell": shell.workspace_shell.pin(Path.cwd())} if shell.workspace_shell is not None else {}),
         })
 
     def _job_wait_eligible(self, definition, source, receipts):
@@ -10403,6 +10419,7 @@ class ToolDispatcher:
             verifier_edit_plan=edit_plan,
             spec_verifier_item=spec_item,
             require_attachment=require_attachment,
+            workspace_shell=shell.workspace_shell,
         )
 
     @staticmethod
