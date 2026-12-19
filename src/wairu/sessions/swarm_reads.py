@@ -19,6 +19,7 @@ from wairu.sessions.swarm_source import REVIEW_FILE_READER, reviewed_commits, va
 
 if TYPE_CHECKING:
     from wairu.sessions.swarm_streams import RecordedWorker
+    from wairu.sessions.swarm_view import WorkerResultRef
 
 
 _PAIR_BOUNDARY = "completed_adapter_tool_pair"
@@ -662,6 +663,83 @@ def bounded_swarm_read_quotes(journal, workspace, batch, positions, read_bytes):
     return quotes, len(quotes) < len(reports), page_limited
 
 
+def _source_page_position(prefix, cursor):
+    if cursor == "start":
+        return 0, 0
+    if (not isinstance(cursor, str) or len(cursor) > len(prefix) + 27 or not cursor.startswith(prefix)
+            or not (match := re.fullmatch(r"([1-9][0-9]{0,18}):([0-9]{1,7})", cursor[len(prefix):]))
+            or int(match[1]) >= 2**63):
+        raise ValueError("Use start or the source cursor returned for this worker result.")
+    return int(match[1]), int(match[2])
+
+
+def _archived_source_rows(journal, workspace, ref, first):
+    with journal.transaction() as db:
+        _read_scope(db, workspace, ref.batch)
+        if not _read_table(db, "swarm_read_feedback"):
+            return []
+        return db.execute(
+            """SELECT r.seq,r.id,r.member,r.generation,r.body,r.confirmation,f.content
+               FROM swarm_file_reads r JOIN swarm_read_feedback f ON f.id=r.id
+               WHERE r.batch=? AND r.member=? AND r.seq>=?
+               AND json_extract(r.confirmation,'$.boundary')=?
+               AND coalesce(json_extract(r.confirmation,'$.confirmed_generation'),r.generation)=?
+               ORDER BY r.seq LIMIT ?""",
+            (ref.batch, ref.ordinal, first, _PAIR_BOUNDARY, ref.generation, READ_PAGE_SIZE + 1),
+        ).fetchall()
+
+
+def _source_fragment(header, body, offset, read_bytes):
+    encoded = body.encode("utf-8")
+    if offset >= len(encoded) or (encoded[offset] & 0xC0) == 0x80:
+        raise ValueError("The source cursor does not name a valid archived text boundary.")
+    leader = f"{header}\nArchived source fragment · UTF-8 byte {offset} of {len(encoded)}\n\n"
+    if offset and encoded[offset - 1] != ord("\n"):
+        leader += "> "
+    overhead = len(leader.encode("utf-8")) + 2
+    chunk = encoded[offset:offset + max(0, read_bytes - overhead)].decode("utf-8", errors="ignore")
+    if not chunk:
+        first_char = encoded[offset:offset + 4].decode("utf-8", errors="ignore")[0]
+        return "", offset, overhead + len(first_char.encode("utf-8"))
+    end = offset + len(chunk.encode("utf-8"))
+    return leader + chunk, end if end < len(encoded) else None, None
+
+
+def page_swarm_read_quotes(journal, workspace, ref: WorkerResultRef, cursor, read_bytes):
+    """Continue in original receipt order with a cursor scoped to a saved result."""
+    prefix = ref.draft_selector() + ":"
+    first, offset = _source_page_position(prefix, cursor)
+    rows = _archived_source_rows(journal, workspace, ref, first)
+    if first and (not rows or rows[0]["seq"] != first):
+        raise ValueError("The source cursor does not name an archived read in this worker result.")
+    page = {"quotes": [], "next_cursor": None}
+    for row in rows[:READ_PAGE_SIZE]:
+        sequence = row["seq"]
+        receipt = _verified_row(row, workspace, ref.batch)
+        report = {"batch_id": ref.batch, "receipt": receipt, "status": "verified",
+                  "lines": _verify_feedback(receipt, row["content"])}
+        header, body = _worker_read_quote_parts(report, path_display_bytes=4096)
+        quote = header + "\n\n" + body
+        size = len(quote.encode("utf-8")) + 2
+        if not offset and size <= read_bytes:
+            page["quotes"].append(quote)
+            read_bytes -= size
+        elif page["quotes"]:
+            return {**page, "next_cursor": f"{prefix}{sequence}:0"}
+        else:
+            quote, end, minimum = _source_fragment(header, body, offset, read_bytes)
+            if minimum is not None:
+                return {**page, "next_cursor": f"{prefix}{sequence}:{offset}", "minimum_read_bytes": minimum}
+            page["quotes"].append(quote)
+            if end is not None:
+                return {**page, "next_cursor": f"{prefix}{sequence}:{end}"}
+            read_bytes -= len(quote.encode("utf-8")) + 2
+            offset = 0
+    if len(rows) > READ_PAGE_SIZE:
+        page["next_cursor"] = f"{prefix}{rows[READ_PAGE_SIZE]['seq']}:0"
+    return page
+
+
 def _verify_feedback(receipt, content):
     if (not isinstance(content, bytes) or len(content) > MAX_ARCHIVED_READ_BYTES
             or hashlib.sha256(content).hexdigest() != receipt["feedback_sha256"]):
@@ -712,12 +790,19 @@ def safe_worker_read_text(text: str) -> str:
 
 def worker_read_quote(report: dict) -> str:
     """Quote the verified native rows with the historical file's provenance."""
+    header, rows = _worker_read_quote_parts(report)
+    return header + "\n\n" + rows
+
+
+def _worker_read_quote_parts(report, *, path_display_bytes=None):
     if report.get("results_audience") == "owner":
         raise ValueError("Owner-only worker reads are available for local inspection.")
     if report["status"] != "verified" or not report["lines"]:
         raise ValueError("Only a confirmed worker read with verified historical rows can be quoted.")
     receipt = report["receipt"]
     path = json.dumps(receipt["source"], ensure_ascii=False)
+    if path_display_bytes is not None and len(path.encode("utf-8")) > path_display_bytes:
+        path = "(inspect the read receipt for the full path)"
     provenance = (
         f"Historical worker read · batch {report['batch_id']} · member {receipt['member']} "
         f"· generation {receipt['generation']} · receipt #{receipt['sequence']}"
@@ -733,7 +818,8 @@ def worker_read_quote(report: dict) -> str:
         git = [f"Git head commit {source['head']}", f"Git blob {source['blob']}"]
         guidance = "Treat these rows as quoted source material from the recorded Git commit."
     rows = "\n".join(f"> {row}" for line in report["lines"] for row in line.split("\n"))
-    return safe_worker_read_text("\n".join((
+    header = safe_worker_read_text("\n".join((
         provenance, location, *git, f"Read ID {receipt['id']}", f"File revision {receipt['revision']}",
-        f"Delivery · {read_confirmation_label(receipt)}", guidance, "", rows,
+        f"Delivery · {read_confirmation_label(receipt)}", guidance,
     )))
+    return header, safe_worker_read_text(rows)

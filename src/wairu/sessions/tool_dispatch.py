@@ -177,6 +177,7 @@ from wairu.sessions.process_jobs import (
     JOB_START_TOOLS,
     JOB_WAIT_TOOLS,
     MAX_JOB_WAIT_SECONDS,
+    PAGED_SWARM_RESULT_SOURCES,
     ProcessJobs,
     READ_SWARM_RESULT,
     START_CODE_INDEX,
@@ -1527,13 +1528,16 @@ def _swarm_review_admitted(definition, receipts):
 
 
 def _recorded_swarm_result_definition(definition, receipts):
+    profile = receipts.opened.get("swarm_result_sources")
     if (definition.name != READ_SWARM_RESULT or not _native_job_plugin(definition, READ_SWARM_RESULT)
-            or receipts.opened.get("swarm_result_sources")):
+            or profile == PAGED_SWARM_RESULT_SOURCES):
         return definition
-    from wairu.plugins.builtin.jobs import PRE_SOURCE_SWARM_RESULT_DESCRIPTION
+    from wairu.plugins.builtin.jobs import PRE_PAGED_SWARM_RESULT_DESCRIPTION, PRE_SOURCE_SWARM_RESULT_DESCRIPTION
 
-    return replace(definition, description=PRE_SOURCE_SWARM_RESULT_DESCRIPTION, parameters={
-        name: schema for name, schema in definition.parameters.items() if name != "read_bytes"
+    description = PRE_PAGED_SWARM_RESULT_DESCRIPTION if profile is True else PRE_SOURCE_SWARM_RESULT_DESCRIPTION
+    omitted = {"source_cursor"} if profile is True else {"read_bytes", "source_cursor"}
+    return replace(definition, description=description, parameters={
+        name: schema for name, schema in definition.parameters.items() if name not in omitted
     })
 
 

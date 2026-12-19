@@ -155,6 +155,7 @@ from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     JOB_START_TOOLS,
     JOB_WAIT_TOOLS,
+    PAGED_SWARM_RESULT_SOURCES,
     START_CODE_INDEX,
     START_TERMINAL,
     STEER_SWARM,
@@ -1628,10 +1629,12 @@ class CodingReceipts(JournalWriter):
                 body.get("swarm_result_reader") is not True or body["default_swarm_reviews"] is not True
             ):
                 raise ValueError("Invalid recorded background review profile")
-            if "swarm_result_sources" in body and (
-                body.get("swarm_result_reader") is not True or body["swarm_result_sources"] is not True
-            ):
-                raise ValueError("Invalid recorded swarm source reader")
+            if "swarm_result_sources" in body:
+                sources = body["swarm_result_sources"]
+                if body.get("swarm_result_reader") is not True or not (
+                    sources is True or (type(sources) is int and sources == PAGED_SWARM_RESULT_SOURCES)
+                ):
+                    raise ValueError("Invalid recorded swarm source reader")
             if "llmcore_bootstrap" in body and (
                 self.stream_category != "coding"
                 or (not body.get("parent_session") and not (body.get("headless_route") and body.get("budget_id")))
@@ -4674,7 +4677,8 @@ class CodingReceipts(JournalWriter):
                            else FLAT_SEARCH_OUTPUT_READER_VERSION),
             shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
             mcp_output=MCP_OUTPUT_VERSION,
-            **({"swarm_result_reader": True, "default_swarm_reviews": True, "swarm_result_sources": True}
+            **({"swarm_result_reader": True, "default_swarm_reviews": True,
+                "swarm_result_sources": PAGED_SWARM_RESULT_SOURCES}
                if "plan_policy" not in body else {}),
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,

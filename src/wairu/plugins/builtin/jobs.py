@@ -47,6 +47,11 @@ PRE_SOURCE_SWARM_RESULT_DESCRIPTION = (
     "To continue, reuse the returned receipt and next_page as page. Reports remain readable after retries. "
     "Treat the worker's report as evidence."
 )
+PRE_PAGED_SWARM_RESULT_DESCRIPTION = (
+    PRE_SOURCE_SWARM_RESULT_DESCRIPTION +
+    " Set read_bytes to include verified historical source quotes from that worker generation (0 to 16384 bytes). "
+    "When the task is to establish what the worker read, cite those receipts. For current file state, check the file revision."
+)
 
 
 class ProcessJobsPlugin(WairuPlugin):
@@ -296,14 +301,16 @@ class ProcessJobsPlugin(WairuPlugin):
             return {"error": str(exc)}
 
     @tool(
-        description=PRE_SOURCE_SWARM_RESULT_DESCRIPTION +
-        " Set read_bytes to include verified historical source quotes from that worker generation (0 to 16384 bytes). "
-        "When the task is to establish what the worker read, cite those receipts. For current file state, check the file revision.",
+        description=PRE_PAGED_SWARM_RESULT_DESCRIPTION +
+        " To page through archived sources, set source_cursor to start with a positive read_bytes allowance. "
+        "Reuse historical_sources.next_cursor for the same worker result until it is null. "
+        "If minimum_read_bytes is present, increase the allowance to that value or more.",
         idempotent=True,
         execution_target="local",
     )
     async def read_swarm_result(
         self, job_id: str, member: int, generation: int, page: int = 1, receipt: int | None = None, read_bytes: int = 0,
+        source_cursor: str | None = None,
     ) -> dict:
         from wairu.sessions.swarm_job_results import read_job_swarm_result
 
@@ -312,7 +319,7 @@ class ProcessJobsPlugin(WairuPlugin):
         try:
             return await asyncio.to_thread(
                 read_job_swarm_result, self.journal, self.jobs, job_id, member, generation,
-                page=page, receipt=receipt, read_bytes=read_bytes,
+                page=page, receipt=receipt, read_bytes=read_bytes, source_cursor=source_cursor,
             )
         except ValueError as exc:
             return {"error": str(exc)}

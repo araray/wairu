@@ -14,7 +14,7 @@ from wairu.sessions.process_jobs import (
     valid_job_wait_seconds,
 )
 from wairu.sessions.swarm_brief import check_brief_read_bytes
-from wairu.sessions.swarm_reads import bounded_swarm_read_quotes
+from wairu.sessions.swarm_reads import bounded_swarm_read_quotes, page_swarm_read_quotes
 from wairu.sessions.swarm_receipts import (
     operator_settlement_offer,
     read_swarm,
@@ -43,7 +43,8 @@ def _admitted_roster(journal, workspace, binding):
     return read_swarm(journal, workspace, batch, include_result_sequences=True)
 
 
-def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None, read_bytes=0):
+def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None, read_bytes=0,
+                          source_cursor=None):
     """Read a completed finding by its original worker generation."""
     if type(member) is not int or not 1 <= member <= MAX_MEMBERS:
         raise JobError("Select a positive swarm member number")
@@ -53,6 +54,8 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
             or (receipt is not None and (type(receipt) is not int or not 0 < receipt < 2**63))):
         raise JobError("Select a positive result page and receipt")
     check_brief_read_bytes(read_bytes, "read_bytes")
+    if source_cursor is not None and not read_bytes:
+        raise JobError("A source cursor requires a positive read_bytes allowance")
 
     binding = jobs.swarm_review(job_id)
     roster = _admitted_roster(journal, jobs.workspace, binding)
@@ -70,7 +73,11 @@ def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, 
     summary = attempt["result"].get("summary")
     view = worker_result_page(ref, {**attempt, "result": {"summary": summary}}, page)
     report = {**view.record(), "job_id": job_id, "next_page": page + 1 if page < view.count else None}
-    if read_bytes:
+    if source_cursor is not None:
+        report["historical_sources"] = page_swarm_read_quotes(
+            journal, jobs.workspace, ref, source_cursor, read_bytes,
+        )
+    elif read_bytes:
         quotes, budget_limited, page_limited = bounded_swarm_read_quotes(
             journal, jobs.workspace, ref.batch, [(member, generation)], read_bytes,
         )
