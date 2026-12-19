@@ -859,7 +859,7 @@ async def run_headless_darwin_turn(
         if verdict.get("status") == "passed":
             verdict = {}  # The byte check failed after the shell exit.
         if (candidate_current and not final and verdict.get("status") == "failed"
-                and getattr(state, "plan_repair_evidence", False) is True):
+                and getattr(state, "plan_repair_evidence", False) is True and usage.has_model_capacity(2)):
             failed_candidate = edit_gate.verdict["candidate_sha256"]
             if state.get_working_memory("last_failed_verifier_candidate") != failed_candidate:
                 state.set_working_memory("last_failed_verifier_candidate", failed_candidate)

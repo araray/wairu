@@ -3036,8 +3036,8 @@ main()
             assert all(attempt["state"] == "settled" for attempt in attempts)
 
 
-@pytest.mark.parametrize("enabled,cut", [(True, True), (True, False), (False, True)])
-def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path, enabled, cut):
+@pytest.mark.parametrize("enabled,cut,attempts", [(True, True, 12), (True, False, 12), (False, True, 12), (True, True, 3)])
+def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path, enabled, cut, attempts):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     target = workspace / "datum.txt"
@@ -3051,11 +3051,12 @@ def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path
     )
     provider = Script()
     phases = []
+    expect_plan = enabled and attempts >= 4
 
     def answer(body):
         messages = json.dumps(body["messages"])
         if "strategic planning agent" in messages:
-            assert enabled and phases == ["read", "edit"]
+            assert expect_plan and phases == ["read", "edit"]
             assert "NAMED_CHECK_REJECTED_VALUE" in messages
             assert "Recent execution evidence" in messages and "CONTRACT_FROM_ADMITTED_READ" in messages
             phases.append("plan")
@@ -3068,7 +3069,7 @@ def test_named_edit_failure_gives_the_repair_plan_saved_source_evidence(tmp_path
         if phases == ["read"]:
             phases.append("edit")
             return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "WRONG"}
-        assert phases == (["read", "edit", "plan"] if enabled else ["read", "edit"])
+        assert phases == (["read", "edit", "plan"] if expect_plan else ["read", "edit"])
         assert "NAMED_CHECK_REJECTED_VALUE" in messages and "CONTRACT_FROM_ADMITTED_READ" in messages
         phases.append("repair")
         return "repair", "patch_file", {"path": target.name, "old_string": "WRONG", "new_string": "READY"}
@@ -3093,6 +3094,7 @@ main()
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         config = profile.read_text().replace("[agents.reflection]", '[agents.planning]\nmode = "on_failure"\n[agents.reflection]')
+        config = config.replace("headless_max_model_attempts = 12", f"headless_max_model_attempts = {attempts}")
         profile.write_text(config + f"plan_repair_evidence = {str(enabled).lower()}\n")
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
@@ -3112,7 +3114,7 @@ main()
             result = next(row["result"] for row in rows if row["type"] == "result")
         assert not provider.failures
         assert result["termination_reason"] == "verified_edits"
-        assert phases == ["read", "edit", *(["plan"] if enabled else []), "repair"]
+        assert phases == ["read", "edit", *(["plan"] if expect_plan else []), "repair"]
         assert (tmp_path / "checks").read_text() == "WRONG\nREADY\n"
 
 
