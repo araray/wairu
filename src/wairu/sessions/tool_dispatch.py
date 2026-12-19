@@ -3850,7 +3850,7 @@ class ToolDispatcher:
             system_prompt = f"{system_prompt}\n\n{edit_requirement(edit_paths)}"
         if receipts and receipts.stream_category == "coding":
             if "max_tool_rounds" in receipts.opened or "tool_limit_synthesis" in receipts.opened:
-                admitted = receipts.tool_round_limit
+                admitted = receipts.admitted_tool_round_limit
                 if max_tool_rounds is not None and max_tool_rounds != admitted:
                     raise UnsettledTurn("contract_changed", "The turn has a different recorded tool round limit")
                 max_tool_rounds = admitted
@@ -3860,8 +3860,8 @@ class ToolDispatcher:
             max_tool_rounds = self.max_tool_rounds
         ordinary_round_limit = max_tool_rounds
         findings_limit = receipts.opened.get("findings_repair_limit", 0) if receipts else 0
-        if check_reminder_enabled and receipts.ordinary_tool_round_limit < receipts.tool_round_limit:
-            ordinary_round_limit = receipts.ordinary_tool_round_limit
+        if check_reminder_enabled and receipts.check_round_reserved:
+            ordinary_round_limit -= 1
         reserves_check = ordinary_round_limit < max_tool_rounds
         synthesis_policy = (receipts.opened.get("tool_limit_synthesis") if receipts else
                             TOOL_LIMIT_SYNTHESIS_POLICY if self._tool_limit_synthesis else None)
@@ -4494,6 +4494,8 @@ class ToolDispatcher:
                     runtime["native_argument_nested_repair_hint"] = True
             if schema_enums:
                 runtime["native_argument_enum_repair_hint"] = enum_repair_policy
+            if receipts.opened.get("retry_argument_at_boundary") is True:
+                runtime["retry_argument_at_boundary"] = True
             if worker_turn and worker_turn.opened.get("focused_revision_read_retry"):
                 runtime["focused_revision_read_retry"] = True
             if worker_turn and worker_turn.opened.get("focused_batch_anchor_read_retry"):
@@ -4740,6 +4742,9 @@ class ToolDispatcher:
         proposal_rejections = ({number: step["tool_rejection"] for number, step in receipts.steps.items()
                                 if "tool_rejection" in step} if receipts else {})
         select_argument_repair_tool = bool(worker_turn and worker_turn.opened.get("native_argument_repair_scope"))
+        if receipts and receipts.boundary_argument_repair_step is not None:
+            max_tool_rounds = receipts.tool_round_limit
+            ordinary_round_limit = receipts.ordinary_tool_round_limit
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if steering_enabled else 0)
         if live_advice:
             round_limit += live_advice["max_replies"]
@@ -4773,7 +4778,12 @@ class ToolDispatcher:
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
         check_summary_inputs = None
         saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
-        for _round in range(start, round_limit + findings_limit):
+        extra_repair = bool(receipts and receipts.opened.get("retry_argument_at_boundary")
+                            and receipts.boundary_argument_repair_step is None)
+        for _round in range(start, round_limit + findings_limit + extra_repair):
+            if _round >= round_limit + findings_limit:
+                break
+            boundary_correction = bool(receipts and receipts.boundary_argument_repair_step == _round)
             input_changed = False
             if focused_range_reader is not None and llmcore_tools:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name != "read_file_ranges"]
@@ -4829,7 +4839,7 @@ class ToolDispatcher:
                         except (OSError, ValueError) as exc:
                             raise UnsettledTurn("draft_check_changed", str(exc)) from exc
             focused_read_paths = ()
-            round_exclusive = exclusive
+            round_exclusive = {tool.name for tool in llmcore_tools or ()} if boundary_correction else exclusive
             patch_revision_preflight = False
             if (
                 focused_reader is not None and llmcore_tools and not verifier_round and not tool_stall
@@ -4955,7 +4965,7 @@ class ToolDispatcher:
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
-                        exclusive=round_exclusive if len(focused_read_paths) > 1 else exclusive,
+                        exclusive=round_exclusive if boundary_correction or len(focused_read_paths) > 1 else exclusive,
                         typed=sdk_proposal_issues, schema_limits=schema_limits,
                         schema_fields=schema_fields, schema_strings=schema_strings, schema_enums=schema_enums,
                         verifier_opening=verifier_opening,
@@ -5152,6 +5162,7 @@ class ToolDispatcher:
                         "provider_outcome_unknown",
                         "The recorded model stream proposed unadvertised tools",
                     )
+            extends_for_repair = False
             if repair_tools and not cached and _round < max_tool_rounds and proposal_tools:
                 metadata = reply.assistant.metadata if reply else {}
                 if not metadata.get(_TOOL_PROPOSAL_REJECTION) and receipts is None and self._assistant_message_id:
@@ -5167,10 +5178,11 @@ class ToolDispatcher:
                     if diagnose_proposals and rejection == "rejected" and valid_tool_proposal_issue(issue):
                         tool_rejection["issue"] = issue
                         response_text += " " + format_tool_proposal_issue(issue)
-                    tool_rejection["repair"] = (
-                        not verifier_round and _round + 1 < ordinary_round_limit
-                        and allow_tool_proposal_repair(host_validation_policy, proposal_rejections, _round, tool_rejection)
-                    )
+                    if not verifier_round and allow_tool_proposal_repair(
+                        host_validation_policy, proposal_rejections, _round, tool_rejection,
+                    ):
+                        extends_for_repair = bool(receipts and receipts.can_extend_argument_rejection(_round, tool_rejection))
+                        tool_rejection["repair"] = _round + 1 < ordinary_round_limit or extends_for_repair
                     if self._recorder:
                         self._recorder.round_rejected(issue=tool_rejection.get("issue"))
                     rejected_round = True
@@ -5318,7 +5330,7 @@ class ToolDispatcher:
                         pinned = ToolRoute.from_receipt({"instance": provider, "model": model})
                         tool_route = pinned if tool_route is None or tool_route == pinned else None
             if receipts and not cached:
-                binding = {}
+                binding = {"boundary_argument_repair": True} if extends_for_repair else {}
                 model_usage = None
                 if packet := (receipts.provider_attempt or {}).get("review_notices"):
                     binding["review_notice_cursor"] = notice_tip(packet)
@@ -5442,6 +5454,10 @@ class ToolDispatcher:
                         _round, receipts.tail, recovered=saved is not None, confirmation=confirmation,
                         receipt=(receipt_started, time.monotonic_ns()), marks=marks,
                     )
+                if extends_for_repair:
+                    max_tool_rounds = receipts.tool_round_limit
+                    ordinary_round_limit = receipts.ordinary_tool_round_limit
+                    round_limit += 1
                 pending_usage, self._pending_recorded_usage = self._pending_recorded_usage, None
                 if reply and (saved or pending_usage is not None):
                     estimate = binding["worker_estimated_cost_usd"] if worker_turn else "current-card"
@@ -5492,7 +5508,12 @@ class ToolDispatcher:
                         previous_failure = None
                         previous_mixed_failure = None
                         request_text, request_options = _TOOL_REPAIR_PROMPT, {}
-                        if host_validation_policy in EXCLUSIVE_TOOL_REPAIR_POLICIES:
+                        if receipts and receipts.boundary_argument_repair_step == _round + 1:
+                            request_text += (
+                                " Send one corrected native tool call for the next necessary action. "
+                                "Use the settled evidence and keep completed effects in place."
+                            )
+                        elif host_validation_policy in EXCLUSIVE_TOOL_REPAIR_POLICIES:
                             available_exclusive = sorted(tool.name for tool in llmcore_tools or () if tool.name in exclusive)
                             if available_exclusive:
                                 names = ", ".join(f"`{name}`" for name in available_exclusive)

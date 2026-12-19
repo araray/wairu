@@ -2242,7 +2242,7 @@ async def _run_headless(
         check_tail_lines = check_opening.get("required_check_tail_lines")
         check_timeout = check_opening.get("required_check_timeout")
         scoped_verifier = check_opening.get("verifier_only_run_command") is True
-        check_guidance = (reserved_check_guidance(receipts.ordinary_tool_round_limit)
+        check_guidance = (reserved_check_guidance(receipts.admitted_tool_round_limit - receipts.check_round_reserved)
                           if receipts and receipts.opened.get("reserved_check_guidance") is True else None)
         saved_prompt = receipts.headless_prompt if receipts else None
         prompt_profile = receipts.opened.get("headless_prompt_version") if receipts else None

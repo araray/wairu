@@ -999,6 +999,12 @@ class CodingReceipts(JournalWriter):
                 ))
             ):
                 raise ValueError("Invalid foreground enum repair policy")
+            if "retry_argument_at_boundary" in body and (
+                self.stream_category != "coding" or "plan_policy" in body
+                or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
+                or body["retry_argument_at_boundary"] is not True
+            ):
+                raise ValueError("Invalid last-round argument repair policy")
             if "saved_text_requires_selector" in body and (
                 self.stream_category != "coding" or "plan_policy" in body
                 or type(body["saved_text_requires_selector"]) is not bool
@@ -1962,7 +1968,7 @@ class CodingReceipts(JournalWriter):
                 coding_opening_version(self.opened) not in CHECK_REMINDER_VERSIONS or body != expected
                 or self.check_reminder_step is not None or self.inflight is not None or self.closed
                 or (self.tool_stall and (not after_stall or type(body.get("tool_stall_at")) is not int))
-                or type(step) is not int or not 1 <= step < self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+                or type(step) is not int or not 1 <= step < self.tool_round_limit
                 or not previous or step != previous["step"] + 1 or (after_calls and not reserved_after_calls)
                 or (previous.get("tool_round_rejected") and not check_follows_rejected_proposal(self, step))
                 or not check_reminder_needed(self)
@@ -2617,6 +2623,8 @@ class CodingReceipts(JournalWriter):
             if (self.check_round_reserved and body["calls"]
                     and body["step"] >= self.ordinary_tool_round_limit and body["step"] != self.check_reminder_step):
                 raise ValueError("The reserved tool round requires a reminder for the exact verifier")
+            if body["step"] == self.boundary_argument_repair_step and len(body["calls"]) > 1:
+                raise ValueError("The last-round argument correction admits one tool call")
             if self.check_reminder_step is not None and body["step"] >= self.check_reminder_step and body["calls"]:
                 [call, *rest] = body["calls"]
                 if (body["step"] != self.check_reminder_step or rest
@@ -2671,6 +2679,13 @@ class CodingReceipts(JournalWriter):
                 not self.is_response_repair(body["step"]) or body["unexpected_response_tool_call"] is not True
             ):
                 raise ValueError("Unexpected structured response repair marker")
+            boundary_repair = "boundary_argument_repair" in body
+            if boundary_repair and (
+                body["boundary_argument_repair"] is not True or not isinstance(body.get("tool_rejection"), dict)
+                or body["tool_rejection"].get("repair") is not True
+                or not self.can_extend_argument_rejection(body["step"], body["tool_rejection"])
+            ):
+                raise ValueError("The recorded argument rejection cannot extend the tool limit")
             if "tool_rejection" in body:
                 rejected = body["tool_rejection"]
                 step = body["step"]
@@ -2684,7 +2699,7 @@ class CodingReceipts(JournalWriter):
                         or type(rejected["repair"]) is not bool
                         or type(step) is not int or step != self.inflight
                         or ((step == self.check_reminder_step or step in self.checkpoints
-                             or reservation_blocks_repair) and rejected["repair"])
+                             or reservation_blocks_repair and not boundary_repair) and rejected["repair"])
                         or body["calls"] or not _valid_digest(body.get("history"))
                         or body.get("tool_round_rejected") is not True):
                     raise ValueError("Invalid rejected tool proposal receipt")
@@ -4728,10 +4743,32 @@ class CodingReceipts(JournalWriter):
         return self.response_repair is not None and step == self.response_repair["step"]
 
     @property
-    def tool_round_limit(self) -> int:
+    def admitted_tool_round_limit(self) -> int:
         if self.stream_category == "swarm-turn":
             return self.opened["rounds"]
         return self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+
+    @property
+    def boundary_argument_repair_step(self) -> int | None:
+        if self.opened.get("retry_argument_at_boundary") is True:
+            step = self.admitted_tool_round_limit - self.check_round_reserved
+            if self.steps.get(step - 1, {}).get("boundary_argument_repair") is True:
+                return step
+        return None
+
+    def can_extend_argument_rejection(self, step: int, rejection: dict) -> bool:
+        if (self.opened.get("retry_argument_at_boundary") is not True or not self.step_scoped
+                or type(step) is not int or step < 0 or step + 1 != self.ordinary_tool_round_limit
+                or self.boundary_argument_repair_step is not None or self.check_reminder_step is not None
+                or step in self.checkpoints or self.check_finish is not None or self.tool_stall):
+            return False
+        issue = rejection.get("issue")
+        return (rejection.get("reason") == "rejected" and valid_tool_proposal_issue(issue)
+                and issue["code"] == "argument_schema" and "violations" in issue)
+
+    @property
+    def tool_round_limit(self) -> int:
+        return self.admitted_tool_round_limit + (self.boundary_argument_repair_step is not None)
 
     @property
     def check_round_reserved(self) -> bool:
@@ -6044,6 +6081,9 @@ class CodingReceipts(JournalWriter):
             **({"offload_shell_feedback": True} if self.opened.get("offload_shell_feedback") else {}),
             **({"offload_file_feedback": True} if self.opened.get("offload_file_feedback") else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
+            **({"boundary_argument_repair": {
+                "step": repair, "rejection_sequence": self.step_sequences[repair - 1],
+            }} if (repair := self.boundary_argument_repair_step) is not None else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
             **({"tool_schema_eager": self.opened["tool_schema_eager"]} if "tool_schema_eager" in self.opened else {}),

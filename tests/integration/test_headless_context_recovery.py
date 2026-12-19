@@ -2664,6 +2664,223 @@ next_main()
     assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == (expected if enum_hints else diagnostic)
 
 
+@pytest.mark.parametrize("mode", ["saved-reply", "recorded-rejection", "disabled", "grouped-correction", "no-verifier"])
+def test_last_ordinary_argument_recovery_keeps_the_verifier_reserved(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    answer = workspace / "answer.txt"
+    answer.write_text("seed = 17\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'with Path("checks").open("a") as out: out.write("ran\\n")\n'
+        'raise SystemExit(Path("answer.txt").read_text() != "seed = 24\\n")\n'
+    )
+    verifier = f"{shlex.quote(sys.executable)} verify.py"
+    checked = mode != "no-verifier"
+    enabled = mode != "disabled"
+    successful = mode not in {"disabled", "grouped-correction"}
+    reader = ("first-read", "read_file_lines", {"path": "answer.txt", "limit": 1})
+    edit = ("corrected-edit", "edit_file", {"path": "answer.txt", "edits": [{"old": "seed = 17", "new": "seed = 24"}]})
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests) - 1
+            catalog = {item["function"]["name"] for item in body.get("tools", ())}
+            messages = body["messages"]
+            if step == 0:
+                return reader
+            if step == 1:
+                assert "seed = 17" in fixture.native_feedback(messages, reader[0])[-1][1]
+                return "rejected-edit", "edit_file", {"path": "answer.txt", "edits": [{"new": "unexecuted-marker"}]}
+            assert "unexecuted-marker" not in json.dumps(body)
+            if step == 2 and enabled:
+                assert "edit_file" in catalog and "read_file_lines" in catalog
+                assert "Send one corrected native tool call" in messages[-1]["content"]
+                assert "`edits[0].old` is required" in messages[-1]["content"]
+                assert not (workspace / "checks").exists()
+                return [edit, ("extra-read", *reader[1:])] if mode == "grouped-correction" else edit
+            if checked and step == (3 if enabled else 2):
+                assert catalog == {"run_command"}
+                assert (answer.read_text() == "seed = 24\n") is successful
+                return "exact-check", "run_command", {"command": verifier}
+            assert not catalog
+            return "Completed the requested edit." if successful else "The edit was rejected."
+
+    cut = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def stop(self, kind, *args, **fields):
+    rejection = kind == 'attempt.settled' and fields.get('tool_rejection')
+    if rejection and os.environ['WAIRU_RECOVERY_CUT'] == 'saved-reply':
+        os._exit(79)
+    await original(self, kind, *args, **fields)
+    if rejection:
+        os._exit(79)
+
+CodingReceipts.add = stop
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env["WAIRU_RECOVERY_CUT"] = mode
+        profile = Path(flags[1])
+        base = profile.read_text() + ("verifier_only_run_command=true\n" if checked else "")
+        profile.write_text(base + ("" if enabled else "retry_argument_at_boundary=false\n"))
+        catalog = "read_file_lines,edit_file,run_command" if checked else "read_file_lines,edit_file"
+        args = [*flags[:2], "--output-format", "jsonl", "--engine", "lite",
+                "--allowed-tools", catalog, "--tool-scope", catalog, "--max-tool-rounds", "3" if checked else "2"]
+        verification = ["--require-check", verifier, "--reserve-check-round"] if checked else []
+        launch = [*args, *verification, "--record-turn", "--require-edit", "answer.txt", "-p", "Change seed to 24."]
+        code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cut, *launch], env, workspace, 65)
+        assert code == 79 and not expired and len(script.requests) == 2, (output, error, script.failures)
+        frames = [json.loads(line) for line in output.splitlines()]
+        turn_id = next(row["turn_id"] for row in frames if row["type"] == "turn.opened")
+        assert answer.read_text() == "seed = 17\n" and not (workspace / "checks").exists()
+        profile.write_text(base + f"retry_argument_at_boundary={str(not enabled).lower()}\n")
+        entry = Path(sys.executable).with_name("wairu-next")
+        code, expired, output, error = fixture.invoke(entry, [*args, "--resume-turn", turn_id], env, workspace, 65)
+        assert code == (0 if successful else 7) and not expired and not script.failures, (output, error, script.failures)
+        assert len(script.requests) == (5 if checked and enabled else 4)
+
+    resumed = [json.loads(line) for line in output.splitlines()]
+    rejection = next(row for row in resumed if row["type"] == "tools.rejected" and row["step"] == 1)
+    assert bool(rejection.get("boundary_repair")) is enabled
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    turn = CodingReceipts(journal, str(workspace), turn_id)
+    turn.load()
+    assert turn.admitted_tool_round_limit == (3 if checked else 2)
+    assert turn.tool_round_limit == turn.admitted_tool_round_limit + enabled
+    assert turn.boundary_argument_repair_step == (2 if enabled else None)
+    assert turn.steps[1]["calls"] == []
+    if mode == "saved-reply":
+        assert 1 in turn.reconciled_attempts
+    if mode == "grouped-correction":
+        assert not turn.steps[2]["calls"] and not turn.steps[2]["tool_rejection"]["repair"]
+    assert answer.read_text() == f"seed = {24 if successful else 17}\n"
+    if checked:
+        assert turn.check_reminder_step == (3 if enabled else 2)
+        assert (workspace / "checks").read_text() == "ran\n"
+        result = resumed[-1]["result"]["required_check"]
+        assert (result["status"], result["step"]) == ("passed" if successful else "failed", turn.check_reminder_step)
+    else:
+        assert not (workspace / "checks").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="AVUI process fixture requires a PTY")
+def test_avui_last_round_correction_requires_approval_after_restart(tmp_path, monkeypatch):
+    import select
+
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    answer = workspace / "answer.txt"
+    answer.write_text("seed = 17\n")
+    final = "Updated the seed to 24."
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.step = 0
+
+        def answer(self, body):
+            messages = body["messages"]
+            encoded = json.dumps(messages)
+            if fixture.TITLE in encoded and not body.get("tools"):
+                return "Last-round recovery"
+            self.step += 1
+            if self.step == 1:
+                return "rejected", "edit_file", {"path": "answer.txt", "edits": [{"new": "seed = 24"}]}
+            if self.step == 2:
+                assert "Send one corrected native tool call" in encoded and "edits[0].old" in encoded
+                return "approved-edit", "edit_file", {"path": "answer.txt", "edits": [{"old": "seed = 17", "new": "seed = 24"}]}
+            assert self.step == 3 and not body.get("tools")
+            assert fixture.native_feedback(messages, "approved-edit")
+            return final
+
+    cut = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def stop(self, kind, *args, **fields):
+    await original(self, kind, *args, **fields)
+    if kind == 'attempt.settled' and fields.get('tool_rejection'):
+        os._exit(79)
+
+CodingReceipts.add = stop
+next_main()
+"""
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        common = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--session", "last-round",
+                  "--record-turns", "--max-tool-rounds", "1"]
+        with Peer([sys.executable, "-B", "-c", cut, *common], env, workspace, 60, tmp_path / "initial.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Change seed = 17 to seed = 24 in answer.txt.\r")
+
+            def stopped():
+                code = peer.process.poll()
+                if code is None and select.select([peer.output], [], [], 0)[0]:
+                    try:
+                        peer.read("the argument rejection to settle")
+                    except ValueError:
+                        code = peer.process.wait(timeout=2)
+                return (code,) if code is not None else None
+
+            assert until(stopped, seconds=40) == (79,), script.failures
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        assert turn.interactive and turn.boundary_argument_repair_step == 1 and not turn.approvals
+        with Path(flags[1]).open("a") as profile:
+            profile.write("retry_argument_at_boundary=false\n")
+        entry = Path(sys.executable).with_name("wairu-next")
+        with Peer([str(entry), *common, "--resume-turn", turn.id], env, workspace, 60, tmp_path / "resume.log") as peer:
+            peer.terminal(b"/allow 1")
+            assert answer.read_text() == "seed = 17\n"
+            peer.send(b"/allow 1\r")
+            peer.terminal(final.encode())
+
+            def closed():
+                if select.select([peer.output], [], [], 0)[0]:
+                    peer.read("the last-round repair to close")
+                turn.load()
+                return turn.closed
+
+            assert until(closed, seconds=20)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert not script.failures and script.step == 3
+    assert answer.read_text() == "seed = 24\n"
+    assert len(turn.approvals) == 1 and len(turn.results) == 1
+
+
 @pytest.mark.parametrize("policy", [True, 2, 3], ids=["legacy-offset", "literal-seek", "repeat-seek"])
 def test_large_file_feedback_offloads_before_first_send_and_reopens_after_a_kill(tmp_path, policy):
     from benchmarks import replacement as fixture

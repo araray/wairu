@@ -297,6 +297,14 @@ tool argument falls outside its advertised choices. Set
 earlier diagnostic for that rule. The default is `true` with a compatible
 llmcore. An open turn keeps its recorded policy on resume.
 
+`wairu.protocol.retry_argument_at_boundary` defaults to `true` for
+recorded foreground Lite turns with verified native argument diagnostics.
+A verified schema rejection on the last ordinary tool round may use one
+additional model request and one corrected tool call. It preserves the
+reserved verifier, permissions, and any spending budget. Set it to
+`false` to keep the ordinary round limit without this allowance. Resume
+uses the setting recorded at the start of the turn.
+
 Focused managed writers can reopen the numbered reader after a
 literal replacement is rejected. Set
 `wairu.protocol.focused_anchor_read_retry = false` to disable all

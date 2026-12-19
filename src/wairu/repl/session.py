@@ -1781,7 +1781,7 @@ class REPLSession:
                 frozen_keys.add("retry_truncated_tool_proposal")
             if frozen_argument_repair:
                 frozen_keys.update({"native_argument_repair_hint", "native_argument_nested_repair_hint",
-                                    "native_argument_enum_repair_hint"})
+                                    "native_argument_enum_repair_hint", "retry_argument_at_boundary"})
             if frozen_saved_text_catalog:
                 frozen_keys.add("saved_text_requires_selector")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):

@@ -579,7 +579,8 @@ class CodingFrames:
                       **({"retry_truncated_tool_stream": True} if body.get("retry_truncated_tool_stream") else {}),
                       **origin, **link, **_observations(body, "context_observation" if "context_observation" in body else "headless_context_observation"))
             if rejected := body.get("tool_rejection"):
-                self.emit("tools.rejected", step=step, **rejected, **origin, **link)
+                self.emit("tools.rejected", step=step, **rejected, **origin, **link,
+                          **({"boundary_repair": True} if body.get("boundary_argument_repair") else {}))
             for call in body["calls"]:
                 self._legacy_steps[call["id"]] = step
                 self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"],
