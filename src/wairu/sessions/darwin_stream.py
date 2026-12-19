@@ -1605,7 +1605,9 @@ def _argument_retry_message(error: ValueError, issue: dict, schema: dict) -> str
 def _swarm_archive_proposal(name, arguments):
     from wairu.sessions.process_jobs import READ_SWARM_RESULT
 
-    return name == READ_SWARM_RESULT and ("council_read_id" in arguments or "council_seats" in arguments)
+    return name == READ_SWARM_RESULT and (
+        arguments.get("council_read_id") is not None or arguments.get("council_seats") is not None
+    )
 
 
 def _rejected_arguments(message: str) -> Any:
