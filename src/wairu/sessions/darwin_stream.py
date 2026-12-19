@@ -1337,6 +1337,7 @@ async def stream_cognitive_updates(
     synthesis_on_progress_stall: bool | None = None,
     tool_allow: Iterable[str] | None = None,
     iteration_tool_scope: Callable[[], Iterable[str] | None] | None = None,
+    final_answer_gate: Callable[[Any, Any], str | None] | None = None,
     native_decision_prompt: bool | None = None,
     act_resume: ActResumeCheckpoint | None = None,
     decision_resume: NativeDecisionCheckpoint | None = None,
@@ -1378,6 +1379,7 @@ async def stream_cognitive_updates(
         tool_allow: Admitted persona tool names. An empty iterable admits
             no tools, and `None` leaves the catalog unrestricted.
         iteration_tool_scope: Optional further narrowing for a single engine update.
+        final_answer_gate: Optional host admission for a final THINK decision.
         native_decision_prompt: Preferred prompt for native schema requests on this run.
         act_resume: The saved native proposal to continue in the first iteration.
         decision_resume: The saved buffered decision to pass through validation.
@@ -1402,6 +1404,11 @@ async def stream_cognitive_updates(
             **({"prepare": prepare_history_projection, "project_observation": project_source_observation}
                if prepare_history_projection is not None or project_source_observation is not None else {}),
         )
+    if final_answer_gate is not None:
+        apply_gate = getattr(cycle, "with_final_answer_gate", None)
+        if not callable(apply_gate):
+            raise ValueError("The installed llmcore cannot defer a focused Darwin decision.")
+        cycle = apply_gate(final_answer_gate)
     cycle_config = getattr(cycle, "agents_config", None)
     inventory = getattr(cycle_config, "tool_inventory", None)
     native_override = native_decision_prompt is not None and type(getattr(inventory, "native_decision_prompt", None)) is bool

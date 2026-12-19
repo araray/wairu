@@ -3263,6 +3263,95 @@ main()
     assert (tmp_path / "checks").read_text() == "WRONG WRONG\nREADY WRONG\nREADY READY\n"
 
 
+@pytest.mark.parametrize("scenario", ["resume", "last-slot", "disabled"])
+def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_path, scenario):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "datum.txt").write_text("BEFORE\n")
+    (workspace / "policy.txt").write_text("EXPECTED_VALUE=READY\n")
+    (tmp_path / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "actual = Path('datum.txt').read_text().strip()\n"
+        "expected = Path('policy.txt').read_text().strip().split('=')[1]\n"
+        "with open('../checks', 'a') as log: print(actual, file=log)\n"
+        "assert actual == expected, 'VALUE_DIFFERS_FROM_POLICY'\n"
+    )
+    provider = Script()
+    decisions = []
+    all_tools = {"read_file_lines", "patch_file", "run_command"}
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        names = {tool["function"]["name"] for tool in body["tools"]}
+        if not decisions:
+            assert names == all_tools
+            decisions.append("seed")
+            return "seed", "patch_file", {"path": "datum.txt", "old_string": "BEFORE", "new_string": "WRONG"}
+        if decisions == ["seed"]:
+            assert names == all_tools and "VALUE_DIFFERS_FROM_POLICY" in messages
+            decisions.append("initial-read")
+            return "initial-read", "read_file_lines", {"path": "datum.txt", "limit": 1}
+        if decisions[-1] == "initial-read":
+            assert names == {"patch_file"} and "Wairu reserved this decision" in messages
+            decisions.append("decline")
+            return "Final Answer: NEED_POLICY_VALUE. Read policy.txt to learn the intended value."
+        assert scenario == "resume" and names == all_tools and "VALUE_DIFFERS_FROM_POLICY" in messages
+        if decisions[-1] == "decline":
+            assert "NEED_POLICY_VALUE" in messages and "ordinary admitted tools are available again" in messages
+            decisions.append("read-policy")
+            return "read-policy", "read_file_lines", {"path": "policy.txt", "limit": 1}
+        assert decisions[-1] == "read-policy" and "EXPECTED_VALUE=READY" in messages
+        decisions.append("repair")
+        return "repair", "patch_file", {"path": "datum.txt", "old_string": "WRONG", "new_string": "READY"}
+
+    provider.answer = answer
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+save = DarwinRecording.checkpoint
+async def stop(self, *, extra, **options):
+    await save(self, extra=extra, **options)
+    iterations = (extra.get('state') or {}).get('iterations', [])
+    if iterations and 'NEED_POLICY_VALUE' in (iterations[-1].get('observation') or {}).get('content', ''):
+        os._exit(74)
+
+DarwinRecording.checkpoint = stop
+main()
+"""] if scenario == "resume" else CLI
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = profile.read_text().replace("[agents.reflection]", '[agents.planning]\nmode = "on_failure"\n[agents.reflection]')
+        if scenario == "last-slot":
+            config = config.replace("headless_max_iterations = 6", "headless_max_iterations = 3")
+        config += "headless_named_edit_focus_after = 1\n"
+        persona = ('\n[wairu.persona]\ndefault = "repair"\n[wairu.personas.repair]\n'
+                   'system_prompt = "Repair the named file."\n'
+                   f'tool_allow = {json.dumps(sorted(all_tools))}\n')
+        off = "headless_named_edit_continue_after_decline = false\n"
+        profile.write_text(config + (off if scenario == "disabled" else "") + persona)
+        code, expired, output, error = replacement.invoke(launcher[0], [
+            *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
+            "--require-edit", "datum.txt", "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
+            "--allowed-tools", ",".join(sorted(all_tools)), "-p", "Repair datum.txt under the saved policy.",
+        ], env, workspace, 65)
+        assert (code, expired) == (74 if scenario == "resume" else 9, False), (provider.failures, output, error)
+        assert decisions == ["seed", "initial-read", "decline"]
+        assert (tmp_path / "checks").read_text() == "WRONG\n"
+        if scenario == "resume":
+            turn = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+            profile.write_text(config + off + persona)
+            result = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
+            assert result.returncode == 0, (provider.failures, result.stdout, result.stderr)
+            assert json.loads(result.stdout)["termination_reason"] == "verified_edits"
+            assert decisions == ["seed", "initial-read", "decline", "read-policy", "repair"]
+            assert (tmp_path / "checks").read_text() == "WRONG\nREADY\n"
+        assert not provider.failures
+
+
 @pytest.mark.parametrize(
     "recorded,preference,schemas,single",
     [(True, None, True, True), (True, False, True, True), (True, True, False, True),

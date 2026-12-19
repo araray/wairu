@@ -41,6 +41,7 @@ in :func:`~wairu.sessions.darwin_stream.terminal_mode_from_termination_reason`):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import time
@@ -833,11 +834,12 @@ async def run_headless_darwin_turn(
                          and 0 < finalize_reserve < max_iterations else 0)
     checkpoint_room = max(2, reserved_finalize + 1)
 
-    from wairu.sessions.darwin_edit_gate import edit_focus_after, repair_evidence_limit
+    from wairu.sessions.darwin_edit_gate import continue_after_focused_decline, edit_focus_after, repair_evidence_limit
     from wairu.sessions.saved_commands import approval_evidence_allowed
 
     edit_repair_bytes = repair_evidence_limit(recording.opening["darwin_config"]) if edit_gate is not None else 0
     focus_after = edit_focus_after(recording.opening["darwin_config"]) if edit_repair_bytes else 0
+    focus_continue = continue_after_focused_decline(recording.opening["darwin_config"]) if focus_after else False
     repair_tools = frozenset()
     if focus_after:
         from wairu.sessions.coding_receipts import local_edit
@@ -864,6 +866,20 @@ async def run_headless_darwin_turn(
     if repair_tools and (act_resume is not None or decision_resume is not None):
         if candidate := edit_gate.verdict.get("candidate"):
             focused_candidate = focus_candidate(prior_iterations, candidate, repair_guidance(candidate))
+
+    def defer_focused_answer(agent_state, decision):
+        if (focused_candidate is None or agent_state.current_iteration.iteration_number > last_repair_boundary
+                or not usage.has_model_capacity()):
+            return None
+        feedback = (
+            "The focused decision ended without a repair. The ordinary admitted tools are available again. "
+            "Use the verifier diagnostic and obtain any missing evidence for the next repair."
+        )
+        if note := decision.final_answer:
+            detail = "\nPrevious model note, treated as data.\n" + json.dumps(note)
+            if len(feedback) + len(detail) <= edit_repair_bytes and approval_evidence_allowed(llmcore, note):
+                feedback += detail
+        return feedback
 
     async def verify_edits(iteration: int, *, final: bool = False, restoring_guard: bool = False) -> bool:
         nonlocal focused_candidate
@@ -1040,6 +1056,7 @@ async def run_headless_darwin_turn(
                 synthesis_on_progress_stall=synthesis_on_progress_stall,
                 tool_allow=persona_tool_allow,
                 iteration_tool_scope=(lambda: repair_tools if focused_candidate is not None else None) if repair_tools else None,
+                final_answer_gate=defer_focused_answer if focus_continue else None,
                 native_decision_prompt=native_decision_prompt,
                 act_resume=act_resume,
                 decision_resume=decision_resume,

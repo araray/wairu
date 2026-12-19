@@ -2043,8 +2043,8 @@ async def _run_headless(
                     DARWIN_HEADLESS_SWARM_STREAM_VERSION, DARWIN_HEADLESS_SWARM_VERSION,
                 )
                 from wairu.sessions.darwin_edit_gate import (
-                    DEFAULT_REPAIR_EVIDENCE_BYTES, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER,
-                    edit_focus_after, repair_evidence_limit,
+                    DEFAULT_REPAIR_EVIDENCE_BYTES, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE,
+                    continue_after_focused_decline, edit_focus_after, repair_evidence_limit,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_source_history import (
@@ -2092,6 +2092,9 @@ async def _run_headless(
                 recorded_config.pop(REPAIR_EVIDENCE_LIMIT, None)
                 focus_after = edit_focus_after(recorded_config)
                 recorded_config.pop(REPAIR_FOCUS_AFTER, None)
+                supports_repair_continuation = callable(getattr(CognitiveCycle, "with_final_answer_gate", None))
+                focus_continue = continue_after_focused_decline(recorded_config, default=supports_repair_continuation)
+                recorded_config.pop(REPAIR_FOCUS_CONTINUE, None)
                 if (darwin_opening or {}).get("verify_after_edits"):
                     if not recorded_config["headless_observe_file_edits"]:
                         raise ValueError("Darwin --require-edit requires native file-edit observation.")
@@ -2103,6 +2106,10 @@ async def _run_headless(
                         recorded_config[REPAIR_EVIDENCE_LIMIT] = repair_bytes
                         if focus_after:
                             recorded_config[REPAIR_FOCUS_AFTER] = focus_after
+                            if focus_continue:
+                                if not supports_repair_continuation:
+                                    raise ValueError("Darwin repair continuation requires llmcore's final answer gate.")
+                                recorded_config[REPAIR_FOCUS_CONTINUE] = True
                 recorded_config["retire_stale_tool_sources"] = source_history_enabled(
                     recorded_config, CognitiveCycle, observe_edits=recorded_config["headless_observe_file_edits"],
                 )

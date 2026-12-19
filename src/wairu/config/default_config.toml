@@ -153,6 +153,8 @@ resource_throttle_wait_seconds = 0.0
 # headless_named_edit_repair_bytes = 1536
 # Reserve one patch-only decision per failed candidate after this many further iterations. Zero disables.
 # headless_named_edit_focus_after = 0
+# Reopen the ordinary tools if a focused decision declines to patch and work capacity remains.
+# headless_named_edit_continue_after_decline = true
 # Use the native decision prompt when headless Darwin sends function schemas.
 # headless_native_decision_prompt = true
 # Preserve JSON types in recorded decision history on compatible llmcore versions.

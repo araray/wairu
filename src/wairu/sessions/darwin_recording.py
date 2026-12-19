@@ -21,8 +21,9 @@ from wairu.sessions.darwin_attempts import (
     read_fly_attempts,
 )
 from wairu.sessions.darwin_edit_gate import (
-    REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, approved_replacement_text, edit_focus_after, repair_evidence_limit,
-    terminal_verifier_edit_images, terminal_verifier_edit_plan,
+    REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE, approved_replacement_text,
+    continue_after_focused_decline, edit_focus_after, repair_evidence_limit, terminal_verifier_edit_images,
+    terminal_verifier_edit_plan,
 )
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import (
@@ -105,6 +106,7 @@ _DARWIN_SNAPSHOT_HISTORY_OFFSET = 2097152
 _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET = 4194304
 _DARWIN_NAMED_EDIT_REPAIR_OFFSET = 8388608
 _DARWIN_NAMED_EDIT_FOCUS_OFFSET = 16777216
+_DARWIN_NAMED_EDIT_DECLINE_OFFSET = 33554432
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -120,7 +122,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_HEADLESS_EDIT_GATE_OFFSET | _DARWIN_EDIT_PROGRESS_OFFSET | _DARWIN_MARKDOWN_PLAN_OFFSET
     | _DARWIN_PLAN_ACTION_BUDGET_OFFSET | _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET
     | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET | _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET
-    | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET
+    | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -570,6 +572,10 @@ class DarwinRecording:
             if (bool(body["version"] & _DARWIN_NAMED_EDIT_FOCUS_OFFSET) != bool(focus_after)
                     or (REPAIR_FOCUS_AFTER in config and (not repair_limit or not focus_after))):
                 raise ValueError("Invalid recorded headless Darwin named edit focus policy.")
+            continuation = continue_after_focused_decline(config)
+            if (bool(body["version"] & _DARWIN_NAMED_EDIT_DECLINE_OFFSET) != continuation
+                    or (REPAIR_FOCUS_CONTINUE in config and (not continuation or not focus_after))):
+                raise ValueError("Invalid recorded headless Darwin repair continuation policy.")
             if named_edits:
                 from wairu.sessions.required_edits import valid_edit_paths
 
@@ -1191,6 +1197,8 @@ class DarwinRecording:
             version += _DARWIN_NAMED_EDIT_REPAIR_OFFSET
         if edit_focus_after(body.get("darwin_config", {})):
             version += _DARWIN_NAMED_EDIT_FOCUS_OFFSET
+        if continue_after_focused_decline(body.get("darwin_config", {})):
+            version += _DARWIN_NAMED_EDIT_DECLINE_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

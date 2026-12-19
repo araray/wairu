@@ -13,6 +13,7 @@ from wairu.sessions.required_edits import (
 
 REPAIR_EVIDENCE_LIMIT = "headless_named_edit_repair_bytes"
 REPAIR_FOCUS_AFTER = "headless_named_edit_focus_after"
+REPAIR_FOCUS_CONTINUE = "headless_named_edit_continue_after_decline"
 DEFAULT_REPAIR_EVIDENCE_BYTES = 1536
 MAX_REPAIR_EVIDENCE_BYTES = 16384
 
@@ -29,6 +30,13 @@ def edit_focus_after(config):
     if type(after) is not int or after < 0:
         raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_AFTER} must be a nonnegative integer.")
     return after
+
+
+def continue_after_focused_decline(config, *, default=False):
+    enabled = config.get(REPAIR_FOCUS_CONTINUE, default)
+    if type(enabled) is not bool:
+        raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_CONTINUE} must be a boolean.")
+    return enabled
 
 
 def approved_replacement_text(workspace, effect, review, *, paths, limit):
