@@ -242,6 +242,7 @@ def test_avui_launches_checked_findings_and_retries_the_original_reviewer(tmp_pa
             opening = operator_manifest(journal, jobs.workspace, batch)
             assert opening["member_required_findings"] == [{
                 **policy, "expand_literal_citations": True, "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
+                "require_opening_read": True,
                 "prompt_version": FINDING_PROMPT_VERSION,
             }]
             [first] = read_swarm(journal, jobs.workspace, batch)["members"]

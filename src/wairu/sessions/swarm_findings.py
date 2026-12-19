@@ -54,12 +54,13 @@ def validate_member_findings(value, reads, *, admitted=False):
     for policy, ranges in zip(value, reads, strict=True):
         if policy is None:
             continue
-        optional = {"allow_surrounding_prose", "expand_literal_citations", "synthesis_excerpt_bytes"}
+        optional = {"allow_surrounding_prose", "expand_literal_citations", "synthesis_excerpt_bytes", "require_opening_read"}
         if admitted:
             optional.add("prompt_version")
         if (not isinstance(policy, dict) or policy.keys() - optional != {"checks", "correction_excerpt_bytes"}
                 or type(policy.get("allow_surrounding_prose", False)) is not bool
                 or type(policy.get("expand_literal_citations", False)) is not bool
+                or type(policy.get("require_opening_read", False)) is not bool
                 or type(cap := policy["correction_excerpt_bytes"]) is not int or not 0 <= cap <= MAX_EXCERPT_BYTES
                 or not isinstance(checks := policy["checks"], list) or not 1 <= len(checks) <= MAX_FINDINGS):
             raise ValueError("Each finding policy needs checks and a bounded correction_excerpt_bytes")

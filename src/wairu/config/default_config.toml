@@ -422,6 +422,7 @@ interactive_native_response_repair = false
 # max_output_tokens = 8192  # recorded direct turns, including unguarded Swarm workers
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 # worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
+# required_read_tool_opening = true  # start eligible buffered vLLM finding assignments with the numbered reader
 # required_read_tool_repair = true  # require the numbered reader on the first request of a buffered vLLM evidence repair
 # worker_feedback_assignment_bytes = 0  # Optional UTF-8 allowance for repeating assignments without mandatory feedback input.
 # worker_feedback_guidance_after_bytes = 512  # Keep extra native continuation guidance request-local above this size. Zero disables it.

@@ -3770,6 +3770,9 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        required_read_choice = worker_turn and (
+            worker_turn.opened.get("required_read_tool_opening") or worker_turn.opened.get("required_read_tool_repair")
+        )
         live_advice = receipts.opened.get("participant_guidance", {}).get("live") if receipts else None
         owner_inbox = bool(receipts and receipts.steering_enabled)
         follow_input = owner_inbox or bool(live_advice)
@@ -4457,9 +4460,8 @@ class ToolDispatcher:
                 if not isinstance(active_provider, VLLMProvider):
                     raise UnsettledTurn("contract_changed", "The saved buffered retry requires its original vLLM adapter")
                 runtime["worker_retry_buffered_once"] = True
-            if worker_turn and worker_turn.opened.get("required_read_tool_repair"):
-                if not self.supports_required_read_tool():
-                    raise UnsettledTurn("contract_changed", "Restore the original native route for the required read repair")
+            if required_read_choice and not self.supports_required_read_tool():
+                raise UnsettledTurn("contract_changed", "Restore the original native route for the required read")
             if repair_tools:
                 runtime["tool_proposal_repair"] = 4 if schema_strings else 3 if schema_fields else 2 if schema_limits else 1
             if output_redraft:
@@ -4919,11 +4921,11 @@ class ToolDispatcher:
                         self._worker_spend.require_next_request()
                     step_route = ({**route_options, "response_format": repair_format}
                                   if _round == repair_step and repair_format is not None else route_options)
-                    if _round == 0 and worker_turn and worker_turn.opened.get("required_read_tool_repair"):
+                    if _round == 0 and required_read_choice:
                         if "read_file_lines" not in observe_reads or not any(
                             tool.name == "read_file_lines" for tool in llmcore_tools or ()
                         ):
-                            raise UnsettledTurn("contract_changed", "Restore the admitted numbered reader for the required read repair")
+                            raise UnsettledTurn("contract_changed", "Restore the admitted numbered reader for the required read")
                         step_route = {**(step_route or {}), "tool_choice": {
                             "type": "function", "function": {"name": "read_file_lines"},
                         }}

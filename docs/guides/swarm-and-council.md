@@ -173,6 +173,15 @@ with `wairu swarm timeline BATCH_ID --member 1`. An exact quote
 with a wrong value counts as cited and leaves the check unverified. A
 passing computed answer appears as `checked_value` in the report.
 
+On a direct buffered vLLM Lite route with the native numbered reader
+available, a checked reviewer starts by calling `read_file_lines`.
+The reader uses the member's existing source grants. The model can
+choose tools normally on subsequent requests. Set
+`wairu.protocol.required_read_tool_opening = false` to change the
+default, or set `"require_opening_read": false` in a member's findings
+policy to opt out for an assignment. The policy is saved when the batch
+is admitted. Other routes use the ordinary opening prompt.
+
 When numbered tool pages complete a required source line, a new
 recorded Lite reviewer can see the joined text before its first
 report. Each excerpt uses that reviewer's own admitted source

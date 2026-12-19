@@ -296,6 +296,111 @@ main()
     assert reviewer.calls == {"repair-finding": 3, "still-missing": 2, "unfinished": 1}
 
 
+@pytest.mark.parametrize("policy", ["default", "disabled", "override"])
+def test_swarm_starts_checked_vllm_review_with_the_numbered_reader(tmp_path, policy):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.swarm_reads import read_receipts
+
+    enabled = policy != "disabled"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "settings.txt").write_text("alpha=1\nbeta=2\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "description": "Check the beta setting",
+        "prompt_template": "Review {{item}} in the admitted range.",
+        "items": ["beta"],
+        "model": f"review-vllm:{fixture.MODEL}",
+        "member_required_reads": [[{"path": "settings.txt", "start": 2, "end": 2}]],
+        "member_required_findings": [{
+            "checks": [{"id": "beta", "question": "What is the value of beta?", "ranges": [1], "literal": "beta=2"}],
+            "correction_excerpt_bytes": 256,
+            **({"require_opening_read": True} if policy == "override" else {}),
+        }],
+    }), encoding="utf-8")
+
+    class Reviewer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            choice = body.get("tool_choice")
+            if len(self.requests) == 1 and enabled:
+                assert choice == {"type": "function", "function": {"name": "read_file_lines"}}
+                return "opening-read", "read_file_lines", {"path": "settings.txt", "offset": 2, "limit": 1}
+            assert choice in (None, "auto")
+            if enabled:
+                page = json.loads(fixture.native_feedback(body["messages"], "opening-read")[-1][1])
+                assert page["lines"] == ["2|beta=2"]
+            return json.dumps({"findings": [{
+                "id": "beta", "claim": "The value of beta is two.", "value": "beta=2",
+                "citation": {"range": 1, "line": 2, "quote": "beta=2"},
+            }]}) + "\nGOAL_COMPLETE"
+
+    entry = Path(sys.executable).with_name("wairu")
+    with fixture.serve(reviewer := Reviewer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile = Path(flags[1])
+        config = (
+            profile.read_text(encoding="utf-8")
+            .replace('default_provider="deepseek"', 'default_provider="review-vllm"')
+            .replace("[providers.deepseek]", '[providers.review-vllm]\ntype="vllm"\ntransport="httpx"')
+            .replace('thinking="disabled"\n', "")
+        )
+        subagents = ('\n[wairu.subagents]\nmax_iterations_per_child=1\nmax_tool_rounds_per_iteration=2\n'
+                     'required_evidence_retry_turns=0\nallow_tools=["read_file_lines"]\n')
+        profile.write_text(config + ("required_read_tool_opening=false\n" if policy != "default" else "")
+                           + subagents, encoding="utf-8")
+        common = [*flags[:2], "swarm"]
+        launch = [*common, "run", "--require-complete", "--manifest", str(manifest)]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if policy == "override":
+            cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+open_turn = RecordedWorkerTurn.open
+async def stop(self, *args, **kwargs):
+    await open_turn(self, *args, **kwargs)
+    assert self.opened.get("required_read_tool_opening") is True
+    os._exit(74)
+RecordedWorkerTurn.open = stop
+main()
+"""
+            code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cut, *launch], env, workspace, 70)
+            assert code == 74 and not expired and not reviewer.requests, (output, error)
+            [batch] = journal.streams(str(workspace), "swarm")
+            edited = json.loads(manifest.read_text(encoding="utf-8"))
+            edited["member_required_findings"][0]["require_opening_read"] = False
+            manifest.write_text(json.dumps(edited), encoding="utf-8")
+            launch = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
+        code, expired, output, error = fixture.invoke(entry, launch, env, workspace, 70)
+        assert code == (0 if enabled else 1) and not expired and not reviewer.failures, (error, reviewer.failures)
+    report = json.loads(output)
+    [member] = report["members"]
+    proofs = read_receipts(journal, str(workspace), report["batch_id"], member=1)
+    code, expired, timeline, error = fixture.invoke(
+        entry, [*common, "timeline", report["batch_id"], "--member", "1"], env, workspace, 30,
+    )
+    assert code == 0 and not expired, error
+    choices = [row["required_read_tool_choice"] for row in json.loads(timeline)["worker_events"]
+               if "required_read_tool_choice" in row]
+    assert choices == (["opening"] if enabled else [])
+    assert member["result"]["iterations"] == 1
+    assert len(reviewer.requests) == (2 if enabled else 1)
+    if enabled:
+        [proof] = proofs
+        assert member["state"] == "completed"
+        [finding] = member["result"]["finding_evidence"]["findings"]
+        assert finding["read_receipts"] == [proof["id"]]
+    else:
+        assert not proofs
+        assert member["result"]["error"] == "required_read_evidence_missing"
+
+
 @pytest.mark.parametrize("restart", [False, True], ids=["parallel", "restart"])
 def test_swarm_synthesis_uses_only_the_members_joined_numbered_pages(tmp_path, restart):
     from collections import Counter

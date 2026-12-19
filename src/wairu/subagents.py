@@ -1375,19 +1375,21 @@ class SubagentRunner:
 
                     instance = route.instance or route.provider
                     retry_buffered = isinstance(self._llmcore.get_provider(instance), VLLMProvider)
-                native_read_repair = False
-                if repair_required_read and receipts.allows_required_read_repair(self._max_tool_rounds):
-                    configured = (protocol or {}).get("required_read_tool_repair", True)
-                    if type(configured) is not bool:
+                require_opening_read = receipts.allows_required_read_opening(self._max_tool_rounds)
+                require_repair_read = False
+                if repair_required_read and iteration > 0 and receipts.allows_required_read_tool(self._max_tool_rounds):
+                    require_repair_read = (protocol or {}).get("required_read_tool_repair", True)
+                    if type(require_repair_read) is not bool:
                         raise ValueError("wairu.protocol.required_read_tool_repair must be a boolean")
-                    if configured and dispatcher.supports_required_read_tool():
-                        from wairu.plugins.builtin.files import FilesPlugin
+                native_required_read = False
+                if (require_opening_read or require_repair_read) and dispatcher.supports_required_read_tool():
+                    from wairu.plugins.builtin.files import FilesPlugin
 
-                        native_read_repair = any(
-                            source is None and tool.name == "read_file_lines"
-                            and getattr(tool.handler, "__func__", None) is FilesPlugin.read_file_lines
-                            for tool, source in self._tool_entries
-                        )
+                    native_required_read = any(
+                        source is None and tool.name == "read_file_lines"
+                        and getattr(tool.handler, "__func__", None) is FilesPlugin.read_file_lines
+                        for tool, source in self._tool_entries
+                    )
                 scope_darwin_edit = False
                 engine = self._recorded_worker.engine or {}
                 darwin_opening_sources = None
@@ -1434,7 +1436,8 @@ class SubagentRunner:
                     darwin_limit_edit_focus=scope_darwin_edit,
                     darwin_opening_sources=darwin_opening_sources,
                     required_edit_opening_read_rounds=opening_reads,
-                    required_read_tool_repair=native_read_repair,
+                    required_read_tool_repair=require_repair_read and native_required_read,
+                    required_read_tool_opening=require_opening_read and native_required_read,
                     finding_carry=finding_carry,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)

@@ -1866,8 +1866,13 @@ class LocalSwarm:
                     align_member_evidence(member_required_findings, len(items), len(requests), None),
                     member_required_reads,
                 )
+                protocol = (getattr(self.dispatcher._llmcore, "config", None) or {}).get("wairu", {}).get("protocol", {})
+                opening_read = protocol.get("required_read_tool_opening", True)
+                if type(opening_read) is not bool:
+                    raise ValueError("wairu.protocol.required_read_tool_opening must be a boolean")
                 member_required_findings = [
                     {"expand_literal_citations": True, "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
+                     "require_opening_read": opening_read,
                      **policy, "prompt_version": FINDING_PROMPT_VERSION}
                     if policy is not None else None
                     for policy in member_required_findings
