@@ -19,7 +19,7 @@ from wairu.sessions.swarm_continuations import (
     member_ref,
 )
 from wairu.sessions.swarm_index import parse_review_index
-from wairu.sessions.swarm_evidence import validate_required_reads
+from wairu.sessions.swarm_evidence import align_member_evidence, validate_required_reads
 from wairu.sessions.swarm_findings import validate_member_findings
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_opening_sources import opening_query_specs, opening_source_specs, validate_opening_sources
@@ -288,12 +288,15 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         from wairu.sessions.deferred_tools import normalize_member_eager_tools
 
         args["member_tool_schema_eager"] = normalize_member_eager_tools(args["member_tool_schema_eager"], len(items))
+    reads = None
     if "member_required_reads" in args:
-        validate_required_reads(args["member_required_reads"], len(items), commits=args.get("review_commits"))
+        reads = align_member_evidence(args["member_required_reads"], len(items), len(instructions), [])
+        validate_required_reads(reads, len(items) + len(instructions), commits=args.get("review_commits"))
     if "member_required_findings" in args:
-        if instructions or "member_worktrees" in args:
-            raise ValueError("Required findings need fresh read-only assignments")
-        validate_member_findings(args["member_required_findings"], args.get("member_required_reads"))
+        if "member_worktrees" in args:
+            raise ValueError("Required findings need read-only assignments")
+        findings = align_member_evidence(args["member_required_findings"], len(items), len(instructions), None)
+        validate_member_findings(findings, reads)
     compare = "compare_models" in args
     if compare:
         if (args["compare_models"] is not True or len(items) != 1 or minimum_fresh > 1
@@ -509,6 +512,8 @@ class OperatorSubmission:
         if spec_board is not None:
             request["spec_board"] = spec_board
         worktrees = (*continued_worktrees, *(value for value in args.get("member_worktrees", ()) if value is not None))
+        if worktrees and "member_required_findings" in args:
+            raise ValueError("Required findings need read-only assignments")
         if worktrees:
             if len(worktrees) != len(set(worktrees)) or readers is not None or "preset" in args:
                 raise ValueError("Use distinct managed assignments and explicit routes for a writable swarm")
@@ -773,8 +778,8 @@ def operator_admission(body, workspace):
         validate_required_reads(body.get("member_required_reads"), len(body["items"]), admitted=True, commits=commits)
     if "member_required_findings" in body or "requires_findings" in marker:
         if (marker.get("requires_findings") is not True or marker.get("requires_reads") is not True
-                or "member_worktrees" in body or "continuations" in body):
-            raise ValueError("Required findings need a fresh read-only operator admission")
+                or "member_worktrees" in body):
+            raise ValueError("Required findings need a read-only operator admission")
         validate_member_findings(body.get("member_required_findings"), body.get("member_required_reads"))
     if "key_destination" in marker:
         destination = marker["key_destination"]

@@ -30,6 +30,32 @@ def test_opening_source_manifest_rejects_invalid_grants(selectors, message):
         })
 
 
+def test_mixed_review_validates_evidence_in_roster_order():
+    from wairu.sessions.swarm_submissions import OperatorSubmission, validate_submission
+
+    source = "a" * 32 + "/1"
+    engine_range = {"path": "engine.cpp", "start": 8, "end": 12}
+    api_range = {"path": "api.py", "start": 20, "end": 26}
+    finding = {
+        "checks": [{"id": "rule", "question": "Which rule is implemented here?", "ranges": [1]}],
+        "correction_excerpt_bytes": 500,
+    }
+    args = {
+        "description": "Check the engine and API", "prompt_template": "{{item}}",
+        "items": ["Review API"], "resume_agent_ids": {source: "Recheck the engine"},
+        "member_required_reads": [[engine_range], [api_range]],
+        "member_required_findings": [finding, None],
+    }
+    assert validate_submission(args) == args
+    with pytest.raises(ValueError, match="read-only assignments"):
+        OperatorSubmission.bind("/workspace", None, args, None, continued_worktrees=("b" * 32,))
+
+    legacy = {**args, "member_required_reads": [[api_range]], "member_required_findings": [finding]}
+    assert validate_submission(legacy) == legacy
+    with pytest.raises(ValueError, match="one-based required read ranges"):
+        validate_submission({**legacy, "member_required_findings": [finding, None]})
+
+
 def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     from wairu.repl.swarm_launch import _inline_submission, _launch_flags
     from wairu.sessions.swarm_submissions import worktree_options

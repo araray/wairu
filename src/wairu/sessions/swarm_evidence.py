@@ -36,6 +36,13 @@ def _valid_range(row, *, admitted, commits):
     )
 
 
+def align_member_evidence(value, fresh, continued, empty):
+    """Expand legacy fresh-only evidence arrays to the recorded roster order."""
+    if continued and isinstance(value, list) and len(value) == fresh:
+        return [empty] * continued + value
+    return value
+
+
 def validate_required_reads(value, count, *, admitted=False, commits=None):
     if (not isinstance(value, list) or len(value) != count or not any(value)
             or any(not isinstance(rows, list) or len(rows) > MAX_RANGES
@@ -44,7 +51,7 @@ def validate_required_reads(value, count, *, admitted=False, commits=None):
                             row["path"], row["start"], row["end"]) for row in rows}) != len(rows)
                    for rows in value)):
         kind = "committed" if commits else "workspace"
-        raise ValueError(f"Supply up to {MAX_RANGES} distinct {kind} file ranges per fresh item in member_required_reads")
+        raise ValueError(f"Supply up to {MAX_RANGES} distinct {kind} file ranges per member in member_required_reads")
     return value
 
 

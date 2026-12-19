@@ -2321,6 +2321,16 @@ route when both fields are omitted. Use `--budget ID` for guarded streaming or
 for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
 
+A read-only manifest can add new evidence requirements to a continued reviewer.
+With `resume_agent_ids`, give `member_required_reads` and
+`member_required_findings` in roster order, starting with the continuation
+entries in the order written in the manifest, followed by the fresh `items`.
+Use an empty range array or a null finding policy for members without that
+requirement. Arrays with only as many entries as there are fresh items apply
+to those items. A continued reviewer receives its saved conversation and the
+new requirements. Reads from the saved conversation do not satisfy a new
+required range. Omit `--stream` for continuations.
+
 If a finished worker's result is still pending, run
 `wairu swarm recovery BATCH_ID --text` and use its `resume --settle`
 command. Wairu uses the exact saved result after an interruption or a

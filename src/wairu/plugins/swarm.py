@@ -1842,21 +1842,26 @@ class LocalSwarm:
                     raise ValueError("The recorded parent must grant Darwin workers before choosing member engines")
                 native_engines = fresh_worker_engines(member_engines, len(items), member_worktrees)
             if member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
-                from wairu.sessions.swarm_evidence import validate_required_reads
+                from wairu.sessions.swarm_evidence import align_member_evidence, validate_required_reads
 
                 if not _operator_submission or not _operator_submission.requires_reads or tower_launch:
                     raise ValueError("Required reads need an operator submission")
                 member_required_reads = validate_required_reads(
-                    member_required_reads, len(items), commits=_operator_submission.review_commits,
+                    align_member_evidence(member_required_reads, len(items), len(requests), []),
+                    len(items) + len(requests), commits=_operator_submission.review_commits,
                 )
             if member_required_findings is not None or (_operator_submission and _operator_submission.requires_findings):
                 from wairu.sessions.council_sources import passage_type
+                from wairu.sessions.swarm_evidence import align_member_evidence
                 from wairu.sessions.swarm_findings import validate_member_findings
 
                 if (not _operator_submission or not _operator_submission.requires_findings
-                        or tower_launch or requests or member_worktrees is not _OMITTED):
-                    raise ValueError("Required findings need fresh read-only operator assignments")
-                validate_member_findings(member_required_findings, member_required_reads)
+                        or tower_launch or _operator_submission.worktrees or member_worktrees is not _OMITTED):
+                    raise ValueError("Required findings need read-only operator assignments")
+                member_required_findings = validate_member_findings(
+                    align_member_evidence(member_required_findings, len(items), len(requests), None),
+                    member_required_reads,
+                )
                 passage_type()
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
@@ -2334,12 +2339,11 @@ class LocalSwarm:
                 if member_required_reads:
                     from wairu.sessions.swarm_evidence import bind_committed_required_reads, bind_required_reads
 
-                    ranges = [[] for _ in sources] + member_required_reads
                     if _operator_submission.review_commits:
-                        required_reads = await bind_committed_required_reads(ranges, git_reader, packets)
+                        required_reads = await bind_committed_required_reads(member_required_reads, git_reader, packets)
                     else:
                         required_reads = await asyncio.to_thread(
-                            bind_required_reads, receipt.workspace, ranges,
+                            bind_required_reads, receipt.workspace, member_required_reads,
                             policy.get("readers", {}).get("read_file_lines", []), packets, checkout_mounts,
                         )
                 worker_checkpoint = None
