@@ -58,6 +58,27 @@ async def test_member_deadline_allows_bounded_settlement_of_a_received_reply():
         cutoff.admit()
 
 
+async def test_member_cutoff_allows_admitted_local_close_and_fences_the_next_turn():
+    scheduled = [10.0]
+    cutoff = _MemberCutoff(SimpleNamespace(when=lambda: scheduled[-1], reschedule=scheduled.append), 4.0)
+    now = 8.0
+    cutoff._loop = SimpleNamespace(time=lambda: now)
+
+    cutoff.received()
+    now = 12.0
+    cutoff.begin_local_close()
+    assert scheduled == [10.0, 14.0, None]
+    now = 16.0
+    with pytest.raises(asyncio.CancelledError, match="wairu-member-deadline"):
+        cutoff.admit()
+    assert scheduled[-1] is None
+
+    scheduled.append(14.0)
+    with pytest.raises(asyncio.CancelledError, match="wairu-member-deadline"):
+        cutoff.begin_local_close()
+    assert scheduled[-1] == 14.0
+
+
 # ---------------------------------------------------------------------------
 # Test doubles
 # ---------------------------------------------------------------------------

@@ -401,7 +401,7 @@ _MEMBER_DEADLINE = "wairu-member-deadline"
 
 
 class _MemberCutoff:
-    """Give an already received reply a short local settlement window."""
+    """Fence new work and allow an admitted local turn close to finish."""
 
     def __init__(self, timeout: asyncio.Timeout, grace_s: float) -> None:
         self._timeout = timeout
@@ -419,6 +419,13 @@ class _MemberCutoff:
         if deadline is not None and self._loop.time() >= deadline:
             raise asyncio.CancelledError(_MEMBER_DEADLINE)
         self._timeout.reschedule(deadline)
+
+    def begin_local_close(self) -> None:
+        """Keep the batch deadline governing the admitted turn's publication."""
+        until = self._timeout.when()
+        if until is not None and self._loop.time() >= until:
+            raise asyncio.CancelledError(_MEMBER_DEADLINE)
+        self._timeout.reschedule(None)
 
 
 class _CutoffSchedule:
@@ -803,6 +810,8 @@ class SubagentRunner:
             if turns >= hard_cap:  # absolute safety net
                 result.error = result.error or "subagent exceeded hard iteration cap"
                 break
+            if self._cutoff is not None:
+                self._cutoff.admit()
 
             peers = self._inbox.peers if self._inbox else None
             last_peer_receipt = peers.last_receipt if peers else None
@@ -1285,6 +1294,8 @@ class SubagentRunner:
                 ):
                     raise UnsettledTurn("contract_changed", "The recorded worker generation settings changed")
                 if receipts.closed is not None:
+                    if self._cutoff is not None:
+                        self._cutoff.begin_local_close()
                     repair = None
                     if saved_repair := receipts.closed.get("draft_repair"):
                         repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
@@ -1468,6 +1479,8 @@ class SubagentRunner:
                         )
                     except (OSError, sqlite3.Error, ValueError) as exc:
                         logger.debug("Required edit checkpoint unavailable (%s)", type(exc).__name__)
+                if self._cutoff is not None:
+                    self._cutoff.begin_local_close()
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
                                    **({"output_truncated": True} if result.output_truncated else {}),
