@@ -927,6 +927,7 @@ def test_native_conversation_lookup_and_owner_commands(tmp_path, monkeypatch):
         if first in text:
             seen.add(stage)
             assert "recall_conversation" in text and "turn_id" in text
+            assert f"{source_turn}@" in text and ":5-5" in text
             if stage == later:
                 feedback = json.dumps(replacement.native_feedback(messages, "recall-lite"))
                 assert first in feedback and f"{source_turn}@" in feedback and ":5-5" in feedback
@@ -935,14 +936,11 @@ def test_native_conversation_lookup_and_owner_commands(tmp_path, monkeypatch):
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
             return f"Final Answer: {darwin_answer}"
         assert "SOUTH-828" not in text
-        assert any(tool["function"]["name"] == "recall_conversation" for tool in body.get("tools", ()))
+        schema = next(tool["function"] for tool in body.get("tools", ()) if tool["function"]["name"] == "recall_conversation")
+        assert "lines" in schema["parameters"]["properties"]
         ident = "recall-lite" if stage == later else "recall-darwin"
         proposals.append(ident)
-        if stage == later:
-            schema = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "recall_conversation")
-            assert "lines" in schema["parameters"]["properties"]
-            return ident, "recall_conversation", {"turn_id": source_turn, "lines": "5-5"}
-        return ident, "recall_conversation", {"query": "release references"}
+        return ident, "recall_conversation", {"turn_id": source_turn, "lines": "5-5"}
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
