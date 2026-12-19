@@ -33,16 +33,20 @@ def test_project_test_feedback_reports_rerunnable_nodes_without_raw_output():
 =========================== short test summary info ============================
 FAILED tests/test_game.py::test_draw[custom endpoint] - KeyError: private value
 FAILED tests/test_game.py::test_draw[other variant] - ValueError: private value
+FAILED tests/test_game.py::test_draw[inert-target] - AssertionError: private value
+FAILED tests/test_game.py::test_draw[legal-target] - ValueError: private value
 FAILED tests/test_engine.py::TestClock::test_capture - AssertionError: private value
 ERROR tests/test_import.py - ImportError: private path
 FAILED /elsewhere/test_private.py::test_secret - AssertionError: private value
-==================== 21 passed, 3 failed, 2 errors in 0.52s =====================
+==================== 21 passed, 5 failed, 2 errors in 0.52s =====================
 """
     assert project_test_feedback(output, 1) == {
         "status": "failed", "exit_code": 1,
-        "counts": {"passed": 21, "failed": 3, "error": 2},
+        "counts": {"passed": 21, "failed": 5, "error": 2},
         "failures": [
             {"test": "tests/test_game.py::test_draw", "state": "failed", "exception": "KeyError"},
+            {"test": "tests/test_game.py::test_draw[inert-target]", "state": "failed", "exception": "AssertionError"},
+            {"test": "tests/test_game.py::test_draw[legal-target]", "state": "failed", "exception": "ValueError"},
             {"test": "tests/test_engine.py::TestClock::test_capture", "state": "failed", "exception": "AssertionError"},
             {"test": "tests/test_import.py", "state": "error", "exception": "ImportError"},
         ],

@@ -2593,12 +2593,16 @@ def test_saved_pytest_failure_repairs_the_required_check_after_restart(tmp_path,
     workspace.mkdir()
     test_file = workspace / "test_repetition.py"
     test_file.write_text(
-        "from chess_rules import REPETITIONS\n\ndef test_automatic_draw():\n    assert REPETITIONS == 5\n"
+        "import pytest\nfrom chess_rules import REPETITIONS\n\n"
+        '@pytest.mark.parametrize("case", ["double-push", "pinned-target"])\n'
+        "def test_automatic_draw(case):\n    assert REPETITIONS == 5, case\n"
     )
     module = workspace / "chess_rules.py"
     if not managed:
         module.write_text("REPETITIONS = 4\n")
-    node = "test_repetition.py" + ("" if managed else "::test_automatic_draw")
+    nodes = ["test_repetition.py"] if managed else [
+        f"test_repetition.py::test_automatic_draw[{case}]" for case in ("double-push", "pinned-target")
+    ]
     command = shlex.join([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"])
     check = {"command": command, "output_tail_lines": 1}
 
@@ -2614,11 +2618,12 @@ def test_saved_pytest_failure_repairs_the_required_check_after_restart(tmp_path,
             if request == 2:
                 _, feedback = fixture.native_feedback(body["messages"], "check")
                 header, preview = feedback[1].split("--- stdout ---", 1)
-                assert node in header and node not in preview
+                assert all(node in header and node not in preview for node in nodes)
                 if managed:
                     assert "Missing Python imports: chess_rules" in header
                     assert "Check the verifier's interpreter" in json.dumps(body["messages"])
                     return "repair", "write_file", {"path": module.name, "content": "REPETITIONS = 5\n"}
+                assert all(shlex.quote(node) in header for node in nodes)
                 return "repair", "edit_file", {
                     "path": module.name, "edits": [{"old": "REPETITIONS = 4", "new": "REPETITIONS = 5"}],
                 }
@@ -2662,8 +2667,8 @@ next_main()
         [record] = turn.results.values()
         result = record["result"]
         details = result["result"]["pytest_failure_details"]
-        [failure] = details["failures"]
-        assert failure["test"] == node and failure["state"] == ("error" if managed else "failed")
+        assert [row["test"] for row in details["failures"]] == nodes
+        assert all(row["state"] == ("error" if managed else "failed") for row in details["failures"])
         assert details["missing_imports"] == (["chess_rules"] if managed else [])
         artifact = result["output_artifacts"]["stdout"]["artifact_id"]
         (turn.output_directory / (artifact.replace("-", "") + ".bin")).rename(tmp_path / artifact)

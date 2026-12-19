@@ -2,6 +2,7 @@
 
 import json
 import re
+import shlex
 
 from wairu.sessions.tool_outcomes import shell_exit_details
 
@@ -30,7 +31,11 @@ _MISSING_MODULE = re.compile(
     rf"^E[ \t]+ModuleNotFoundError: No module named (?P<quote>['\"])(?P<module>{_MODULE_NAME})"
     r"(?P=quote)[ \t\r]*$", re.MULTILINE | re.ASCII,
 )
-_NODE = re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py(?:::[A-Za-z0-9_]+)*\Z")
+_NODE_FILE = r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py"
+_NODE_MEMBERS = r"(?:::[A-Za-z0-9_]+)+"
+_NODE_PARAM = r"\[[A-Za-z0-9_.:+,@%=-]+\]"
+_NODE = re.compile(rf"{_NODE_FILE}(?:{_NODE_MEMBERS}(?:{_NODE_PARAM})?)?\Z")
+_NODE_LIMIT = 200
 _EXCEPTIONS = frozenset({
     "AssertionError", "AttributeError", "ImportError", "KeyError", "ModuleNotFoundError",
     "RuntimeError", "SyntaxError", "TypeError", "ValueError",
@@ -76,9 +81,10 @@ def pytest_failure_rows(output: str) -> list[dict[str, str]]:
         if state not in ("FAILED", "ERROR"):
             continue
         node, _, message = detail.partition(" - ")
-        node = node.partition("[")[0]
-        if len(node) > 200 or not _NODE.fullmatch(node):
-            continue
+        if len(node) > _NODE_LIMIT or not _NODE.fullmatch(node):
+            node, _, _ = node.partition("[")
+            if len(node) > _NODE_LIMIT or not _NODE.fullmatch(node):
+                continue
         failure = {"test": node, "state": state.lower()}
         if (exception := message.partition(":")[0]) in _EXCEPTIONS:
             failure["exception"] = exception
@@ -260,7 +266,7 @@ def valid_pytest_failure_details(value) -> bool:
     nodes = set()
     for row in failures:
         if (not isinstance(row, dict) or set(row) not in ({"test", "state"}, {"test", "state", "exception"})
-                or not isinstance(node := row["test"], str) or len(node) > 200 or not _NODE.fullmatch(node)
+                or not isinstance(node := row["test"], str) or len(node) > _NODE_LIMIT or not _NODE.fullmatch(node)
                 or node in nodes or row["state"] not in ("failed", "error")
                 or ("exception" in row and (not isinstance(row["exception"], str) or row["exception"] not in _EXCEPTIONS))):
             return False
@@ -276,7 +282,7 @@ def pytest_failure_detail_lines(value: dict) -> list[str]:
         lines.append("Pytest failures from the captured output:")
         for row in value["failures"]:
             suffix = f" ({row['exception']})" if "exception" in row else ""
-            lines.append(f"{row['state'].upper()} {row['test']}{suffix}")
+            lines.append(f"{row['state'].upper()} {shlex.quote(row['test'])}{suffix}")
     if value["missing_imports"]:
         lines.append("Missing Python imports: " + ", ".join(value["missing_imports"]))
     return lines
