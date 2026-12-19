@@ -10237,9 +10237,10 @@ class ToolDispatcher:
                 and exec_result["success"] and exec_result["result"].get("revision")
             ):
                 exec_result["file_page"] = True
+                read_key = receipts.call_key(step, call["id"])
                 if (numbered and receipts.opened.get("compact_numbered_feedback") is True
                         and self.supports_native_tool_feedback()
-                        and receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") == {"local_read": True}):
+                        and (stage_page_read or receipts.effects.get(read_key, {}).get("proof") == {"local_read": True})):
                     exec_result["compact_line_json"] = True
                 source_path = exec_result["result"].get("path")
                 if (numbered and not (has_tool_hooks or planning_read) and receipts.step_scoped

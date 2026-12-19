@@ -347,7 +347,9 @@ def test_swarm_starts_checked_vllm_review_with_the_numbered_reader(tmp_path, pol
                 return "opening-read", "read_file_lines", {"path": "settings.txt", "offset": 2, "limit": 1}
             assert choice in (None, "auto")
             if enabled:
-                page = json.loads(fixture.native_feedback(body["messages"], "opening-read")[-1][1])
+                feedback = fixture.native_feedback(body["messages"], "opening-read")[-1][1]
+                assert "\n" not in feedback
+                page = json.loads(feedback)
                 assert page["lines"] == ["2|beta=2"]
             return json.dumps({"findings": [{
                 "id": "beta", "claim": "The value of beta is two.", "value": "beta=2",
