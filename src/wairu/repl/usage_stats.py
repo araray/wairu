@@ -1857,6 +1857,16 @@ def _checkpoint_row(checkpoint):
             summary = f"when {files} present"
             if not gated:
                 summary += f" or after {checkpoint['after_rounds']} tool rounds"
+    elif count := checkpoint.get("ready_edits_count"):
+        if observed := checkpoint.get("ready_edits_observed"):
+            summary = f"at step {step} after verifying {observed} required edits"
+        elif step is not None:
+            summary = f"at round deadline {checkpoint['after_rounds']}"
+        else:
+            edits = "the one required edit is" if count == 1 else f"all {count} required edits are"
+            summary = f"when {edits} verified"
+            if not gated:
+                summary += f" or after {checkpoint['after_rounds']} tool rounds"
     if gated and step is not None and step > checkpoint["after_rounds"]:
         summary += f" · target round {checkpoint['after_rounds']}"
     if checkpoint.get("independent"):

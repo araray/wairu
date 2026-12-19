@@ -482,6 +482,8 @@ def format_watch_record(record):
             label += f" · {error}"
         if count := event.get("ready_files_observed"):
             label += f" · observed {count} readiness files"
+        if count := event.get("ready_edits_observed"):
+            label += f" · verified {count} required edits"
         if event.get("independent") is True:
             label += " · independent checkpoint"
         if event["type"] == "tools.stalled":

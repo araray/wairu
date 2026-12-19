@@ -15366,7 +15366,21 @@ or unsupported observation leaves the deadline in effect. Choose one
 readiness option for each checkpoint. The exact checkpoint command still
 goes through the normal approval path.
 
-Add `require_ready = true` to either readiness option when running the
+Use `ready_edits = true` with `--require-edit` to trigger a checkpoint
+when all required paths have accepted native edits and the files still
+match those edits. Existing files alone do not trigger the check. The
+checkpoint uses the recorded edit receipts, so an interrupted turn can
+reopen the same check and keep the reserved final verifier.
+
+```toml
+[[wairu.protocol.checkpoints]]
+ready_edits = true
+require_ready = true
+command = "python3 -m pytest -q tests/test_api.py"
+after_rounds = 10
+```
+
+Add `require_ready = true` to a readiness option when running the
 check before its inputs are ready would be unhelpful. Wairu keeps working
 past `after_rounds` and requests the first pending check once its readiness
 evidence is available. Supply `after_rounds` as a target for schedule order

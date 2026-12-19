@@ -141,6 +141,20 @@ def _valid_edit_observations(net_edits, observations):
     return True
 
 
+def checkpoint_edit_readiness(turn, *, observe: bool, recorded=None) -> list[dict] | None:
+    """Recognize current, settled native postimages for all required paths."""
+    paths = turn.opened.get("required_edit_paths")
+    if not paths or "required_edit_version" not in turn.opened:
+        return None
+    net_edits = _net_edits(turn, paths)
+    if len(net_edits) != len(paths):
+        return None
+    observed = observe_edit_images(net_edits) if observe else recorded
+    if _valid_edit_observations(net_edits, observed) and all(row["state"] == "after" for row in observed):
+        return observed
+    return None
+
+
 def valid_required_edit_completion(turn, body):
     """Rebuild the completion verdict from receipts and the saved observations."""
     if "required_edit_version" not in turn.opened:

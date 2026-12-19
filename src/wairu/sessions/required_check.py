@@ -174,7 +174,7 @@ CHECK_FINISH_PROMPT = (
 )
 _WORKSPACE_CHECK = "workspace-required-check"
 _SINGLE_CHECKPOINT_FIELDS = {"check_after_rounds", "check_checkpoint_command"}
-CHECKPOINT_READINESS_FIELDS = frozenset({"ready_after", "ready_files"})
+CHECKPOINT_READINESS_FIELDS = frozenset({"ready_after", "ready_files", "ready_edits"})
 READY_CHECKPOINT_FIELDS = CHECKPOINT_READINESS_FIELDS | {"independent"}
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
                          "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance",
@@ -364,7 +364,7 @@ def valid_ready_file_evidence(evidence: object, names: list[str]) -> bool:
     )
 
 
-def valid_checkpoints(value: object, tool_round_limit: int, required_command: object) -> bool:
+def valid_checkpoints(value: object, tool_round_limit: int, required_command: object, *, required_edits=False) -> bool:
     if not isinstance(value, list) or not 1 <= len(value) <= 8:
         return False
     required = {"after_rounds", "command"}
@@ -387,6 +387,8 @@ def valid_checkpoints(value: object, tool_round_limit: int, required_command: ob
         ):
             return False
         if "ready_files" in row and (not step or not _valid_ready_files(row["ready_files"])):
+            return False
+        if "ready_edits" in row and (not step or row["ready_edits"] is not True or not required_edits):
             return False
         previous = step
     return True
@@ -418,12 +420,14 @@ def reserved_check_fields(
     if "checkpoints" in protocol:
         if _SINGLE_CHECKPOINT_FIELDS & protocol.keys():
             raise ValueError("Use [wairu.protocol] checkpoints or the single-checkpoint settings.")
-        if not valid_checkpoints(protocol["checkpoints"], tool_round_limit, required_command):
+        if not valid_checkpoints(protocol["checkpoints"], tool_round_limit, required_command,
+                                 required_edits=required_edits):
             raise ValueError(
                 "[wairu.protocol] checkpoints needs one to eight entries with after_rounds and a smoke command "
                 "distinct from the required check. Leave an ordinary round between deadlines and before the final check. "
                 "Optional ready_after needs a distinct readiness command. Optional ready_files needs one to eight "
-                "unique relative file paths. Either readiness option needs a positive after_rounds value. "
+                "unique relative file paths. Optional ready_edits=true requires named required edits. "
+                "Readiness options need a positive after_rounds value. "
                 "Use require_ready=true with one readiness option to wait for that evidence. "
                 "Use independent=true to allow a check to run ahead of an earlier pending checkpoint."
             )

@@ -406,6 +406,8 @@ interactive_native_response_repair = false
 # checkpoints = [{after_rounds = 0, command = "python3 scripts/startup.py"}, {after_rounds = 4, command = "python3 scripts/smoke.py"}]
 # A scheduled check may specify ready_after to use a passing readiness command or its round deadline.
 # checkpoints = [{after_rounds = 8, ready_after = "python3 scripts/ready.py", command = "python3 scripts/smoke.py"}]
+# Use ready_edits = true to run once all named required edits are recorded and current.
+# checkpoints = [{after_rounds = 8, ready_edits = true, require_ready = true, command = "python3 scripts/smoke.py"}]
 
 # End tool use after the required edits and a current passing verification.
 # Defaults to true for reserved turns with required edits, false for check-only turns.

@@ -459,6 +459,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
         if kind == "check.checkpoint":
             if isinstance(files := body.get("ready_files"), list):
                 entry["ready_files_observed"] = len(files)
+            if isinstance(edits := body.get("ready_edits"), list):
+                entry["ready_edits_observed"] = len(edits)
             if body.get("independent") is True:
                 entry["independent"] = True
             if body.get("before_completion") is True:

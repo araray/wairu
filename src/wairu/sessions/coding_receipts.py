@@ -178,6 +178,7 @@ from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.required_edits import (
     REQUIRED_EDIT_VERIFIER_VERSIONS,
     REQUIRED_EDIT_VERSION,
+    checkpoint_edit_readiness,
     edit_reminder_paths,
     observe_verifier_edits,
     observes_verifier_edits,
@@ -1115,7 +1116,8 @@ class CodingReceipts(JournalWriter):
             if "checkpoints" in body or version in CHECKPOINTS_TURN_VERSIONS:
                 evidence_policy = base_check_evidence_policy(body)
                 if (version not in CHECKPOINTS_TURN_VERSIONS
-                        or not valid_checkpoints(body.get("checkpoints"), limit, body.get("required_check"))
+                        or not valid_checkpoints(body.get("checkpoints"), limit, body.get("required_check"),
+                                                 required_edits="required_edit_version" in body)
                         or (version in READY_CHECKPOINTS_TURN_VERSIONS) != any(
                             READY_CHECKPOINT_FIELDS & row.keys() for row in body["checkpoints"]
                         ) or (any(row.get("independent") for row in body["checkpoints"])
@@ -1123,7 +1125,7 @@ class CodingReceipts(JournalWriter):
                         or (evidence_policy != INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION
                             and (any(row.get("require_ready") for row in body["checkpoints"])
                                  != (evidence_policy == GATED_CHECKPOINT_EVIDENCE_VERSION)))
-                        or (any("ready_files" in row for row in body["checkpoints"])
+                        or (any({"ready_files", "ready_edits"} & row.keys() for row in body["checkpoints"])
                               and evidence_policy not in (
                                   FILE_READINESS_CHECK_EVIDENCE_VERSION, GATED_CHECKPOINT_EVIDENCE_VERSION,
                                   INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION,
@@ -4844,12 +4846,16 @@ class CodingReceipts(JournalWriter):
                     check["ready_command_sha256"] = contract_digest({"command": row["ready_after"]})
                 if "ready_files" in row:
                     check["ready_files_count"] = len(row["ready_files"])
+                if row.get("ready_edits") is True:
+                    check["ready_edits_count"] = len(self.opened["required_edit_paths"])
                 if step is not None:
                     check.update(step=step, sequence=self.checkpoints[step])
                     if ready := event.get("ready_result_sequence"):
                         check["ready_result_sequence"] = ready
                     if files := event.get("ready_files"):
                         check["ready_files_observed"] = len(files)
+                    if edits := event.get("ready_edits"):
+                        check["ready_edits_observed"] = len(edits)
                 checks.append(check)
             return {"checkpoints": checks}
         if checkpoint := self.check_checkpoint_status():
@@ -4936,6 +4942,14 @@ class CodingReceipts(JournalWriter):
                 if not valid_ready_file_evidence(evidence, names):
                     return None
                 candidate["ready_files"] = evidence
+            candidate["after_rounds"] = deadline
+        elif row.get("ready_edits") is True:
+            if needs_readiness:
+                saved = recorded.get("ready_edits") if recorded and recorded.get("after_rounds") == deadline else None
+                edits = checkpoint_edit_readiness(self, observe=observe_files, recorded=saved)
+                if edits is None:
+                    return None
+                candidate["ready_edits"] = edits
             candidate["after_rounds"] = deadline
         elif step < deadline:
             return None
