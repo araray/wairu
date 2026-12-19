@@ -2044,7 +2044,8 @@ async def _run_headless(
                 )
                 from wairu.sessions.darwin_edit_gate import (
                     DEFAULT_REPAIR_EVIDENCE_BYTES, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE,
-                    continue_after_focused_decline, edit_focus_after, repair_evidence_limit,
+                    REPAIR_FOCUS_RETURN, continue_after_focused_decline, edit_focus_after, refocus_after_repair_read,
+                    repair_evidence_limit,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_source_history import (
@@ -2095,6 +2096,8 @@ async def _run_headless(
                 supports_repair_continuation = callable(getattr(CognitiveCycle, "with_final_answer_gate", None))
                 focus_continue = continue_after_focused_decline(recorded_config, default=supports_repair_continuation)
                 recorded_config.pop(REPAIR_FOCUS_CONTINUE, None)
+                focus_return = refocus_after_repair_read(recorded_config, default=focus_continue)
+                recorded_config.pop(REPAIR_FOCUS_RETURN, None)
                 if (darwin_opening or {}).get("verify_after_edits"):
                     if not recorded_config["headless_observe_file_edits"]:
                         raise ValueError("Darwin --require-edit requires native file-edit observation.")
@@ -2110,6 +2113,8 @@ async def _run_headless(
                                 if not supports_repair_continuation:
                                     raise ValueError("Darwin repair continuation requires llmcore's final answer gate.")
                                 recorded_config[REPAIR_FOCUS_CONTINUE] = True
+                                if focus_return:
+                                    recorded_config[REPAIR_FOCUS_RETURN] = True
                 recorded_config["retire_stale_tool_sources"] = source_history_enabled(
                     recorded_config, CognitiveCycle, observe_edits=recorded_config["headless_observe_file_edits"],
                 )

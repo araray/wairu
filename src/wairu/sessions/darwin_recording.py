@@ -21,9 +21,9 @@ from wairu.sessions.darwin_attempts import (
     read_fly_attempts,
 )
 from wairu.sessions.darwin_edit_gate import (
-    REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE, approved_replacement_text,
-    continue_after_focused_decline, edit_focus_after, repair_evidence_limit, terminal_verifier_edit_images,
-    terminal_verifier_edit_plan,
+    FOCUSED_DECLINE, REPAIR_EVIDENCE_LIMIT, REPAIR_FOCUS_AFTER, REPAIR_FOCUS_CONTINUE, REPAIR_FOCUS_RETURN,
+    approved_replacement_text, continue_after_focused_decline, edit_focus_after, refocus_after_repair_read,
+    repair_evidence_limit, terminal_verifier_edit_images, terminal_verifier_edit_plan,
 )
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import (
@@ -107,6 +107,7 @@ _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET = 4194304
 _DARWIN_NAMED_EDIT_REPAIR_OFFSET = 8388608
 _DARWIN_NAMED_EDIT_FOCUS_OFFSET = 16777216
 _DARWIN_NAMED_EDIT_DECLINE_OFFSET = 33554432
+_DARWIN_NAMED_EDIT_RETURN_OFFSET = 67108864
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -123,6 +124,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_PLAN_ACTION_BUDGET_OFFSET | _DARWIN_SINGLE_NATIVE_PROPOSAL_OFFSET
     | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET | _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
+    | _DARWIN_NAMED_EDIT_RETURN_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -576,6 +578,10 @@ class DarwinRecording:
             if (bool(body["version"] & _DARWIN_NAMED_EDIT_DECLINE_OFFSET) != continuation
                     or (REPAIR_FOCUS_CONTINUE in config and (not continuation or not focus_after))):
                 raise ValueError("Invalid recorded headless Darwin repair continuation policy.")
+            refocus = refocus_after_repair_read(config)
+            if (bool(body["version"] & _DARWIN_NAMED_EDIT_RETURN_OFFSET) != refocus
+                    or (REPAIR_FOCUS_RETURN in config and (not refocus or not continuation))):
+                raise ValueError("Invalid recorded headless Darwin return to focused repair policy.")
             if named_edits:
                 from wairu.sessions.required_edits import valid_edit_paths
 
@@ -683,6 +689,8 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                if FOCUSED_DECLINE in body:
+                    self._validate_focused_decline(body)
                 from wairu.sessions.darwin_source_history import (
                     SEARCH_POLICY,
                     SOURCE_HISTORY,
@@ -942,6 +950,23 @@ class DarwinRecording:
         else:
             raise ValueError("Invalid Darwin turn receipt ordering.")
 
+    def _validate_focused_decline(self, body):
+        config = self.opening["darwin_config"]
+        verdict = self.extra.get("edit_verdict") or {}
+        report = verdict.get("report", {})
+        iteration = body.get("iteration")
+        declined = body[FOCUSED_DECLINE]
+        calls = self.extra.get("tool_calls", [])
+        snapshot = body.get("state") or {}
+        if (not refocus_after_repair_read(config) or report.get("status") != "failed"
+                or type(failed_at := report.get("iteration")) is not int or type(iteration) is not int
+                or iteration != failed_at + edit_focus_after(config) + 1
+                or body.get("tool_calls") != calls or body.get("final_ready") is not False
+                or snapshot.get("metrics", {}).get("iteration_count") != iteration or snapshot.get("final_answer")
+                or (self.extra.get(FOCUSED_DECLINE) or {}).get("candidate") == verdict.get("candidate_sha256")
+                or declined != {"iteration": iteration, "candidate": verdict.get("candidate_sha256"), "tool_calls": len(calls)}):
+            raise ValueError("Invalid deferred Darwin repair decision.")
+
     def _apply_pause(self, sequence, body):
         if self.opening.get(SHARED_DARWIN_PAUSE) is not True or len(body) != 1:
             raise ValueError("Invalid recorded Darwin pause boundary.")
@@ -1199,6 +1224,8 @@ class DarwinRecording:
             version += _DARWIN_NAMED_EDIT_FOCUS_OFFSET
         if continue_after_focused_decline(body.get("darwin_config", {})):
             version += _DARWIN_NAMED_EDIT_DECLINE_OFFSET
+        if refocus_after_repair_read(body.get("darwin_config", {})):
+            version += _DARWIN_NAMED_EDIT_RETURN_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,

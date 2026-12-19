@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
-from wairu.sessions.darwin_read_observation import READ_POST_HOOK
+from wairu.sessions.darwin_read_observation import READ_POST_HOOK, SOURCE_READERS
 from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK
 
 if TYPE_CHECKING:
@@ -834,12 +834,16 @@ async def run_headless_darwin_turn(
                          and 0 < finalize_reserve < max_iterations else 0)
     checkpoint_room = max(2, reserved_finalize + 1)
 
-    from wairu.sessions.darwin_edit_gate import continue_after_focused_decline, edit_focus_after, repair_evidence_limit
+    from wairu.sessions.darwin_edit_gate import (
+        FOCUSED_DECLINE, continue_after_focused_decline, edit_focus_after, refocus_after_repair_read, repair_evidence_limit,
+    )
     from wairu.sessions.saved_commands import approval_evidence_allowed
 
     edit_repair_bytes = repair_evidence_limit(recording.opening["darwin_config"]) if edit_gate is not None else 0
     focus_after = edit_focus_after(recording.opening["darwin_config"]) if edit_repair_bytes else 0
     focus_continue = continue_after_focused_decline(recording.opening["darwin_config"]) if focus_after else False
+    focus_return = refocus_after_repair_read(recording.opening["darwin_config"]) if focus_continue else False
+    pending_decline = None
     repair_tools = frozenset()
     if focus_after:
         from wairu.sessions.coding_receipts import local_edit
@@ -858,8 +862,16 @@ async def run_headless_darwin_turn(
     def focus_candidate(iteration, candidate, evidence):
         report = edit_gate.verdict.get("report") or {}
         failed_at = report.get("iteration")
-        if (repair_tools and evidence and candidate and report.get("status") == "failed" and type(failed_at) is int
-                and failed_at <= iteration == min(failed_at + focus_after, last_repair_boundary)):
+        if (not repair_tools or not evidence or candidate is None or report.get("status") != "failed"
+                or type(failed_at) is not int or not failed_at <= iteration <= last_repair_boundary):
+            return None
+        if iteration == min(failed_at + focus_after, last_repair_boundary):
+            return candidate
+        decline = recording.extra.get(FOCUSED_DECLINE) if focus_return else None
+        if (decline and decline["candidate"] == edit_gate.verdict.get("candidate_sha256")
+                and iteration == decline["iteration"] + 1 and len(executed) == decline["tool_calls"] + 1
+                and executed[-1]["ok"] is True and executed[-1]["approved"] is True
+                and (executed[-1]["name"] == "read_file" or executed[-1]["name"] in SOURCE_READERS)):
             return candidate
         return None
 
@@ -868,9 +880,15 @@ async def run_headless_darwin_turn(
             focused_candidate = focus_candidate(prior_iterations, candidate, repair_guidance(candidate))
 
     def defer_focused_answer(agent_state, decision):
-        if (focused_candidate is None or agent_state.current_iteration.iteration_number > last_repair_boundary
-                or not usage.has_model_capacity()):
+        nonlocal pending_decline
+
+        iteration = agent_state.current_iteration.iteration_number
+        if focused_candidate is None or iteration > last_repair_boundary or not usage.has_model_capacity():
             return None
+        verdict = edit_gate.verdict
+        if (focus_return and iteration == verdict["report"]["iteration"] + focus_after + 1
+                and iteration + 1 <= last_repair_boundary and usage.has_model_capacity(2)):
+            pending_decline = {"iteration": iteration, "candidate": verdict["candidate_sha256"], "tool_calls": len(executed)}
         feedback = (
             "The focused decision ended without a repair. The ordinary admitted tools are available again. "
             "Use the verifier diagnostic and obtain any missing evidence for the next repair."
@@ -946,6 +964,8 @@ async def run_headless_darwin_turn(
         return False
 
     async def verify_before_publish(update: dict[str, Any]) -> None:
+        nonlocal pending_decline
+
         iteration = prior_iterations + update["darwin_iteration"]
         if recording is not None:
             if recovered_read_iteration == state.iteration_count:
@@ -958,6 +978,7 @@ async def run_headless_darwin_turn(
             await recording.checkpoint(session_id=session_id, extra={
                 "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
                 "final_ready": final_ready,
+                **({FOCUSED_DECLINE: pending_decline} if pending_decline is not None else {}),
                 **(source_history.observe(state) if source_history is not None else {}),
                 **({"answer_truncated": usage.answer_truncated} if final_ready and response_contract else {}),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
@@ -967,6 +988,7 @@ async def run_headless_darwin_turn(
                 **{key: None for key in OBSERVATION_KEYS
                    if (pending := recording.extra.get(key)) and state.iteration_count >= pending["act"]["iteration"]},
             })
+            pending_decline = None
         if required_check is None:
             return
         if edit_gate is not None:

@@ -3263,7 +3263,7 @@ main()
     assert (tmp_path / "checks").read_text() == "WRONG WRONG\nREADY WRONG\nREADY READY\n"
 
 
-@pytest.mark.parametrize("scenario", ["resume", "last-slot", "disabled"])
+@pytest.mark.parametrize("scenario", ["resume", "no-refocus", "last-slot", "last-attempt", "disabled"])
 def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_path, scenario):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -3279,6 +3279,7 @@ def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_pat
     provider = Script()
     decisions = []
     all_tools = {"read_file_lines", "patch_file", "run_command"}
+    continues = scenario in {"resume", "no-refocus"}
 
     def answer(body):
         messages = json.dumps(body["messages"])
@@ -3295,12 +3296,14 @@ def test_focused_edit_decline_reopens_ordinary_tools_with_remaining_work(tmp_pat
             assert names == {"patch_file"} and "Wairu reserved this decision" in messages
             decisions.append("decline")
             return "Final Answer: NEED_POLICY_VALUE. Read policy.txt to learn the intended value."
-        assert scenario == "resume" and names == all_tools and "VALUE_DIFFERS_FROM_POLICY" in messages
+        assert continues and "VALUE_DIFFERS_FROM_POLICY" in messages
         if decisions[-1] == "decline":
+            assert names == all_tools
             assert "NEED_POLICY_VALUE" in messages and "ordinary admitted tools are available again" in messages
             decisions.append("read-policy")
             return "read-policy", "read_file_lines", {"path": "policy.txt", "limit": 1}
         assert decisions[-1] == "read-policy" and "EXPECTED_VALUE=READY" in messages
+        assert names == ({"patch_file"} if scenario == "resume" else all_tools)
         decisions.append("repair")
         return "repair", "patch_file", {"path": "datum.txt", "old_string": "WRONG", "new_string": "READY"}
 
@@ -3313,13 +3316,12 @@ from wairu.sessions.darwin_recording import DarwinRecording
 save = DarwinRecording.checkpoint
 async def stop(self, *, extra, **options):
     await save(self, extra=extra, **options)
-    iterations = (extra.get('state') or {}).get('iterations', [])
-    if iterations and 'NEED_POLICY_VALUE' in (iterations[-1].get('observation') or {}).get('content', ''):
+    if extra.get('iteration') == int(os.environ['WAIRU_TEST_CUT_STEP']):
         os._exit(74)
 
 DarwinRecording.checkpoint = stop
 main()
-"""] if scenario == "resume" else CLI
+"""] if continues else CLI
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         if pythonpath := os.environ.get("PYTHONPATH"):
@@ -3327,23 +3329,35 @@ main()
         config = profile.read_text().replace("[agents.reflection]", '[agents.planning]\nmode = "on_failure"\n[agents.reflection]')
         if scenario == "last-slot":
             config = config.replace("headless_max_iterations = 6", "headless_max_iterations = 3")
+        if scenario == "last-attempt":
+            config = config.replace("headless_max_model_attempts = 12", "headless_max_model_attempts = 3")
         config += "headless_named_edit_focus_after = 1\n"
+        if scenario == "no-refocus":
+            config += "headless_named_edit_refocus_after_read = false\n"
         persona = ('\n[wairu.persona]\ndefault = "repair"\n[wairu.personas.repair]\n'
                    'system_prompt = "Repair the named file."\n'
                    f'tool_allow = {json.dumps(sorted(all_tools))}\n')
         off = "headless_named_edit_continue_after_decline = false\n"
         profile.write_text(config + (off if scenario == "disabled" else "") + persona)
+        env["WAIRU_TEST_CUT_STEP"] = "3"
         code, expired, output, error = replacement.invoke(launcher[0], [
             *launcher[1:], "--config", str(profile), "--engine", "darwin", "--output-format", "jsonl",
             "--require-edit", "datum.txt", "--require-check", f"{shlex.quote(sys.executable)} -B ../verify.py",
             "--allowed-tools", ",".join(sorted(all_tools)), "-p", "Repair datum.txt under the saved policy.",
         ], env, workspace, 65)
-        assert (code, expired) == (74 if scenario == "resume" else 9, False), (provider.failures, output, error)
+        assert (code, expired) == (74 if continues else 9, False), (provider.failures, output, error)
         assert decisions == ["seed", "initial-read", "decline"]
         assert (tmp_path / "checks").read_text() == "WRONG\n"
-        if scenario == "resume":
+        if continues:
             turn = next(row["turn_id"] for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
             profile.write_text(config + off + persona)
+            if scenario == "resume":
+                env["WAIRU_TEST_CUT_STEP"] = "4"
+                code, expired, output, error = replacement.invoke(launcher[0], [
+                    *launcher[1:], "--config", str(profile), "--resume-turn", turn, "--output-format", "jsonl",
+                ], env, workspace, 65)
+                assert (code, expired) == (74, False), (provider.failures, output, error)
+                assert decisions == ["seed", "initial-read", "decline", "read-policy"]
             result = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
             assert result.returncode == 0, (provider.failures, result.stdout, result.stderr)
             assert json.loads(result.stdout)["termination_reason"] == "verified_edits"

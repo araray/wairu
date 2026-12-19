@@ -14,6 +14,8 @@ from wairu.sessions.required_edits import (
 REPAIR_EVIDENCE_LIMIT = "headless_named_edit_repair_bytes"
 REPAIR_FOCUS_AFTER = "headless_named_edit_focus_after"
 REPAIR_FOCUS_CONTINUE = "headless_named_edit_continue_after_decline"
+REPAIR_FOCUS_RETURN = "headless_named_edit_refocus_after_read"
+FOCUSED_DECLINE = "focused_edit_decline"
 DEFAULT_REPAIR_EVIDENCE_BYTES = 1536
 MAX_REPAIR_EVIDENCE_BYTES = 16384
 
@@ -36,6 +38,13 @@ def continue_after_focused_decline(config, *, default=False):
     enabled = config.get(REPAIR_FOCUS_CONTINUE, default)
     if type(enabled) is not bool:
         raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_CONTINUE} must be a boolean.")
+    return enabled
+
+
+def refocus_after_repair_read(config, *, default=False):
+    enabled = config.get(REPAIR_FOCUS_RETURN, default)
+    if type(enabled) is not bool:
+        raise ValueError(f"[wairu.darwin].{REPAIR_FOCUS_RETURN} must be a boolean.")
     return enabled
 
 
