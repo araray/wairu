@@ -79,7 +79,7 @@ async def capture_recorded_turn(
         if worker is not None:
             from wairu.sessions.trace_catalog import index_worker_capture
 
-            await asyncio.to_thread(index_worker_capture, receipts, path, recorder, worker)
+            await index_worker_capture(receipts, path, recorder, worker)
         elif receipts.interactive:
             from wairu.sessions.trace_catalog import index_capture
 

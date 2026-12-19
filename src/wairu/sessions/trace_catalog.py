@@ -56,13 +56,14 @@ def index_capture(receipts, path, recorder):
         logger.warning("Could not index private turn trace (%s)", type(exc).__name__)
 
 
-def index_worker_capture(receipts, path, recorder, worker):
+async def index_worker_capture(receipts, path, recorder, worker):
     """Bind a worker capture to its original workspace, turn and admitted generation."""
     try:
         worker = _worker_scope(worker)
         run, device, inode = recorder.capture_identity()
         journal = receipts.journal
-        with journal.transaction(write=True) as db:
+
+        def write(db):
             row = db.execute("""
                 SELECT t.tail, o.body AS opening, e.body AS start FROM streams t
                 JOIN events o ON o.stream=t.id AND o.seq=1 AND o.kind='turn.opened'
@@ -85,6 +86,8 @@ def index_worker_capture(receipts, path, recorder, worker):
                 body={"path": str(Path(path).absolute()), "turn": receipts.id, "device": device, "inode": inode,
                       "worker": worker},
             )
+
+        await journal.commit_receipt(write)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
         logger.warning("Could not index private worker trace (%s)", type(exc).__name__)
 

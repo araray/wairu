@@ -1,5 +1,6 @@
 """Scope and disclosure regressions for the swarm receipt timeline."""
 
+import asyncio
 import json
 
 import pytest
@@ -185,7 +186,7 @@ def test_mixed_swarm_route_totals_keep_ledger_and_token_coverage_separate():
     assert report["routes"][None]["held"] is None
 
 
-def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(tmp_path):
+async def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(tmp_path, monkeypatch):
     from wairu.sessions.recorded_provider import _record
     from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
     from wairu.sessions.trace_catalog import index_worker_capture
@@ -231,13 +232,12 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     watch = SwarmTraceWatch(journal, workspace, batch, [1], watched.append)
     assert not watch.poll() and not watched
 
-    def capture(name, *, after, cursor, ordinal=1, register=True):
+    async def capture(name, *, after, cursor, ordinal=1):
         path = tmp_path / name
         header = {**worker_scope, "member": ordinal, "after": after}
         recorder = TraceRecorder(path, turn_id=stream, worker=header, provider_attempts=True)
         try:
-            if register:
-                index_worker_capture(worker.turn(0), path, recorder, header)
+            await index_worker_capture(worker.turn(0), path, recorder, header)
             with recorder.bind_context_sequences(None, None, model_start=(0, cursor)), recorder.attempt(0, 0, 0):
                 recorder._event(
                     "provider.observation", attempt=1, phase="resolved", provider="fixture",
@@ -248,9 +248,22 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
             recorder.close(0)
         return path
 
-    wrong_generation = capture("old-start.jsonl", after=1, cursor=2)
-    predates_capture = capture("old-cursor.jsonl", after=3, cursor=3)
-    valid = capture("fresh.jsonl", after=2, cursor=3)
+    writes = []
+    write_receipts = journal.write_receipts
+
+    def measure_write(**options):
+        writes.append(options)
+        return write_receipts(**options)
+
+    monkeypatch.setattr(journal, "write_receipts", measure_write)
+    with journal.batch_appends(8):
+        wrong_generation, wrong_member, predates_capture, valid = await asyncio.gather(
+            capture("old-start.jsonl", after=1, cursor=2),
+            capture("wrong-member.jsonl", after=2, cursor=3, ordinal=2),
+            capture("old-cursor.jsonl", after=3, cursor=3),
+            capture("fresh.jsonl", after=2, cursor=3),
+        )
+    assert len(writes) == 1
     assert not watch.poll(drain=True)
     sources = [row for row in watched if row["type"] == "watch.trace_state"]
     assert [row["path"] for row in sources] == [str(path) for path in (wrong_generation, predates_capture, valid)]
@@ -269,7 +282,6 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     assert [entry["provider_diagnostics"]["routes"][0]["http"]["exchanges"][0]["status_code"]
             for entry in report["worker_events"][1:]] == [429, 200]
     assert "private" not in json.dumps(report)
-    wrong_member = capture("wrong-member.jsonl", after=2, cursor=3, ordinal=2, register=False)
     with pytest.raises(ValueError, match="differs from the admitted turn"):
         inspect_swarm_timeline(journal, workspace, batch, captures=[wrong_member])
     with pytest.raises(ValueError, match="each worker capture once"):

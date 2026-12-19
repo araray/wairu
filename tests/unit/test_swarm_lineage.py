@@ -53,7 +53,7 @@ async def lineage(tmp_path):
     return journal, workspace, stable, source, successor
 
 
-def _capture(journal, worker, path):
+async def _capture(journal, worker, path):
     stream = worker.turn_id(0)
     scope = {"stream": stream, "workspace": worker.workspace, "parent": worker.parent, "category": "swarm-turn"}
     journal.append(**scope, expected_tail=0, command="open", kind="turn.opened",
@@ -65,7 +65,7 @@ def _capture(journal, worker, path):
     }
     recorder = TraceRecorder(path, turn_id=stream, provider_attempts=True, worker=worker_scope)
     try:
-        index_worker_capture(worker.turn(0), path, recorder, worker_scope)
+        await index_worker_capture(worker.turn(0), path, recorder, worker_scope)
         with recorder.bind_context_sequences(None, None, model_start=(0, 2)), recorder.attempt(0, 0, 0):
             recorder._event(
                 "provider.observation", attempt=1, phase="resolved", provider="fixture",
@@ -76,11 +76,11 @@ def _capture(journal, worker, path):
         recorder.close(0)
 
 
-def test_chain_keeps_reviewed_cursor_and_resolves_captures_per_batch(tmp_path, lineage):
+async def test_chain_keeps_reviewed_cursor_and_resolves_captures_per_batch(tmp_path, lineage):
     journal, workspace, stable, source, successor = lineage
     old, new = tmp_path / "old capture.jsonl", tmp_path / "new capture.jsonl"
-    _capture(journal, source, old)
-    _capture(journal, successor, new)
+    await _capture(journal, source, old)
+    await _capture(journal, successor, new)
     report = inspect_swarm_lineage(journal, workspace, stable, captures=[new, old])
     original, followed = report["positions"]
     assert report["head"] == f"{successor.batch}/1"
@@ -126,8 +126,8 @@ async def test_avui_opens_the_selected_worker_request_and_restores_the_timeline(
 
     journal, workspace, stable, source, successor = lineage
     first, next_path = tmp_path / "first.jsonl", tmp_path / "next.jsonl"
-    _capture(journal, source, first)
-    _capture(journal, successor, next_path)
+    await _capture(journal, source, first)
+    await _capture(journal, successor, next_path)
     report = inspect_swarm_lineage(journal, workspace, stable, recorded_captures=True)
     selected = len(report["captures"]) + sum(swarm_event_count(position) + 1 for position in report["positions"]) - 1
     monkeypatch.chdir(workspace)
