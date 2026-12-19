@@ -88,23 +88,36 @@ def test_large_matches_are_clipped_near_the_literal_and_page_budget(tmp_path):
 def test_native_lookup_recovers_exact_lines_behind_a_clipped_exchange(tmp_path):
     journal = SessionJournal(tmp_path)
     workspace, parent = "/checkout", "operator-thread"
-    filler = ["Café archive. " * 30] * 12
+    filler = ["Café archive. " * 12] * 12
     reference = "The approved value was 831 ms."
-    reply = "\n".join([*filler, "NAMED-ENTRY", *filler, reference, *filler])
+    reply = "\n".join([*filler, "NAMED-ENTRY", *filler, reference, *filler, "古" * 450])
     anchor = _turn(journal, workspace, parent, "Check old setting", reply)
     active = _turn(journal, workspace, parent, "What value did we approve?")
     admission = DialogueLookupPolicy(bytes=1024).record(parent)
     reader = dialogue_lookup_definition(journal, workspace, parent, before_turn=active, client=None, admission=admission)
     [entry] = asyncio.run(reader.handler(query="NAMED-ENTRY"))["exchanges"]
     assert entry["clipped"] and reference not in entry["assistant"]
-    assert entry["match_line"] == 17 and entry["line_count"] == 42
+    assert entry["match_line"] == 17 and entry["line_count"] == 43
     [reopened] = asyncio.run(reader.handler(turn_id=anchor))["exchanges"]
     assert reopened["clipped"] and reference not in reopened["assistant"]
     page = asyncio.run(reader.handler(turn_id=anchor, lines="30-30"))
     assert page["lines"] == [{"number": 30, "text": reference}]
     assert page["council_source"] == f"{anchor}@2:30-30"
+    partial = asyncio.run(reader.handler(turn_id=anchor, lines="28-34"))
+    assert partial["requested_end"] == 34
+    assert [row["number"] for row in partial["lines"]] == list(range(28, partial["next_line"]))
+    assert partial["council_source"] == f"{anchor}@2:28-{partial['next_line'] - 1}"
+    assert {"number": 30, "text": reference} in partial["lines"]
+    assert len(json.dumps(partial, ensure_ascii=False, separators=(",", ":")).encode()) < 1024
+    continued = asyncio.run(reader.handler(turn_id=anchor, lines=f"{partial['next_line']}-34"))
+    assert continued["lines"][0]["number"] == partial["next_line"]
+    oversized = asyncio.run(reader.handler(turn_id=anchor, lines="43-43"))
+    assert oversized["status"] == "line_too_large" and oversized["line"] == 43
+    third_version = dialogue_lookup_definition(
+        journal, workspace, parent, before_turn=active, client=None, admission={**admission, "version": 3},
+    )
     with pytest.raises(ValueError, match="display byte allowance"):
-        asyncio.run(reader.handler(turn_id=anchor, lines="5-16"))
+        asyncio.run(third_version.handler(turn_id=anchor, lines="28-34"))
     for version in (1, 2):
         previous = dialogue_lookup_definition(
             journal, workspace, parent, before_turn=active, client=None, admission={**admission, "version": version},

@@ -14893,6 +14893,8 @@ turn. A search result gives its turn ID, line count and the line of a
 literal match. If an exchange is clipped, the assistant can read a
 specific inclusive range with `turn_id` and `lines`, such as `30-32`.
 The range returns numbered text and the corresponding source selector.
+If the full range exceeds the page budget, a model read returns the
+complete lines that fit and a `next_line` cursor.
 Use `/history read TURN_ID --lines 30-32` to inspect the same source.
 
 The `[wairu.history]` settings `lookup`, `lookup_candidates`,

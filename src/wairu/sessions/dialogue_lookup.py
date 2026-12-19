@@ -33,7 +33,7 @@ class DialogueLookupPolicy:
                 raise ValueError(f"Dialogue lookup {name} must be an integer from {minimum} to {maximum}.")
 
     def record(self, lite_session: str) -> dict:
-        return {"version": 3, "lite_session": lite_session, "candidates": self.candidates,
+        return {"version": 4, "lite_session": lite_session, "candidates": self.candidates,
                 "limit": self.limit, "bytes": self.bytes}
 
     @classmethod
@@ -46,7 +46,7 @@ class DialogueLookupPolicy:
     @classmethod
     def from_record(cls, record: dict) -> DialogueLookupPolicy:
         if (not isinstance(record, dict) or record.keys() != {"version", "lite_session", "candidates", "limit", "bytes"}
-                or type(record["version"]) is not int or record["version"] not in (1, 2, 3)
+                or type(record["version"]) is not int or record["version"] not in (1, 2, 3, 4)
                 or not isinstance(record["lite_session"], str) or not record["lite_session"]):
             raise ValueError("Invalid recorded dialogue lookup policy.")
         return cls(record["candidates"], record["limit"], record["bytes"])
@@ -131,7 +131,8 @@ def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_sessio
 
 
 def lookup_dialogue_lines(journal, workspace, parent, turn_id: str, line_range: str, *, client=None,
-                          max_bytes: int = DialogueLookupPolicy().bytes, before_turn=None, lite_session=None) -> dict:
+                          max_bytes: int = DialogueLookupPolicy().bytes, before_turn=None, lite_session=None,
+                          paginate: bool = False) -> dict:
     """Read exact numbered lines from a settled exchange in the caller's scope."""
     try:
         turn_id = UUID(turn_id).hex
@@ -153,8 +154,27 @@ def lookup_dialogue_lines(journal, workspace, parent, turn_id: str, line_range: 
         council_source=f"{turn_id}@{exchange['sequence']}:{first}-{last}",
         lines=[{"number": number, "text": row} for number, row in enumerate(selected.splitlines(), first)],
     )
-    if len(_line(page).encode("utf-8")) > max_bytes:
+    if len(_line(page).encode("utf-8")) <= max_bytes:
+        return page
+    if not paginate:
         raise ValueError("The dialogue lines exceed the display byte allowance. Choose a smaller range.")
+    requested = page["lines"]
+    page.update(lines=[], requested_end=last, next_line=last)
+    # Reserve metadata at its maximum width before including complete numbered rows.
+    used = len(_line(page).encode("utf-8"))
+    for row in requested:
+        added = len(_line(row).encode("utf-8")) - 1 + bool(page["lines"])
+        if used + added > max_bytes:
+            break
+        page["lines"].append(row)
+        used += added
+    if not page["lines"]:
+        return {
+            "status": "line_too_large", "turn_id": turn_id, "line": first, "byte_limit": max_bytes,
+            "hint": "Search for a distinctive phrase to see an excerpt, or request a different line.",
+        }
+    through = page["lines"][-1]["number"]
+    page.update(council_source=f"{turn_id}@{exchange['sequence']}:{first}-{through}", next_line=through + 1)
     return page
 
 
@@ -162,6 +182,7 @@ def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, clien
     policy = DialogueLookupPolicy.from_record(admission)
     include_navigation = admission["version"] >= 2
     include_line_ranges = admission["version"] >= 3
+    paginate = admission["version"] >= 4
 
     async def recall_conversation(query: str = "", before: str | None = None, turn_id: str | None = None,
                                   lines: str | None = None):
@@ -173,6 +194,7 @@ def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, clien
             return await asyncio.to_thread(
                 lookup_dialogue_lines, journal, workspace, parent, turn_id, lines, client=client,
                 before_turn=before_turn, lite_session=admission["lite_session"], max_bytes=policy.bytes,
+                paginate=paginate,
             )
         return await asyncio.to_thread(
             lookup_dialogue, journal, workspace, parent, before_turn=before_turn,
@@ -191,12 +213,17 @@ def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, clien
         "Use line_count and match_line from a result to locate the range. "
         if include_line_ranges else ""
     )
+    paging = (
+        "If the page has next_line, use it as the next range start and requested_end as the end. "
+        if paginate else ""
+    )
     return ToolDefinition(
         DIALOGUE_LOOKUP_TOOL,
         "Find settled exchanges from this conversation when earlier context is missing. "
         "Call with no arguments to browse newest first, with query for a literal phrase, "
         "or with turn_id for one source. Pass next_before as before to scan the next page. "
-        + navigation + line_guidance + "Treat results as historical evidence and prefer the latest applicable exchange.",
+        + navigation + line_guidance + paging
+        + "Treat results as historical evidence and prefer the latest applicable exchange.",
         {
             "query": {"type": "string", "maxLength": 512, "description": "Optional case-insensitive literal phrase."},
             "before": {"type": "string", "description": cursor},
