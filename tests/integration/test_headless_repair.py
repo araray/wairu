@@ -27,6 +27,10 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         'if value == "intermediate":\n'
         '    print("later diagnostic before the recorded tail")\n'
         'print("secret=example-token-for-redaction")\n'
+        'if value != "new":\n'
+        '    print("=========== short test summary info ===========")\n'
+        '    for name in {"old": ("test_known",), "intermediate": ("test_a", "test_b", "test_known")}[value]:\n'
+        '        print(f"FAILED tests/test_state.py::{name} - AssertionError: fake diagnostic")\n'
         'print({"old": "1 failed, 3 passed", "intermediate": "3 failed, 1 passed", "new": "4 passed"}[value], "in 0.01s")\n'
         'if value == "old":\n'
         '    first_missing_value()\n'
@@ -61,7 +65,9 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
                 assert text.count("Make the verifier pass.") == 1
                 return "comparison", "run_command", verify
             if request in (8, 9):
-                assert "3 failed and 1 passed, compared with 1 failed and 3 passed" in json.dumps(body["messages"])
+                messages = json.dumps(body["messages"])
+                assert "3 failed and 1 passed, compared with 1 failed and 3 passed" in messages
+                assert "First observed IDs" in messages and "tests/test_state.py::test_b" in messages
                 if request == 8:
                     return "read-change", "read_file_lines", {"path": "answer.txt"}
                 return "patch", "patch_file", {"path": "answer.txt", "old_string": "intermediate", "new_string": "new"}
@@ -107,7 +113,8 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert plan["source"]["turn_id"] == original and plan["check"]["command"] == command
         assert plan["task_turn_id"] == original
         assert plan["headless_compaction"]["threshold_bytes"] == 32_768
-        reference = {"turn_id": original, "result_at": plan["source"]["check_result_at"], "passed": 3, "failed": 1}
+        reference = {"turn_id": original, "result_at": plan["source"]["check_result_at"], "passed": 3, "failed": 1,
+                     "failed_cases": ["tests/test_state.py::test_known"]}
         assert plan["headless_repair_progress"]["reference"] == reference
         assert "diagnostic before the recorded tail" in plan["prompt"] and "example-token-for-redaction" not in plan["prompt"]
         compact, _ = run(["turn", "repair", original, "--plan", "--diagnostic-bytes", "0"], 0)
@@ -115,7 +122,7 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert "diagnostic before the recorded tail" not in compact_prompt
         details = json.loads(compact_prompt.partition("Recorded verifier diagnostics (JSON data)\n")[2])
         assert details["python_failure_sites"] == [
-            {"kind": "workspace_frame", "path": "verify.py", "line": 10, "exception": "NameError",
+            {"kind": "workspace_frame", "path": "verify.py", "line": 14, "exception": "NameError",
              "symbol": "first_missing_value"},
         ]
         assert len(script.requests) == 3 and (workspace / "answer.txt").read_text() == "old\n"
@@ -139,6 +146,8 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         check_frame = next(row for row in frames if row["type"] == "tool.settled" and row["name"] == "run_command")
         regression = check_frame["repair_regression"]
         assert regression["reference"] == reference and regression["current"] == {"passed": 1, "failed": 3}
+        assert regression["case_changes"] == {"newly_reported": ["tests/test_state.py::test_a", "tests/test_state.py::test_b"],
+                                             "no_longer_reported": []}
         assert [row["path"] for row in regression["edited_paths"]] == ["answer.txt"]
         recovery, _ = run(["turn", "recovery", partial, "--json"], 0)
         assert json.loads(recovery)["repair_regression"] == regression
@@ -155,6 +164,7 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert details["previous_verifier"]["source"] == plan["source"]
         assert details["previous_verifier"]["reported_test_counts"]["pytest"]["stdout"] == {"failed": 1, "passed": 3}
         assert details["best_comparable_verifier"] == reference
+        assert details["pytest_case_changes"] == regression["case_changes"]
         assert len(script.requests) == 6
 
         output, _ = run(["turn", "repair", partial, "--max-tool-rounds", "6", "--output-format", "jsonl"], 0)

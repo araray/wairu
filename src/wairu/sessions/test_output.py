@@ -13,8 +13,10 @@ from wairu.sessions.local_process import (
     valid_output_tail_lines,
 )
 from wairu.sessions.pytest_output import (
+    PYTEST_FAILED_CASES,
     PYTEST_FAILURE_DETAILS,
     PYTEST_SUMMARY_OUTCOMES,
+    captured_pytest_failed_cases,
     captured_pytest_failure_details,
     pytest_output_rows,
     pytest_summary_counts,
@@ -319,7 +321,7 @@ def _summary_counts(payload: dict, *, test_policy: ShellTestPolicy) -> dict:
 
 
 def retain_test_observations(
-    payload: dict, captured: dict, *, capture_pytest_failures: bool = False,
+    payload: dict, captured: dict, *, capture_pytest_failures: bool = False, capture_pytest_cases: bool = False,
     test_policy: ShellTestPolicy = ShellTestPolicy.STANDARD,
 ) -> dict:
     """Retain counts missing from the preview and bounded failure identities."""
@@ -343,6 +345,9 @@ def retain_test_observations(
     if capture_pytest_failures and payload.get("returncode") in (1, 2):
         if details := captured_pytest_failure_details(output):
             evidence[PYTEST_FAILURE_DETAILS] = details
+    if capture_pytest_cases and payload.get("returncode") == 1:
+        if cases := captured_pytest_failed_cases(output):
+            evidence[PYTEST_FAILED_CASES] = cases
     return {**payload, **evidence} if evidence else payload
 
 

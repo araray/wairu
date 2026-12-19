@@ -1,11 +1,13 @@
 """Compare observable pytest outcomes within the same recorded repair lineage."""
 
+import json
 from pathlib import Path
 from uuid import UUID
 
+from wairu.sessions.pytest_output import PYTEST_FAILED_CASES, valid_pytest_failed_cases
 from wairu.sessions.test_output import observed_test_output
 
-REPAIR_PROGRESS_VERSION = 1
+REPAIR_PROGRESS_VERSION = 2
 REGRESSION_FIELD = "repair_regression"
 _MAX_CHANGED_PATHS = 8
 
@@ -39,18 +41,30 @@ def _pytest_counts(envelope):
     return {"passed": passed, "failed": failed}
 
 
-def pytest_reference(turn_id, result_at, envelope):
-    if counts := _pytest_counts(envelope):
-        return {"turn_id": turn_id, "result_at": result_at, **counts}
+def pytest_observation(envelope, *, include_cases=False):
+    counts = _pytest_counts(envelope)
+    if counts and include_cases:
+        cases = envelope["result"].get(PYTEST_FAILED_CASES) if counts["failed"] else []
+        if valid_pytest_failed_cases(cases, counts["failed"]):
+            counts["failed_cases"] = cases
+    return counts
+
+
+def pytest_reference(turn_id, result_at, envelope, *, include_cases=False):
+    if observations := pytest_observation(envelope, include_cases=include_cases):
+        return {"turn_id": turn_id, "result_at": result_at, **observations}
     return None
 
 
-def valid_pytest_reference(ref):
-    if (not isinstance(ref, dict) or ref.keys() != {"turn_id", "result_at", "passed", "failed"}
+def valid_pytest_reference(ref, *, include_cases=False):
+    required = {"turn_id", "result_at", "passed", "failed"}
+    fields = required | ({"failed_cases"} if include_cases else set())
+    if (not isinstance(ref, dict) or not required <= ref.keys() <= fields
             or not isinstance(turn_id := ref["turn_id"], str) or len(turn_id) != 32
             or type(ref["result_at"]) is not int or not 0 < ref["result_at"] < 2**63
             or any(type(ref[key]) is not int or not 0 <= ref[key] < 10**7 for key in ("passed", "failed"))
-            or ref["passed"] + ref["failed"] == 0):
+            or ref["passed"] + ref["failed"] == 0
+            or ("failed_cases" in ref and not valid_pytest_failed_cases(ref["failed_cases"], ref["failed"]))):
         return False
     try:
         return UUID(turn_id).hex == turn_id
@@ -66,14 +80,27 @@ def prefer_reference(current, candidate):
         return candidate
     if (current["passed"] + current["failed"] == candidate["passed"] + candidate["failed"]
             and current["failed"] >= candidate["failed"]):
+        if current["failed"] == candidate["failed"] and "failed_cases" in current and "failed_cases" not in candidate:
+            return current
         return candidate
     return current
 
 
 def valid_repair_progress(policy):
     return (isinstance(policy, dict) and policy.keys() == {"version", "reference"}
-            and type(policy["version"]) is int and policy["version"] == REPAIR_PROGRESS_VERSION
-            and (policy["reference"] is None or valid_pytest_reference(policy["reference"])))
+            and type(policy["version"]) is int and policy["version"] in (1, REPAIR_PROGRESS_VERSION)
+            and (policy["reference"] is None or valid_pytest_reference(
+                policy["reference"], include_cases=policy["version"] >= 2,
+            )))
+
+
+def pytest_case_changes(reference, current):
+    """Compare observed failure IDs only when both reports enumerate every failure."""
+    if ("failed_cases" not in (reference or {}) or "failed_cases" not in (current or {})
+            or reference["passed"] + reference["failed"] != current["passed"] + current["failed"]):
+        return None
+    previous, latest = set(reference["failed_cases"]), set(current["failed_cases"])
+    return {"newly_reported": sorted(latest - previous), "no_longer_reported": sorted(previous - latest)}
 
 
 def _settled_checks(turn, step):
@@ -120,21 +147,25 @@ def repair_regression(turn, step, call, payload):
     if (not (policy := turn.opened.get("headless_repair_progress"))
             or len(turn.steps.get(step, {}).get("calls", ())) != 1 or not matches_turn_verifier_call(turn, step, call)):
         return None
-    current = _pytest_counts({"success": True, "result": payload})
-    if not current:
+    include_cases = policy["version"] >= 2
+    observed = pytest_observation({"success": True, "result": payload}, include_cases=include_cases)
+    if not observed:
         return None
+    current = {key: observed[key] for key in ("passed", "failed")}
     total = current["passed"] + current["failed"]
     reference = policy["reference"]
     if reference and reference["passed"] + reference["failed"] != total:
         reference = None
     for sequence, saved in _settled_checks(turn, step):
-        prior = pytest_reference(turn.id, sequence, saved)
+        prior = pytest_reference(turn.id, sequence, saved, include_cases=include_cases)
         if prior and prior["passed"] + prior["failed"] == total:
             reference = prefer_reference(reference, prior)
-    if not reference or current["failed"] <= reference["failed"]:
+    changes = pytest_case_changes(reference, observed) if include_cases else None
+    if not reference or (current["failed"] <= reference["failed"] and not (changes and changes["newly_reported"])):
         return None
-    return {"basis": "reported_pytest_counts", "reference": reference, "current": current,
-            "edited_paths": _changed_paths(turn, step, reference)}
+    return {"basis": "reported_pytest_cases" if changes else "reported_pytest_counts",
+            "reference": reference, "current": current, "edited_paths": _changed_paths(turn, step, reference),
+            **({"case_changes": changes} if changes else {})}
 
 
 def latest_repair_regression(turn, step):
@@ -152,6 +183,10 @@ def regression_guidance(regression, *, tools_allowed):
         f"compared with {previous['failed']} failed and {previous['passed']} passed on an earlier check. "
         "These are observed totals. Report the current failing result."
     )
+    if cases := regression.get("case_changes", {}).get("newly_reported"):
+        message += (f" The comparison identified {len(cases)} newly reported failed case(s). "
+                    "Prioritize the recorded case IDs. "
+                    f"First observed IDs (JSON data): {json.dumps(cases[:4])}.")
     if tools_allowed:
         focus = ("Inspect the verified edits listed in the feedback and the newly failing behavior."
                  if regression["edited_paths"] else "Inspect the current implementation and the failing behavior.")

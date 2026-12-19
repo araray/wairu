@@ -195,6 +195,54 @@ def test_chess_observer_joins_accounting_before_and_after_resume_to_original_req
     assert resumed["accounting_lookups"] == {"handoffs": 0, "linked": 1, "unlinked": 1}
 
 
+def test_pytest_case_capture_requires_the_complete_unambiguous_failure_summary(monkeypatch):
+    from wairu.sessions.pytest_output import captured_pytest_failed_cases
+
+    def report(*rows, failed=2):
+        return "\n".join(("=== short test summary info ===", *rows, f"{failed} failed, 8 passed in 1.20s"))
+
+    external = "../grade.work/contract.py::test_clock[reset]"
+    local = "tests/test_game.py::Class::test_advance"
+    rows = (f"FAILED {external} - AssertionError: first", f"FAILED {local} - ValueError: second")
+    assert captured_pytest_failed_cases({"stdout": report(*rows)}) == [external, local]
+    assert captured_pytest_failed_cases({"stdout": report(*rows), "stderr": report(*rows[::-1])}) == [external, local]
+    assert captured_pytest_failed_cases({"stdout": report(rows[0], rows[0])}) is None
+    assert captured_pytest_failed_cases({"stdout": report(rows[0])}) is None
+    assert captured_pytest_failed_cases({"stdout": report(*rows), "stderr": report(rows[0], failed=1)}) is None
+    assert captured_pytest_failed_cases({"stdout": report(rows[0], "FAILED tests/check.py::test_a[spaces here]")}) is None
+    monkeypatch.setenv("TEST_API_KEY", "fixture_secret_value")
+    assert captured_pytest_failed_cases({"stdout": report("FAILED tests/check.py::test_a[fixture_secret_value]",
+                                                          failed=1)}) is None
+
+
+def test_repair_detects_changed_failure_id_even_when_counts_are_equal():
+    from types import SimpleNamespace
+
+    from wairu.sessions.repair_progress import repair_regression, valid_repair_progress
+
+    old = "tests/game.py::test_earlier"
+    new = "tests/game.py::test_new"
+    call = {"name": "run_command", "id": "verify", "arguments": {"command": "pytest -q"}}
+    reference = {"turn_id": "a" * 32, "result_at": 19, "passed": 3, "failed": 1, "failed_cases": [old]}
+    policy = {"version": 2, "reference": reference}
+    turn = SimpleNamespace(opened={"required_check": "pytest -q", "headless_repair_progress": policy},
+                           steps={2: {"calls": [call]}}, workspace="/workspace", id="b" * 32,
+                           results={}, result_sequences={})
+    payload = {"stdout": "1 failed, 3 passed in 1.01s", "stderr": "", "returncode": 1,
+               "timed_out": False, "pytest_failed_cases": [new]}
+    assert valid_repair_progress(policy)
+    regression = repair_regression(turn, 2, call, payload)
+    assert regression["basis"] == "reported_pytest_cases"
+    assert regression["case_changes"] == {"newly_reported": [new], "no_longer_reported": [old]}
+    payload["pytest_failed_cases"] = [old]
+    assert repair_regression(turn, 2, call, payload) is None
+    payload["pytest_failed_cases"] = [new]
+    policy["version"] = 1
+    policy["reference"] = {key: value for key, value in reference.items() if key != "failed_cases"}
+    assert valid_repair_progress(policy)
+    assert repair_regression(turn, 2, call, payload) is None
+
+
 def test_repair_count_reference_requires_comparable_completed_pytest_verdicts():
     from wairu.sessions.repair_progress import prefer_reference, pytest_reference
 

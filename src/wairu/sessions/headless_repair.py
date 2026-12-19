@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from wairu.sessions.pytest_output import valid_pytest_failure_details
-from wairu.sessions.repair_progress import REPAIR_PROGRESS_VERSION, prefer_reference, pytest_reference
+from wairu.sessions.repair_progress import REPAIR_PROGRESS_VERSION, prefer_reference, pytest_case_changes, pytest_reference
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, ArtifactExpired
 
@@ -87,7 +87,8 @@ def require_repair_source_in(db, receipt, opening):
     if expected != source or not _same_contract(opening, previous.opened, previous.closed):
         raise ValueError("The repair launch differs from its recorded verifier or route.")
     if policy := opening.get("headless_repair_progress"):
-        _, _, _, best = _task_ancestry(db, previous.workspace, source, previous.opened, envelope)
+        _, _, _, best = _task_ancestry(db, previous.workspace, source, previous.opened, envelope,
+                                      include_cases=policy["version"] >= 2)
         if policy["reference"] != best:
             raise ValueError("The repair comparison differs from its recorded verifier results.")
 
@@ -106,12 +107,12 @@ def _clean(text: str) -> str:
     return redact_known_secrets(redact(text))
 
 
-def _task_ancestry(db, workspace, source, opening, envelope):
+def _task_ancestry(db, workspace, source, opening, envelope, *, include_cases):
     """Read the initial task and comparison results using scoped event positions."""
     turn_id = source["turn_id"]
     seen = {turn_id}
     comparison = None
-    reference = pytest_reference(turn_id, source["check_result_at"], envelope)
+    reference = pytest_reference(turn_id, source["check_result_at"], envelope, include_cases=include_cases)
     while (link := opening.get("headless_repair_source")) is not None:
         if not valid_repair_source(link) or link["turn_id"] in seen:
             raise ValueError("Invalid repair ancestry in this workspace.")
@@ -135,8 +136,10 @@ def _task_ancestry(db, workspace, source, opening, envelope):
                                     events[link["check_result_at"]])
         if comparison is None:
             comparison = link, verified
-        if candidate := pytest_reference(turn_id, link["check_result_at"], verified):
-            if reference is None or candidate["failed"] < reference["failed"]:
+        if candidate := pytest_reference(turn_id, link["check_result_at"], verified, include_cases=include_cases):
+            if (reference is None or candidate["failed"] < reference["failed"]
+                    or (candidate["failed"] == reference["failed"]
+                        and "failed_cases" in candidate and "failed_cases" not in reference)):
                 reference = prefer_reference(reference, candidate)
         opening = parent
     return turn_id, opening["prompt"], comparison, reference
@@ -216,7 +219,9 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         db.execute("BEGIN")
         previous.load_in(db)
         source, check, envelope = _closed_failure(db, previous)
-        task_turn_id, task, comparison, best = _task_ancestry(db, workspace, source, previous.opened, envelope)
+        task_turn_id, task, comparison, best = _task_ancestry(
+            db, workspace, source, previous.opened, envelope, include_cases=True,
+        )
         artifacts = {row["stream"]: row for number, row in previous.output_receipts()
                      if number == source["check_result_at"] and row["stream"] in ("stdout", "stderr")}
 
@@ -235,8 +240,13 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
                           for runner, streams in counts.items() if runner in older}
             if shared := {runner: streams for runner, streams in comparable.items() if streams}:
                 diagnostics["previous_verifier"] = {"source": comparison[0], "reported_test_counts": shared}
+    observed = pytest_reference(source["turn_id"], source["check_result_at"], envelope, include_cases=True)
+    if observed and "failed_cases" in observed:
+        diagnostics["pytest_failed_cases"] = observed["failed_cases"]
     if regression_feedback and best is not None and best["turn_id"] != source["turn_id"]:
         diagnostics["best_comparable_verifier"] = best
+        if changes := pytest_case_changes(best, observed):
+            diagnostics["pytest_case_changes"] = changes
     if valid_pytest_failure_details(details := payload.get("pytest_failure_details")):
         diagnostics["pytest"] = {
             "failures": [{**row, "test": _clean(row["test"])} for row in details["failures"]],

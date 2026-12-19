@@ -76,7 +76,7 @@ class ForegroundCommand:
                  capture_output=None, spill_minimum=None, capture_test_counts=False, capture_pytest_failures=False,
                  test_policy=ShellTestPolicy.STANDARD, defer_supervisor=False, verifier_edit_plan=None,
                  spec_verifier_item=None, require_attachment=False, absolute_deadline=None, workspace_shell=None,
-                 python_verifier_diagnostics=None):
+                 python_verifier_diagnostics=None, capture_pytest_cases=False):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
@@ -87,6 +87,7 @@ class ForegroundCommand:
         self.spill_minimum = spill_minimum
         self.capture_test_counts = capture_test_counts
         self.capture_pytest_failures = capture_pytest_failures
+        self.capture_pytest_cases = capture_pytest_cases
         self.test_policy = test_policy
         self.defer_supervisor = defer_supervisor
         self.verifier_edit_plan = verifier_edit_plan
@@ -198,7 +199,7 @@ class ForegroundCommand:
         require_test_evidence = state.get("attachment_required") is True and result["returncode"] == 0
         returncode = result["returncode"]
         python_diagnostics = self.python_verifier_diagnostics if type(returncode) is int and returncode > 0 else None
-        if (self.capture_test_counts or require_test_evidence or python_diagnostics) and status == "exited":
+        if (self.capture_test_counts or require_test_evidence or python_diagnostics or self.capture_pytest_cases) and status == "exited":
             from wairu.sessions.test_output import TEST_TAIL_BYTES, retain_test_observations, test_prefix_text, test_tail_text
 
             tails = {}
@@ -218,6 +219,7 @@ class ForegroundCommand:
                     tails[stream] = test_tail_text(data, page["offset"])
             result = retain_test_observations(
                 result, tails, capture_pytest_failures=self.capture_pytest_failures,
+                capture_pytest_cases=self.capture_pytest_cases,
                 test_policy=self.test_policy,
             )
             if python_diagnostics:

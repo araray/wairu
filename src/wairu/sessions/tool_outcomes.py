@@ -948,6 +948,11 @@ def shell_result_summary(tool_name: str, execution: dict) -> dict:
             summary["python_failure_sites"] = sites
     if regression := payload.get("repair_regression"):
         summary["repair_regression"] = regression
+    if isinstance(cases := payload.get("pytest_failed_cases"), list) and cases:
+        from wairu.sessions.pytest_output import valid_pytest_failed_cases
+
+        if valid_pytest_failed_cases(cases, len(cases)):
+            summary["pytest_failed_cases"] = cases
     outputs = execution.get("output_artifacts")
     if isinstance(outputs, dict):
         fields = ("artifact_id", "observed_bytes", "retained_bytes", "gap")

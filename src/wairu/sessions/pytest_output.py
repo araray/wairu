@@ -4,10 +4,12 @@ import json
 import re
 import shlex
 
+from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_outcomes import shell_exit_details
 
 PYTEST_TAIL_CHARS = 64 * 1024
 PYTEST_FAILURE_DETAILS = "pytest_failure_details"
+PYTEST_FAILED_CASES = "pytest_failed_cases"
 PYTEST_COLLECTION_FINGERPRINTS = "pytest_collection_fingerprints"
 PYTEST_TARGET_FAILURE = "pytest_target_failure"
 _ELAPSED = "<elapsed>"
@@ -36,6 +38,10 @@ _NODE_MEMBERS = r"(?:::[A-Za-z0-9_]+)+"
 _NODE_PARAM = r"\[[A-Za-z0-9_.:+,@%=-]+\]"
 _NODE = re.compile(rf"{_NODE_FILE}(?:{_NODE_MEMBERS}(?:{_NODE_PARAM})?)?\Z")
 _NODE_LIMIT = 200
+_EXACT_NODE_FILE = r"(?:\.\./)*(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.py"
+_EXACT_NODE = re.compile(rf"{_EXACT_NODE_FILE}{_NODE_MEMBERS}(?:{_NODE_PARAM})?\Z")
+_SUMMARY_HEADER = re.compile(r"=+ short test summary info =+\Z")
+MAX_PYTEST_FAILED_CASES = 32
 _EXCEPTIONS = frozenset({
     "AssertionError", "AttributeError", "ImportError", "KeyError", "ModuleNotFoundError",
     "RuntimeError", "SyntaxError", "TypeError", "ValueError",
@@ -92,6 +98,55 @@ def pytest_failure_rows(output: str) -> list[dict[str, str]]:
         if len(failures) == _FAILURE_ROW_LIMIT:
             break
     return list(failures.values())
+
+
+def valid_pytest_failed_cases(cases, count):
+    return (type(count) is int and 0 <= count <= MAX_PYTEST_FAILED_CASES
+            and isinstance(cases, list) and len(cases) == count
+            and all(isinstance(node, str) and len(node) <= _NODE_LIMIT and _EXACT_NODE.fullmatch(node)
+                    and redact_known_secrets(node) == node for node in cases)
+            and cases == sorted(set(cases)))
+
+
+def pytest_verifier_case_fields(protocol):
+    enabled = protocol.get("pytest_verifier_cases", True)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.protocol].pytest_verifier_cases must be a boolean.")
+    return {"pytest_verifier_cases": True} if enabled else {}
+
+
+def observes_pytest_verifier_cases(turn, step, call):
+    from wairu.sessions.required_check import matches_turn_verifier_call
+
+    return turn.opened.get("pytest_verifier_cases") is True and matches_turn_verifier_call(turn, step, call)
+
+
+def captured_pytest_failed_cases(output):
+    """Read all failed IDs from an intact short summary, or leave the comparison unavailable."""
+    from llmcore.bridge.redact import redact
+
+    candidates = []
+    for stream in ("stdout", "stderr"):
+        text = output.get(stream)
+        if not isinstance(text, str) or not (counts := pytest_summary_counts(text)):
+            continue
+        failed = counts.get("failed", 0)
+        if not counts.keys() <= {"failed", "passed"} or not 1 <= failed <= MAX_PYTEST_FAILED_CASES:
+            return None
+        lines = _ANSI.sub("", text[-PYTEST_TAIL_CHARS:]).rstrip().splitlines()
+        header = next((i for i in range(len(lines) - 2, -1, -1) if _SUMMARY_HEADER.fullmatch(lines[i])), None)
+        if header is None:
+            return None
+        rows = lines[header + 1:-1]
+        if len(rows) != failed or any(not row.startswith("FAILED ") for row in rows):
+            return None
+        cases = sorted(row.removeprefix("FAILED ").partition(" - ")[0] for row in rows)
+        if not valid_pytest_failed_cases(cases, failed) or any(redact(node) != node for node in cases):
+            return None
+        candidates.append(cases)
+    if candidates and all(cases == candidates[0] for cases in candidates[1:]):
+        return candidates[0]
+    return None
 
 
 def stable_pytest_collection_output(output: str) -> str | None:

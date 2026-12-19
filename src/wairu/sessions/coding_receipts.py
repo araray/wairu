@@ -1079,12 +1079,11 @@ class CodingReceipts(JournalWriter):
                 body["keep_verifier_attached"] is not True or body.get("supervise_required_check") is not True
             ):
                 raise ValueError("An attached verifier requires recorded supervision")
-            if "python_verifier_sites" in body and (
-                body["python_verifier_sites"] is not True or self.stream_category != "coding"
-                or version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
-                or not valid_check_command(body.get("required_check"))
-            ):
-                raise ValueError("Python failure sites require a recorded verifier")
+            for diagnostic in {"python_verifier_sites", "pytest_verifier_cases"} & body.keys():
+                if (body[diagnostic] is not True or self.stream_category != "coding"
+                        or version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
+                        or not valid_check_command(body.get("required_check"))):
+                    raise ValueError(f"{diagnostic} requires a recorded verifier")
             if "reserved_check_guidance" in body and (
                 version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
             ):
@@ -3565,6 +3564,17 @@ class CodingReceipts(JournalWriter):
                     or not valid_python_failure_sites(payload["python_failure_sites"])
                 ):
                     raise ValueError("Python failure sites lack a settled failed native verifier result")
+            if isinstance(payload := result.get("result"), dict) and "pytest_failed_cases" in payload:
+                from wairu.sessions.pytest_output import observes_pytest_verifier_cases
+                from wairu.sessions.repair_progress import pytest_observation
+
+                call = next((row for row in self.steps[body["step"]]["calls"] if row["id"] == result["call_id"]), None)
+                observation = pytest_observation(result, include_cases=True)
+                if (call is None or not observes_pytest_verifier_cases(self, body["step"], call)
+                        or body.get("executed") is not True or body.get("pending") is not None or key in self.results
+                        or ("shell_completion" not in body and (not foreground_job or payload.get("status") != "exited"))
+                        or payload.get("returncode") != 1 or not observation or "failed_cases" not in observation):
+                    raise ValueError("Pytest case identities require a settled failed native verifier result")
             if isinstance(payload := result.get("result"), dict) and "repair_regression" in payload:
                 from wairu.sessions.repair_progress import repair_regression
 

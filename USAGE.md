@@ -15448,8 +15448,12 @@ Repair uses the best comparable pytest result in its recorded chain as
 a reference. When the exact verifier reports more failures on the same
 total of completed cases, Wairu highlights the regression and any
 verified edits made in the current turn since the reference. That
-guidance stays active until another required check settles. The figures
-describe reported counts. `wairu turn recovery TURN_ID` shows the
+guidance stays active until another required check settles. When both
+pytest summaries identify every failed case, Wairu also reports newly
+failed IDs and earlier IDs absent from the current failure list. A
+changed set can trigger guidance even with the same number of failures.
+Set `[wairu.protocol].pytest_verifier_cases = false` to stop collecting
+case IDs on new required checks. `wairu turn recovery TURN_ID` shows the
 comparison, and JSONL tool results carry its journal coordinates. Set
 `[wairu.protocol].repair_regression_feedback = false` for new repairs
 to disable it.

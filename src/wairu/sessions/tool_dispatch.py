@@ -10458,6 +10458,7 @@ class ToolDispatcher:
         from wairu.sessions.local_process import valid_output_tail_lines
         from wairu.sessions.process_jobs import DEFAULT_FOREGROUND_START_RETRIES, START_GRACE
         from wairu.sessions.python_failure_sites import python_verifier_diagnostics
+        from wairu.sessions.pytest_output import observes_pytest_verifier_cases
 
         tail_lines = call["arguments"].get("output_tail_lines", 0)
         key = receipts.call_key(step, call["id"])
@@ -10519,6 +10520,7 @@ class ToolDispatcher:
             require_attachment=require_attachment,
             workspace_shell=shell.workspace_shell,
             python_verifier_diagnostics=python_verifier_diagnostics(receipts, step, call, shell.allowed_dirs),
+            capture_pytest_cases=observes_pytest_verifier_cases(receipts, step, call),
         )
 
     @staticmethod
@@ -10653,6 +10655,7 @@ class ToolDispatcher:
         )
         from wairu.sessions.shell_recovery import local_shell_proof
         from wairu.sessions.python_failure_sites import python_verifier_diagnostics
+        from wairu.sessions.pytest_output import observes_pytest_verifier_cases
         from wairu.sessions.test_output import CapturedTestTails, retain_test_observations
 
         if not _is_builtin_shell(tool):
@@ -10682,6 +10685,7 @@ class ToolDispatcher:
                 tails = captured.text()
                 payload = retain_test_observations(
                     payload, tails, capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
+                    capture_pytest_cases=capture_pytest_cases,
                     test_policy=shell_test_summary_policy(policy),
                 )
                 if python_diagnostics:
@@ -10729,8 +10733,10 @@ class ToolDispatcher:
         call = {"name": "run_command", "id": call_id, "arguments": arguments}
         python_diagnostics = (python_verifier_diagnostics(receipts, step, call, tool.handler.__self__.allowed_dirs)
                               if workspace_matches else None)
+        capture_pytest_cases = workspace_matches and observes_pytest_verifier_cases(receipts, step, call)
         captured = (CapturedTestTails(capture_prefix=bool(python_diagnostics))
-                    if eligible and (policy in CAPTURED_TEST_COUNTS_POLICIES or python_diagnostics) else None)
+                    if eligible and (policy in CAPTURED_TEST_COUNTS_POLICIES or python_diagnostics or capture_pytest_cases)
+                    else None)
         cwd = None
         if (workspace_matches and saved_commands_enabled(receipts.coding_rolling_policy)
                 and (proof := receipts.effects.get(key, {}).get("proof"))

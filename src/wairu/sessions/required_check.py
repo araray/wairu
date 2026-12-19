@@ -180,7 +180,8 @@ READY_CHECKPOINT_FIELDS = CHECKPOINT_READINESS_FIELDS | {"independent"}
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
                          "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance",
                          "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached",
-                         "observe_required_check_edits", "local_verifier_fallback", "python_verifier_sites")
+                         "observe_required_check_edits", "local_verifier_fallback", "python_verifier_sites",
+                         "pytest_verifier_cases")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 

@@ -682,6 +682,9 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         current, reference = regression["current"], regression["reference"]
         lines.append(f"Pytest reported {current['failed']} failures, compared with {reference['failed']} "
                      f"at the earlier verifier receipt {reference['result_at']} in turn {reference['turn_id']}.")
+        if changes := regression.get("case_changes"):
+            lines.append(f"Newly reported failed pytest cases: {len(changes['newly_reported'])}. "
+                         f"Earlier failures absent from the current summary: {len(changes['no_longer_reported'])}.")
     if surface == "picker" or phase in {"closed", "archived"}:
         return "\n".join(lines)
     if surface == "observer" and phase == "approval":
