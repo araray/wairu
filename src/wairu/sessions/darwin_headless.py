@@ -401,7 +401,8 @@ async def run_headless_darwin_turn(
             if any(tool.name in headless_question_tools for tool in tools):
                 raise ValueError("A plugin conflicts with an admitted Darwin question tool.")
             tools = (*tools, *definitions)
-        if scope := recording.opening.get("headless_tool_scope"):
+        scope = ["agent_swarm"] if findings is not None and findings.swarm_only else recording.opening.get("headless_tool_scope")
+        if scope:
             available = {tool.name for tool in tools if persona_tool_allow is None or tool.name in persona_tool_allow}
             if unavailable := set(scope) - available:
                 raise ValueError("Darwin tool scope names unavailable tools: " + ", ".join(sorted(unavailable)))
@@ -1283,7 +1284,7 @@ async def run_headless_darwin_turn(
             if not finished and not exhausted:
                 async for update in updates:
                     iterations = max(iterations, prior_iterations + int(update.get("darwin_iteration", 0) or 0))
-                    if interactive is not None and (response_contract is None or not update["is_final"]):
+                    if interactive is not None and ((response_contract is None and findings is None) or not update["is_final"]):
                         interactive.show_update({**update, "darwin_iteration": iterations, "max_iterations": max_iterations})
                     if update.get("is_final"):
                         from wairu.sessions.trace_darwin import circuit_breaker_reason

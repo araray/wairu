@@ -376,6 +376,24 @@ available after they leave ordinary decision history, including after
 resume. Set it to zero to use ordinary page history. `wairu turn show`
 lists the saved allowance and the last page address.
 
+To verify a particular review in AVUI or the classic terminal, use a
+recorded Darwin session and the same findings manifest as `--require-findings`.
+The manifest pins each source revision and line range. It can also specify
+the expected value for a check.
+
+```text
+/swarm on --require-reads
+/findings run audit.json --swarm-only -- Review the declared ranges and report each required finding.
+/findings show
+```
+
+`--swarm-only` gives the parent only `agent_swarm`. Use `--from-swarm` to
+permit checked worker reads alongside the parent's normal tools. The approval
+prompt still governs the actual worker assignments. With the default profile,
+omitting both flags uses the parent's numbered reads. `--repairs 0` grades
+the first answer. `/findings show [TURN_ID]` reopens the original quotes and
+receipts from the saved contract, including after a restart.
+
 `swarm_report_coverage_bytes` defaults to 4,096 when report projection is
 enabled. The parent receives the worker completion count and which
 reports are complete, excerpted, absent from its decision context, or

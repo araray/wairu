@@ -19,6 +19,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 | Change a run in progress | `/steer Preserve the existing public API` |
 | Save a separate task for later | `/queue add Review the resulting diff` → `/queue list` |
 | See what changed | `/diff TURN_ID` for recorded edits or `/diff workspace --unstaged` for live Git changes |
+| Check evidence for a review | `/findings run MANIFEST -- PROMPT` and `/findings show [TURN_ID]` |
 | Shorten a long conversation | `/compact --preview --keep-recent 6` → review → `/compact --commit PROPOSAL --keep-recent 6` |
 | Find a pending decision | `/recovery` → inspect the request → `/resume-turn` when appropriate |
 
@@ -48,6 +49,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 | `/council` | — | Consult selected models and inspect recorded decisions. Use `/council` for options |
 | `/dictate` | — | Transcribe a workspace recording into an unsent AVUI draft. `/dictate` PATH |
 | `/diff` | — | Review recorded edits or current Git changes |
+| `/findings` | — | Run and reopen a source-checked review in recorded Darwin |
 | `/editor` | — | Choose the editor launched by Ctrl+G in AVUI. `/editor` [COMMAND\|auto] |
 | `/effort` | — | Show reasoning levels or use `/effort` LEVEL (default clears) |
 | `/engine` | — | Show or switch the runtime engine (lite/darwin/auto) |

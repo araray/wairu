@@ -979,7 +979,7 @@ class REPLSession:
 
     async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
                     draft_images=None, model_prompt: str | None = None, spec_workflow_scope: dict | None = None,
-                    participant_guidance: dict | None = None) -> bool:
+                    participant_guidance: dict | None = None, darwin_findings: dict | None = None) -> bool:
         """
         Send a message through the cognitive cycle.
 
@@ -1084,6 +1084,7 @@ class REPLSession:
                 **({"model_prompt": model_prompt} if model_prompt is not None else {}),
                 **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                 **({"participant_guidance": participant_guidance} if participant_guidance is not None else {}),
+                **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
                 **({"listed_effort": listed_effort} if self.reasoning_effort is not None else {}),
             }
             with correlation_scope(correlation_id):
@@ -3398,6 +3399,7 @@ class REPLSession:
         self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None, swarm_task=False,
         draft_images=None, listed_effort: bool | None = None, model_prompt: str | None = None,
         spec_workflow_scope: dict | None = None, participant_guidance: dict | None = None,
+        darwin_findings: dict | None = None,
     ) -> str:
         """
         Run one iteration of the cognitive cycle.
@@ -3439,6 +3441,11 @@ class REPLSession:
         classic_images = not draft_images and submission is None and self._has_classic_images()
         if classic_images:
             draft_images = self.staged_images
+        if darwin_findings is not None and (
+            not self.can_admit_response_schema(self.active_engine) or self.active_engine != "darwin"
+            or draft_images or submission is not None or self.response_schema is not None
+        ):
+            return _UnavailableReply("A findings review requires a recorded Darwin terminal text turn.")
         editor_darwin = getattr(self._ui, "requires_recorded_darwin", False) is True and self.active_engine == "darwin"
         structured_darwin = self.active_engine == "darwin" and (
             self.response_schema is not None or getattr(darwin_submission, "response_schema", None) is not None
@@ -3470,6 +3477,7 @@ class REPLSession:
                     **({"inline_images": draft_images} if draft_images else {}),
                     **({"background_reply": darwin_reply} if darwin_reply else {}),
                     **({"attached_submission": darwin_submission} if darwin_submission else {}),
+                    **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
                 )
         if darwin_response is not None:
             if structured_darwin or isinstance(darwin_response, _UnavailableReply):
@@ -3481,6 +3489,8 @@ class REPLSession:
             return _UnavailableReply("Restore a recorded Darwin route to admit the queued prompt.")
         if structured_darwin:
             return _UnavailableReply("Could not prepare the recorded Darwin turn with its response schema.")
+        if darwin_findings is not None:
+            return _UnavailableReply("Could not prepare the recorded Darwin findings turn.")
         if self.guarded_darwin:
             return _UnavailableReply("Could not prepare the guarded Darwin turn. Check the configured provider and budget.")
         if getattr(self._ui, "requires_recorded_darwin", False) is True:
@@ -4366,6 +4376,7 @@ class REPLSession:
     async def _maybe_run_darwin_turn(
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
+        darwin_findings: dict | None = None,
     ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
@@ -4424,6 +4435,7 @@ class REPLSession:
             **({"inline_images": inline_images} if inline_images else {}),
             **({"background_reply": background_reply} if background_reply else {}),
             **({"attached_submission": attached_submission} if attached_submission else {}),
+            **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
         )
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
@@ -4575,6 +4587,7 @@ class REPLSession:
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
+        darwin_findings: dict | None = None,
     ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
@@ -4625,6 +4638,8 @@ class REPLSession:
         except ValueError as exc:
             return _UnavailableReply(str(exc))
         record_turn = record_turn or self.guarded_darwin or getattr(self._ui, "requires_recorded_darwin", False) is True
+        if darwin_findings is not None and not record_turn:
+            return _UnavailableReply("Enable recorded Darwin turns to run a findings review.")
         if background_reply is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to admit the queued answer.")
         if attached_submission is not None and not record_turn:
@@ -4684,6 +4699,7 @@ class REPLSession:
                     **({"inline_images": inline_images} if inline_images else {}),
                     **({"background_reply": background_reply} if background_reply else {}),
                     **({"attached_submission": attached_submission} if attached_submission else {}),
+                    **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
                 )
             except UnsettledTurn:
                 raise

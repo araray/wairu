@@ -1303,6 +1303,12 @@ class WairuAvui:
         elif command.casefold().split(maxsplit=2)[:2] == ["/participants", "use"]:
             self._append(TranscriptRole.USER, draft)
             self._start_foreground_chat(self._process, draft)
+        elif token == "findings" and command.casefold().split()[1:2] == ["run"]:
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Finish the current inspection before running a findings review")
+                return
+            parts = command.split(maxsplit=2)
+            self._start_foreground_chat(self._review_findings, parts[2] if len(parts) == 3 else "")
         elif token == "skills" and len(parts := command.split(maxsplit=2)) > 1 and parts[1].lower() in {"pick", "run", "use"}:
             _, action, *args = parts
             arguments = args[0] if args else ""
@@ -5406,6 +5412,17 @@ class WairuAvui:
             if self.recipe_review.is_open:
                 self.recipe_review.cancel()
             self.recipe_plan.set_text("")
+
+    async def _review_findings(self, args) -> bool:
+        from wairu.repl.findings_commands import prepare_findings_request
+
+        try:
+            prompt, contract = await asyncio.to_thread(prepare_findings_request, self.session, args)
+        except (OSError, ValueError) as exc:
+            self._show_report(plain_output(str(exc)), TranscriptStatus.FAILED)
+            return False
+        self._append(TranscriptRole.USER, prompt)
+        return await self.session._chat(prompt, darwin_findings=contract)
 
     async def _process(self, draft: str, selected_skill: dict | None = None, *, draft_images=None) -> bool | None:
         try:

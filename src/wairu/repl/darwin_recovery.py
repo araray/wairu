@@ -114,7 +114,15 @@ async def _render(session, recording, payload: dict) -> str:
                 session._recorded_notice(f"Steering corrections without confirmed delivery · {outstanding}.")
     for notice in coverage_notices(payload.get(SWARM_REPORT_COVERAGE)):
         session._recorded_notice(notice)
-    answer = payload["response"]
+    findings = payload.get("required_findings")
+    if findings is not None:
+        from wairu.host.job_access import plain_output
+        from wairu.repl.findings_commands import format_findings_verdict
+        from wairu.sessions.session_redaction import redact_known_secrets
+
+        answer = plain_output(redact_known_secrets(format_findings_verdict(findings)))
+    else:
+        answer = payload["response"]
     check = payload.get("required_check")
     if validation := payload.get("response_validation"):
         if check is not None:
@@ -122,15 +130,20 @@ async def _render(session, recording, payload: dict) -> str:
         if validation["status"] == "invalid_response":
             return _UnavailableReply(response_failure_text(validation["reason"]))
         return _UnavailableReply(answer) if required_check_failed(check) else answer
-    if check is None:
-        return answer
-    text = f"Required shell check {required_check_summary(check)}.\n\n{answer}"
-    return _UnavailableReply(text) if required_check_failed(check) else text
+    if check is not None:
+        answer = f"Required shell check {required_check_summary(check)}.\n\n{answer}"
+    if required_check_failed(check) or (findings is not None and findings["status"] != "verified"):
+        return _UnavailableReply(answer)
+    return answer
 
 
 def _completion_exit(payload: dict) -> int:
+    from wairu.sessions.turn_findings import EXIT_REQUIRED_FINDINGS_MISSING
+
     if payload.get("response_validation", {}).get("status") == "invalid_response":
         return EXIT_INVALID_RESPONSE
+    if payload.get("required_findings", {}).get("status") == "incomplete":
+        return EXIT_REQUIRED_FINDINGS_MISSING
     return EXIT_REQUIRED_CHECK_FAILED if required_check_failed(payload.get("required_check")) else 0
 
 
@@ -199,7 +212,7 @@ def _register_repl_tool(session, manager, definition, **handler_options) -> str 
     return definition.name
 
 
-def _register_coordination(session, manager, source, scope, **handler_options) -> str | None:
+def _register_coordination(session, manager, source, scope, **handler_options):
     if scope is None or source is None or source.recorded_scope() != scope:
         return None
     if definitions := source.get_tool_definitions():
@@ -208,7 +221,7 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
             # Bind its catalog policy before the handler snapshots it.
             definitions = session._rune_catalog.sync(source.name, definitions)
         [definition] = definitions
-        return _register_repl_tool(session, manager, definition, **handler_options)
+        return definition if _register_repl_tool(session, manager, definition, **handler_options) else None
     return None
 
 
@@ -244,6 +257,7 @@ async def start_recorded_darwin(
     session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
     display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
+    darwin_findings: dict | None = None,
 ) -> str:
     from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
 
@@ -297,6 +311,7 @@ async def start_recorded_darwin(
             raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
         darwin_config[name] = enabled
     cycle = cognitive_cycle_of(manager)
+    swarm_only_review = darwin_findings is not None and darwin_findings.get("swarm_only") is True
     question_policy = None
     protocol = session._wairu_config_section("protocol")
     questions = cfg.get("repl_questions", protocol.get("interactive_questions", False))
@@ -316,7 +331,19 @@ async def start_recorded_darwin(
             **({"blocking": False} if not questions else {}),
             **({"exact_feedback": True, "context_bytes": question_context_bytes(cfg)} if exact_feedback else {}),
         })
-    if read_bytes := read_observation_limit(cfg):
+    read_bytes = read_observation_limit(cfg)
+    if darwin_findings is not None:
+        from wairu.sessions.darwin_findings import DARWIN_FINDINGS, DEFAULT_FINDINGS_READ_BYTES, check_darwin_findings_contract
+
+        check_darwin_findings_contract(darwin_findings)
+        if editor or inline_images or response_contract is not None or attached_submission or background_reply:
+            raise ValueError("A findings review needs a recorded Darwin terminal text turn.")
+        if (not getattr(cycle, "supports_initial_context_in_decisions", False)
+                or not callable(getattr(cycle, "with_history_summary_projection", None))
+                or (darwin_findings["repairs"] and not callable(getattr(cycle, "with_final_answer_gate", None)))):
+            raise ValueError("The installed llmcore cannot carry the findings contract through Darwin decisions.")
+        read_bytes = read_bytes or DEFAULT_FINDINGS_READ_BYTES
+    if read_bytes:
         if getattr(cycle, "supports_observe_resume", False) is not True:
             raise ValueError("The installed llmcore cannot continue a recorded file read at OBSERVE.")
         darwin_config["repl_read_observation_bytes"] = read_bytes
@@ -377,7 +404,7 @@ async def start_recorded_darwin(
     if type(grouped) is not bool or (grouped and not observe_edits):
         raise ValueError("repl_grouped_patches requires a boolean and repl_observe_file_edits.")
     patch = (session._tool_dispatcher.darwin_patch(Path.cwd(), editor=editor)
-             if session._tool_dispatcher and (editor or grouped) else None)
+             if session._tool_dispatcher and (editor or grouped) and not swarm_only_review else None)
     editor_patch = editor and patch is not None
     if not editor and patch is not None:
         darwin_config["repl_grouped_patches"] = True
@@ -389,7 +416,7 @@ async def start_recorded_darwin(
     if type(prefix_bytes) is not int or not 0 <= prefix_bytes <= MAX_COMPILER_PREFIX_BYTES:
         raise ValueError(f"[wairu.darwin].repl_diagnostic_prefix_bytes must be an integer from 0 to {MAX_COMPILER_PREFIX_BYTES}.")
     darwin_config["repl_diagnostic_prefix_bytes"] = prefix_bytes
-    paths = cfg.get("repl_finish_on_verified_edits", [])
+    paths = [] if swarm_only_review else cfg.get("repl_finish_on_verified_edits", [])
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         raise ValueError("[wairu.darwin].repl_finish_on_verified_edits must be a list of workspace file paths.")
     if paths:
@@ -494,6 +521,12 @@ async def start_recorded_darwin(
             council_scope = await asyncio.to_thread(admit_private_council_scope, session, source)
         swarm = getattr(session, "_swarm", None)
         swarm_scope = await asyncio.to_thread(swarm.admit_recorded_scope) if swarm is not None else None
+        if darwin_findings and darwin_findings.get("from_swarm") and not (swarm_scope or {}).get("require_reads"):
+            raise ValueError("Enable checked Swarm reads with /swarm on --require-reads before running a Swarm review.")
+        if swarm_only_review:
+            allowed = getattr(session._active_persona, "tool_allow", None)
+            if allowed is not None and "agent_swarm" not in allowed:
+                raise ValueError("The active persona must allow agent_swarm for a Swarm-only review.")
         from wairu.sessions.darwin_swarm_reports import (
             SWARM_COVERAGE_LIMIT,
             SWARM_REPORT_CARRY,
@@ -553,6 +586,7 @@ async def start_recorded_darwin(
             **({"dialogue_lookup": lookup} if lookup is not None else {}),
             **({"private_council_scope": council_scope} if council_scope else {}),
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
+            **({DARWIN_FINDINGS: darwin_findings} if darwin_findings is not None else {}),
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
             **steering,
@@ -809,12 +843,18 @@ async def _drive(session, manager, recording, route, check) -> str:
             if opening["swarm_session_id"] != swarm.dispatcher.session_id:
                 raise ValueError("The saved Swarm proposal belongs to a different conversation.")
             swarm = await asyncio.to_thread(swarm.copy_for_recorded_scope, swarm_scope)
-        council_name = _register_coordination(
+        council_definition = _register_coordination(
             session, manager, council, council_scope, private_council=council, coordination_replay=council_replay,
         )
-        swarm_name = _register_coordination(
+        swarm_definition = _register_coordination(
             session, manager, swarm, swarm_scope, swarm=DarwinSwarm(swarm, route), coordination_replay=swarm_replay,
         )
+        council_name = council_definition.name if council_definition is not None else None
+        swarm_name = swarm_definition.name if swarm_definition is not None else None
+        if recording.findings is not None and recording.findings.swarm_only:
+            if swarm_definition is None:
+                raise ValueError("Restore the original checked Swarm grant to continue this findings turn.")
+            tools = (*[tool for tool in tools if tool.name != swarm_name], swarm_definition)
         coordination = {name for name in (council_name, swarm_name) if name is not None}
         admitted_tools = set(coordination)
         from wairu.sessions.process_jobs import PROPOSE_COUNCIL_READS

@@ -288,7 +288,7 @@ def verify_local_turn_findings(turn_id, manifest):
 
     finding_contract(manifest)
     journal, workspace = default_journal(), str(Path.cwd().resolve())
-    if darwin := find_darwin_recording(turn_id, workspace=workspace, journal=journal):
+    if darwin := find_darwin_recording(turn_id, include_interactive=True, workspace=workspace, journal=journal):
         darwin.load()
         verdict = (darwin.completed or {}).get("required_findings")
         if verdict is None or verdict["manifest_sha256"] != contract_digest(manifest):

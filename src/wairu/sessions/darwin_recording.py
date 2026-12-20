@@ -756,9 +756,11 @@ class DarwinRecording:
             if (DARWIN_FINDINGS in body) != bool(body["version"] & _DARWIN_FINDINGS_OFFSET):
                 raise ValueError("Darwin findings require their recorded opening format.")
             if DARWIN_FINDINGS in body:
-                read_limit = read_observation_limit(config, headless=True)
-                if interactive or not read_limit:
-                    raise ValueError("Darwin findings require recorded headless numbered read observations.")
+                read_limit = read_observation_limit(config, headless=not interactive)
+                if not read_limit:
+                    raise ValueError("Darwin findings require recorded numbered read observations.")
+                if interactive and (body.get("editor_buffer_guard") or "response_contract" in body):
+                    raise ValueError("Interactive Darwin findings require a terminal text turn without a response schema.")
                 self.findings = DarwinFindings(self, body[DARWIN_FINDINGS], read_limit)
                 if self.findings.from_swarm and not (body.get("swarm_scope") or {}).get("require_reads"):
                     raise ValueError("Worker findings require checked Swarm reads in the recorded opening.")

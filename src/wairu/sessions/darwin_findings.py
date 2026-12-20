@@ -26,11 +26,12 @@ DEFAULT_FINDINGS_READ_BYTES = 16_384
 
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
-    if (not isinstance(contract, dict) or contract.keys() - {"from_swarm"} != required
+    if (not isinstance(contract, dict) or contract.keys() - {"from_swarm", "swarm_only"} != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
             or not valid_findings_excerpt_bytes(contract["synthesis_bytes"])
-            or ("from_swarm" in contract and (contract["from_swarm"] is not True or not contract["synthesis_bytes"]))):
+            or ("from_swarm" in contract and (contract["from_swarm"] is not True or not contract["synthesis_bytes"]))
+            or ("swarm_only" in contract and (contract["swarm_only"] is not True or contract.get("from_swarm") is not True))):
         raise ValueError("Invalid recorded Darwin findings policy.")
     return finding_contract(contract["manifest"])
 
@@ -71,6 +72,7 @@ class DarwinFindings:
         self.repair_limit = contract["repairs"]
         self.synthesis_bytes = contract["synthesis_bytes"]
         self.from_swarm = contract.get("from_swarm", False)
+        self.swarm_only = contract.get("swarm_only", False)
         self.relevant_ranges = {index for check in self.policy["checks"] for index in check["ranges"]}
         self.deferrals = set()
         self.join_fragments = self.manifest.get("join_numbered_fragments", True)

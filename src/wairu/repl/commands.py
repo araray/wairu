@@ -3248,6 +3248,36 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "findings", options=("run", "show"),
+        help=("Run a source-checked review on recorded Darwin and inspect its report\n"
+              "/findings run MANIFEST [--from-swarm|--no-from-swarm|--swarm-only] [--repairs N] -- PROMPT\n"
+              "/findings show [TURN_ID]    Recheck the original citations and show their receipts"),
+    )
+    async def _cmd_findings(self, args: str) -> bool:
+        from wairu.host.job_access import plain_output
+        from wairu.repl.findings_commands import RUN_USAGE, SHOW_USAGE, inspect_findings, prepare_findings_request
+        from wairu.sessions.session_redaction import redact_known_secrets
+
+        parts = args.split(maxsplit=1)
+        action = parts[0].casefold() if parts else "show"
+        arguments = parts[1] if len(parts) == 2 else ""
+        try:
+            if action == "run":
+                prompt, contract = await asyncio.to_thread(prepare_findings_request, self.session, arguments)
+                await self.session._chat(prompt, darwin_findings=contract)
+            elif action == "show":
+                fields = arguments.split()
+                if len(fields) > 1:
+                    raise ValueError(SHOW_USAGE)
+                report = await asyncio.to_thread(inspect_findings, self.session.session_id, fields[0] if fields else None)
+                console.print(Text(plain_output(redact_known_secrets(report))))
+            else:
+                raise ValueError(f"{RUN_USAGE} {SHOW_USAGE}")
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="red"))
+        return True
+
+    @command(
         "tools",
         options=("all", "checks", "checks pick", "explain", "limit", "limit default", "live", "output", "receipt", "saved",
                  "schema-budget", "schema-budget default", "search", "sources"),

@@ -528,7 +528,12 @@ def turn_verify_findings(
     if json_output:
         typer.echo(json.dumps(report, ensure_ascii=False))
     else:
-        typer.echo(f"Findings verified · {report['verified']}/{report['required']}\n{finding_summary(report['report'])}")
+        from wairu.host.job_access import plain_output
+        from wairu.sessions.session_redaction import redact_known_secrets
+
+        label = "Verified" if report["status"] == "verified" else "Incomplete"
+        text = f"Findings · {label} · {report['verified']}/{report['required']}\n{finding_summary(report['report'])}"
+        typer.echo(plain_output(redact_known_secrets(text)))
     if report["status"] != "verified":
         raise typer.Exit(1)
 
