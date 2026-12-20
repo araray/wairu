@@ -15974,6 +15974,13 @@ redacted diagnostics. Wairu uses the saved direct route or checks that
 the buffered replies all came from one recorded provider destination.
 It verifies the destination again before starting the repair.
 
+When the original scope admits the built-in `read_file`, a full-scope
+repair returns the exact byte revision with complete editable text.
+The editor can use that value as `expected_revision`. Incomplete reads
+direct the model to bounded `read_file_lines` pages. Set
+`[wairu.protocol].repair_revisioned_reads = false` to keep plain read
+feedback in new repairs. Resumed repairs use their recorded setting.
+
 Wairu keeps the original tool scope when present. For an opening without
 an explicit scope, it keeps the local file tools and verifier available
 in the settled requests. The repair inherits the approval policy and

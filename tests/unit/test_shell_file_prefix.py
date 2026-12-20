@@ -16,7 +16,8 @@ from wairu.sessions.tool_outcomes import valid_local_text_result
 from wairu.spec_scope import scope_for_admission, scoped_spec_turn
 
 
-async def test_spec_read_supplies_exact_edit_revision_only_for_complete_editable_text(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["spec", "repair"])
+async def test_read_supplies_exact_edit_revision_only_for_complete_editable_text(tmp_path, monkeypatch, profile):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "artifact"
     plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)], "max_read_size": 16})
@@ -26,25 +27,31 @@ async def test_spec_read_supplies_exact_edit_revision_only_for_complete_editable
     })
 
     @scoped_spec_turn
-    async def read(plugin, *, spec_workflow_scope):
+    async def spec_read(plugin, *, spec_workflow_scope):
         return await plugin.read_file(str(path))
+
+    async def read():
+        if profile == "spec":
+            return await spec_read(plugin, spec_workflow_scope=scope)
+        with shell.track_text_read(source=False, revision=False, return_revision=True):
+            return await plugin.read_file(str(path))
 
     original = "café\r\nend \r\n"
     raw = original.encode()
     path.write_bytes(raw)
-    result = await read(plugin, spec_workflow_scope=scope)
+    result = await read()
     assert valid_local_text_result(result)
     assert not valid_local_text_result({**result, "revision": byte_revision(b"other")})
     feedback = format_tool_result_content({"tool_name": "read_file", "success": True, "result": result})
     assert json.loads(feedback) == {
         "revision": byte_revision(raw), "revision_status": "complete", "size": len(raw), "content": original,
     }
-    assert await read(plugin, spec_workflow_scope={**scope, "version": 2}) == {
+    assert await spec_read(plugin, spec_workflow_scope={**scope, "version": 2}) == {
         "content": "café\nend \n", "size": len(raw),
     }
     for raw, status in [(b"x" * 17, "truncated"), (b"x" * 65, "truncated"), (b"\xff", "not_editable")]:
         path.write_bytes(raw)
-        result = await read(plugin, spec_workflow_scope=scope)
+        result = await read()
         assert valid_local_text_result(result)
         assert result["revision"] is None and result["revision_status"] == status
 

@@ -1354,6 +1354,9 @@ def print_command(
                 repair_destination = (repair_plan if repair_plan is not None
                                       else receipts.opened).get("headless_repair_destination")
                 repair_focus = (repair_plan if repair_plan is not None else receipts.opened).get("headless_repair_focus")
+                repair_revisioned_reads = (repair_plan if repair_plan is not None else receipts.opened).get(
+                    "repair_revisioned_reads", False,
+                )
                 binding_fields = {
                     "provider": None if pinned_pool else effective_provider,
                     "model": None if pinned_pool else effective_model,
@@ -1371,6 +1374,7 @@ def print_command(
                     **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                     **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                     **({"headless_repair_focus": repair_focus} if repair_focus else {}),
+                    **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
@@ -1523,6 +1527,7 @@ def print_command(
                         **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                         **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                         **({"headless_repair_focus": repair_focus} if repair_focus else {}),
+                        **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         headless_approval_policy={"permission_mode": binding_fields["permission_mode"],
                                                   "allowed_tools": binding_fields["allowed_tools"]},

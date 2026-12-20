@@ -1453,7 +1453,19 @@ def _is_repeatable_whole_file_reader(tool, source) -> bool:
             and tool.risk_level == "low" and _is_builtin_whole_file_reader(tool))
 
 
-def _prepare_whole_file_read(owner, workspace, arguments):
+def _repair_revision_tool(tool, source):
+    if _is_repeatable_whole_file_reader(tool, source):
+        return replace(tool, description=tool.description +
+                       " A complete editable read returns a byte revision. Use read_file_lines for bounded pages.")
+    if source is None and local_edit(tool) and "expected_revision" in tool.parameters:
+        revision = {**tool.parameters["expected_revision"],
+                    "description": ('Copy the complete byte revision returned for this file by read_file or '
+                                    'read_file_lines. Use "absent" for creation.')}
+        return replace(tool, parameters={**tool.parameters, "expected_revision": revision})
+    return tool
+
+
+def _prepare_whole_file_read(owner, workspace, arguments, *, repair_revisioned=False):
     from wairu.plugins.workspace import resolve_workspace_path
     from wairu.spec_scope import spec_revisioned_reads
 
@@ -1469,7 +1481,7 @@ def _prepare_whole_file_read(owner, workspace, arguments):
         return None, None
     scope = {
         "workspace": workspace, "path": str(target), "roots": list(map(str, roots)),
-        "max_read_size": limit, "revisioned": spec_revisioned_reads(),
+        "max_read_size": limit, "revisioned": repair_revisioned or spec_revisioned_reads(),
     }
     return (target, limit), {"local_whole_file_read": {
         "scope_sha256": contract_digest(scope), "arguments_sha256": contract_digest(arguments),
@@ -4345,6 +4357,8 @@ class ToolDispatcher:
             tool_entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source)
                             for td, source in tool_entries]
         tool_entries = [(spec_tool_definition(td) if source is None else td, source) for td, source in tool_entries]
+        if receipts and receipts.opened.get("repair_revisioned_reads") is True:
+            tool_entries = [(_repair_revision_tool(td, source), source) for td, source in tool_entries]
         verifier_opening = receipts.opened if receipts and receipts.opened.get("verifier_only_run_command") else None
         if verifier_opening is not None:
             shells = [(td, source) for td, source in tool_entries if td.name == "run_command"]
@@ -10234,12 +10248,15 @@ class ToolDispatcher:
             if repeat_read and "local_code_search" in repeat_read and repeat_read != code_search_proof:
                 raise UnsettledTurn("code_search_scope_changed", "Restore the recorded local search scope before resuming")
             whole_file, whole_file_proof = None, None
+            repair_revisioned = bool(receipts and receipts.opened.get("repair_revisioned_reads") is True
+                                     and _is_repeatable_whole_file_reader(tool_def, tool_source))
             if (
                 receipts and receipts.stream_category == "coding" and receipts.repeatable_file_reads and not has_tool_hooks
                 and execution_arguments == call["arguments"] and _is_repeatable_whole_file_reader(tool_def, tool_source)
             ):
                 whole_file, whole_file_proof = await asyncio.to_thread(
                     _prepare_whole_file_read, tool_def.handler.__self__, receipts.workspace, execution_arguments,
+                    repair_revisioned=repair_revisioned,
                 )
             if repeat_read and "local_whole_file_read" in repeat_read and repeat_read != whole_file_proof:
                 raise UnsettledTurn("whole_file_scope_changed", "Restore the recorded whole-file read scope before resuming")
@@ -10625,14 +10642,14 @@ class ToolDispatcher:
 
                 with bound_workspace_text_search(code_search):
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
-            elif track_whole_file_revision or whole_file is not None or (tool_source is None and receipts and call["name"] == "read_file"
+            elif repair_revisioned or track_whole_file_revision or whole_file is not None or (tool_source is None and receipts and call["name"] == "read_file"
                     and retains_whole_file_source(receipts) and _is_builtin_whole_file_reader(tool_def)):
                 from wairu.plugins.builtin.shell import bound_whole_file_read, track_text_read
 
                 bound_token = bound_whole_file_read.set(whole_file)
                 try:
                     with track_text_read(source=track_whole_file_revision or retains_whole_file_source(receipts),
-                                         revision=track_whole_file_revision):
+                                         revision=track_whole_file_revision, return_revision=repair_revisioned):
                         exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
                 finally:
                     bound_whole_file_read.reset(bound_token)

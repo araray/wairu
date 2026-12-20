@@ -73,16 +73,19 @@ shell_process_sample: ContextVar[Callable[[dict], None] | None] = ContextVar("sh
 
 observe_text_read_source: ContextVar[bool] = ContextVar("observe_text_read_source", default=False)
 observe_text_read_revision: ContextVar[bool] = ContextVar("observe_text_read_revision", default=False)
+return_text_read_revision: ContextVar[bool] = ContextVar("return_text_read_revision", default=False)
 bound_whole_file_read: ContextVar[tuple[Path, int] | None] = ContextVar("bound_whole_file_read", default=None)
 
 
 @contextmanager
-def track_text_read(*, source: bool = True, revision: bool = True):
+def track_text_read(*, source: bool = True, revision: bool = True, return_revision: bool = False):
     source_token = observe_text_read_source.set(source)
     revision_token = observe_text_read_revision.set(revision)
+    return_token = return_text_read_revision.set(return_revision)
     try:
         yield
     finally:
+        return_text_read_revision.reset(return_token)
         observe_text_read_revision.reset(revision_token)
         observe_text_read_source.reset(source_token)
 
@@ -307,8 +310,9 @@ class ShellPlugin(WairuPlugin):
         from wairu.spec_scope import spec_revisioned_reads
 
         stop = Event()
+        revisioned = return_text_read_revision.get() or spec_revisioned_reads()
         try:
-            return await asyncio.to_thread(self._read_file_prefix, path, stop, revisioned=spec_revisioned_reads())
+            return await asyncio.to_thread(self._read_file_prefix, path, stop, revisioned=revisioned)
         finally:
             stop.set()
 

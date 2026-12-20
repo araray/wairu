@@ -414,6 +414,7 @@ tool_loop = "coding"
 # python_verifier_sites = true  # retain workspace locations from failed Python verifiers
 # pytest_verifier_cases = true  # retain complete pytest failure identities when available
 # repair_regression_feedback = true  # compare completed pytest summaries during turn repair
+# repair_revisioned_reads = true  # give complete editable read_file feedback an exact byte revision during turn repair
 # repair_verify_after_edit = true  # defaults to enabled for focused repair when the round limit leaves room for correction
 # repair_edit_check_limit = 2  # cap the early repair checks when enabled
 # repair_reserve_correction = true  # reserve the last ordinary round for a focused edit after a failed checkpoint

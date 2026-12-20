@@ -205,9 +205,10 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert json.loads(output)["required_check"]["status"] == "passed" and len(script.requests) == 11
 
 
-@pytest.mark.parametrize("route_type", ["pinned", "buffered", "unproven"])
+@pytest.mark.parametrize("route_type", ["pinned", "pinned-legacy-reads", "buffered", "unproven"])
 def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
     from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -219,10 +220,12 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         '    raise SystemExit("answer is still old")\n'
     )
     command = f"{shlex.quote(sys.executable)} verify.py"
-    tools = "patch_file,read_file_lines,run_command"
+    pinned = route_type.startswith("pinned")
+    revisioned = route_type == "pinned"
+    tools = "patch_file,read_file_lines,run_command" + (",read_file" if pinned else "")
     repair_scope = set(tools.split(","))
-    if route_type == "pinned":
-        repair_scope.update({"read_file", "glob", "grep", "list_dir"})
+    if pinned:
+        repair_scope.update({"glob", "grep", "list_dir"})
 
     class Script:
         def __init__(self):
@@ -233,13 +236,30 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
             number = len(self.requests)
             if number == 1:
                 return "read", "read_file_lines", {"path": "answer.txt"}
-            if number in (2, 5):
+            if number in (2, 5 + pinned):
                 return "verify", "run_command", {"command": command}
             if number == 4:
                 assert "answer is still old" in json.dumps(body["messages"])
                 assert {item["function"]["name"] for item in body["tools"]} == repair_scope
-                return "fix", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "new"}
-            assert number in (3, 6)
+                if pinned:
+                    return "source", "read_file", {"path": "answer.txt"}
+            if number == 4 + pinned:
+                args = {"path": "answer.txt", "old_string": "old", "new_string": "new"}
+                if pinned:
+                    [read] = [message["content"] for message in body["messages"] if message["role"] == "tool"]
+                    patch = next(item["function"] for item in body["tools"] if item["function"]["name"] == "patch_file")
+                    revision_schema = patch["parameters"]["properties"]["expected_revision"]
+                    if revisioned:
+                        feedback = json.loads(read)
+                        assert feedback == {"revision": byte_revision(b"old\n"), "revision_status": "complete",
+                                            "size": 4, "content": "old\n"}
+                        assert "Copy the complete byte revision" in revision_schema["description"]
+                        args["expected_revision"] = feedback["revision"]
+                    else:
+                        assert "--- content ---\nold" in read and "sha256:" not in read
+                        assert "description" not in revision_schema
+                return "fix", "patch_file", args
+            assert number in (3, 6 + pinned)
             return "The verifier failed." if number == 3 else "The verifier passed."
 
     with fixture.serve(script := Script()) as endpoint:
@@ -251,6 +271,8 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
             profile.write_text(profile.read_text().replace(
                 "[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"',
             ).replace('thinking="disabled"\n', ""))
+        if route_type == "pinned-legacy-reads":
+            profile.write_text(profile.read_text() + "\nrepair_revisioned_reads=false\n")
         entry = Path(sys.executable).with_name("wairu")
 
         def run(args, expected):
@@ -258,7 +280,7 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
             assert code == expected and not expired and not script.failures, (out, err, script.failures)
             return out, err
 
-        extra = ["--model", f"deepseek:{fixture.MODEL}"] if route_type == "pinned" else ["--tool-scope", tools]
+        extra = ["--model", f"deepseek:{fixture.MODEL}"] if pinned else ["--tool-scope", tools]
         output, _ = run(["-p", "Fix the answer and verify it.", "--record-turn", "--output-format", "json",
                          "--allowed-tools", tools, "--require-check", command, "--max-tool-rounds", "5", *extra], 9)
         original = json.loads(output)["turn_id"]
@@ -266,8 +288,8 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         before = list(journal.replay(str(workspace), "coding", original))
         opening = before[0]["body"]
         assert not opening.get("reserve_check_round")
-        assert ("headless_route" in opening) is (route_type == "pinned")
-        assert ("headless_tool_scope" in opening) is (route_type != "pinned")
+        assert ("headless_route" in opening) is pinned
+        assert ("headless_tool_scope" in opening) is not pinned
         if route_type == "unproven":
             _, error = run(["turn", "repair", original, "--plan"], 2)
             assert b"verified buffered destination" in error and len(script.requests) == 3
@@ -278,6 +300,7 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         assert plan["max_tool_rounds"] == 5
         assert set(plan["tool_scope"]) == repair_scope
         assert plan["route"] == opening.get("headless_route")
+        assert plan.get("repair_revisioned_reads", False) is revisioned
         assert plan["check"]["command"] == command and plan["approval"] == opening["headless_approval_policy"]
         if route_type == "buffered":
             destination = plan["headless_repair_destination"]
@@ -296,15 +319,42 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
             turns = db.execute("SELECT id FROM streams WHERE category='coding'")
             assert [row["id"] for row in turns] == [original]
 
-        output, _ = run(["turn", "repair", original, "--max-tool-rounds", "4", "--output-format", "json"], 0)
+        repair = ["turn", "repair", original, "--max-tool-rounds", "4"]
+        if revisioned:
+            cut = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+apply = CodingReceipts._apply
+
+def stop_after_read(self, kind, body, sequence):
+    apply(self, kind, body, sequence)
+    if kind == 'tool.result' and self.opened.get('repair_revisioned_reads') and body['result']['tool_name'] == 'read_file':
+        os._exit(74)
+
+CodingReceipts._apply = stop_after_read
+next_main()
+"""
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-c", cut, *flags[:2], *repair, "--output-format", "jsonl"], env, workspace, 60,
+            )
+            assert code == 74 and not expired and not script.failures, (output, error, script.failures)
+            started = next(row for line in output.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+            assert len(script.requests) == 4 and target.read_text() == "old\n"
+            profile.write_text(profile.read_text() + "\nrepair_revisioned_reads=false\n")
+            output, _ = run(["--resume-turn", started["turn_id"], "--output-format", "json"], 0)
+        else:
+            output, _ = run([*repair, "--output-format", "json"], 0)
         result = json.loads(output)
         assert result["required_check"]["status"] == "passed" and target.read_text() == "new\n"
         child = next(journal.replay(str(workspace), "coding", result["turn_id"]))["body"]
         assert child["headless_repair_source"] == plan["source"] and child["headless_tool_scope"] == plan["tool_scope"]
+        assert child.get("repair_revisioned_reads", False) is revisioned
         assert child.get("headless_repair_destination") == plan.get("headless_repair_destination")
         assert list(journal.replay(str(workspace), "coding", original)) == before
         run(["--resume-turn", result["turn_id"], "--output-format", "json"], 0)
-        assert len(script.requests) == 6
+        assert len(script.requests) == 6 + pinned
 
 
 @pytest.mark.parametrize("cut_step,declines_correction", [(None, False), pytest.param(

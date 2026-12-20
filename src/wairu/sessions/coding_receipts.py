@@ -1185,6 +1185,11 @@ class CodingReceipts(JournalWriter):
                         raise ValueError("The repair route differs from its recorded buffered destination")
             elif "headless_repair_destination" in body:
                 raise ValueError("A buffered repair destination requires a failed verifier source")
+            if "repair_revisioned_reads" in body and (
+                body["repair_revisioned_reads"] is not True or "headless_repair_source" not in body
+                or "headless_repair_focus" in body or "read_file" not in body["headless_tool_scope"]
+            ):
+                raise ValueError("Revision-bearing plain repair reads require an admitted whole-file reader")
             if "headless_repair_focus" in body:
                 from wairu.sessions.repair_focus import focus_tools, valid_repair_focus
 
