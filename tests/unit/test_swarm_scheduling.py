@@ -29,6 +29,7 @@ from wairu.sessions.swarm_scheduling import (
     observe_schedule_wait,
     queued_before_dispatch,
     queued_requests_before_dispatch_in,
+    swarm_tree_route_scheduler,
     worker_request_waited_without_dispatch,
 )
 
@@ -135,6 +136,67 @@ async def test_grouped_route_admission_commits_in_order_with_per_request_authori
         assert [tuple(row) for row in db.execute("SELECT member,state FROM swarm_slots ORDER BY seq")] == [
             (1, "active"), (3, "active"), (4, "queued"),
         ]
+
+
+@pytest.mark.asyncio
+async def test_nested_route_batches_share_commits_and_preserve_authority(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    root, left, right = (uuid.uuid4().hex for _ in range(3))
+    settings = dict(admission_batch_size=4, wait_batch_size=4, release_batch_size=4)
+    route = "main", "text"
+    ready = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    submitting_batch = ContextVar("submitting_batch")
+    committed = []
+
+    def hold_writer():
+        loop.call_soon_threadsafe(ready.set)
+        assert release.wait(10)
+
+    with swarm_tree_route_scheduler(journal, "repo", root, **settings) as scheduler:
+        scheduler.clock = lambda: 1000
+        scheduler.start_generation(left, 1)
+        scheduler.start_generation(right, 1)
+        poll_group = scheduler._poll_group
+
+        def group(requests):
+            committed.append([request.owner.batch for request in requests])
+            return poll_group(requests)
+
+        monkeypatch.setattr(scheduler, "_poll_group", group)
+
+        async def admit(branch):
+            submitting_batch.set(branch)
+
+            def authorize(_db):
+                assert submitting_batch.get() == branch
+                if branch == right:
+                    raise StopBeforeDispatch
+
+            with swarm_tree_route_scheduler(journal, "repo", root, **settings) as child:
+                bound = child.bind(branch, 1, 1, 2000, check_admission=authorize)
+                return await child.admit(branch, bound, *route)
+
+        blocker = asyncio.create_task(journal.run_write(hold_writer))
+        await asyncio.wait_for(ready.wait(), 5)
+        pending = [asyncio.create_task(admit(branch)) for branch in (left, right)]
+        try:
+            await asyncio.sleep(0)
+            assert scheduler.snapshot(left, 1) == scheduler.snapshot(right, 1) == []
+            assert not any(task.done() for task in pending)
+        finally:
+            release.set()
+        await blocker
+        allowed, refused = await asyncio.gather(*pending, return_exceptions=True)
+        assert allowed == 0 and isinstance(refused, StopBeforeDispatch)
+        assert committed == [[left, right]]
+        with swarm_tree_route_scheduler(journal, "repo", root, **{**settings, "release_batch_size": 1}) as isolated:
+            assert isolated is not scheduler
+        with swarm_tree_route_scheduler(journal, "repo", right, **settings) as unrelated:
+            assert unrelated is not scheduler
+    with journal.transaction() as db:
+        assert [tuple(row) for row in db.execute("SELECT batch,member,state FROM swarm_slots")] == [(left, 1, "active")]
 
 
 @pytest.mark.asyncio

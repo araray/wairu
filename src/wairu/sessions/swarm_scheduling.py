@@ -58,6 +58,9 @@ logger = logging.getLogger(__name__)
 _wait_observer: ContextVar[Callable[[str, str, str], None] | None] = ContextVar("route_wait_observer", default=None)
 _active_ticket: ContextVar[tuple[MemberSchedule, str] | None] = ContextVar("swarm_active_ticket", default=None)
 _worker_request: ContextVar[tuple[str, int] | None] = ContextVar("swarm_budget_observed_request", default=None)
+_tree_scheduler: ContextVar[tuple[str, asyncio.AbstractEventLoop, RouteScheduler] | None] = ContextVar(
+    "swarm_tree_scheduler", default=None,
+)
 _ADMISSION_COUNT = "count(CASE WHEN state<>'expired_before_dispatch' THEN started_at END)"
 _UNSENT_COUNT = "sum(state IN ('queued','held','abandoned','cancelled','expired','expired_before_dispatch'))"
 
@@ -1182,6 +1185,29 @@ class RouteScheduler:
                     and evidence["attempt_sequence"] > 0 and valid_budget_denial(evidence["denial"])):
                 waits.setdefault((row["provider"], row["model"]), []).append({"member": row["member"], **evidence})
         return waits
+
+
+@contextmanager
+def swarm_tree_route_scheduler(journal, workspace, root, *, admission_batch_size, wait_batch_size, release_batch_size):
+    """Share ready writes within one live review tree and effective batching policy."""
+    loop = asyncio.get_running_loop()
+    if active := _tree_scheduler.get():
+        outer_root, outer_loop, scheduler = active
+        if (root == outer_root and loop is outer_loop and journal is scheduler.journal and workspace == scheduler.workspace
+                and admission_batch_size == scheduler.admission_batch_size
+                and wait_batch_size == scheduler.wait_batch_size
+                and release_batch_size == scheduler._releases.limit):
+            yield scheduler
+            return
+    scheduler = RouteScheduler(
+        journal, workspace, admission_batch_size=admission_batch_size,
+        wait_batch_size=wait_batch_size, release_batch_size=release_batch_size,
+    )
+    token = _tree_scheduler.set((root, loop, scheduler))
+    try:
+        yield scheduler
+    finally:
+        _tree_scheduler.reset(token)
 
 
 async def _write(journal: SessionJournal, operation, *args, **kwargs):

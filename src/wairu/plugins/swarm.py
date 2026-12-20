@@ -11,7 +11,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AsyncExitStack, ExitStack, nullcontext
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -135,7 +135,7 @@ from wairu.sessions.swarm_routes import (
     worker_grant,
     workflow_review_route_records,
 )
-from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_scheduling import RouteScheduler, swarm_tree_route_scheduler
 from wairu.sessions.swarm_streams import (
     BUFFERED_WORKER_CHECKPOINT,
     GUARDED_PEER_EFFECTS,
@@ -3731,6 +3731,7 @@ class LocalSwarm:
         parent_result = None
         pending_results = set()
         scheduler = None
+        route_scope = ExitStack()
         member_deadlines = {}
         if member_timeout_seconds is not None and recover_existing:
             roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
@@ -4073,12 +4074,12 @@ class LocalSwarm:
             schedules = None
             if schedule:
                 admission_batch_size = getattr(self.plugin, "route_admission_batch_size", 8)
-                scheduler = RouteScheduler(
-                    self.journal, receipt.workspace,
+                scheduler = route_scope.enter_context(swarm_tree_route_scheduler(
+                    self.journal, receipt.workspace, nested_parent["root_batch"] if nested_parent else receipt.id,
                     admission_batch_size=admission_batch_size,
                     wait_batch_size=getattr(self.plugin, "route_wait_batch_size", admission_batch_size),
                     release_batch_size=getattr(self.plugin, "route_release_batch_size", admission_batch_size),
-                )
+                ))
                 await self.journal.run_write(
                     scheduler.start_generation, receipt.id, receipt.generation,
                     recover_existing=recover_existing, dispatch_control=True,
@@ -4222,6 +4223,7 @@ class LocalSwarm:
                     except (OSError, sqlite3.Error) as exc:
                         logging.getLogger(__name__).warning("Swarm route release remains pending: %s", type(exc).__name__)
             finally:
+                route_scope.close()
                 self._active_peers = False
                 self._active_batch = None
 
