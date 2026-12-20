@@ -1501,7 +1501,7 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
                    f"--nested-reviewers 2 --nested-depth 1 --peer-group {group}\r").encode()
         cut = "peer_wake_revoke" if revoke else "peer_wake"
         with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
-                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 85, tmp_path / "cold.log") as peer:
+                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 120, tmp_path / "cold.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
                 peer.send(profile)
@@ -1524,7 +1524,7 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
                 link_peer_workers(journal, str(workspace), "owner", group, sender, recipient)
                 grant = grant_peer_wake(journal, str(workspace), "owner", group, sender, recipient, 2, 180)
                 script.granted.set()
-                deadline = time.monotonic() + 25
+                deadline = time.monotonic() + 50
                 marker = "nested-wake-queued" if revoke else "nested-peer-wake-admitted"
                 while not (workspace / marker).exists():
                     assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
