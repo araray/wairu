@@ -155,9 +155,12 @@ def validate_member_result_in(db, receipt, manifest, body):
     """Apply the same evidence checks on live publication and offline recovery."""
     verify_member_read_result(db, receipt, body)
     result = body["result"]
-    if (manifest.get("foreground_required_reads") and not (result.get("read_evidence") or {}).get("verified")
-            and result.get("summary") != MISSING_FOREGROUND_READS):
-        raise ValueError("A foreground result without its required reads cannot publish a worker report")
+    checked = manifest.get("foreground_required_reads") or (
+        (manifest.get("parent_effect") or {}).get("root_batch") and manifest.get("member_required_reads")
+    )
+    if (checked and not (result.get("read_evidence") or {}).get("verified")
+            and (result.get("ok") or result.get("summary") != MISSING_FOREGROUND_READS)):
+        raise ValueError("A result without its required reads cannot publish a worker report")
     ordinal = body["ordinal"]
     bindings = member_worktrees(manifest)
     binding = bindings[ordinal - 1] if bindings else None

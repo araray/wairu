@@ -2669,7 +2669,7 @@ class REPLCommandHandler:
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
-            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--require-reads] [--max-batches N] "
+            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--require-reads] [--require-nested-reads] [--max-batches N] "
             "[--worktree ASSIGNMENT] [--worker-engine darwin] [--require-edit ASSIGNMENT] "
             "[--draft-check ASSIGNMENT=CHECK] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
@@ -2954,7 +2954,7 @@ class REPLCommandHandler:
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
-                require_reads = False
+                require_reads = require_nested_reads = False
                 peer_group = board = None
                 preset_selector = code_index = None
                 nested_reviewers = nested_depth = None
@@ -2970,6 +2970,8 @@ class REPLCommandHandler:
                             allow_fork = True
                         elif option == "--require-reads" and not require_reads:
                             require_reads = True
+                        elif option == "--require-nested-reads" and not require_nested_reads:
+                            require_nested_reads = True
                         elif option == "--peer-messages" and not allow_peers:
                             allow_peers = True
                         elif option == "--peer-group" and peer_group is None and tokens and not tokens[0].startswith("-"):
@@ -3077,6 +3079,7 @@ class REPLCommandHandler:
                         **({"guarded_streams": True} if guarded_streams else {}),
                         **({"nested_reviewers": nested_reviewers} if nested_reviewers is not None else {}),
                         **({"nested_depth": nested_depth} if nested_depth is not None else {}),
+                        **({"nested_read_policy": "required"} if require_nested_reads else {}),
                         **({"member_timeout_seconds": member_timeout} if member_timeout is not None else {}),
                         **({"worker_preset": preset} if preset else {}),
                         **({"code_index": code_index} if code_index is not None else {}),
@@ -3099,6 +3102,8 @@ class REPLCommandHandler:
                 console.print("Guarded native streaming is enabled for new worker batches.", markup=False)
             if swarm.enabled and getattr(swarm, "require_reads", False) is True:
                 console.print("New read-only batches require numbered source evidence for every worker.", markup=False)
+            if swarm.enabled and getattr(swarm, "nested_read_policy", None) == "required":
+                console.print("Nested review assignments require numbered source ranges for every child.", markup=False)
             if swarm.enabled and getattr(swarm, "darwin_worker_policy", None):
                 console.print("Darwin is available for workers with a granted worktree.")
             if swarm.enabled and getattr(swarm, "allow_peers", False) is True:

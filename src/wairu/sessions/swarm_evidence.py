@@ -63,6 +63,23 @@ def validate_foreground_reads(value, count, *, admitted=False):
     return rows
 
 
+def required_read_schema(max_members):
+    return {
+        "type": "array", "minItems": 1, "maxItems": max_members,
+        "description": "One nonempty list of source ranges per item, in item order. "
+                       "Use workspace-relative paths and inclusive line numbers.",
+        "items": {
+            "type": "array", "minItems": 1, "maxItems": MAX_RANGES,
+            "items": {
+                "type": "object", "additionalProperties": False, "required": ["path", "start", "end"],
+                "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 512},
+                               "start": {"type": "integer", "minimum": 1},
+                               "end": {"type": "integer", "minimum": 1}},
+            },
+        },
+    }
+
+
 def parse_committed_read_ranges(specs):
     ranges = []
     for spec in specs:

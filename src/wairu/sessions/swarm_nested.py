@@ -19,6 +19,12 @@ NESTED_WAKE_VERSION = 1
 NESTED_WORKER_GUIDANCE_VERSION = 1
 
 
+def validate_nested_read_policy(policy):
+    if not isinstance(policy, str) or policy not in {"off", "optional", "required"}:
+        raise ValueError("Use off, optional or required for the nested Swarm read policy")
+    return policy
+
+
 def validate_nested_limit(value):
     if type(value) is not int or not 1 <= value <= MAX_NESTED_REVIEWERS:
         raise ValueError(f"Nested reviewer limit must be between 1 and {MAX_NESTED_REVIEWERS}")
@@ -55,6 +61,12 @@ def nested_binding(opened):
             raise ValueError("Nested depth requires a root reviewer allowance")
         grant["nested_depth"] = validate_nested_depth(opened["nested_depth"])
     inherited = {}
+    if "nested_read_policy" in opened:
+        if not grant and "root_batch" not in effect:
+            raise ValueError("A nested read policy requires a nested review grant")
+        inherited["nested_read_policy"] = validate_nested_read_policy(opened["nested_read_policy"])
+    if "root_batch" in effect and "member_required_reads" in opened:
+        inherited["member_required_reads"] = opened["member_required_reads"]
     if "nested_worker_system" in opened:
         system = opened["nested_worker_system"]
         if not grant or "root_batch" in effect or not isinstance(system, str) or not system.strip():
@@ -155,7 +167,8 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
     inherited_peers = root_manifest.get("nested_peers")
     inherited_group = root_manifest.get("nested_peer_group")
     inherited_wakes = root_manifest.get("nested_peer_wakes")
-    if ({"nested_compaction", "nested_peers", "nested_peer_group"} & root_manifest.keys()
+    read_policy = root_manifest.get("nested_read_policy")
+    if ({"nested_compaction", "nested_peers", "nested_peer_group", "nested_read_policy"} & root_manifest.keys()
             and nested_binding(root_manifest) != root_manifest.get("nested_binding")):
         raise ValueError("The root's nested review binding changed")
     depth_limit = root_manifest.get("nested_depth")
@@ -179,6 +192,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
             or manifest.get("nested_peers") != inherited_peers
             or manifest.get("nested_peer_group") != inherited_group
             or manifest.get("nested_peer_wakes") != inherited_wakes
+            or manifest.get("nested_read_policy") != read_policy
             or manifest.get("worker_compaction") != (root_manifest.get("worker_compaction") if inherited_compaction else None)
         ):
             raise ValueError("Nested review has no matching immediate parent")
@@ -199,6 +213,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
     if retry_unknown and (not active or active.get("retry_unknown") is not True):
         raise ValueError("Retry the unknown child request through the original operator-approved root retry")
     generation = active["generation"] if active else origin
+    requirements = manifest.get("member_required_reads")
     source = RecordedWorker(
         receipt.journal, receipt.workspace, receipt.parent, parent_batch, member, generation, origin,
         manifest["budget_id"], read_member_route(manifest["member_routes"][member - 1]),
@@ -215,6 +230,8 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         nested_peers=inherited_peers,
         nested_peer_group=inherited_group,
         nested_peer_wakes=inherited_wakes,
+        nested_read_policy=read_policy,
+        required_reads=tuple(requirements[member - 1]) if requirements else (),
         task_board=manifest.get("task_board"),
     )
     if source.turn_id(iteration) != effect["turn"]:
@@ -298,6 +315,7 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
     if current:
         _require_pending(db, effect)
     if opened is not None:
+        from wairu.sessions.swarm_evidence import validate_foreground_reads
         from wairu.sessions.spending import BudgetLedger
         from wairu.sessions.swarm_peers import peer_grant
 
@@ -305,6 +323,14 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
         turn.check_spend(BudgetLedger(receipt.journal, source.workspace), reply["spend"], db=db)
         args = calls[0]["arguments"]
         items = args["items"]
+        if "member_required_reads" in args:
+            approved = validate_foreground_reads(args["member_required_reads"], len(items))
+            pinned = validate_foreground_reads(opened.get("member_required_reads"), len(items), admitted=True)
+            selectors = [[{key: row[key] for key in ("path", "start", "end")} for row in rows] for rows in pinned]
+            if source.nested_read_policy not in {"optional", "required"} or selectors != approved:
+                raise ValueError("Nested required reads differ from the recorded assignment")
+        elif source.nested_read_policy == "required" or "member_required_reads" in opened:
+            raise ValueError("Nested reviewers need the source ranges from the recorded assignment")
         peers = peer_grant(range(1, len(items) + 1)) if source.nested_peers and len(items) > 1 else None
         if (
             any(opened.get(key) != args[key] for key in ("description", "prompt_template", "items"))
@@ -319,6 +345,7 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             or opened.get("nested_peers") != source.nested_peers
             or opened.get("nested_peer_group") != source.nested_peer_group
             or opened.get("nested_peer_wakes") != source.nested_peer_wakes
+            or opened.get("nested_read_policy") != source.nested_read_policy
             or opened.get("peer_group") != source.nested_peer_group
             or opened.get("peer_messages") != peers
             or any(name in opened for name in (

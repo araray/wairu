@@ -709,6 +709,8 @@ def operator_admission(body, workspace):
                           "worker_generation_budget", "opening_sources", "required_evidence_retry_turns",
                           "required_evidence_retry_findings_only"}:
             raise ValueError("This checked roster requires an operator swarm admission")
+        parent = body.get("parent_effect")
+        nested = isinstance(parent, dict) and "root_batch" in parent
         if "foreground_required_reads" in body:
             from wairu.sessions.swarm_evidence import validate_foreground_reads
 
@@ -719,8 +721,15 @@ def operator_admission(body, workspace):
                     or not (body.get("worker_checkpoint") or body.get("worker_transport"))):
                 raise ValueError("Required source ranges need fresh read-only workers under a recorded foreground call")
             validate_foreground_reads(body.get("member_required_reads"), len(body["items"]), admitted=True)
+        elif nested and ("member_required_reads" in body or body.get("nested_read_policy") == "required"):
+            from wairu.sessions.swarm_evidence import validate_foreground_reads
+
+            if (body.get("nested_read_policy") not in {"optional", "required"} or not body.get("worker_transport")
+                    or body.keys() & {"member_worktrees", "continuations", "spec_board", "task_board"}):
+                raise ValueError("Required nested reads need fresh guarded read-only reviewers")
+            validate_foreground_reads(body.get("member_required_reads"), len(body["items"]), admitted=True)
         elif "member_required_reads" in body:
-            raise ValueError("Required reads need an operator submission or a recorded foreground grant")
+            raise ValueError("Required reads need an operator submission or a recorded review grant")
         if "foreground_required_edits" in body:
             member_worktrees(body)
         elif body.keys() & {"required_edit_baselines", "required_edit_guidance",

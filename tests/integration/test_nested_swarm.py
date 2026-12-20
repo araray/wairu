@@ -201,6 +201,8 @@ class NestedScript:
         self.child_sends = 0
         self.cap_refusals = 0
         self.cut = cut
+        self.checked = (cut == "sent" and depth == 1) or cut == "missing-source"
+        self.required = [[{"path": "sample.txt", "start": 1, "end": 1}]]
         self.compacts = cut in {"compacted", "peer_compacted"}
         self.peer_compaction = cut == "peer_compacted"
         self.inbox_text = PEER_NOTE if self.peer_compaction else CORRECTION
@@ -263,6 +265,8 @@ class NestedScript:
             return "Independent review complete. GOAL_COMPLETE"
         if query.endswith(("Review lead", "Review sibling")):
             assert "delegate_review" in tools and "agent_swarm" not in tools
+            nested_tool = next(row["function"] for row in body["tools"] if row["function"]["name"] == "delegate_review")
+            assert ("member_required_reads" in nested_tool["parameters"]["required"]) == self.checked
             self.lead_system = messages[0]["content"]
             if self.cut == "sent" and self.depth == 1:
                 assert "when the assignment calls for child reviews and delegate_review is available" in self.lead_system.lower()
@@ -273,6 +277,7 @@ class NestedScript:
             return "child", "delegate_review", {
                 "description": "Confirm file sample", "prompt_template": "Inspect {{item}}",
                 "items": ["branch 1" if self.depth > 1 else "leaf"],
+                **({"member_required_reads": self.required} if self.checked else {}),
             }
         if query.endswith(("Inspect branch 1", "Inspect branch 2")):
             layer = int(query[-1])
@@ -294,11 +299,15 @@ class NestedScript:
                 return "nested-peer", "send_peer_message", {"member": 1, "generation": 1, "text": PEER_NOTE}
 
             return send_observation
-        if query.endswith("Inspect leaf"):
+        if query.split("\n\nRequired evidence.", 1)[0].endswith("Inspect leaf"):
             self.child_sends += 1
             assert "read_file_lines" in tools and not {"delegate_review", "agent_swarm", "run_command"} & tools
             assert messages[0]["content"] == self.lead_system
             assert "Review lead" not in json.dumps(messages)
+            if self.checked:
+                assert "sample.txt:1-1" in query and "expected_revision sha256:" in query
+            if self.cut == "missing-source":
+                return "The source confirms an unsupported claim. GOAL_COMPLETE"
             if self.compacts:
                 if self.peer_compaction:
                     assert "send_peer_message" in tools
@@ -381,6 +390,13 @@ class NestedScript:
             return "Branch confirmed the leaf. GOAL_COMPLETE"
         if last["tool_call_id"] == "child":
             result = json.loads(last["content"])
+            if self.cut == "missing-source":
+                [member] = result["members"]
+                assert not result["ok"] and not member["ok"]
+                assert member["summary"] == "Required source lines were not verified."
+                assert member["error"] == "required_read_evidence_missing"
+                assert "unsupported claim" not in last["content"]
+                return "The leaf did not verify its source. GOAL_COMPLETE"
             if self.cut == "race":
                 if result["ok"]:
                     assert result["members"][0]["summary"] == "Leaf confirmed original sample."
@@ -392,11 +408,59 @@ class NestedScript:
             assert result["ok"] and result["members"][0]["summary"] == summary
             return "overflow", "delegate_review", {
                 "description": "Another opinion", "prompt_template": "Inspect {{item}}", "items": ["overflow leaf"],
+                **({"member_required_reads": self.required} if self.checked else {}),
             }
         assert last["tool_call_id"] == "overflow"
         assert "Nested reviewer capacity exhausted" in last["content"]
         self.cap_refusals += 1
         return "Lead retained the exact original review. GOAL_COMPLETE"
+
+
+def test_nested_review_withholds_a_claim_without_its_required_read(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "sample.txt").write_text(ORIGINAL + "\n")
+    script = NestedScript("missing-source", 1, None)
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        with (tmp_path / "wairu.toml").open("a") as config:
+            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml")]
+        code, expired, output, error = fixture.invoke(
+            command[0], [*command[1:], "budget", "create", "--usd", "1", "--max-output-tokens", "320"], env, workspace, 25,
+        )
+        assert code == 0 and not expired, error.decode(errors="replace")
+        budget = json.loads(output)["budget_id"]
+        launch = [*command, "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns", "--session", "owner",
+                  "--provider", "deepseek", "--model", fixture.MODEL]
+        with Peer(launch, env, workspace, 65, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send((f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
+                       "--nested-reviewers 1 --require-nested-reads\r").encode())
+            peer.terminal(b"Nested review assignments require numbered source ranges", b"Local swarm on.")
+            peer.send(START.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            peer.terminal(FINAL.encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert script.child_sends == 1 and not script.failures
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    [child, _root] = journal.streams(str(workspace), "swarm")
+    roster = read_swarm(journal, str(workspace), child["id"])
+    [worker] = roster["members"]
+    assert worker["required_reads"][0]["path"] == "sample.txt"
+    result = worker["result"]
+    assert not result["ok"] and not result["read_evidence"]["verified"]
+    assert result["summary"] == "Required source lines were not verified."
 
 
 @pytest.mark.parametrize(
@@ -539,8 +603,9 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             peer_flag = " --peer-messages" if script.peer_compaction else ""
             if cut == "owner_wake":
                 peer_flag = f" --peer-group {group}"
+            read_flag = " --require-nested-reads" if script.checked else ""
             profile = (f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
-                       f"--nested-reviewers {limit}{depth_flag}{peer_flag}\r").encode()
+                       f"--nested-reviewers {limit}{depth_flag}{peer_flag}{read_flag}\r").encode()
             peer.send(profile)
             peer.terminal(b"Local swarm on.")
             peer.send(START.encode() + b"\r")
@@ -810,7 +875,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 [opening] = journal.events(str(workspace), "coding", turn["id"], limit=1)
                 assert opening["body"]["swarm_scope"]["nested_worker_system"] == script.lead_system
                 with (tmp_path / "wairu.toml").open("a") as config:
-                    config.write("\n[wairu.subagents]\nnested_worker_guidance=false\n")
+                    config.write('\n[wairu.subagents]\nnested_worker_guidance=false\nnested_read_policy="off"\n')
             with Peer([*command[:3], *launch, "--resume-turn", turn["id"]],
                       env, workspace, 35, tmp_path / "declined.log") as peer:
                 peer.terminal(b"swarm_pending")
@@ -881,6 +946,10 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         settled = inspect_swarm_timeline(journal, str(workspace), nested["id"])
         assert report["parent"] == settled["parent"]
         assert child["members"][0]["result"]["summary"] == "Leaf confirmed original sample."
+        if script.checked:
+            [admitted] = child["members"][0]["required_reads"]
+            assert {key: admitted[key] for key in ("path", "start", "end")} == script.required[0][0]
+            assert child["members"][0]["result"]["read_evidence"]["verified"]
         if cut == "sealed":
             assert child == original and settled == report
         elif cut == "retained":

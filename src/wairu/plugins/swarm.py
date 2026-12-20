@@ -50,7 +50,7 @@ from wairu.sessions.swarm_index import (
     preview_review_index,
     reviewed_index,
 )
-from wairu.sessions.swarm_evidence import MAX_RANGES, MISSING_FOREGROUND_READS, validate_foreground_reads
+from wairu.sessions.swarm_evidence import MISSING_FOREGROUND_READS, required_read_schema, validate_foreground_reads
 from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_files, reviewed_commits
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import MAX_MEMBERS, check_member_timeout
@@ -78,6 +78,7 @@ from wairu.sessions.swarm_nested import (
     nested_binding,
     validate_nested_depth,
     validate_nested_limit,
+    validate_nested_read_policy,
 )
 from wairu.sessions.swarm_peer_groups import PEER_BROADCAST_VERSION, read_peer_group, revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
@@ -325,6 +326,7 @@ class LocalSwarm:
         self.max_batches_per_turn = 0
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
+        self.nested_read_policy: str | None = None
         self._nested_worker_system = _OMITTED
         self.nested_compaction: int | None = None
         self.nested_peers: int | None = None
@@ -435,6 +437,7 @@ class LocalSwarm:
         foreground_draft_checks: dict | None = None,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
+        nested_read_policy: object = _OMITTED,
         nested_worker_system: object = _OMITTED,
         worker_preset: dict | None = None,
         worker_preset_routes: list[dict] | None = None,
@@ -507,11 +510,18 @@ class LocalSwarm:
             validate_nested_limit(nested_reviewers)
             if not guarded_streams or not budget_id or worktree_grants:
                 raise ValueError("Nested reviews require guarded read-only workers and a workspace budget")
+            config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+            settings = config.get("wairu", {}).get("subagents", {})
+            if nested_read_policy is _OMITTED:
+                nested_read_policy = settings.get("nested_read_policy", "optional")
+            if nested_read_policy is not None:
+                nested_read_policy = validate_nested_read_policy(nested_read_policy)
+            if nested_read_policy == "required" and review_readers is not None and "read_file_lines" not in review_readers:
+                raise ValueError("Required nested reads need the numbered workspace reader")
             if nested_worker_system is _OMITTED:
                 from wairu.subagents import subagent_system_prompt
 
-                config = getattr(self.dispatcher._llmcore, "config", {}) or {}
-                guidance = config.get("wairu", {}).get("subagents", {}).get("nested_worker_guidance", True)
+                guidance = settings.get("nested_worker_guidance", True)
                 if type(guidance) is not bool:
                     raise ValueError("wairu.subagents.nested_worker_guidance must be a boolean")
                 nested_worker_system = subagent_system_prompt(nested_reviews=True, runtime=self.runtime) if guidance else None
@@ -519,6 +529,8 @@ class LocalSwarm:
             validate_nested_depth(nested_depth)
             if nested_reviewers is None:
                 raise ValueError("Nested depth requires --nested-reviewers")
+        if enabled and nested_reviewers is None and nested_read_policy is not _OMITTED and nested_read_policy is not None:
+            raise ValueError("A nested read policy requires --nested-reviewers")
         if enabled and worktree_grants:
             if any(not isinstance(key, str) or not ASSIGNMENT_ID.fullmatch(key) for key in worktree_grants):
                 raise ValueError("Supply managed worktree assignment IDs")
@@ -626,6 +638,7 @@ class LocalSwarm:
         self.max_batches_per_turn = max_batches_per_turn if enabled else 0
         self.nested_reviewers = nested_reviewers if enabled else None
         self.nested_depth = nested_depth if enabled else None
+        self.nested_read_policy = nested_read_policy if self.nested_reviewers else None
         self._nested_worker_system = nested_worker_system if self.nested_reviewers is not None else _OMITTED
         self.nested_compaction = NESTED_COMPACTION_VERSION if self.nested_reviewers and compaction else None
         self.nested_peers = NESTED_PEER_VERSION if self.nested_reviewers and self.allow_peers else None
@@ -738,20 +751,7 @@ class LocalSwarm:
             self._tool.description += " Every item requires pinned numbered source ranges before its report can complete."
             properties.pop("resume_agent_ids", None)
             properties["items"]["minItems"] = 1
-            properties["member_required_reads"] = {
-                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
-                "description": "One nonempty list of source ranges per item, in item order. "
-                               "Use workspace-relative paths and inclusive line numbers.",
-                "items": {
-                    "type": "array", "minItems": 1, "maxItems": MAX_RANGES,
-                    "items": {
-                        "type": "object", "additionalProperties": False, "required": ["path", "start", "end"],
-                        "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 512},
-                                       "start": {"type": "integer", "minimum": 1},
-                                       "end": {"type": "integer", "minimum": 1}},
-                    },
-                },
-            }
+            properties["member_required_reads"] = required_read_schema(MAX_MEMBERS)
             self._tool.parameters["required"] = ["description", "prompt_template", "items", "member_required_reads"]
         else:
             properties.pop("member_required_reads", None)
@@ -1182,6 +1182,7 @@ class LocalSwarm:
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
+            **({"nested_read_policy": self.nested_read_policy} if self.nested_read_policy is not None else {}),
             **({"nested_worker_system": self._nested_worker_system} if self._nested_worker_system is not _OMITTED else {}),
             **({"nested_compaction": self.nested_compaction} if self.nested_compaction is not None else {}),
             **({"nested_peers": self.nested_peers} if self.nested_peers is not None else {}),
@@ -1219,7 +1220,9 @@ class LocalSwarm:
         validate_swarm_scope(scope, self.dispatcher.session_id)
         self.set_enabled(
             True, accept_attached_retries=accept_attached_retries, accept_worker_wakes=accept_worker_wakes,
-            **{key: value for key, value in {"worker_tool_schema": {}, "nested_worker_system": None, **scope}.items()
+            **{key: value for key, value in {
+                "worker_tool_schema": {}, "nested_worker_system": None, "nested_read_policy": None, **scope,
+            }.items()
                if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers",
                               "nested_peer_group", "nested_peer_wakes"}},
         )
@@ -1942,6 +1945,12 @@ class LocalSwarm:
                         or member_worktrees is not _OMITTED):
                     raise ValueError("Required source ranges need a recorded foreground call with fresh read-only items")
                 member_required_reads = validate_foreground_reads(member_required_reads, len(items))
+            elif nested_parent:
+                read_policy = _delegating_worker.nested_read_policy
+                if member_required_reads is not None or read_policy == "required":
+                    if read_policy not in {"optional", "required"}:
+                        raise ValueError("The recorded root did not enable nested source ranges")
+                    member_required_reads = validate_foreground_reads(member_required_reads, len(items))
             elif member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
                 from wairu.sessions.swarm_evidence import align_member_evidence, validate_required_reads
 
@@ -2451,16 +2460,21 @@ class LocalSwarm:
                         select_worker_memory, self.journal, receipt.workspace, profiles, worker_names, packets, prompts,
                     )
                 required_reads = None
+                native_reader_roots = policy.get("readers", {}).get("read_file_lines")
                 if member_required_reads:
                     from wairu.sessions.swarm_evidence import bind_committed_required_reads, bind_required_reads
 
                     if _operator_submission and _operator_submission.review_commits:
                         required_reads = await bind_committed_required_reads(member_required_reads, git_reader, packets)
                     else:
+                        # An empty native reader grant allows the workspace. Pin only workspace-relative bytes.
+                        roots = [receipt.workspace] if nested_parent and native_reader_roots == [] else native_reader_roots
                         required_reads = await asyncio.to_thread(
                             bind_required_reads, receipt.workspace, member_required_reads,
-                            policy.get("readers", {}).get("read_file_lines", []), packets, checkout_mounts,
+                            roots, packets, checkout_mounts,
                         )
+                if nested_limit and self.nested_read_policy == "required" and native_reader_roots is None:
+                    raise ValueError("Required nested reads need the numbered workspace reader")
                 worker_checkpoint = None
                 if worker_store:
                     from wairu.subagents import subagent_system_prompt
@@ -2684,6 +2698,9 @@ class LocalSwarm:
                 nested = {}
                 if nested_limit or nested_parent:
                     nested["nested_reader_catalog"] = reader_catalog(scoped)
+                    read_policy = _delegating_worker.nested_read_policy if nested_parent else self.nested_read_policy
+                    if read_policy is not None:
+                        nested["nested_read_policy"] = read_policy
                     if nested_limit:
                         nested["nested_reviewers"] = nested_limit
                         if nested_worker_system:
@@ -2707,7 +2724,8 @@ class LocalSwarm:
                     if nested_wakes:
                         nested["nested_peer_wakes"] = nested_wakes
                     nested["nested_binding"] = nested_binding({
-                        **nested, "parent_effect": _parent_effect, "worker_compaction": compaction, "peer_group": group,
+                        **nested, **({"member_required_reads": required_reads} if required_reads else {}),
+                        "parent_effect": _parent_effect, "worker_compaction": compaction, "peer_group": group,
                         "peer_wake_tools": wake_tools,
                     })
                 preset_admission = {
@@ -2848,6 +2866,7 @@ class LocalSwarm:
                     required_evidence_retry_turns=evidence_retries,
                     evidence_retries_findings_only=evidence_retries_findings_only,
                     nested_reviewers=nested.get("nested_reviewers"),
+                    nested_read_policy=nested.get("nested_read_policy"),
                     nested_depth=nested.get("nested_depth"),
                     nested_parent=nested_parent,
                     nested_compaction=nested.get("nested_compaction"),
@@ -3354,6 +3373,7 @@ class LocalSwarm:
                     required_evidence_retry_turns=manifest.get("required_evidence_retry_turns", 0),
                     evidence_retries_findings_only=manifest.get("required_evidence_retry_findings_only", False),
                     nested_reviewers=manifest.get("nested_reviewers"),
+                    nested_read_policy=manifest.get("nested_read_policy"),
                     nested_depth=manifest.get("nested_depth"),
                     nested_parent=nested_parent,
                     nested_compaction=manifest.get("nested_compaction"),
@@ -3703,6 +3723,7 @@ class LocalSwarm:
         required_evidence_retry_turns: int = 0,
         evidence_retries_findings_only: bool = False,
         nested_reviewers: int | None = None,
+        nested_read_policy: str | None = None,
         nested_depth: int | None = None,
         nested_parent: dict | None = None,
         nested_compaction: int | None = None,
@@ -3790,8 +3811,9 @@ class LocalSwarm:
             require_edit = ordinal in required_edits
             draft_check = draft_checks.get(ordinal)
             worker = recorded_workers[position - 1] if recorded_workers else None
-            if (foreground_required_reads and result is not None
+            if ((foreground_required_reads or (nested_parent and member_required_reads))
                     and not (result.read_evidence or {}).get("verified")):
+                result.ok = False
                 result.summary = MISSING_FOREGROUND_READS
             darwin_archive = (
                 worker is not None and worker.engine is not None
@@ -4034,6 +4056,7 @@ class LocalSwarm:
                     ),
                     finding_policy=(member_required_findings[ordinal - 1] if member_required_findings is not None else None),
                     nested_reviewers=nested_reviewers,
+                    nested_read_policy=nested_read_policy,
                     nested_depth=nested_depth,
                     nested_parent=nested_parent,
                     nested_compaction=nested_compaction,
@@ -4281,6 +4304,13 @@ class NestedReviewSource:
             risk_level="high",
             exclusive=True,
         )
+        if worker.nested_read_policy in {"optional", "required"}:
+            self.tool.parameters["properties"]["member_required_reads"] = required_read_schema(worker.nested_reviewers)
+            if worker.nested_read_policy == "required":
+                self.tool.parameters["required"].append("member_required_reads")
+                self.tool.description += " Supply the exact required source ranges for every reviewer."
+            else:
+                self.tool.description += " When the assignment names exact ranges, include member_required_reads."
 
     def get_tool_definitions(self):
         return [self.tool]

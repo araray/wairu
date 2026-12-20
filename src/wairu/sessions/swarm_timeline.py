@@ -334,6 +334,7 @@ def replay_worker_turn(worker, iteration, manifest, generation):
         peer_effects=manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS,
         compaction=None if worker.engine else manifest.get("worker_compaction"),
         nested_reviewers=manifest.get("nested_reviewers"),
+        nested_read_policy=manifest.get("nested_read_policy"),
         nested_depth=manifest.get("nested_depth"), nested_parent=parent if "root_batch" in parent else None,
         nested_compaction=manifest.get("nested_compaction"), nested_peers=manifest.get("nested_peers"),
         nested_peer_group=manifest.get("nested_peer_group"), nested_peer_wakes=manifest.get("nested_peer_wakes"),

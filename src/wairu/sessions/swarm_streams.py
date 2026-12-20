@@ -156,6 +156,7 @@ class RecordedWorker:
     compaction: dict | None = None
     nested_reviewers: int | None = None
     nested_depth: int | None = None
+    nested_read_policy: str | None = None
     nested_parent: dict | None = None
     attached_retry: bool = False
     task_board: dict | None = None
@@ -351,6 +352,7 @@ class RecordedWorker:
             or (None if self.engine else manifest.get("worker_compaction")) != self.compaction
             or manifest.get("nested_reviewers") != self.nested_reviewers
             or manifest.get("nested_depth") != self.nested_depth
+            or manifest.get("nested_read_policy") != self.nested_read_policy
             or manifest.get("nested_compaction") != self.nested_compaction
             or manifest.get("nested_peers") != self.nested_peers
             or manifest.get("nested_peer_group") != self.nested_peer_group

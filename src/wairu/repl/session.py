@@ -1729,6 +1729,7 @@ class REPLSession:
         frozen_council_preset: bool = False,
         frozen_worker_tools: bool = False, frozen_darwin_workers: bool = False,
         frozen_nested_worker_guidance: bool = False,
+        frozen_nested_read_policy: bool = False,
         frozen_interactive_compaction: bool = False,
         frozen_recent_source_policy: bool = False,
         frozen_context_retry_limit: bool = False,
@@ -1757,11 +1758,16 @@ class REPLSession:
         else:
             project = project_context.prompt
         config = self._config if config is None else config
-        if (frozen_nested_worker_guidance and isinstance(config, dict)
+        nested_keys = set()
+        if frozen_nested_worker_guidance:
+            nested_keys.add("nested_worker_guidance")
+        if frozen_nested_read_policy:
+            nested_keys.add("nested_read_policy")
+        if (nested_keys and isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
-                and isinstance(subagents := settings.get("subagents"), dict) and "nested_worker_guidance" in subagents):
+                and isinstance(subagents := settings.get("subagents"), dict) and nested_keys.intersection(subagents)):
             wairu = dict(settings)
-            remaining = {key: value for key, value in subagents.items() if key != "nested_worker_guidance"}
+            remaining = {key: value for key, value in subagents.items() if key not in nested_keys}
             if remaining:
                 wairu["subagents"] = remaining
             else:
@@ -2462,6 +2468,7 @@ class REPLSession:
             frozen_worker_tools = bool(swarm_scope and swarm_scope.get("worker_tool_schema"))
             frozen_darwin_workers = bool(swarm_scope and swarm_scope.get("darwin_worker_policy"))
             frozen_nested_worker_guidance = bool(swarm_scope and "nested_worker_system" in swarm_scope)
+            frozen_nested_read_policy = bool(swarm_scope and "nested_read_policy" in swarm_scope)
             context_options = {}
             from wairu.sessions.swarm_source_retirement import (
                 recent_source_retirement_enabled,
@@ -2599,6 +2606,7 @@ class REPLSession:
                     frozen_council_preset=frozen_council_preset,
                     frozen_worker_tools=frozen_worker_tools, frozen_darwin_workers=frozen_darwin_workers,
                     frozen_nested_worker_guidance=frozen_nested_worker_guidance,
+                    frozen_nested_read_policy=frozen_nested_read_policy,
                     frozen_context_retry_limit=bool(compaction and compaction.get("reactive")),
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     frozen_recent_source_policy=not planning,
@@ -2631,6 +2639,7 @@ class REPLSession:
                     frozen_council_preset=frozen_council_preset,
                     frozen_worker_tools=frozen_worker_tools, frozen_darwin_workers=frozen_darwin_workers,
                     frozen_nested_worker_guidance=frozen_nested_worker_guidance,
+                    frozen_nested_read_policy=frozen_nested_read_policy,
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     frozen_recent_source_policy=not planning,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
@@ -3108,6 +3117,7 @@ class REPLSession:
                            "frozen_council_preset": opened.get("frozen_council_preset", False),
                            "frozen_worker_tools": bool(opened.get("swarm_scope", {}).get("worker_tool_schema")),
                            "frozen_nested_worker_guidance": "nested_worker_system" in opened.get("swarm_scope", {}),
+                           "frozen_nested_read_policy": "nested_read_policy" in opened.get("swarm_scope", {}),
                            "frozen_darwin_workers": bool(opened.get("swarm_scope", {}).get("darwin_worker_policy")),
                            "frozen_context_retry_limit": receipts.reactive_context,
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
