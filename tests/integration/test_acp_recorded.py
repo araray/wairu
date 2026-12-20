@@ -1402,9 +1402,9 @@ async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(works
     async with connect_host(workspace, command=command, env=env) as companion:
         async with _connection(workspace, EditorClient(workspace), "provider-feedback") as (connection, process):
             session_id = await _new(connection, workspace)
-            work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+            work = asyncio.create_task(_prompt(connection, session_id, PROMPT, timeout=60))
             try:
-                await _wait_for_cut(work, workspace / "editor-provider-feedback")
+                await _wait_for_cut(work, workspace / "editor-provider-feedback", timeout=45)
                 turn = _turn(workspace, session_id)
                 assert turn.inflight == 2 and turn.provider_retry_eligible
                 before = await companion.provider_recovery(turn.id)
@@ -1467,7 +1467,7 @@ async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(works
             loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
             assert loaded.field_meta["wairu.dev/providerRecovery"]["recovery"]["state"] == "authorized"
             assert (await _prompt(connection, session_id, decision)).field_meta["wairu.dev/providerRetry"] == receipt
-            outcome = await _prompt(connection, session_id, "resume")
+            outcome = await _prompt(connection, session_id, "resume", timeout=60)
             assert outcome.field_meta["wairu.dev/turnId"] == turn.id
             assert (await _prompt(connection, session_id, decision)).field_meta["wairu.dev/providerRetry"] == receipt
         assert (await companion.provider_recovery(turn.id))["recovery"] is None
