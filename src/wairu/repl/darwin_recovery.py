@@ -487,6 +487,12 @@ async def start_recorded_darwin(
             council_scope = await asyncio.to_thread(admit_private_council_scope, session, source)
         swarm = getattr(session, "_swarm", None)
         swarm_scope = await asyncio.to_thread(swarm.admit_recorded_scope) if swarm is not None else None
+        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_CONTEXT, SWARM_REPORT_PAGE_BYTES, admit_swarm_report_context
+
+        for setting in (SWARM_REPORT_CONTEXT, SWARM_REPORT_PAGE_BYTES):
+            if setting in cfg:
+                darwin_config[setting] = cfg[setting]
+        admit_swarm_report_context(darwin_config, swarm_scope)
         coordination = bool(swarm_scope or council_scope)
         version = DARWIN_COORDINATION_HOOK_VERSION if coordination else 1
         if response_contract is not None:
@@ -807,6 +813,15 @@ async def _drive(session, manager, recording, route, check) -> str:
             registered = {tool.name for tool in tools}
             admitted_tools.update(tool.name for tool in archive_tools)
             tools = (*tools, *(tool for tool in archive_tools if tool.name not in registered))
+        from wairu.sessions.darwin_swarm_reports import READ_SWARM_REPORT, DarwinSwarmReports, swarm_report_context_limit
+
+        if swarm_report_context_limit(opening["darwin_config"]):
+            if any(tool.name == READ_SWARM_REPORT for tool in tools):
+                raise ValueError("A plugin conflicts with the recorded Darwin Swarm report reader.")
+            definition = DarwinSwarmReports(recording, can_read=True).definition()
+            if name := _register_repl_tool(session, manager, definition):
+                admitted_tools.add(name)
+                tools = (*tools, definition)
         if opening.get("editor_reader"):
             definition = (
                 session._tool_dispatcher.darwin_editor_reader(recording.writer.workspace)

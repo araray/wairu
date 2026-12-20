@@ -173,6 +173,10 @@ resource_throttle_wait_seconds = 0.0
 native_context_receipts = true
 # Estimated serialized input ceiling per standalone REPL or headless Darwin phase. Zero disables.
 max_phase_input_tokens = 0
+# Bounded prompt history for sealed foreground Swarm reports. Defaults to 16384 in checked Swarms and 0 otherwise.
+# swarm_report_context_bytes = 16384
+# Maximum encoded page size for read_swarm_report, within the report context allowance.
+# swarm_report_page_bytes = 1800
 
 # Streaming cognitive loop for `wairu fly --engine darwin`: live
 # perceive → plan → act phase updates per iteration. The darwin engine is

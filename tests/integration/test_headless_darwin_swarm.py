@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 import sys
 import uuid
@@ -255,6 +256,75 @@ def test_foreground_swarm_keeps_unread_claims_out_of_parent_feedback(tmp_path, e
         assert repaired["state"] == "completed"
         assert repaired["result"]["iterations"] == 2
         assert repaired["result"]["read_evidence"]["verified"] is True
+
+
+@pytest.mark.parametrize("limit", [768, 8192], ids=["omitted-with-reader", "complete-reports"])
+def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_path, limit):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "source.txt").write_text("READ-SOURCE\n")
+    prompt = "Use the two exact Swarm reports for this audit."
+    reports = {position: f"Reviewer {position} reports. " * 34 + f"FINDING-END-{position}" for position in (1, 2)}
+    provider = Script()
+    saw_complete = False
+    offsets = []
+
+    def respond(body):
+        nonlocal saw_complete
+        messages = body["messages"]
+        history = "\n".join(str(message["content"]) for message in messages)
+        if prompt not in history:
+            position = 1 if "Review item first." in history else 2
+            if any(message["role"] == "tool" for message in messages):
+                assert "READ-SOURCE" in history
+                return f"{reports[position]} GOAL_COMPLETE"
+            return f"lines-{position}", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+        if "strategic planning agent" in history:
+            return "1. Get the two independent reports.\n2. Use both reports to answer."
+        if "FINDING-END-2" in history:
+            assert reports[2] in history or offsets
+            saw_complete = True
+            if "You are a reflective AI agent" in history:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return "Final Answer: The exact second finding was recovered."
+        if "Use the sealed reports." in history or offsets:
+            assert limit == 768
+            unescaped = history.replace('\\"', '"')
+            batch = re.search(r"""['"]batch_id['"]:\s*['"]([0-9a-f]{32})""", unescaped)[1]
+            if not offsets:
+                assert '"omitted_ordinals":[1,2]' in unescaped
+                assert reports[1][:200] not in history and reports[2][:200] not in history
+                offset = 0
+            else:
+                offset = int(re.findall(r"""['"]next_offset['"]:\s*(\d+)""", unescaped)[-1])
+                assert offset > offsets[-1]
+            offsets.append(offset)
+            return f"read-{offset}", "read_swarm_report", {"batch_id": batch, "generation": 1, "member": 2, "offset": offset}
+        return "checked", "agent_swarm", {
+            "description": "Read the source", "items": ["first", "second"], "prompt_template": "Review item {{item}}.",
+            "member_required_reads": [[{"path": "source.txt", "start": 1, "end": 1}]] * 2,
+        }
+
+    provider.answer = respond
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        profile.write_text(profile.read_text().replace(
+            "headless_max_iterations = 6", f"headless_max_iterations = 6\nswarm_report_context_bytes = {limit}",
+        ) + '\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n'
+            f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(workspace))}]\n')
+        result = invoke(workspace, env, profile, "--engine", "darwin", "--swarm", "--swarm-require-reads",
+                        "--tool-scope", "agent_swarm,read_swarm_report", "-p", prompt,
+                        "--allowed-tools", "agent_swarm", "--output-format", "json", timeout=110)
+        assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
+        assert json.loads(result.stdout)["response"] == "The exact second finding was recovered."
+        assert saw_complete
+        assert len(offsets) >= 2 if limit == 768 else not offsets
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        assert all(member["result"]["read_evidence"]["verified"]
+                   for member in read_swarm(journal, str(workspace), batch["id"])["members"])
 
 
 @pytest.mark.parametrize("boundary", ["parent", "parent-tools", "partial", "retained", "seal", "stream-seal", "denied"])

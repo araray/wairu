@@ -333,7 +333,7 @@ async def run_headless_darwin_turn(
     read_observation = None
     question_feedback = interactive.question_feedback if interactive is not None else None
     headless_question_tools = ()
-    source_history = None
+    source_history = swarm_reports = None
     correct_read_prefixes = False
     correct_edit_prefixes = False
     policy_shell_review = False
@@ -371,6 +371,7 @@ async def run_headless_darwin_turn(
         from wairu.sessions.darwin_questions import DARWIN_QUESTION_POLICY, DarwinQuestions
         from wairu.sessions.darwin_stream import darwin_tool_metadata
         from wairu.sessions.darwin_source_guidance import workspace_read_resolver
+        from wairu.sessions.darwin_swarm_reports import READ_SWARM_REPORT, DarwinSwarmReports, swarm_report_context_limit
         from wairu.sessions.journal import contract_digest
         from wairu.sessions.tool_dispatch import tool_argument_schema
         from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
@@ -400,6 +401,7 @@ async def run_headless_darwin_turn(
         observe_file_edits = policy_file_review or (interactive is not None and darwin_config.get("repl_observe_file_edits") is True)
         read_observation_bytes = read_observation_limit(darwin_config, headless=interactive is None)
         swarm_result_bytes = swarm_result_observation_limit(darwin_config) if interactive is not None else 0
+        report_context_bytes = swarm_report_context_limit(darwin_config)
         shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
         record_due_local_hooks = (interactive is not None or policy_effect_review) and (
             recording.opening.get("local_hook_recovery") is True
@@ -412,6 +414,7 @@ async def run_headless_darwin_turn(
            **({"edit_observation": 1} if observe_file_edits else {}),
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
            **({"swarm_result_observation_bytes": swarm_result_bytes} if swarm_result_bytes else {}),
+           **({"swarm_report_context_bytes": report_context_bytes} if report_context_bytes else {}),
            **({"retire_stale_tool_sources": True} if darwin_config.get("retire_stale_tool_sources") is True else {}),
            **({"retire_whole_file_sources": True} if darwin_config.get("retire_whole_file_sources") is True else {}),
            **({"live_source_limits": darwin_config["live_source_limits"]} if "live_source_limits" in darwin_config else {}),
@@ -425,6 +428,13 @@ async def run_headless_darwin_turn(
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
+        if report_context_bytes:
+            if not callable(getattr(cycle, "with_history_summary_projection", None)):
+                raise DarwinUnavailable("The recorded Swarm reports require llmcore Darwin history projection.")
+            can_read = any(tool.name == READ_SWARM_REPORT for tool in tools) and (
+                persona_tool_allow is None or READ_SWARM_REPORT in persona_tool_allow
+            )
+            swarm_reports = DarwinSwarmReports(recording, can_read=can_read)
         observes_searches = observe_workspace_searches(darwin_config)
         retains_read_decisions = check_read_decision_policy(darwin_config, cycle, headless=interactive is None)
         admitted_hooks = interactive.hook_runner if interactive is not None else hooks
@@ -668,6 +678,17 @@ async def run_headless_darwin_turn(
         executed.append(outcome)
         if on_tool_outcome is not None:
             on_tool_outcome(outcome)
+
+    async def prepare_history(agent_state, iterations):
+        if source_history is not None and source_history.checks_live_sources:
+            await source_history.prepare(agent_state, iterations)
+        if swarm_reports is not None:
+            await swarm_reports.prepare(agent_state, iterations)
+
+    def project_history(summary, bound):
+        if source_history is not None:
+            summary = source_history.project(summary, bound)
+        return swarm_reports.project(summary, bound) if swarm_reports is not None else summary
 
     def admit_focused_correction(name):
         nonlocal pending_correction
@@ -1181,9 +1202,11 @@ async def run_headless_darwin_turn(
                 decision_resume=decision_resume,
                 observe_resume=observe_resume,
                 reflect_initial_context=reflect_context,
-                **({"history_summary_projection": source_history.project} if source_history is not None else {}),
-                **({"prepare_history_projection": source_history.prepare,
-                    "project_source_observation": source_history.project_observation}
+                **({"history_summary_projection": project_history}
+                   if source_history is not None or swarm_reports is not None else {}),
+                **({"prepare_history_projection": prepare_history}
+                   if swarm_reports is not None or (source_history is not None and source_history.checks_live_sources) else {}),
+                **({"project_source_observation": source_history.project_observation}
                    if source_history is not None and source_history.checks_live_sources else {}),
             )))
             finished = bool(response_contract and earlier.get("final_ready")

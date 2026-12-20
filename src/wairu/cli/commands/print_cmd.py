@@ -2251,6 +2251,9 @@ async def _run_headless(
                         prepare_headless_swarm_scope, llmcore, runtime, darwin_recording.writer.journal,
                         darwin_recording.writer.workspace, darwin_swarm_scope, swarm_darwin_config, swarm_roles,
                     )
+                from wairu.sessions.darwin_swarm_reports import admit_swarm_report_context
+
+                admit_swarm_report_context(recorded_config, darwin_swarm_scope)
                 await darwin_recording.open({
                     **(darwin_opening or {}), "prompt": prompt, "attachments": attachments,
                     "request_guidance": request_guidance, "darwin_config": recorded_config,
@@ -2342,6 +2345,12 @@ async def _run_headless(
                                       show_default_route="worker_default" in swarm_scope)
             [definition] = source.get_tool_definitions()
             tools = [*tools, definition]
+            from wairu.sessions.darwin_swarm_reports import READ_SWARM_REPORT, DarwinSwarmReports, swarm_report_context_limit
+
+            if swarm_report_context_limit(opening["darwin_config"]):
+                if any(tool.name == READ_SWARM_REPORT for tool in tools):
+                    raise ValueError("A plugin conflicts with the recorded Darwin Swarm report reader.")
+                tools.append(DarwinSwarmReports(darwin_recording, can_read=True).definition())
 
         # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
         # before rune creation) so both engines enforce the same policy.

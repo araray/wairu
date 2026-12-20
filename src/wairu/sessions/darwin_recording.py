@@ -115,6 +115,7 @@ _DARWIN_NAMED_EDIT_SETTLE_OFFSET = 134217728
 _DARWIN_NAMED_EDIT_SCHEMA_OFFSET = 268435456
 _DARWIN_NAMED_EDIT_CORRECT_OFFSET = 536870912
 _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET = 1073741824
+_DARWIN_SWARM_REPORT_CONTEXT_OFFSET = 2147483648
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -132,7 +133,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET | _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
     | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
-    | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET
+    | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET | _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -490,6 +491,17 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
+            from wairu.sessions.darwin_swarm_reports import (
+                SWARM_REPORT_PAGE_BYTES,
+                swarm_report_context_limit,
+                swarm_report_page_limit,
+            )
+
+            report_context = swarm_report_context_limit(config)
+            if (bool(report_context) != bool(body["version"] & _DARWIN_SWARM_REPORT_CONTEXT_OFFSET)
+                    or (report_context and not body.get("swarm_scope"))
+                    or (SWARM_REPORT_PAGE_BYTES in config and not swarm_report_page_limit(config))):
+                raise ValueError("Invalid recorded Darwin Swarm report context policy.")
             prompt_pinned = HEADLESS_NATIVE_PROMPT in config
             if (prompt_pinned != bool(body["version"] & _DARWIN_HEADLESS_PROMPT_OFFSET)
                     or (prompt_pinned and (interactive or type(config[HEADLESS_NATIVE_PROMPT]) is not bool))):
@@ -1308,6 +1320,10 @@ class DarwinRecording:
             version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
         if "headless_tool_scope" in body:
             version += _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET
+        from wairu.sessions.darwin_swarm_reports import swarm_report_context_limit
+
+        if swarm_report_context_limit(body.get("darwin_config", {})):
+            version += _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
         if body.get("darwin_config", {}).get("headless_named_edit_progress") is True:
             version += _DARWIN_EDIT_PROGRESS_OFFSET
         if repair_evidence_limit(body.get("darwin_config", {})):

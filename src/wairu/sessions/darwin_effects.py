@@ -284,11 +284,14 @@ class DarwinEffectCheckpoint:
 
     async def swarm_result(self, receipt: dict):
         from wairu.sessions.darwin_recording import DARWIN_RECORDING
+        from wairu.sessions.darwin_swarm_reports import project_swarm_reports, swarm_report_context_limit
         from wairu.sessions.swarm_parent import darwin_swarm_feedback, darwin_swarm_result
 
         admitted, result = await asyncio.to_thread(darwin_swarm_result, self._manager, receipt)
         if result is None:
             return admitted, None
+        if swarm_report_context_limit(self._manager.opening["darwin_config"]):
+            return admitted, project_swarm_reports(result, 0, require_reads=False, can_read=False)
         scope = self._manager.opening["swarm_scope"]
         return admitted, darwin_swarm_feedback(
             result, self._shell_feedback_chars,
