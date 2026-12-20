@@ -1697,6 +1697,10 @@ def darwin_turn_usage_rows(report) -> Rows:
         rows.extend(_recorded_wall_timing_rows(wall))
     if transitions := report.get("request_transitions"):
         rows.extend(_request_transition_rows(transitions))
+    if swarm := report.get("swarm"):
+        rows.extend(_turn_swarm_report_rows(swarm))
+    elif report.get("swarm_unavailable"):
+        rows.append(("Turn swarm", "Recorded worker usage could not be verified"))
     for effect in report["native_effects"]:
         rows.append(("Native effect", f"{_display(effect['tool'])} · {effect['state']} · {effect['count']:,}"))
     return rows
@@ -2325,8 +2329,10 @@ def _turn_swarm_rows(workspace: str, parent: str, turn_id: str, *, details: bool
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         logger.debug("Turn swarm usage unavailable (%s)", type(exc).__name__)
         return [("Turn swarm", "Recorded worker usage could not be verified")]
-    if report is None:
-        return []
+    return _turn_swarm_report_rows(report, details=details) if report is not None else []
+
+
+def _turn_swarm_report_rows(report, *, details: bool = True) -> Rows:
     rows = _swarm_usage_rows("Turn swarm", report, details=details)
     if details:
         rows.extend(("Turn swarm root", f"/swarm tree {root}") for root in report["roots"])
@@ -2438,6 +2444,8 @@ def _route_labels(routes, *, json_v1=False):
 
 
 def _named_routes(routes):
+    if isinstance(routes, list):
+        routes = {UsageRoute.observed(row["provider"], row["model"], row["instance"]): row for row in routes}
     return [(label, routes[route]) for label, route in _route_labels(routes)]
 
 

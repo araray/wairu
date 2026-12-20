@@ -346,6 +346,16 @@ main()
                        for stream in journal.streams(str(workspace), "swarm")]
             assert len(batches) == 4
             assert [batch["nested_read_targets"] for batch in batches if "nested_read_targets" in batch] == [[missing]]
+            requests_before = len(provider.requests)
+            usage = json.loads(invoke(workspace, env, profile, "turn", "usage", turn, "--json").stdout)
+            assert usage["scope"] == "headless" and usage["swarm"]["batches"] == 4
+            assert usage["swarm"]["roots"] == [row["batch_id"], recovered["batch_id"]]
+            children = [json.loads(invoke(workspace, env, profile, "swarm", "usage", batch, "--tree").stdout)
+                        for batch in usage["swarm"]["roots"]]
+            assert usage["swarm"]["spending_unit"] == "nanoUSD"
+            assert usage["swarm"]["spending"]["settled"] == sum(child["settled"] for child in children)
+            assert usage["swarm"]["usage_entries"] == sum(child["usage_entries"] for child in children)
+            assert len(provider.requests) == requests_before
         before = len(provider.requests)
         reopened = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=90)
         assert reopened.returncode == (0 if checked else 12) and not provider.failures, (

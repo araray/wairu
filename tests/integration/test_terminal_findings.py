@@ -291,6 +291,13 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             assert scope in watch.stdout
             view = project_swarm_view(batch, roster)
             assert scope in view["nodes"][0]["detail"]
+            usage = json.loads(invoke(workspace, env, profile, "turn", "usage", turn, "--json").stdout)
+            assert usage["swarm"]["roots"] == [first["batch_id"], second["batch_id"]]
+            assert usage["swarm"]["batches"] == 4
+            workers = [json.loads(invoke(workspace, env, profile, "swarm", "usage", root, "--tree").stdout)
+                       for root in usage["swarm"]["roots"]]
+            for key in ("usage_entries", "usage_samples", "input_tokens", "output_tokens"):
+                assert usage["swarm"][key] == sum(row[key] for row in workers)
         elif nested:
             [child, *intermediate, root] = journal.streams(str(workspace), "swarm")
             assert len(intermediate) == int(deep)
@@ -325,4 +332,7 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             if nested_followup or mode == "classic-direct":
                 peer.send(b"/resume-turn\r")
                 peer.terminal(b"tokens: in ")
+            if nested_followup:
+                peer.send(f"/usage turn {turn}\r".encode())
+                peer.terminal(b"Turn swarm")
         assert len(provider.requests) == before

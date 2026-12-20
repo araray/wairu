@@ -11,7 +11,7 @@ from uuid import UUID
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
-from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
 from wairu.sessions.provider_latency import coordination_latency_lines, coordination_provider_latency
@@ -82,7 +82,8 @@ _CONVERSATION_SWARMS = f"""
         FROM streams s JOIN events effect ON effect.stream=s.id AND effect.kind='darwin.checkpoint'
         JOIN streams batch ON batch.id=json_extract(effect.body,'$.darwin_effect.swarm.batch')
           AND batch.workspace=s.workspace AND batch.category='swarm'
-        WHERE s.workspace=:workspace AND s.parent=:parent AND s.category='{INTERACTIVE_DARWIN_RECORDING}'
+        WHERE s.workspace=:workspace AND s.parent=:parent
+          AND (s.category='{INTERACTIVE_DARWIN_RECORDING}' OR (:turn IS NOT NULL AND s.category='{DARWIN_RECORDING}'))
           AND (:turn IS NULL OR s.id=:turn) AND json_extract(effect.body,'$.darwin_effect.state')='started'
     )
     SELECT batch.id, opening.body, roots.id AS root
@@ -623,11 +624,7 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
              **_totals(entries, metered)}
             for (child, ordinal, version), entries in sorted(groups.items())
         ],
-        "routes": sorted((
-            {"provider": route.provider if route else None, "instance": route.instance if route else None,
-             "model": route.model if route else None, **totals}
-            for route, totals in _swarm_route_totals(selected).items()
-        ), key=_swarm_route_label),
+        "routes": _swarm_route_records(_swarm_route_totals(selected)),
         **({"provider_latency": timing} if provider_requests else {}),
         **({
             "attempts": selected,
@@ -781,11 +778,10 @@ def read_conversation_swarm_usage(
         return None
 
 
-def conversation_swarm_usage_in(db, journal, jobs, has_reviews, *, turn_id=None):
-    workspace, parent = jobs.workspace, jobs.owner
+def _swarm_usage_summary_in(db, admitted, *, background=(), review_jobs=(), include_roots=False):
     rows, batches = [], {}
     assignments = Counter()
-    background_batches, review_jobs, goal_rounds = 0, [], []
+    background_batches = 0
 
     def collect(receipt, root):
         identity, attempts = _batch_usage_in(db, receipt)
@@ -793,20 +789,55 @@ def conversation_swarm_usage_in(db, journal, jobs, has_reviews, *, turn_id=None)
         rows.extend(attempts)
         batches[receipt.id] = root
 
-    for receipt, root in _parent_batches(db, journal, workspace, parent, turn_id):
+    for receipt, root in admitted:
         collect(receipt, root)
+    for receipt in background:
+        if receipt.id not in batches:
+            collect(receipt, receipt.id)
+            background_batches += 1
+    if not batches and not review_jobs:
+        return None
+    return {
+        "batches": len(batches), "background_batches": background_batches, **summarize_swarm_attempts(rows),
+        "assignments": dict(assignments),
+        **({"roots": list(dict.fromkeys(batches.values())), "jobs": list(review_jobs)} if include_roots else {}),
+    }
+
+
+def darwin_swarm_usage_in(db, recording):
+    """Read only the Swarms admitted by this verified Darwin turn, in its snapshot."""
+    writer = recording.writer
+    effects = {row["swarm_id"]: row["state"] for row in recording.native_effects.values() if "swarm_id" in row}
+    admitted = list(_parent_batches(db, writer.journal, writer.workspace, writer.parent, writer.id))
+    roots = {root for _, root in admitted}
+    succeeded = {batch for batch, state in effects.items() if state == "succeeded"}
+    if not succeeded <= roots <= effects.keys():
+        raise ValueError("Swarm usage does not match the recorded Darwin effects.")
+    report = _swarm_usage_summary_in(db, admitted, include_roots=True)
+    if report is None:
+        return None
+    return {**report, "routes": _swarm_route_records(report["routes"]),
+            **({"spending_unit": "nanoUSD"} if report["spending"] is not None else {})}
+
+
+def conversation_swarm_usage_in(db, journal, jobs, has_reviews, *, turn_id=None):
+    workspace, parent = jobs.workspace, jobs.owner
+    admitted = list(_parent_batches(db, journal, workspace, parent, turn_id))
+    batches = {receipt.id for receipt, _ in admitted}
+    background, review_jobs, goal_rounds = [], [], []
     if turn_id is None:
         for receipt, round_ in _goal_batches(db, journal, workspace, parent):
             if receipt.id not in batches:
-                collect(receipt, receipt.id)
+                admitted.append((receipt, receipt.id))
+                batches.add(receipt.id)
                 goal_rounds.append(round_)
     darwin = turn_id is not None and db.execute(
-        "SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category=?",
-        (turn_id, workspace, parent, INTERACTIVE_DARWIN_RECORDING),
+        "SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category IN (?,?)",
+        (turn_id, workspace, parent, INTERACTIVE_DARWIN_RECORDING, DARWIN_RECORDING),
     ).fetchone() is not None
     if has_reviews and not darwin:
         if turn_id is None:
-            background = owned_background_batches(db, jobs)
+            selected = owned_background_batches(db, jobs)
         else:
             from wairu.sessions.coding_receipts import CodingReceipts
 
@@ -818,22 +849,16 @@ def conversation_swarm_usage_in(db, journal, jobs, has_reviews, *, turn_id=None)
                 {"job_id": job, "batch_id": batch, "recorded_state": state}
                 for job, batch, state in _recorded_review_jobs(db, turn)
             ]
-            background = (row for job in review_jobs for row in owned_background_batches(db, jobs, job_id=job["job_id"]))
-        for row in background:
+            selected = (row for job in review_jobs for row in owned_background_batches(db, jobs, job_id=job["job_id"]))
+        for row in selected:
             if row["id"] in batches:
                 continue
             operator_admission(json.loads(row["body"]), workspace)
-            receipt = swarm_reader(journal, db, workspace, row["id"])
-            collect(receipt, receipt.id)
-            background_batches += 1
-    if not batches and not review_jobs:
-        return None
-    return {
-        "batches": len(batches), "background_batches": background_batches, **summarize_swarm_attempts(rows),
-        "assignments": dict(assignments),
-        **({"goal_rounds": goal_rounds} if goal_rounds else {}),
-        **({"roots": list(dict.fromkeys(batches.values())), "jobs": review_jobs} if turn_id is not None else {}),
-    }
+            background.append(swarm_reader(journal, db, workspace, row["id"]))
+            batches.add(row["id"])
+    report = _swarm_usage_summary_in(db, admitted, background=background, review_jobs=review_jobs,
+                                     include_roots=turn_id is not None)
+    return {**report, "goal_rounds": goal_rounds} if goal_rounds else report
 
 
 def _swarm_route_totals(rows):
@@ -848,6 +873,14 @@ def _swarm_route_totals(rows):
         if admitted := sum(row.get("route_source") == "admitted" for row in attempts):
             totals[route]["route_sources"] = {"admitted": admitted}
     return totals
+
+
+def _swarm_route_records(routes):
+    return sorted((
+        {"provider": route.provider if route else None, "instance": route.instance if route else None,
+         "model": route.model if route else None, **totals}
+        for route, totals in routes.items()
+    ), key=_swarm_route_label)
 
 
 def summarize_swarm_attempts(rows):

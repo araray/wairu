@@ -1,5 +1,6 @@
 """Read one recorded Darwin turn's model, tool and budget observations."""
 
+import sqlite3
 from collections import Counter
 from itertools import islice
 
@@ -150,6 +151,14 @@ def _read_usage(db, recording, *, attempts, limit, before):
     else:
         spending, _ = parent_usage_in(db, recording, ())
         report.update(_summary(recording))
+        if any("swarm_id" in row for row in recording.native_effects.values()):
+            from wairu.sessions.swarm_usage import darwin_swarm_usage_in
+
+            try:
+                if swarm := darwin_swarm_usage_in(db, recording):
+                    report["swarm"] = swarm
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                report["swarm_unavailable"] = True
     if spending is not None:
         report["spending"] = spending
     return report
