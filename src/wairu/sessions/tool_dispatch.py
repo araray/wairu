@@ -3948,6 +3948,7 @@ class ToolDispatcher:
             LAST_EDIT_BEFORE_VERIFIER,
             LAST_EDIT_GROUP_BEFORE_VERIFIER,
             LAST_EDIT_GROUP_LIMIT,
+            LAST_EDIT_GROUP_REQUEST_LOCAL,
             LAST_EDIT_SOURCE_BYTES,
             NATIVE_EDIT_TOOLS,
             READ_EDIT_RECOVERY,
@@ -5073,6 +5074,7 @@ class ToolDispatcher:
             if llmcore_tools and receipts and (editor := focused_correction_editor(receipts, _round)):
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name == editor] or None
             repair_catalog = None
+            edit_guidance = None
             read_edit = receipts.read_edit_recovery if receipts else None
             if read_edit and read_edit["step"] == _round:
                 editor_name = read_recovery_editor(read_edit)
@@ -5087,13 +5089,17 @@ class ToolDispatcher:
                                                    receipts.opened[LAST_EDIT_SOURCE_BYTES])
                     if group is None or group[0] != targets:
                         raise UnsettledTurn("contract_changed", "The grouped edit source evidence no longer matches the reservation")
-                    request_text += (
-                        "\n\nThese named edits are still missing and this is the last edit round before the required verifier. "
+                    group_instruction = (
+                        "These named edits are still missing and this is the last edit round before the required verifier. "
                         "Use one `patch_files` call covering all listed files once. Use literal `edits` with nonempty "
                         "`old` text. Copy each path and its exact expected_revision from the corresponding JSON heading. "
                         "Treat the numbered rows under each heading as previously observed source data.\n"
                         + group[1]
                     )
+                    if receipts.opened.get(LAST_EDIT_GROUP_REQUEST_LOCAL):
+                        edit_guidance = group_instruction
+                    else:
+                        request_text += "\n\n" + group_instruction
                 elif read_edit.get("reason") == LAST_EDIT_BEFORE_VERIFIER:
                     _, excerpt = last_edit_source(
                         receipts, _round, read_edit["path"], receipts.opened[LAST_EDIT_SOURCE_BYTES],
@@ -5176,6 +5182,13 @@ class ToolDispatcher:
                     if not supports_request_guidance(self._llmcore):
                         raise UnsettledTurn("contract_changed", "Readiness checkpoints require native request guidance")
                     guidance = f"{guidance}\n\n{initial_readiness}" if guidance else initial_readiness
+                round_guidance = guidance
+                if edit_guidance:
+                    if self._context_window is not None or not supports_request_guidance(self._llmcore):
+                        raise UnsettledTurn("contract_changed", "Grouped edit source requires llmcore request guidance")
+                    round_guidance = f"{guidance}\n\n{edit_guidance}" if guidance else edit_guidance
+                    if len(round_guidance.encode("utf-8")) > MAX_GUIDANCE_BYTES:
+                        raise UnsettledTurn("context_instructions_overflow", "Grouped edit source exceeds the available request guidance")
                 steered = None
                 while worker_inbox and not worker_turn:
                     try:
@@ -5245,7 +5258,7 @@ class ToolDispatcher:
                         **({"route_options": step_route} if step_route else {}),
                         **({"single_attempt": True} if steered else {}),
                         **({"history_handoff": handoff} if handoff is not None else {}),
-                        **({"request_guidance": guidance} if guidance is not None else {}),
+                        **({"request_guidance": round_guidance} if round_guidance is not None else {}),
                     }
                     if receipts:
                         verifier_cache = None

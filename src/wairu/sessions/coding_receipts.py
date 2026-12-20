@@ -185,6 +185,7 @@ from wairu.sessions.required_edits import (
     LAST_EDIT_BEFORE_VERIFIER,
     LAST_EDIT_GROUP_BEFORE_VERIFIER,
     LAST_EDIT_GROUP_LIMIT,
+    LAST_EDIT_GROUP_REQUEST_LOCAL,
     LAST_EDIT_SOURCE_BYTES,
     READ_EDIT_RECOVERY,
     REQUIRED_EDIT_VERIFIER_VERSIONS,
@@ -986,6 +987,10 @@ class CodingReceipts(JournalWriter):
                 or body[LAST_EDIT_GROUP_LIMIT] == 1
             ):
                 raise ValueError("A grouped final edit reservation needs an admitted source budget and group limit")
+            if LAST_EDIT_GROUP_REQUEST_LOCAL in body and (
+                body[LAST_EDIT_GROUP_REQUEST_LOCAL] is not True or LAST_EDIT_GROUP_LIMIT not in body
+            ):
+                raise ValueError("Request-local grouped source requires an admitted edit group")
             if "revisioned_file_reads" in body and (
                 body["revisioned_file_reads"] is not True or self.stream_category != "coding" or coding_opening_version(body) == 1
                 or {"plan_policy", "spec_workflow_scope", "participant_guidance", "editor_buffer_guard",

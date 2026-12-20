@@ -16,6 +16,7 @@ NATIVE_EDIT_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FI
 READ_EDIT_RECOVERY = "edit.read_recovery"
 LAST_EDIT_SOURCE_BYTES = "last_required_edit_source_bytes"
 LAST_EDIT_GROUP_LIMIT = "last_required_edit_group_limit"
+LAST_EDIT_GROUP_REQUEST_LOCAL = "last_required_edit_group_request_local"
 LAST_EDIT_BEFORE_VERIFIER = "last_edit_before_verifier"
 LAST_EDIT_GROUP_BEFORE_VERIFIER = "last_edit_group_before_verifier"
 
@@ -52,11 +53,16 @@ def last_edit_recovery_fields(protocol, *, reserves_check, rounds):
     group_limit = settings.get(LAST_EDIT_GROUP_LIMIT, 1)
     if not valid_last_edit_group_limit(group_limit):
         raise ValueError(f"[wairu.protocol].{LAST_EDIT_GROUP_LIMIT} must be an integer from 1 to {MAX_FILES}.")
+    group_request_local = settings.get(LAST_EDIT_GROUP_REQUEST_LOCAL, True)
+    if type(group_request_local) is not bool:
+        raise ValueError(f"[wairu.protocol].{LAST_EDIT_GROUP_REQUEST_LOCAL} must be a boolean.")
     if not limit or not reserves_check or rounds < 3:
         return {}
     fields = {LAST_EDIT_SOURCE_BYTES: limit}
     if group_limit > 1:
         fields[LAST_EDIT_GROUP_LIMIT] = group_limit
+        if group_request_local:
+            fields[LAST_EDIT_GROUP_REQUEST_LOCAL] = True
     return fields
 
 

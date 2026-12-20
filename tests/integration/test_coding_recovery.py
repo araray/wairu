@@ -756,7 +756,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             names = [tool.name for tool in tools or ()]
             paths = ["answer.py", "sibling.txt"]
             revisions = [byte_revision(b"value = 1\n"), byte_revision(b"old\r\n")]
+            source_marker = "Treat the numbered rows under each heading"
             if not tools:
+                assert any(source_marker in (row.content or "") for row in context) is (
+                    repeat_read_case == "last-edit-group-history"
+                )
                 return {"message": {"role": "assistant", "content": "Reported the grouped edit check."}}
             if names == ["patch_files"]:
                 [editor] = tools
@@ -778,6 +782,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 ]
                 name, call_id, args = "patch_files", "apply-group", {"files": list(reversed(inputs))}
             elif names == ["run_command"]:
+                assert any(source_marker in (row.content or "") for row in context) is (
+                    repeat_read_case == "last-edit-group-history"
+                )
                 name, call_id, args = "run_command", "verify-group", {"command": shlex.join([sys.executable, "verify.py"])}
             else:
                 path = paths[len(ids)] if len(ids) < 2 else "verify.py"
@@ -2951,7 +2958,9 @@ def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(
     assert (workspace / "requests").read_bytes() == requests
 
 
-@pytest.mark.parametrize("case", ["reservation", "approval", "changed", "crossed-revisions", "limit", "unread", "tool-scope"])
+@pytest.mark.parametrize("case", [
+    "reservation", "approval", "changed", "crossed-revisions", "limit", "unread", "tool-scope", "history",
+])
 def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspace, case):
     from wairu.cli.turn_watch import format_watch_record, watch_turn
 
@@ -2964,7 +2973,9 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
     ))
     profile = workspace / "fixture.toml"
     base = profile.read_text() + "\n[wairu.protocol]\nlast_required_edit_source_bytes = 512\n"
-    profile.write_text(base + f"last_required_edit_group_limit = {1 if case == 'limit' else 2}\n")
+    initial_context = "false" if case == "history" else "true"
+    profile.write_text(base + f"last_required_edit_group_limit = {1 if case == 'limit' else 2}\n"
+                       f"last_required_edit_group_request_local = {initial_context}\n")
     options = ("--require-edit", "answer.py", "--require-edit", "sibling.txt", "--require-check",
                shlex.join([sys.executable, "verify.py"]), "--reserve-check-round", "--max-tool-rounds", "4")
     if case == "tool-scope":
@@ -2978,6 +2989,7 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
         assert turn.read_edit_recovery is None
     else:
         assert turn.opened["last_required_edit_group_limit"] == 2
+        assert turn.opened.get("last_required_edit_group_request_local", False) is (case != "history")
         reservation = turn.read_edit_recovery
         assert reservation["step"] == 2 and reservation["reason"] == "last_edit_group_before_verifier"
         assert [row["path"] for row in reservation["targets"]] == ["answer.py", "sibling.txt"]
@@ -2992,7 +3004,9 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
     if case == "approval":
         approval = turn.approvals[turn.call_key(2, "apply-group")]
         assert approval["approved"] is True and len(approval["files"]) == 2
-    profile.write_text(base + f"last_required_edit_group_limit = {2 if case == 'limit' else 1}\n")
+    next_context = "true" if case == "history" else "false"
+    profile.write_text(base + f"last_required_edit_group_limit = {2 if case == 'limit' else 1}\n"
+                       f"last_required_edit_group_request_local = {next_context}\n")
     resume = ["--resume-turn", turn.id]
     if case == "changed":
         sibling.write_bytes(b"updated by the owner\r\n")

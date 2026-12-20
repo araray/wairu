@@ -529,6 +529,7 @@ interactive_native_response_repair = false
 # focus_required_edit_after_repeated_reads = false  # offer one revision-bound edit after two identical reads of a named target
 # last_required_edit_source_bytes = 0  # source budget for the last named edit round (zero disables)
 # last_required_edit_group_limit = 1   # raise to 2–16 to allow a grouped patch of missing named paths with saved source for each
+# last_required_edit_group_request_local = true  # limit the grouped source excerpts to the request that can edit those files
 # revisioned_file_reads = true  # defaults on for named edits and can be enabled for all recorded local Lite coding turns
 # native_argument_enum_repair_hint = true  # diagnose rejected enumerated arguments without echoing their values
 # retry_argument_at_boundary = true  # permit one correction after a verified schema rejection at the last ordinary round

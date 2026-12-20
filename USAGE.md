@@ -16011,6 +16011,9 @@ source, and the active tool scope must already admit `patch_files`.
 In a scoped headless launch, include `edit_file` to supply the native
 editor that backs `patch_files`. The source budget is shared across the
 files. The group receives one approval and the original verifier.
+The copied rows are sent only with the grouped edit request by default.
+Set `[wairu.protocol].last_required_edit_group_request_local = false`
+to include those excerpts in subsequent requests as conversation history.
 
 Use `--focus` after a repeated failure to narrow the repair to one
 previously edited file. For complete pytest reports with the same
