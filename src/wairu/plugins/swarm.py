@@ -4107,7 +4107,13 @@ class LocalSwarm:
             systems = []
             if workflow_review:
                 default_system = workflow_review["system"]
-            for pos, packet in enumerate(packets or ([None] * len(items) if checkouts or workflow_review else [])):
+            use_default_system = bool(checkouts or workflow_review)
+            if default_system and (nested_reviewers or nested_parent):
+                from wairu.sessions.swarm_nested import has_nested_worker_guidance
+
+                root = nested_parent["root_batch"] if nested_parent else receipt.id
+                use_default_system |= await asyncio.to_thread(has_nested_worker_guidance, receipt, root)
+            for pos, packet in enumerate(packets or ([None] * len(items) if use_default_system else [])):
                 if packet:
                     systems.append(packet["system"])
                 elif histories and histories[pos]:

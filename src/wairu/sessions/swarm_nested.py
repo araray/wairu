@@ -102,6 +102,13 @@ def _batch_manifest(db, receipt, batch):
     return json.loads(row["body"]) if row else None
 
 
+def has_nested_worker_guidance(receipt, root):
+    """Distinguish system prompts pinned by the root from legacy launch defaults."""
+    with receipt.journal.transaction() as db:
+        opening = _batch_manifest(db, receipt, root)
+    return opening is not None and "nested_worker_system" in opening
+
+
 def require_live_wake_root(db, journal, workspace, parent, root):
     from wairu.sessions.swarm_inbox import _scope
     from wairu.sessions.swarm_parent import require_parent_effect
