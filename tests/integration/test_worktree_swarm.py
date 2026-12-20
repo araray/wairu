@@ -71,9 +71,9 @@ async def add(self, kind, key, **body):
             and body["result"]["tool_name"] == "read_file_ranges" and body["result"].get("success") is True
         ))):
         os.killpg(os.getpid(), signal.SIGKILL)
-    if (os.getenv("CUT_APPLIED_PATCH") and kind == "tool.result" and body["executed"]
+    if ((patch_status := os.getenv("CUT_PATCH_STATUS")) and kind == "tool.result" and body["executed"]
         and body["result"]["tool_name"] == "patch_files"
-        and (body["result"].get("result") or {}).get("status") == "applied"):
+        and (body["result"].get("result") or {}).get("status") == patch_status):
         os.killpg(os.getpid(), signal.SIGKILL)
     if (os.getenv("CUT_SINGLE_EDIT_RESULT") and kind == "tool.result" and body["executed"]
         and body["result"]["call_id"] == os.getenv("CUT_SINGLE_EDIT_RESULT")
@@ -1336,6 +1336,7 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
     "zero-multi-revision-restart", "zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart",
     "zero-multi-revision-applied-restart", "zero-multi-revision-applied-drift-restart",
     "zero-multi-revision-installed-restart", "zero-multi-revision-partial-restart",
+    "zero-multi-revision-partial-twice-restart", "zero-multi-revision-partial-replaced-restart",
     "zero-multi-revision-duplicate", "zero-multi-revision-different-path",
     "reviewed-single", "reviewed-batch-restart", "reviewed-disabled",
 ])
@@ -1363,7 +1364,9 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     applied_restart = case.startswith("zero-multi-revision-applied-")
     applied_drift = case == "zero-multi-revision-applied-drift-restart"
     installed_restart = case == "zero-multi-revision-installed-restart"
-    partial_restart = case == "zero-multi-revision-partial-restart"
+    partial_restart = case.startswith("zero-multi-revision-partial-")
+    replaced_partial = case == "zero-multi-revision-partial-replaced-restart"
+    partial_twice = replaced_partial or case == "zero-multi-revision-partial-twice-restart"
     duplicate = case.endswith("duplicate")
     different_path = case.endswith("different-path") or duplicate
     missing = case.startswith("zero-missing-")
@@ -1501,6 +1504,9 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     return "fixed", "patch_files", {"files": [other_edit, edit]}
                 return "fixed", "patch_file", {"path": "assigned.txt", "old_string": "Exact existing anchor.",
                                                "new_string": "Updated anchor.", "expected_revision": read["revision"]}
+            if partial_twice and step == 7:
+                assert json.loads(fixture.native_feedback(messages, "finish-partial")[-1][1])["status"] == "applied"
+                return "Updated the remaining file. GOAL_COMPLETE"
             assert step == 6
             if multi_revision:
                 pair = fixture.native_feedback(messages, "fixed")
@@ -1512,6 +1518,10 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     assert "The corrected patch was applied" not in json.dumps(messages[-2:])
                     assert result["status"] == "stopped" and result["recovery"] == "observed"
                     assert [row["state"] for row in result["files"]] == ["after", "before"]
+                    if partial_twice:
+                        assert not replaced_partial
+                        remaining = result["files"][1]
+                        return "finish-partial", "patch_files", {"files": [assigned_edit(remaining["before"])]}
                     return "NEEDS_ESCALATION: The interrupted patch applied only the first operand."
                 assert "The corrected patch was applied to all refreshed sources" in json.dumps(messages[-2:])
                 assert result["status"] == "applied" and len(result["files"]) == 2
@@ -1541,8 +1551,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
 
         def cli(*args, cut=False):
             cut_env = {"CUT_FOCUSED_READ": cut} if cut else {}
-            if cut == "applied":
-                cut_env = {"CUT_APPLIED_PATCH": "1"}
+            if cut in {"applied", "stopped"}:
+                cut_env = {"CUT_PATCH_STATUS": cut}
             elif cut in {"partial", "installed"}:
                 cut_env = {"CUT_NATIVE_PATCH_INSTALL": "1" if cut == "partial" else "2"}
             code, expired, output, error = fixture.invoke(
@@ -1594,8 +1604,24 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 assert code == 2 and "checkout changed after admission" in error
                 assert len(script.requests) == cut_step - phase_offset
                 unrelated.unlink()
-            code, result, error = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
-        assert code == (1 if applied_drift or partial_restart else 0), error
+            args = ("swarm", "resume", batch["id"], "--member", "1", "--generation")
+            if partial_twice:
+                code, _, error = cli(*args, "1", cut="stopped")
+                assert code == -signal.SIGKILL and len(script.requests) == cut_step - phase_offset, error
+                if replaced_partial:
+                    target = checkout / "other.txt"
+                    saved = target.stat()
+                    editor_file = target.with_suffix(".save")
+                    editor_file.write_bytes(target.read_bytes())
+                    editor_file.chmod(saved.st_mode & 0o7777)
+                    editor_file.replace(target)
+                    editor_inode = target.stat().st_ino
+                    assert editor_inode != saved.st_ino
+                _, recovery, _ = cli("swarm", "recovery", batch["id"])
+                assert recovery["workers"][0]["retry_unknown"] is False, recovery
+            code, result, error = cli(*args, "2" if partial_twice else "1")
+        incomplete = applied_drift or replaced_partial or (partial_restart and not partial_twice)
+        assert code == (1 if incomplete else 0), error
         [member] = result["members"]
         if applied_drift:
             assert member["state"] == "failed"
@@ -1605,14 +1631,29 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             assert (checkout / "assigned.txt").read_text().splitlines()[1] == "Updated anchor."
             assert (origin / "other.txt").read_text() == other_text
             return
-        if partial_restart:
+        if replaced_partial:
+            assert member["result"]["recovery_state"] == "worker_source_changed"
+            assert len(script.requests) == cut_step - phase_offset
+            assert target.stat().st_ino == editor_inode
+        if partial_restart and incomplete:
             assert member["state"] == "failed"
-            assert len(script.requests) == 6 - phase_offset
+            assert len(script.requests) == (5 if replaced_partial else 6) - phase_offset
             assert (checkout / "other.txt").read_text() == other_text.replace("Another file", "Updated file")
             assert (checkout / "assigned.txt").read_text() == assigned_text
             assert set(path.name for path in checkout.iterdir()) == {".git", "assigned.txt", "other.txt"}
             assert (origin / "assigned.txt").read_text() == assigned_text
             assert (origin / "other.txt").read_text() == other_text
+            return
+        if partial_twice:
+            assert member["state"] == "completed" and len(script.requests) == 7 - phase_offset
+            assert (checkout / "assigned.txt").read_text() == assigned_text.replace("Exact existing anchor.", "Updated anchor.")
+            assert (checkout / "other.txt").read_text() == other_text.replace("Another file", "Updated file")
+            journal = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
+            with sqlite3.connect(journal) as db:
+                approvals = db.execute("SELECT json_extract(body, '$.call_id') FROM events WHERE kind='approval.decided'").fetchall()
+                results = db.execute("SELECT json_extract(body, '$.result.result.status') FROM events WHERE kind='tool.result' "
+                                     "AND json_extract(body, '$.result.tool_name')='patch_files' AND json_extract(body, '$.executed')=1").fetchall()
+            assert approvals == [("fixed",), ("finish-partial",)] and results == [("stopped",), ("applied",)]
             return
         complete = not disabled and not different_path and not unowned
         assert member["state"] == ("completed" if complete else "failed")

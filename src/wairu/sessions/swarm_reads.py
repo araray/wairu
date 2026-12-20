@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
@@ -215,6 +216,31 @@ def verify_buffered_feedback(worker, calls, results):
         except (OSError, ValueError, RuntimeError):
             pass
         raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {path!r}")
+
+
+def verify_resumed_worktree_feedback(turn, step, calls, results):
+    """Recheck a partial patch's observation before sending the saved feedback."""
+    from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
+    from wairu.sessions.patch_undo import PatchUndo
+
+    checkout = turn.worker.checkout
+    if len(calls) == 1 and calls[0]["name"] == PATCH_FILES:
+        [result] = results
+        key = turn.call_key(step, calls[0]["id"])
+        proof = (turn.effects.get(key, {}).get("proof") or {}).get("patch_files")
+        if (proof and proof.get("publication") == 1 and result.get("recovery") == PATCH_OBSERVED
+                and result["result"]["status"] == "stopped"):
+            def inspect_path(path, *, write):
+                return checkout.resolve(path, [], write=write, inspect_entry=True)
+
+            try:
+                observed = PatchUndo(turn.journal, checkout.root).observe(proof, inspect_path, cleanup_stages=False)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise UnsettledTurn("outcome_unknown", "Could not recheck the saved patch publication") from exc
+            if observed != result["result"]["files"]:
+                raise UnsettledTurn("worker_source_changed", "Recorded patch file states changed before feedback")
+            return
+    verify_worktree_feedback(checkout, calls, results)
 
 
 def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_read_revisions=False):

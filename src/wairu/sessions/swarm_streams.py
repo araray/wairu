@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.plugins.text_edits import byte_revision
-from wairu.sessions.batch_patch import valid_patch_manifest
+from wairu.sessions.batch_patch import PATCH_OBSERVED, valid_patch_manifest
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
@@ -1347,7 +1347,7 @@ class RecordedWorkerTurn(CodingReceipts):
         return ()
 
     def recoverable_worktree_patch(self, step: int) -> bool:
-        """Recognize a native patch at its effect or applied-result boundary."""
+        """Recognize the original patch effect or its saved local observation."""
         if self.worker.checkout is None or self.worker.engine is not None:
             return False
         calls = self.steps.get(step, {}).get("calls", ())
@@ -1356,15 +1356,19 @@ class RecordedWorkerTurn(CodingReceipts):
         key = self.call_key(step, calls[0]["id"])
         # Replay already bound this proof and outcome to the admitted checkout,
         # exact approval, and every file in the manifest.
-        if "patch_files" not in (self.effects.get(key, {}).get("proof") or {}):
+        patch = (self.effects.get(key, {}).get("proof") or {}).get("patch_files")
+        if patch is None:
             return False
         saved = self.results.get(key)
         if saved is None:
             return self.effect_sequences.get(key) == self.tail
-        return (
-            self.result_sequences.get(key) == self.tail
-            and saved.get("executed") is True and saved.get("pending") is None
-            and saved["result"]["result"]["status"] == "applied"
+        if (self.result_sequences.get(key) != self.tail or saved.get("executed") is not True
+                or saved.get("pending") is not None):
+            return False
+        result = saved["result"]
+        status = result["result"]["status"]
+        return status == "applied" or (
+            status == "stopped" and patch.get("publication") == 1 and result.get("recovery") == PATCH_OBSERVED
         )
 
     def pending_worktree_write_approval(self, step, call):

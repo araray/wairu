@@ -224,7 +224,13 @@ from wairu.sessions.swarm_parent import (
 from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_task_proposals import lead_tools, record_lead_call
 from wairu.sessions.swarm_tasks import BOARD_TOOLS, record_board_call
-from wairu.sessions.swarm_reads import confirm_reads, prepare_reads, verify_buffered_feedback, verify_worktree_feedback
+from wairu.sessions.swarm_reads import (
+    confirm_reads,
+    prepare_reads,
+    verify_buffered_feedback,
+    verify_resumed_worktree_feedback,
+    verify_worktree_feedback,
+)
 from wairu.sessions.swarm_streams import (
     PEER_GUIDANCE,
     STEERING_GUIDANCE,
@@ -5930,7 +5936,9 @@ class ToolDispatcher:
                 feedback_messages[0] = self._windowed_tool_request(feedback_messages[0], raw_response, response_text)
             if worker_turn and cached and not recovered and not historical_worktree_feedback:
                 if checkout := worker_turn.worker.checkout:
-                    await asyncio.to_thread(verify_worktree_feedback, checkout, tool_calls, round_results)
+                    await asyncio.to_thread(
+                        verify_resumed_worktree_feedback, worker_turn, _round, tool_calls, round_results,
+                    )
                     from wairu.sessions.swarm_index import INDEX_READER
                     from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
                     from wairu.sessions.swarm_search_archive import READ_WORKER_SEARCH

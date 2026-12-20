@@ -6,6 +6,7 @@ import json
 import logging
 import sqlite3
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid5
@@ -254,9 +255,11 @@ class PatchUndo:
                 self.discard(token)
             return payload
 
-    def observe(self, proof: dict, resolve) -> list[dict]:
-        with self.claim():
-            return inspect_patch_files(proof["files"], proof["token"], resolve, publications=self._publications(proof))
+    def observe(self, proof: dict, resolve, *, cleanup_stages: bool = True) -> list[dict]:
+        # A read-only recheck uses the saved publication and target directory leases.
+        with self.claim() if cleanup_stages else nullcontext():
+            token = proof["token"] if cleanup_stages else None
+            return inspect_patch_files(proof["files"], token, resolve, publications=self._publications(proof))
 
     def _publications(self, proof):
         with self.journal.transaction() as db:
