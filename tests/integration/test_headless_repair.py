@@ -469,6 +469,8 @@ next_main()
             opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
             assert len(script.requests) == 6 + cut_step
             assert target.read_text() == (failed_source if cut_step else ineffective_source)
+            if cut_step == 3:
+                profile.write_text(config + "\nrepair_verify_after_edit=false\n")
             result = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
             assert result["turn_id"] == opened["turn_id"]
         else:
