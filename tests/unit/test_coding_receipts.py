@@ -48,6 +48,72 @@ from wairu.sessions.tool_dispatch import (
 from wairu.sessions.turn_pausing import HeadlessPauseQueued, pause_headless_turn
 
 
+@pytest.mark.parametrize("decision", ["pending", "approved", "denied", "concurrent-denial"])
+async def test_recovery_settles_an_ambiguous_legacy_edit_review(tmp_path, monkeypatch, decision):
+    from wairu.sessions import coding_receipts
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+    from wairu.sessions.tool_outcomes import UNITTEST_SHELL_FEEDBACK_POLICY
+
+    monkeypatch.setattr(coding_receipts, "foreground_source_validation", lambda _: UNITTEST_SHELL_FEEDBACK_POLICY)
+    target = tmp_path / "answer.py"
+    original = b"value = 1\n# keep the operator note\n"
+    target.write_bytes(original)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = CodingReceipts(journal, str(tmp_path), parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner")
+    call = {"id": "older-edit", "name": "edit_file", "arguments": {
+        "path": str(target), "edits": [{"old": "value = 1\n", "new_string": "value = 2\n"}],
+    }}
+    await turn.add("attempt.settled", "0", step=0, calls=[call])
+    # A previous build previewed the missing `new` as a deletion.
+    legacy_preview = MutationPreview(
+        path=str(target), revision=byte_revision(original), proposed_revision=byte_revision(b"# keep the operator note\n"),
+        diff="@@ -1,2 +1 @@\n-value = 1\n # keep the operator note\n",
+    )
+    request, _ = await turn._offer_approval(call, 0, legacy_preview)
+    rec = CodingReceipts(journal, turn.workspace, turn.id, parent=turn.parent)
+    reason = "Keep the original line."
+
+    def decide(approved):
+        decide_interactive_approval(journal, turn.workspace, turn.id, turn.parent, request["request_id"], turn.tail,
+                                    approved, denial_reason=None if approved else reason)
+
+    if decision in ("approved", "denied"):
+        decide(decision == "approved")
+    rec.load()
+    if decision == "concurrent-denial":
+        add_call = rec.add_call
+
+        async def deny_before_result(kind, *args, **kwargs):
+            if kind == "tool.result" and rec.tail == turn.tail:
+                decide(False)
+            await add_call(kind, *args, **kwargs)
+
+        monkeypatch.setattr(rec, "add_call", deny_before_result)
+
+    plugin = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+    await plugin.initialize()
+    tool = next(tool for tool in plugin.get_tools() if tool.name == "edit_file")
+    dispatcher = ToolDispatcher(None, "owner", tools=[tool], approval_callback=AsyncMock(side_effect=AssertionError))
+
+    async def recover():
+        return await dispatcher._recorded_call(
+            rec, 0, call, [(tool, None)], None, advertised_names={tool.name}, tools_executed=[], pending_approvals=[],
+        )
+
+    settled = await recover()
+    assert settled["call_id"] == call["id"] and settled["success"] is False
+    if decision in ("denied", "concurrent-denial"):
+        assert settled["error_code"] == "denied" and settled["denial_reason"] == reason
+    else:
+        assert settled["error_code"] == "invalid_args" and "supply the replacement as 'new'" in settled["error"]
+    tail = rec.tail
+    rec.load()
+    assert not rec.effects and not rec.status()["pending_approvals"]
+    assert await recover() == settled and rec.tail == tail
+    assert target.read_bytes() == original
+
+
 def test_recovery_keeps_the_reviewed_diff_when_an_edit_is_stale_before_dispatch(tmp_path):
     from wairu.sessions.turn_recovery import _recorded_work, _recorded_work_lines
 

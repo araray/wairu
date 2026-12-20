@@ -80,7 +80,7 @@ from wairu.plugins.patch_files import (
     PatchAnchorMismatch, PatchRevisionRequired, PatchSourceRevisions, guard_directory_retry, observe_file_publication,
     observe_write_images,
 )
-from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, StaleProposalRevision
+from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, StaleProposalRevision, ambiguous_replacement_error
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
@@ -1325,11 +1325,15 @@ def _runtime_tool_contract(definitions: list[Any], *, host_validation_policy: in
     return sorted(contracts, key=lambda item: item[0])
 
 
+def _matches_reviewed_tool_call(call, request):
+    return "tool" not in request or (
+        request["tool"] == call["name"] and request["arguments_sha256"] == contract_digest(call["arguments"])
+    )
+
+
 def _stale_edit_targets(definition, call, request) -> tuple[str, ...] | None:
     """Return the unconfirmed batch paths, or an empty tuple for a stale single-file review."""
-    if "tool" in request and (
-        request["tool"] != call["name"] or request["arguments_sha256"] != contract_digest(call["arguments"])
-    ):
+    if not _matches_reviewed_tool_call(call, request):
         return None
     if (batch := bound_patch(definition)) is not None and (files := request.get("files")):
         return batch.unconfirmed_preimages(files) or None
@@ -1338,6 +1342,25 @@ def _stale_edit_targets(definition, call, request) -> tuple[str, ...] | None:
         if not mutation_preview_is_current(call["name"], call["arguments"], definition, preview):
             return ()
     return None
+
+
+def _ambiguous_reviewed_replacement(definition, call, request) -> str | None:
+    if call["name"] != "edit_file" or not local_edit(definition):
+        return None
+    if not _matches_reviewed_tool_call(call, request):
+        return None
+    edits = call["arguments"].get("edits")
+    if not isinstance(edits, list):
+        return None
+    return next((error for index, edit in enumerate(edits) if (error := ambiguous_replacement_error(edit, index))), None)
+
+
+def _reviewed_tool_denial(decision):
+    reason = decision.get("denial_reason")
+    if veto := decision.get("participant_veto"):
+        return {**tool_failure("denied", "The selected participant vetoed this patch."), "denial_reason": reason,
+                "participant_reviewer": {"alias": veto["alias"], "review_request": veto["review_request"]}}
+    return {**tool_failure("denied", OPERATOR_DENIED_ERROR), **({"denial_reason": reason} if reason is not None else {})}
 
 
 def _reviewed_stale_sources(definition, call, review, stale_targets, checkout) -> dict[str, str]:
@@ -8348,12 +8371,23 @@ class ToolDispatcher:
         edit_request = receipts.requests.get(key)
         edit_decision = receipts.approvals.get(key, {})
         edit_review = edit_request or (edit_decision if edit_decision.get("approved") is True else None)
+        invalid_replacement = None
         stale_targets = None
         if (edit_review is not None and (edit_review.get("file") or edit_review.get("files"))
                 and key not in receipts.effects and source is None):
-            stale_targets = await asyncio.to_thread(_stale_edit_targets, definition, call, edit_review)
-        invalidated = stale_targets is not None
-        if invalidated:
+            invalid_replacement = _ambiguous_reviewed_replacement(definition, call, edit_review)
+            if invalid_replacement is None:
+                stale_targets = await asyncio.to_thread(_stale_edit_targets, definition, call, edit_review)
+        invalidated = invalid_replacement is not None or stale_targets is not None
+        if invalid_replacement is not None:
+            # The old offer showed an inferred deletion. Close it under the
+            # original tool call so the model can propose a new, exact edit.
+            result = {
+                "tool_name": call["name"], "call_id": call_id,
+                **(_reviewed_tool_denial(edit_decision) if edit_decision.get("approved") is False
+                   else tool_failure("invalid_args", invalid_replacement)),
+            }
+        elif stale_targets is not None:
             feedback = await self._focused_review_feedback(
                 tool_entries, receipts, step, call, definition, edit_review, stale_targets,
             )
@@ -8902,13 +8936,18 @@ class ToolDispatcher:
                 except JournalConflict:
                     if not invalidated or edit_request is None or not await receipts.adopt_approval_decision(edit_request):
                         raise
+                    if (decision := receipts.approvals[key])["approved"] is False:
+                        result = {"tool_name": call["name"], "call_id": call_id, **_reviewed_tool_denial(decision)}
+                        body["result"] = result
                     await receipts.add_call("tool.result", step, call_id, **body)
         if invalidated:
             if recorder:
                 recorder.tool_event("call.blocked", ref)
-            await self._emit_tool_activity(
-                call["name"], {"error_code": "stale_target", "stale_targets": stale_targets}, "error",
-            )
+            error_code = receipts.results[key]["result"].get("error_code")
+            activity = {"error_code": error_code}
+            if stale_targets is not None:
+                activity["stale_targets"] = stale_targets
+            await self._emit_tool_activity(call["name"], activity, "denied" if error_code == "denied" else "error")
         saved_result = receipts.results[key]
         if observed_activity:
             (activity, status), = observed_activity
@@ -9730,19 +9769,14 @@ class ToolDispatcher:
                         await self._emit_tool_activity(call["name"], call["arguments"], "denied")
                     denial = receipts.approvals.get(receipts.call_key(step, call["id"]), {}) if receipts else {}
                     reason = denial.get("denial_reason")
-                    if veto := denial.get("participant_veto"):
+                    if reviewed or denial.get("participant_veto"):
                         round_results.append({"tool_name": call["name"], "call_id": call["id"],
-                                              **tool_failure("denied", "The selected participant vetoed this patch."),
-                                              "denial_reason": reason, "participant_reviewer": {
-                                                  "alias": veto["alias"], "review_request": veto["review_request"],
-                                              }})
+                                              **_reviewed_tool_denial(denial)})
                         continue
-                    if reviewed or reason is not None:
+                    if reason is not None:
                         # The wording stored for failure identity stays stable across noted and unnoted denials.
-                        error = OPERATOR_DENIED_ERROR if reviewed else APPROVAL_REQUIRED_ERROR
                         round_results.append({"tool_name": call["name"], "call_id": call["id"],
-                                              **tool_failure("denied", error),
-                                              **({"denial_reason": reason} if reason is not None else {})})
+                                              **tool_failure("denied", APPROVAL_REQUIRED_ERROR), "denial_reason": reason})
                         continue
                     if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
                         checkout = receipts.worker.checkout

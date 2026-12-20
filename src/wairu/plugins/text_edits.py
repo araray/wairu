@@ -110,6 +110,14 @@ def replace_unique_text(text: str, old: str, new: str) -> tuple[str, int]:
     return text[: first.start()] + replacement + text[first.end() :], 1
 
 
+def ambiguous_replacement_error(edit: Any, index: int) -> str | None:
+    # A historical old-only entry means deletion. Extra fields can instead
+    # carry replacement text that the caller put under the wrong key.
+    if isinstance(edit, dict) and "old" in edit and "new" not in edit and len(edit) > 1:
+        return f"edit {index}: supply the replacement as 'new'. Use 'new': \"\" to delete text."
+    return None
+
+
 def apply_text_edits(
     content: str, edits: list[Any], *, rejected_anchors: list[tuple[int, str]] | None = None,
 ) -> tuple[str, int, list[str]]:
@@ -128,10 +136,8 @@ def apply_text_edits(
                 "with the insertion before or after it"
             )
             continue
-        # Older callers can delete with an old-only entry. An entry with other
-        # fields may contain a misspelled replacement and cannot mean deletion.
-        if "new" not in edit and edit.keys() != {"old"}:
-            errors.append(f"edit {i}: supply the replacement as 'new'. Use 'new': \"\" to delete text.")
+        if error := ambiguous_replacement_error(edit, i):
+            errors.append(error)
             continue
         new = edit.get("new", "")
         if not isinstance(new, str):
