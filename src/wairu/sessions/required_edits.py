@@ -14,7 +14,9 @@ REQUIRED_EDIT_CHECK_GUIDANCE_VERSION = 3
 REQUIRED_EDIT_VERIFIER_VERSIONS = (REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_EDIT_CHECK_GUIDANCE_VERSION)
 NATIVE_EDIT_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 READ_EDIT_RECOVERY = "edit.read_recovery"
+READ_EDIT_REFRESHED = "edit.read_recovery.refreshed"
 LAST_EDIT_SOURCE_BYTES = "last_required_edit_source_bytes"
+LAST_EDIT_REFRESH_BYTES = "last_required_edit_refresh_bytes"
 LAST_EDIT_WHOLE_FILE_READS = "last_required_edit_whole_file_reads"
 LAST_EDIT_GROUP_LIMIT = "last_required_edit_group_limit"
 LAST_EDIT_GROUP_REQUEST_LOCAL = "last_required_edit_group_request_local"
@@ -46,6 +48,10 @@ def valid_last_edit_group_limit(value):
     return type(value) is int and 1 <= value <= MAX_FILES
 
 
+def valid_last_edit_refresh_bytes(value):
+    return type(value) is int and 0 <= value <= 64 * 1024 * 1024
+
+
 def last_edit_recovery_fields(protocol, *, reserves_check, rounds):
     settings = protocol or {}
     limit = settings.get(LAST_EDIT_SOURCE_BYTES, 0)
@@ -60,9 +66,14 @@ def last_edit_recovery_fields(protocol, *, reserves_check, rounds):
     whole_file_reads = settings.get(LAST_EDIT_WHOLE_FILE_READS, True)
     if type(whole_file_reads) is not bool:
         raise ValueError(f"[wairu.protocol].{LAST_EDIT_WHOLE_FILE_READS} must be a boolean.")
+    refresh_bytes = settings.get(LAST_EDIT_REFRESH_BYTES, 0)
+    if not valid_last_edit_refresh_bytes(refresh_bytes):
+        raise ValueError(f"[wairu.protocol].{LAST_EDIT_REFRESH_BYTES} must be between 0 and 67108864.")
     if not limit or not reserves_check or rounds < 3:
         return {}
     fields = {LAST_EDIT_SOURCE_BYTES: limit}
+    if refresh_bytes:
+        fields[LAST_EDIT_REFRESH_BYTES] = refresh_bytes
     if whole_file_reads:
         fields[LAST_EDIT_WHOLE_FILE_READS] = True
     if group_limit > 1:
@@ -200,8 +211,7 @@ def read_edit_recovery_target(turn, previous_step):
     return None
 
 
-def last_edit_source(turn, step, path, limit, *, result_sequence=None):
-    """Recover complete rows from an already executed native read of this target."""
+def _saved_last_edit_rows(turn, step, path, result_sequence):
     absolute = str(Path(turn.workspace) / path)
     for key in reversed(turn.results):
         saved = turn.results[key]
@@ -216,7 +226,7 @@ def last_edit_source(turn, step, path, limit, *, result_sequence=None):
             continue
         if (turn.opened.get(LAST_EDIT_WHOLE_FILE_READS) and "local_whole_file_read" in proof
                 and result.get("local_text_edit_source") == path):
-            return _last_edit_excerpt(path, data["revision"], sequence, data["content"].splitlines(), 1, limit)
+            return sequence, data["revision"], 1, data["content"].splitlines(), "read_file"
         if proof != {"local_read": True}:
             continue
         if result.get("tool_name") == "read_file_lines":
@@ -234,7 +244,17 @@ def last_edit_source(turn, step, path, limit, *, result_sequence=None):
             if (complete := complete_numbered_rows(page)) is None:
                 continue
             first, rows = complete
-            return _last_edit_excerpt(path, revision, sequence, (row.partition("|")[2] for row in rows), first, limit)
+            return sequence, revision, first, [row.partition("|")[2] for row in rows], result["tool_name"]
+    return None
+
+
+def last_edit_source(turn, step, path, limit, *, result_sequence=None, refreshed=None):
+    """Recover complete rows from the settled read or its admitted refresh."""
+    if saved := _saved_last_edit_rows(turn, step, path, result_sequence):
+        sequence, revision, first, rows, _ = saved
+        if refreshed:
+            revision, rows = refreshed["revision"], refreshed["lines"]
+        return _last_edit_excerpt(path, revision, sequence, rows, first, limit)
     return None
 
 
@@ -252,7 +272,7 @@ def _last_edit_excerpt(path, revision, sequence, rows, first, limit):
     return None
 
 
-def last_edit_group_source(turn, step, paths, limit):
+def last_edit_group_source(turn, step, paths, limit, *, refreshed=None):
     """Budget source for every missing file before admitting one grouped patch."""
     targets, excerpts = [], []
     for index, path in enumerate(paths):
@@ -260,7 +280,8 @@ def last_edit_group_source(turn, step, paths, limit):
         # before choosing the complete rows for this file.
         heading = {"path": path, "expected_revision": "sha256:" + "0" * 64}
         share = limit // (len(paths) - index) - len(json.dumps(heading, ensure_ascii=False).encode("utf-8")) - 1
-        if share <= 0 or not (source := last_edit_source(turn, step, path, share)):
+        current = (refreshed or {}).get(path)
+        if share <= 0 or not (source := last_edit_source(turn, step, path, share, refreshed=current)):
             return None
         target, excerpt = source
         heading["expected_revision"] = target["revision"]
@@ -277,6 +298,113 @@ def read_recovery_editor(reservation):
 
 def read_recovery_targets(reservation):
     return reservation["targets"] if read_recovery_editor(reservation) == PATCH_FILES else [reservation]
+
+
+def refreshed_edit_reservation(reservation, sources):
+    if not sources:
+        return reservation
+    revisions = {row["path"]: row["revision"] for row in sources}
+
+    def update(target):
+        return {**target, "revision": revisions.get(target["path"], target["revision"])}
+
+    if "targets" in reservation:
+        return {**reservation, "targets": [update(target) for target in reservation["targets"]]}
+    return update(reservation)
+
+
+def can_refresh_reserved_edit(turn, step):
+    reservation = turn.read_edit_recovery
+    return bool(
+        reservation and turn.opened.get(LAST_EDIT_REFRESH_BYTES) and turn.read_edit_refresh is None
+        and reservation.get("reason") in {LAST_EDIT_BEFORE_VERIFIER, LAST_EDIT_GROUP_BEFORE_VERIFIER}
+        and type(step) is int and step == reservation["step"] == max(turn.steps, default=-1) + 1
+        and (turn.provider_attempt or {}).get("step", -1) < step and turn.inflight is None
+        and not (turn.closed or turn.cancelled or turn.paused or turn.archived or turn.has_step_input(step))
+    )
+
+
+def _refresh_source_body(reservation, sources):
+    return {"step": reservation["step"], "reservation_sequence": reservation["sequence"], "sources": sources}
+
+
+def _refresh_read_rows(turn, target):
+    return _saved_last_edit_rows(turn, turn.read_edit_recovery["step"], target["path"], target["result_sequence"])
+
+
+def valid_reserved_edit_refresh(turn, body):
+    if not can_refresh_reserved_edit(turn, body.get("step")):
+        return False
+    reservation = turn.read_edit_recovery
+    sources = body.get("sources")
+    if (not isinstance(sources, list) or not sources or body != _refresh_source_body(reservation, sources)
+            or type(body["reservation_sequence"]) is not int):
+        return False
+    targets = {target["path"]: target for target in read_recovery_targets(reservation)}
+    refreshed = {}
+    limit = turn.opened[LAST_EDIT_SOURCE_BYTES]
+    for row in sources:
+        if (not isinstance(row, dict) or row.keys() != {"path", "revision", "lines"}
+                or not isinstance(path := row["path"], str) or path not in targets or path in refreshed
+                or not isinstance(revision := row["revision"], str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", revision)
+                or revision == targets[path]["revision"] or not isinstance(lines := row["lines"], list) or not lines
+                or any(type(line) is not str or "\0" in line or (line and line.splitlines() != [line]) for line in lines)):
+            return False
+        saved = _refresh_read_rows(turn, targets[path])
+        if saved is None or len(lines) > len(saved[3]):
+            return False
+        excerpt = _last_edit_excerpt(path, revision, saved[0], lines, saved[2], limit)
+        if not excerpt or len(excerpt[1].split("\n")) != len(lines):
+            return False
+        limit -= len(excerpt[1].encode("utf-8")) + 1
+        refreshed[path] = row
+    if "targets" in reservation:
+        return last_edit_group_source(turn, reservation["step"], targets, turn.opened[LAST_EDIT_SOURCE_BYTES],
+                                      refreshed=refreshed) is not None
+    return True
+
+
+def capture_reserved_edit_refresh(turn, changed, read_limit):
+    """Snapshot only the admitted paths and previously observed row coordinates."""
+    from itertools import islice
+    from threading import Event
+
+    from wairu.plugins.lexical_search import display_lines, snapshot_text
+    from wairu.plugins.text_edits import byte_revision, decode_editable
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    root = Path(turn.workspace)
+    remaining_scan = turn.opened[LAST_EDIT_REFRESH_BYTES]
+    remaining_source = turn.opened[LAST_EDIT_SOURCE_BYTES]
+    sources = []
+    for target in changed:
+        path = target["path"]
+        saved = _refresh_read_rows(turn, target)
+        if saved is None or not (limit := read_limit(root, saved[4], path)):
+            return None
+        sequence, prior, first, original, _ = saved
+        try:
+            data = snapshot_text(root / path, remaining_scan, Event())
+            decode_editable(data)
+        except (OSError, ValueError):
+            return None
+        remaining_scan -= len(data)
+        revision = byte_revision(data)
+        if revision == prior:
+            return None
+        excerpt = _last_edit_excerpt(path, revision, sequence,
+                                     islice(display_lines(data), first - 1, first - 1 + len(original)),
+                                     first,
+                                     min(remaining_source // (len(changed) - len(sources)), limit))
+        if not excerpt:
+            return None
+        lines = [json.loads(item)["text"] for item in excerpt[1].split("\n")]
+        if (text := "\n".join(lines)) != redact_known_secrets(text):
+            return None
+        remaining_source -= len(excerpt[1].encode("utf-8")) + 1
+        sources.append({"path": path, "revision": revision, "lines": lines})
+    body = _refresh_source_body(turn.read_edit_recovery, sources)
+    return body if valid_reserved_edit_refresh(turn, body) else None
 
 
 def matches_read_edit_recovery_call(call, target):

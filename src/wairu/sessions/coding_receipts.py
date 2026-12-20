@@ -186,9 +186,11 @@ from wairu.sessions.required_edits import (
     LAST_EDIT_GROUP_BEFORE_VERIFIER,
     LAST_EDIT_GROUP_LIMIT,
     LAST_EDIT_GROUP_REQUEST_LOCAL,
+    LAST_EDIT_REFRESH_BYTES,
     LAST_EDIT_SOURCE_BYTES,
     LAST_EDIT_WHOLE_FILE_READS,
     READ_EDIT_RECOVERY,
+    READ_EDIT_REFRESHED,
     REQUIRED_EDIT_VERIFIER_VERSIONS,
     REQUIRED_EDIT_VERSION,
     checkpoint_edit_readiness,
@@ -199,11 +201,14 @@ from wairu.sessions.required_edits import (
     observe_verifier_edits,
     observes_verifier_edits,
     read_edit_recovery_target,
+    refreshed_edit_reservation,
     required_edits_report,
     valid_edit_paths,
     valid_last_edit_group_limit,
+    valid_last_edit_refresh_bytes,
     valid_last_edit_source_bytes,
     valid_required_edit_completion,
+    valid_reserved_edit_refresh,
     validate_final_check_edits,
     validate_verifier_edit_observation,
     verifier_edit_plan,
@@ -763,6 +768,7 @@ class CodingReceipts(JournalWriter):
         self.local_verifier_fallbacks: dict[int, dict[str, Any]] = {}
         self.edit_reminder_step: int | None = None
         self.read_edit_recovery: dict[str, Any] | None = None
+        self.read_edit_refresh: dict[str, Any] | None = None
         self.checkpoints: dict[int, int] = {}
         self.before_completion: int | None = None
         self.required_edits_checkpoint: dict | None = None
@@ -996,6 +1002,11 @@ class CodingReceipts(JournalWriter):
                 body[LAST_EDIT_WHOLE_FILE_READS] is not True or LAST_EDIT_SOURCE_BYTES not in body
             ):
                 raise ValueError("Whole-file edit source requires an admitted final edit source budget")
+            if LAST_EDIT_REFRESH_BYTES in body and (
+                LAST_EDIT_SOURCE_BYTES not in body or not valid_last_edit_refresh_bytes(body[LAST_EDIT_REFRESH_BYTES])
+                or not body[LAST_EDIT_REFRESH_BYTES]
+            ):
+                raise ValueError("A reserved source refresh needs an admitted scan byte budget")
             if "revisioned_file_reads" in body and (
                 body["revisioned_file_reads"] is not True or self.stream_category != "coding" or coding_opening_version(body) == 1
                 or {"plan_policy", "spec_workflow_scope", "participant_guidance", "editor_buffer_guard",
@@ -2135,6 +2146,10 @@ class CodingReceipts(JournalWriter):
             if target is None or body != target:
                 raise ValueError("Read recovery does not match the admitted policy and settled source receipts")
             self.read_edit_recovery = {**body, "sequence": sequence}
+        elif kind == READ_EDIT_REFRESHED:
+            if not valid_reserved_edit_refresh(self, body):
+                raise ValueError("The source refresh does not match an unused final edit reservation")
+            self.read_edit_refresh = {**body, "sequence": sequence}
         elif kind == "check.checkpoint":
             step = body.get("step")
             candidate = self.check_checkpoint_candidate(step, recorded=body)
@@ -2200,6 +2215,10 @@ class CodingReceipts(JournalWriter):
             self.steps[step] = {**self.steps[step], "calls": [body["call"]]}
             self.step_sequences[step] = sequence
         elif kind == "attempt.started":
+            refresh_sequence = body.get("read_edit_refresh_sequence")
+            if ((refresh_sequence is not None and type(refresh_sequence) is not int)
+                    or refresh_sequence != self.read_edit_refresh_sequence(body["step"])):
+                raise ValueError("The model request changed its reserved edit source refresh")
             if "findings_guidance_bytes" in body:
                 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -2864,7 +2883,7 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.read_edit_recovery and body["step"] == self.read_edit_recovery["step"] and body["calls"]:
                 [call, *rest] = body["calls"]
-                if rest or not matches_read_edit_recovery_call(call, self.read_edit_recovery):
+                if rest or not matches_read_edit_recovery_call(call, self.active_read_edit_reservation()):
                     raise ValueError("The read recovery round only admits the bound local patch")
             if focus := self.opened.get("headless_repair_focus"):
                 from wairu.sessions.repair_focus import matches_repair_focus
@@ -4030,6 +4049,16 @@ class CodingReceipts(JournalWriter):
             results.append(saved["result"])
         return local_read_round(calls, results, order_independent=order_independent)
 
+    def active_read_edit_reservation(self):
+        if self.read_edit_refresh:
+            return refreshed_edit_reservation(self.read_edit_recovery, self.read_edit_refresh["sources"])
+        return self.read_edit_recovery
+
+    def read_edit_refresh_sequence(self, step):
+        if self.read_edit_refresh and self.read_edit_refresh["step"] == step:
+            return self.read_edit_refresh["sequence"]
+        return None
+
     def read_edit_recovery_candidate(self, step: object) -> dict | None:
         if (self.read_edit_recovery is not None or self.tool_stall or self.inflight is not None
                 or self.closed is not None or self.cancelled or self.paused or self.archived
@@ -4533,6 +4562,8 @@ class CodingReceipts(JournalWriter):
 
         if kind == "check.local_fallback" and body != self.local_verifier_candidate(body.get("step")):
             raise ValueError("A local verifier needs its original settled verifier request")
+        if kind == READ_EDIT_REFRESHED and not valid_reserved_edit_refresh(self, body):
+            raise ValueError("The source refresh does not match an unused final edit reservation")
         if kind == "findings.repair_requested":
             from wairu.sessions.turn_findings import findings_repair_candidate
 
@@ -6692,6 +6723,10 @@ class CodingReceipts(JournalWriter):
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"required_edits": edits} if (edits := required_edits_report(self)) else {}),
             **({"read_edit_recovery": self.read_edit_recovery} if self.read_edit_recovery else {}),
+            **({"read_edit_refresh": {"sequence": self.read_edit_refresh["sequence"],
+                                      "reservation_sequence": self.read_edit_refresh["reservation_sequence"],
+                                      "file_count": len(self.read_edit_refresh["sources"])}}
+               if self.read_edit_refresh else {}),
             **({"spec_verification": self.closed["spec_verification"]}
                if self.closed and "spec_verification" in self.closed else {}),
             **self.checkpoint_status_fields(),

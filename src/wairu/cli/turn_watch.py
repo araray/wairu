@@ -496,6 +496,9 @@ def format_watch_record(record):
                 label += f" · {event['file_count']} files · source results " + ", ".join(f"#{seq}" for seq in sources)
             else:
                 label += f" · source result #{event['result_sequence']}"
+        if event["type"] == "edit.read_recovery.refreshed":
+            count = event["file_count"]
+            label += f" · refreshed {count} file{'s' if count != 1 else ''} · reservation #{event['reservation_sequence']}"
         if stall := event.get("tool_stall_at"):
             disposition = {
                 "tools.stall_closed": "closed locally after tool stop",

@@ -119,6 +119,7 @@ from wairu.sessions.usage import UsageTally
 from wairu.sessions.required_edits import (
     LAST_EDIT_GROUP_LIMIT,
     LAST_EDIT_GROUP_REQUEST_LOCAL,
+    LAST_EDIT_REFRESH_BYTES,
     LAST_EDIT_SOURCE_BYTES,
     LAST_EDIT_WHOLE_FILE_READS,
     REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
@@ -1807,7 +1808,8 @@ class REPLSession:
                            "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "compact_numbered_feedback", "interactive_native_response_repair",
                            "required_read_page_defaults", "focus_required_edit_after_repeated_reads",
-                           LAST_EDIT_SOURCE_BYTES, LAST_EDIT_GROUP_LIMIT, LAST_EDIT_GROUP_REQUEST_LOCAL, LAST_EDIT_WHOLE_FILE_READS,
+                           LAST_EDIT_SOURCE_BYTES, LAST_EDIT_REFRESH_BYTES, LAST_EDIT_GROUP_LIMIT,
+                           LAST_EDIT_GROUP_REQUEST_LOCAL, LAST_EDIT_WHOLE_FILE_READS,
                            "revisioned_file_reads",
                            "tool_schema_eager",
                            "tool_search_exact_names",

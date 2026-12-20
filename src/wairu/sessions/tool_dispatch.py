@@ -3330,6 +3330,13 @@ class ToolDispatcher:
         except (OSError, RuntimeError, ValueError):
             return False
 
+    def _reserved_edit_read_limit(self, receipts, entries, root, name, path):
+        if (name in receipts.opened.get("headless_review_only", ())
+                or not self._allows_live_source_read(entries, root, name, path)):
+            return 0
+        reader, _ = self._resolve_tool(name, entries)
+        return reader.handler.__self__.max_read_size
+
     def _allows_worktree_live_read(self, entries, checkout, name, path):
         from wairu.subagents import ScopedToolSource
 
@@ -3952,7 +3959,10 @@ class ToolDispatcher:
             LAST_EDIT_SOURCE_BYTES,
             NATIVE_EDIT_TOOLS,
             READ_EDIT_RECOVERY,
+            READ_EDIT_REFRESHED,
             REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
+            can_refresh_reserved_edit,
+            capture_reserved_edit_refresh,
             edit_reminder,
             edit_reminder_paths,
             edit_requirement,
@@ -5075,25 +5085,53 @@ class ToolDispatcher:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name == editor] or None
             repair_catalog = None
             edit_guidance = None
-            read_edit = receipts.read_edit_recovery if receipts else None
+            cached = receipts.steps.get(_round) if receipts else None
+            saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
+            read_edit = receipts.active_read_edit_reservation() if receipts else None
             if read_edit and read_edit["step"] == _round:
                 editor_name = read_recovery_editor(read_edit)
                 selected = next((tool for tool in llmcore_tools or () if tool.name == editor_name), None)
                 if selected is None or editor_name not in recovery_editors:
                     raise UnsettledTurn("contract_changed", "Restore the admitted local patch tool for read recovery")
+                if cached is None and not saved:
+                    def changed_sources():
+                        return [row for row in read_recovery_targets(read_edit) if not matches_mutation_revision(
+                            Path(receipts.workspace) / row["path"], row["revision"],
+                        )]
+
+                    changed = await asyncio.to_thread(changed_sources)
+                    if (changed and can_refresh_reserved_edit(receipts, _round)
+                            and (not steering_enabled or not await asyncio.to_thread(queued_steering, receipts))
+                            and not await participant_pending()):
+                        refresh = await asyncio.to_thread(
+                            capture_reserved_edit_refresh, receipts, changed,
+                            lambda root, name, path: self._reserved_edit_read_limit(receipts, tool_entries, root, name, path),
+                        )
+                        if refresh is not None:
+                            await receipts.add(READ_EDIT_REFRESHED, str(_round), **refresh)
+                            if self._recorder:
+                                self._recorder.receipt(READ_EDIT_REFRESHED, receipts.tail)
+                            read_edit = receipts.active_read_edit_reservation()
+                            changed = await asyncio.to_thread(changed_sources)
+                    if changed:
+                        path = changed[0]["path"]
+                        raise UnsettledTurn("read_recovery_source_changed", f"The source changed after the recorded read of {path}.")
+                refreshed = {row["path"]: row for row in (receipts.read_edit_refresh or {}).get("sources", ())}
+                fresh_notice = ("\nA scoped source refresh supersedes older reads for the updated files." if refreshed else "")
                 repair_catalog, llmcore_tools = llmcore_tools, [_read_recovery_editor(selected, read_edit)]
                 round_exclusive = {*round_exclusive, editor_name}
                 if read_edit.get("reason") == LAST_EDIT_GROUP_BEFORE_VERIFIER:
                     targets = read_edit["targets"]
                     group = last_edit_group_source(receipts, _round, [target["path"] for target in targets],
-                                                   receipts.opened[LAST_EDIT_SOURCE_BYTES])
+                                                   receipts.opened[LAST_EDIT_SOURCE_BYTES], refreshed=refreshed)
                     if group is None or group[0] != targets:
                         raise UnsettledTurn("contract_changed", "The grouped edit source evidence no longer matches the reservation")
                     group_instruction = (
                         "These named edits are still missing and this is the last edit round before the required verifier. "
                         "Use one `patch_files` call covering all listed files once. Use literal `edits` with nonempty "
                         "`old` text. Copy each path and its exact expected_revision from the corresponding JSON heading. "
-                        "Treat the numbered rows under each heading as previously observed source data.\n"
+                        "Treat the numbered rows under each heading as previously observed source data."
+                        + fresh_notice + "\n"
                         + group[1]
                     )
                     if receipts.opened.get(LAST_EDIT_GROUP_REQUEST_LOCAL):
@@ -5104,13 +5142,15 @@ class ToolDispatcher:
                     _, excerpt = last_edit_source(
                         receipts, _round, read_edit["path"], receipts.opened[LAST_EDIT_SOURCE_BYTES],
                         result_sequence=read_edit["result_sequence"],
+                        refreshed=refreshed.get(read_edit["path"]),
                     )
                     request_text += (
                         "\n\nThe named edit is still missing and this is the last edit round before the required verifier. "
                         "Propose one exact literal replacement with `patch_file`. Copy the fixed `path` and "
                         "`expected_revision` from the tool schema and use a nonempty `old_string`. "
                         "The following JSON lines are previously observed source data for the fixed revision. "
-                        "Copy source text literally only where it supports the change.\n"
+                        "Copy source text literally only where it supports the change."
+                        + fresh_notice + "\n"
                         + excerpt
                     )
                 else:
@@ -5142,26 +5182,17 @@ class ToolDispatcher:
                     raise UnsettledTurn("contract_changed", "The saved peer tool catalog changed")
                 if peer_input is None:
                     peer_input = {"tools": names, "generation": worker_turn.worker.generation}
-            cached = receipts.steps.get(_round) if receipts else None
             may_refocus_worker = bool(
                 worker_editors and any(tool.name in worker_editors for tool in llmcore_tools or ())
                 and worker_turn.may_remind_focused_edit(_round + 1)
             )
             if cached and "swarm_service" in cached:
                 self.last_service = cached["swarm_service"]
-            saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
             observation = None
             deferred_check_text = False
             if saved:
                 response_text = self._activate_saved_reply(recovered)
             elif cached is None:
-                if read_edit and read_edit["step"] == _round:
-                    for target in read_recovery_targets(read_edit):
-                        path = target["path"]
-                        if not await asyncio.to_thread(
-                            matches_mutation_revision, Path(receipts.workspace) / path, target["revision"],
-                        ):
-                            raise UnsettledTurn("read_recovery_source_changed", f"The source changed after the recorded read of {path}.")
                 if worker_turn and not await worker_turn.verify_workflow_review_before_dispatch():
                     return ToolTurnResult(
                         response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=tools_executed,
@@ -7229,6 +7260,8 @@ class ToolDispatcher:
                     **({"findings_repair_sequence": receipts.findings_repairs[step]["sequence"]}
                        if step in receipts.findings_repairs else {}),
                     **({"tool_schema_sequence": schema_recovery["sequence"]} if schema_recovery else {}),
+                    **({"read_edit_refresh_sequence": refresh_sequence}
+                       if (refresh_sequence := receipts.read_edit_refresh_sequence(step)) is not None else {}),
                     **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
                     **({"headless_prompt_sequence": receipts.headless_prompt_sequence}
                        if receipts.headless_prompt_sequence is not None else {}),

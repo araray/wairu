@@ -499,6 +499,9 @@ class CodingFrames:
             else:
                 sources = {"result_sequence": body["result_sequence"]}
             self.emit(kind, **origin, **sources, step=body["step"], reason=body.get("reason", "repeated_reads"))
+        elif kind == "edit.read_recovery.refreshed":
+            self.emit(kind, **origin, step=body["step"], reservation_sequence=body["reservation_sequence"],
+                      file_count=len(body["sources"]))
         elif kind == "turn.closed" and "local_tool_stop_at" in body:
             self.emit("tools.stall_closed", tool_stall_at=body["local_tool_stop_at"], **origin)
         elif kind == "response.repair_requested":

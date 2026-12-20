@@ -755,7 +755,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             ids = {row.tool_call_id for row in feedback}
             names = [tool.name for tool in tools or ()]
             paths = ["answer.py", "sibling.txt"]
-            revisions = [byte_revision(b"value = 1\n"), byte_revision(b"old\r\n")]
+            refreshed = repeat_read_case == "last-edit-group-refresh"
+            sibling_source = b"older\r\noperator note\r\n" if refreshed else b"old\r\n"
+            revisions = [byte_revision(b"value = 1\n"), byte_revision(sibling_source)]
             source_marker = "Treat the numbered rows under each heading"
             if not tools:
                 assert any(source_marker in (row.content or "") for row in context) is (
@@ -772,10 +774,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert "last edit round before the required verifier" in prompt
                 for path, revision in zip(paths, revisions, strict=True):
                     assert json.dumps({"path": path, "expected_revision": revision}) in prompt
-                assert '{"line": 1, "text": "value = 1"}' in prompt and '{"line": 1, "text": "old"}' in prompt
+                old = "older" if refreshed else "old"
+                assert '{"line": 1, "text": "value = 1"}' in prompt and json.dumps({"line": 1, "text": old}) in prompt
+                if refreshed:
+                    assert "source refresh supersedes older reads" in prompt and "operator note" not in prompt
                 if repeat_read_case == "last-edit-group-crossed-revisions":
                     revisions.reverse()
-                replacements = [("value = 1", "value = 2"), ("old", "new")]
+                replacements = [("value = 1", "value = 2"), (old, "new")]
                 inputs = [
                     {"path": path, "expected_revision": revision, "edits": [{"old": old, "new": new}]}
                     for path, revision, (old, new) in zip(paths, revisions, replacements, strict=True)
@@ -797,7 +802,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
             }]}}
-        if repeat_read_case in {"focus-required-edit", "last-edit-before-verifier", "last-edit-before-verifier-whole"}:
+        if repeat_read_case == "focus-required-edit" or (repeat_read_case or "").startswith("last-edit-before-verifier"):
             from wairu.plugins.text_edits import byte_revision
 
             if not tools:
@@ -805,7 +810,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": response}}
             final_edit = repeat_read_case.startswith("last-edit-before-verifier")
             ids = {row.tool_call_id for row in feedback}
-            pinned = byte_revision(b"value = 1\n")
+            refreshed = repeat_read_case.endswith("-refresh")
+            marker = "value = 3" if refreshed else "value = 1"
+            pinned = byte_revision(b"value = 3\n# operator note\n" if refreshed else b"value = 1\n")
             if [tool.name for tool in tools] == ["patch_file"]:
                 [editor] = tools
                 props = editor.parameters["properties"]
@@ -814,11 +821,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert "expected_revision" in editor.parameters["required"]
                 if final_edit:
                     assert "last edit round before the required verifier" in context[-1].content
-                    assert '{"line": 1, "text": "value = 1"}' in context[-1].content
+                    assert json.dumps({"line": 1, "text": marker}) in context[-1].content
+                    if refreshed:
+                        assert "source refresh supersedes older reads" in context[-1].content
                 else:
                     assert "two preceding local reads returned the same source" in context[-1].content
                 name, call_id = "patch_file", "apply-focus"
-                args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2", "expected_revision": pinned}
+                args = {"path": "answer.py", "old_string": marker, "new_string": "value = 2", "expected_revision": pinned}
             elif "apply-focus" in ids or (final_edit and [tool.name for tool in tools] == ["run_command"]):
                 name, call_id = "run_command", "verify-focus"
                 args = {"command": shlex.join([sys.executable, "verify.py"])}
@@ -826,7 +835,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 name, call_id = "read_file_lines", f"read-focus-{len(feedback)}"
                 path = "verify.py" if final_edit and ids else "answer.py"
                 args = {"path": path, "limit": 1}
-                if repeat_read_case == "last-edit-before-verifier-whole" and not ids:
+                if "-whole" in repeat_read_case and not ids:
                     name, args = "read_file", {"path": path}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
@@ -1875,7 +1884,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     if historic_shell or load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested", "attempt.settled", "tool.result", "prompt.headless_admitted",
-        "tools.stalled", "edit.read_recovery", "turn.closed", "approval.decided",
+        "tools.stalled", "edit.read_recovery", "edit.read_recovery.refreshed", "turn.closed", "approval.decided",
         "foreground-before-effect", "foreground-after-effect",
         "before-tool-stall", "before-read-stall", "before-read-cycle", "before-mixed-stop",
     } or saved_step is not None:
@@ -3070,6 +3079,95 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
             assert edit == approval
         assert sibling.read_bytes() == b"new\r\n"
         assert (workspace / "checks").read_text() == "file checked\n"
+    requests = (workspace / "requests").read_bytes()
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "requests").read_bytes() == requests
+
+
+@pytest.mark.parametrize("case", [
+    "numbered", "whole", "group", "changed-again", "dispatched", "over-budget", "symlink", "secret",
+])
+def test_refresh_a_stale_reserved_edit_before_dispatch(workspace, case):
+    from wairu.cli.turn_watch import format_watch_record, watch_turn
+    from wairu.plugins.text_edits import byte_revision
+
+    grouped = case == "group"
+    mode = ("last-edit-group" if grouped else "last-edit-before-verifier-whole" if case == "whole"
+            else "last-edit-before-verifier")
+    if case != "dispatched":
+        mode += "-refresh"
+    (workspace / "repeat-read").write_text(mode)
+    profile = workspace / "fixture.toml"
+    base = profile.read_text() + "\n[wairu.protocol]\nlast_required_edit_source_bytes = 512\n"
+    scan_bytes = 12 if case == "over-budget" else 1024
+    initial = base + f"last_required_edit_refresh_bytes = {scan_bytes}\nlast_required_edit_group_limit = 2\n"
+    profile.write_text(initial)
+    target = workspace / ("sibling.txt" if grouped else "answer.py")
+    if grouped:
+        target.write_bytes(b"old\r\n")
+    verifier = workspace / "verify.py"
+    lines = b"older\r\noperator note\r\n" if grouped else b"value = 3\n# operator note\n"
+    final = b"new\r\noperator note\r\n" if grouped else b"value = 2\n# operator note\n"
+    initial_check = 'assert Path("answer.py").read_bytes() == b"value = 2\\n"'
+    fresh_check = f"assert Path({target.name!r}).read_bytes() == {final!r}"
+    verifier.write_text(verifier.read_text().replace(initial_check, f"{initial_check}\n{fresh_check}" if grouped else fresh_check))
+    options = ("--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+               "--reserve-check-round", "--max-tool-rounds", "4")
+    if grouped:
+        options += ("--require-edit", "sibling.txt")
+    turn = interrupted(workspace, "response-saved/2" if case == "dispatched" else "edit.read_recovery",
+                       launch_options=options)
+    reservation = turn.read_edit_recovery.copy()
+    assert turn.opened["last_required_edit_refresh_bytes"] == scan_bytes
+    profile.write_text(initial.replace(f"refresh_bytes = {scan_bytes}", "refresh_bytes = 0"))
+    resume = ["--resume-turn", turn.id]
+    if case == "symlink":
+        other = workspace / "unadmitted.txt"
+        other.write_bytes(lines)
+        target.unlink()
+        try:
+            target.symlink_to(other.name)
+        except OSError as exc:
+            pytest.skip(f"cannot create a file symlink in this fixture: {exc}")
+    else:
+        target.write_bytes(b'token = "fixture-private-value"\n' if case == "secret" else lines)
+    if case in {"numbered", "whole", "group", "changed-again"}:
+        run_host(workspace, resume, crash="edit.read_recovery.refreshed")
+        turn.load()
+        assert turn.read_edit_recovery == reservation
+        refresh = turn.read_edit_refresh
+        assert refresh["reservation_sequence"] == reservation["sequence"]
+        assert refresh["sources"] == [{"path": target.name, "revision": byte_revision(lines),
+                                       "lines": ["older" if grouped else "value = 3"]}]
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+        assert target.read_bytes() == lines and not (workspace / "checks").exists()
+        watched = []
+        watch_turn(turn.journal, str(workspace), turn.id, watched.append, once=True)
+        event, = [row for row in watched if row.get("sequence") == refresh["sequence"]]
+        assert "refreshed 1 file" in format_watch_record(event)
+        assert all(value not in json.dumps(event) for value in ("operator note", "value = 3", "older"))
+        if case == "changed-again":
+            target.write_bytes(lines + b"# more work\n")
+
+    code, result, error = run_host(workspace, resume)
+    turn.load()
+    if case in {"changed-again", "over-budget", "symlink", "secret"}:
+        assert code and result["state"] == "read_recovery_source_changed", (result, error)
+        assert bool(turn.read_edit_refresh) is (case == "changed-again")
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+        assert not (workspace / "checks").exists()
+        return
+    if case == "dispatched":
+        assert code and turn.read_edit_refresh is None, (result, error)
+        assert target.read_bytes() == lines and not (workspace / "checks").exists()
+        return
+    assert code == 0 and result["required_check"]["status"] == "passed", (result, error)
+    assert result["required_edits"]["status"] == "passed" and target.read_bytes() == final
+    [attempt] = [row["body"] for row in turn.journal.replay(str(workspace), "coding", turn.id)
+                 if row["kind"] == "attempt.started" and row["body"]["step"] == 2]
+    assert attempt["read_edit_refresh_sequence"] == refresh["sequence"]
+    assert turn.approvals[turn.call_key(2, "apply-group" if grouped else "apply-focus")]["approved"] is True
+    assert (workspace / "checks").read_text() == "file checked\n"
     requests = (workspace / "requests").read_bytes()
     assert run_host(workspace, resume)[:2] == (code, result)
     assert (workspace / "requests").read_bytes() == requests

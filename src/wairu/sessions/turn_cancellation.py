@@ -19,6 +19,7 @@ PROTECTED_ADMISSIONS = frozenset({
     "attempt.throttled_retry", "attempt.idle_retry",
     "attempt.retry_transport",
     "check.checkpoint", "check.finish", "check.local_fallback", "check.repair_needed", "edit.reminder", "findings.repair_requested",
+    "edit.read_recovery.refreshed",
     "effect.started", "feedback.offloaded", "session_hook.started",
     HEADLESS_PROMPT_EVENT, HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED,
     INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED,
