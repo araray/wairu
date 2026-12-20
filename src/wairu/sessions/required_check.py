@@ -183,7 +183,8 @@ RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "chec
                          "observe_required_check_edits", "local_verifier_fallback", "python_verifier_sites",
                          "pytest_verifier_cases", "repair_verify_after_edit", "repair_edit_check_limit",
                          "repair_reserve_correction", "repair_correction_source_bytes", "repair_retry_correction_proposal",
-                         "defer_rejection_check_until_edits", "defer_stall_check_until_edits")
+                         "defer_rejection_check_until_edits", "defer_stall_check_until_edits",
+                         "verify_when_required_edits_ready")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
@@ -475,6 +476,11 @@ def reserved_check_fields(
             raise ValueError(f"[wairu.protocol] {field} must be true or false.")
         if defer and required_edit_paths and required_command:
             fields[field] = True
+    verify_ready = protocol.get("verify_when_required_edits_ready", False)
+    if type(verify_ready) is not bool:
+        raise ValueError("[wairu.protocol] verify_when_required_edits_ready must be true or false.")
+    if verify_ready and required_edit_paths and required_command:
+        fields["verify_when_required_edits_ready"] = True
     scoped = protocol.get("verifier_only_run_command", False)
     if type(scoped) is not bool:
         raise ValueError("[wairu.protocol] verifier_only_run_command must be true or false.")
@@ -986,7 +992,8 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     checkpoint = coding_opening_version(turn.opened) in CHECKPOINT_REPAIR_VERSIONS and any(
         checkpoint < step for checkpoint in turn.checkpoints
     )
-    scoped = turn.opened.get("verifier_only_run_command") is True
+    ready_check = (turn.required_edits_checkpoint or {}).get("step") == step - 1
+    scoped = ready_check or turn.opened.get("verifier_only_run_command") is True
     if not (checkpoint or scoped):
         return None
     report = required_check_report(turn, pending=True)

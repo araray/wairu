@@ -6184,8 +6184,9 @@ class ToolDispatcher:
             if check_after_rejection:
                 continuation += f"\n\n{REJECTED_PROPOSAL_CHECK_GUIDANCE}"
             if local_verifier:
-                local_note = ("The result below records Wairu's local smoke-check proposal."
-                              if checkpoint_round else LOCAL_VERIFIER_FEEDBACK)
+                local_note = LOCAL_VERIFIER_FEEDBACK
+                if checkpoint_round and receipts.checkpoint_command(_round) != receipts.opened["required_check"]:
+                    local_note = "The result below records Wairu's local smoke-check proposal."
                 continuation = f"{local_note}\n\n{continuation}"
             if worker_turn and not tool_stall and not limit_reached:
                 if worker_turn.settled_focused_patch_read(_round):

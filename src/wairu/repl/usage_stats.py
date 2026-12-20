@@ -1870,12 +1870,19 @@ def _check_finish_row(finish):
 
 
 def _checkpoints(report):
-    if checkpoint := report.get("check_checkpoint"):
-        return [checkpoint]
-    return report.get("checkpoints", [])
+    checkpoints = [single] if (single := report.get("check_checkpoint")) else report.get("checkpoints", [])
+    if ready := report.get("required_edits_checkpoint"):
+        return [*checkpoints, ready]
+    return checkpoints
 
 
 def _checkpoint_row(checkpoint):
+    if checkpoint.get("after_required_edits"):
+        count = checkpoint["ready_edits_observed"]
+        edits = "required edit" if count == 1 else "required edits"
+        summary = (f"at step {checkpoint['step']} after observing {count} {edits}"
+                   f" · requested at journal #{checkpoint['sequence']} · {required_check_summary(checkpoint['result'])}")
+        return "Early required check", summary
     summary = f"after {checkpoint['after_rounds']} tool rounds"
     step = checkpoint.get("step")
     gated = checkpoint.get("require_ready") is True

@@ -669,7 +669,8 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         "tool_activity": tool_activity,
         **offloads,
         **({"required_check": check} if check else {}),
-        **{key: snapshot[key] for key in ("check_checkpoint", "checkpoints", "check_finish") if key in snapshot},
+        **{key: snapshot[key] for key in ("check_checkpoint", "checkpoints", "required_edits_checkpoint", "check_finish")
+           if key in snapshot},
         **({"automatic_idle_retries": idle_retries} if idle_retries else {}),
         **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
         **({"max_output_tokens": turn.opened["max_output_tokens"]} if "max_output_tokens" in turn.opened else {}),

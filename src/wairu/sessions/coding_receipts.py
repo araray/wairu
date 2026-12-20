@@ -755,6 +755,7 @@ class CodingReceipts(JournalWriter):
         self.read_edit_recovery: dict[str, Any] | None = None
         self.checkpoints: dict[int, int] = {}
         self.before_completion: int | None = None
+        self.required_edits_checkpoint: dict | None = None
         self.checkpoint_allocations: dict[int, dict[str, int]] = {}
         self.check_finish: dict[str, int] | None = None
         self.check_repair_needed: dict | None = None
@@ -1149,7 +1150,8 @@ class CodingReceipts(JournalWriter):
                 version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
             ):
                 raise ValueError("Invalid recorded reserved-check guidance")
-            for policy in {"defer_rejection_check_until_edits", "defer_stall_check_until_edits"} & body.keys():
+            for policy in {"defer_rejection_check_until_edits", "defer_stall_check_until_edits",
+                           "verify_when_required_edits_ready"} & body.keys():
                 if (version not in RESERVED_CHECK_TURN_VERSIONS or body[policy] is not True
                         or not body.get("required_edit_paths") or not valid_check_command(body.get("required_check"))):
                     raise ValueError(f"{policy} requires named edits and a reserved verifier")
@@ -2093,6 +2095,8 @@ class CodingReceipts(JournalWriter):
                 # The opportunistic pre-completion check never consumes a
                 # scheduled checkpoint deadline.
                 self.before_completion = step
+            elif body.get("after_required_edits") is True:
+                self.required_edits_checkpoint = body
             else:
                 self.checkpoint_allocations[body.get("after_rounds", step)] = body
         elif kind == "check.repair_needed":
@@ -5093,7 +5097,7 @@ class CodingReceipts(JournalWriter):
             return self.opened.get("check_checkpoint_command") or self.opened["required_check"]
         if "repair_edit_check_limit" in self.opened and step in self.checkpoint_allocations:
             return self.opened["required_check"]
-        if step == self.before_completion:
+        if step == self.before_completion or step == (self.required_edits_checkpoint or {}).get("step"):
             return self.opened["required_check"]
         return next((row["command"] for row in self.opened.get("checkpoints", ())
                      if self.checkpoint_allocations.get(row["after_rounds"], {}).get("step") == step), None)
@@ -5112,13 +5116,21 @@ class CodingReceipts(JournalWriter):
         return None
 
     def checkpoint_status_fields(self) -> dict[str, Any]:
+        fields = {}
+        if event := self.required_edits_checkpoint:
+            step = event["step"]
+            fields["required_edits_checkpoint"] = {
+                "step": step, "sequence": self.checkpoints[step], "after_required_edits": True,
+                "ready_edits_observed": len(event["ready_edits"]),
+                "result": smoke_check_report(self, step, self.opened["required_check"]),
+            }
         if "repair_edit_check_limit" in self.opened:
             return {"checkpoints": [
                 {"step": step, "sequence": self.checkpoints[step], "after_rounds": self.opened["check_after_rounds"],
                  "ready_on_edit": True, "ready_edits_observed": len(event["ready_edits"]),
                  "result": smoke_check_report(self, step, self.opened["required_check"])}
                 for step, event in sorted(self.checkpoint_allocations.items())
-            ]}
+            ], **fields}
         if schedule := self.opened.get("checkpoints"):
             checks = []
             for row in schedule:
@@ -5147,10 +5159,10 @@ class CodingReceipts(JournalWriter):
                     if fallback := self.local_verifier_fallbacks.get(step):
                         check["local_verifier_at"] = fallback["sequence"]
                 checks.append(check)
-            return {"checkpoints": checks}
+            return {"checkpoints": checks, **fields}
         if checkpoint := self.check_checkpoint_status():
-            return {"check_checkpoint": checkpoint}
-        return {}
+            fields["check_checkpoint"] = checkpoint
+        return fields
 
     def check_checkpoint_candidate(self, step: object, *, observe_files: bool = False, recorded: dict | None = None) -> dict | None:
         if (type(step) is not int or step in self.checkpoints or self.check_reminder_step is not None
@@ -5163,6 +5175,12 @@ class CodingReceipts(JournalWriter):
             return before
         if step and not self._settled_tool_group(step - 1):
             return None
+        scheduled = self._configured_checkpoint_candidate(step, observe_files=observe_files, recorded=recorded)
+        if scheduled is not None:
+            return scheduled
+        return self._required_edits_checkpoint_candidate(step, observe_files=observe_files, recorded=recorded)
+
+    def _configured_checkpoint_candidate(self, step: int, *, observe_files: bool, recorded: dict | None) -> dict | None:
         deferred = base_check_evidence_policy(self.opened) in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
         if deferred and not valid_check_after_rounds(step, self.tool_round_limit):
             return None
@@ -5198,6 +5216,17 @@ class CodingReceipts(JournalWriter):
                 return candidate if check is not None and check["status"] != "passed" else None
         return None
 
+    def _required_edits_checkpoint_candidate(self, step: int, *, observe_files: bool, recorded: dict | None) -> dict | None:
+        if (self.opened.get("verify_when_required_edits_ready") is not True
+                or self.required_edits_checkpoint is not None or self.before_completion is not None
+                or step - 1 in self.checkpoints or not 0 < step < self.ordinary_tool_round_limit - 1
+                or not check_reminder_needed(self)):
+            return None
+        saved = recorded.get("ready_edits") if recorded and recorded.get("after_required_edits") is True else None
+        if edits := checkpoint_edit_readiness(self, self.opened["required_edit_paths"], observe=observe_files, recorded=saved):
+            return {"step": step, "after_required_edits": True, "ready_edits": edits}
+        return None
+
     def _before_completion_candidate(self, step: int) -> dict | None:
         """Recognize the once-only opportunistic check ahead of verified synthesis.
 
@@ -5207,7 +5236,7 @@ class CodingReceipts(JournalWriter):
         """
         from wairu.sessions.required_check import before_completion_check_opening, check_reminder_needed
 
-        if (self.before_completion is not None
+        if (self.before_completion is not None or self.required_edits_checkpoint is not None
                 or not before_completion_check_opening(self.opened)
                 or self.check_finish is not None or self.response_schema is not None
                 or step + 1 >= self.ordinary_tool_round_limit
@@ -5291,6 +5320,7 @@ class CodingReceipts(JournalWriter):
                 or type(step) is not int or not 1 <= step <= self.tool_round_limit
                 or step != max(self.steps, default=-1) + 1
                 or (step - 1 in self.checkpoints and self.before_completion != step - 1
+                    and (self.required_edits_checkpoint or {}).get("step") != step - 1
                     and not (self.opened.get("repair_verify_after_edit") is True
                              and any(row["step"] == step - 1 and row.get("ready_edits")
                                      for row in self.checkpoint_allocations.values())))
@@ -5324,7 +5354,7 @@ class CodingReceipts(JournalWriter):
     def local_verifier_command(self, step: int | None) -> str | None:
         if type(step) is not int or self.opened.get("local_verifier_fallback") is not True or not self.step_scoped:
             return None
-        if step == self.check_reminder_step:
+        if step is not None and step in (self.check_reminder_step, (self.required_edits_checkpoint or {}).get("step")):
             return self.opened["required_check"]
         if any(row["step"] == step and row.get("ready_edits") for row in self.checkpoint_allocations.values()):
             return self.checkpoint_command(step)

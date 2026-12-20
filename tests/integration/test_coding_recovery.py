@@ -4916,6 +4916,64 @@ def test_early_check_leaves_room_to_repair_and_recheck_after_reopen(workspace, c
     assert (workspace / "checks").read_text() == checks
 
 
+@pytest.mark.parametrize(("cut", "first_passes"), [("check-checkpoint", False), ("check-result", False),
+                                                 ("check-result", True)])
+def test_required_edit_readiness_leaves_time_to_repair_after_restart(workspace, cut, first_passes):
+    (workspace / "early-check").write_text("run")
+    if first_passes:
+        (workspace / "finish-after-check").write_text("passed")
+    else:
+        (workspace / "after-check").write_text("reserved-failed-edit")
+        (workspace / "verify.py").write_text(
+            'from pathlib import Path\n'
+            'value = Path("answer.py").read_text().strip()\n'
+            'with Path("checks").open("a") as out: out.write(value + "\\n")\n'
+            'print("file checked")\n'
+            'raise SystemExit(0 if value == "value = 3" else 7)\n'
+        )
+    config = workspace / "fixture.toml"
+    standard = config.read_text()
+    config.write_text(standard + '\n[wairu.protocol]\nverify_when_required_edits_ready = true\n')
+    options = ["--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+               "--max-tool-rounds", "5"]
+    turn = interrupted(workspace, cut, launch_options=options)
+    evidence = turn.required_edits_checkpoint
+    assert evidence == {
+        "step": 2, "after_required_edits": True,
+        "ready_edits": [{"path": "answer.py", "result_sequence": turn.result_sequences[turn.call_key(1, "patch_file")],
+                         "state": "after"}],
+    }
+    assert turn.check_reminder_step is None
+    assert (workspace / "checks").exists() is (cut == "check-result")
+    config.write_text(standard)
+    resume = ["--resume-turn", turn.id]
+    code, result, error = run_host(workspace, resume)
+    assert code == 0 and result["required_check"]["status"] == "passed", (result, error)
+    turn.load()
+    assert turn.required_edits_checkpoint == evidence
+    assert turn.check_reminder_step == (None if first_passes else 4)
+    early = turn.status()["required_edits_checkpoint"]
+    assert early["step"] == 2 and early["result"]["status"] == ("passed" if first_passes else "failed")
+    assert (workspace / "checks").read_text() == ("file checked\n" if first_passes else "value = 2\nvalue = 3\n")
+    if first_passes:
+        assert turn.check_finish["step"] == 3
+    from benchmarks.chess_observations import report_trial
+    from wairu.repl.usage_stats import _checkpoint_row, _checkpoints
+
+    trial = workspace / "trial-evidence"
+    trial.mkdir()
+    (trial / "home").symlink_to(workspace, target_is_directory=True)
+    summary = report_trial(trial, workspace, summary=True)
+    assert summary["required_edits_checkpoint"] == early
+    mark = summary["verification_steps"][0]
+    assert mark["after_required_edits"] and mark["ready_edits_observed"] == 1
+    [shown] = _checkpoints(summary)
+    assert _checkpoint_row(shown)[0] == "Early required check"
+    sent = (workspace / "requests").read_text()
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "requests").read_text() == sent
+
+
 def test_early_check_rejects_other_shell_arguments(workspace):
     (workspace / "early-check").write_text("wrong")
     config = workspace / "fixture.toml"

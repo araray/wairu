@@ -500,7 +500,8 @@ class CodingFrames:
             if kind == "check.reminder" and "tool_stall_at" in body:
                 self._tool_stall.verification(body["step"], body["tool_stall_at"])
             self.emit(kind, **{key: body[key] for key in
-                               ("step", "after_rounds", "ready_result_sequence", "tool_stall_at", "independent", "before_completion")
+                               ("step", "after_rounds", "ready_result_sequence", "tool_stall_at", "independent",
+                                "before_completion", "after_required_edits")
                                if key in body},
                       **({"ready_files_observed": len(body["ready_files"])} if "ready_files" in body else {}),
                       **({"ready_edits_observed": len(body["ready_edits"])} if "ready_edits" in body else {}),

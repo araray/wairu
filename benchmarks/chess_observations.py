@@ -360,7 +360,8 @@ def _verification_steps(marks, requests, tool_calls):
             row["tool_stall_at"] = mark["tool_stall_at"]
         elif mark["type"] == "check.checkpoint":
             row.update({key: mark[key] for key in (
-                "after_rounds", "ready_result_sequence", "ready_files_observed", "independent", "before_completion",
+                "after_rounds", "ready_result_sequence", "ready_files_observed", "ready_edits_observed",
+                "independent", "before_completion", "after_required_edits",
             ) if key in mark})
         for _, request in attempts:
             for index in request["tool_calls"]:
@@ -699,8 +700,8 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "turn_id", "through_seq", "phase", "closed", "recorded_route", "serving_routes", "model_requests",
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
-        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check", "check_checkpoint", "checkpoints", "check_finish",
-                                           "file_feedback_offload")
+        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check", "check_checkpoint", "checkpoints",
+                                           "required_edits_checkpoint", "check_finish", "file_feedback_offload")
            if field in usage},
         **({"verification_steps": activity["verification_steps"]} if activity["verification_steps"] else {}),
         **({"verification_invocations": evidence} if (evidence := activity["verification_invocations"]) else {}),
@@ -877,8 +878,8 @@ def report_trial(run, workspace, *, summary=False, interactive=False, turn_id=No
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
                     "wall_timing", "request_transitions", "first_stream_text_timing", "provider_latency", "tool_activity",
                     "output_truncated", "tool_stop", "steps",
-                    "shell_feedback_offload", "file_feedback_offload", "max_output_tokens", "task_list", "required_check", "check_checkpoint", "checkpoints",
-                    "check_finish")
+                    "shell_feedback_offload", "file_feedback_offload", "max_output_tokens", "task_list", "required_check",
+                    "check_checkpoint", "checkpoints", "required_edits_checkpoint", "check_finish")
     return {
         "schema": "wairu.chess.trial.v1", "trial": run.name, "turn_id": turn_id, "through_seq": usage["through_seq"],
         "usage": {field: usage[field] for field in usage_fields if field in usage},

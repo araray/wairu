@@ -628,6 +628,8 @@ def rejected_proposal_notice(result: dict) -> str | None:
     if result.get("tool_stop") != TOOL_REJECTED:
         return None
     checkpoints = result.get("checkpoints") or [result.get("check_checkpoint") or {}]
+    if ready := result.get("required_edits_checkpoint"):
+        checkpoints = [*checkpoints, ready]
     failures = (
         report for checkpoint in checkpoints if (report := checkpoint.get("result"))
         and report["status"] in ("failed", "inconsistent", "denied", "timed_out", "unconfirmed")
