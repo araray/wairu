@@ -813,7 +813,7 @@ def _check_round(turn, step, calls, *, historical=False):
 def _run_draft_verifier(manager, head, run, revisions):
     def execute(check):
         options = {key: check[key] for key in (
-            "report", "diagnostic_head_bytes", "diagnostic_bytes", "test_summaries",
+            "report", "diagnostic_head_bytes", "diagnostic_bytes", "test_summaries", "unavailable_exit_codes",
         ) if key in check}
         diagnostic_bytes = check.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
         if check.get("diagnostic_source_bytes") and revisions:
@@ -891,5 +891,7 @@ def _feedback(source, run_id, head, output, *, base=False):
         guidance += " The numbered source excerpts match the checked file revisions."
     if output.get("test_pipeline_runner") or any(row.get("test_pipeline_runner") for row in output.get("checks", ())):
         guidance += " A test pipeline hid the runner's exit. Verification needs a profile that preserves that exit."
+    if output["state"] == "unavailable" and type(output.get("exit_code")) is int and output["exit_code"] > 0:
+        guidance += " The configured launcher could not run this check. Preserve the draft and report the verifier blocker."
     return {"check": source["check"], "run": run_id, "draft_commit": head, **output,
             "guidance": guidance}

@@ -355,6 +355,7 @@ def _profile_verification(events, profile, base, head):
         if any(run["argv"] != expected[run["check"]]["argv"]
                or run["timeout_seconds"] != expected[run["check"]]["timeout_seconds"]
                or run.get("test_summaries") != expected[run["check"]].get("test_summaries")
+               or run.get("unavailable_exit_codes") != expected[run["check"]].get("unavailable_exit_codes")
                or run["returncode"] != 0 or run["timed_out"] is not False for run in runs):
             raise ValueError("The verifier receipts differ from the pinned checks")
     return summary
@@ -1124,12 +1125,14 @@ class Worktrees:
                     profile_fields={"round": round_id, "profile_sha256": digest, "check": name},
                     report=check.get("report"), diagnostic_head_bytes=check.get("diagnostic_head_bytes"),
                     diagnostic_bytes=check.get("diagnostic_bytes"), test_summaries=check.get("test_summaries"),
+                    unavailable_exit_codes=check.get("unavailable_exit_codes"),
                 )
             return round_summary(profile, admission, verifier_runs(self._events(assignment)))
 
     def _verify(
         self, assignment, base, head, argv, timeout, run, *,
         profile_fields=None, report=None, diagnostic_head_bytes=None, diagnostic_bytes=None, test_summaries=None,
+        unavailable_exit_codes=None,
     ):
         if not _ASSIGNMENT_ID.fullmatch(run):
             raise ValueError("A verifier run ID must be 32 lowercase hexadecimal characters")
@@ -1140,6 +1143,7 @@ class Worktrees:
         options = {key: value for key, value in (
             ("report", report), ("diagnostic_head_bytes", diagnostic_head_bytes), ("diagnostic_bytes", diagnostic_bytes),
             ("test_summaries", test_summaries),
+            ("unavailable_exit_codes", unavailable_exit_codes),
         ) if value is not None}
         request = {"run": run, "base": base, "head": head, "argv": argv, "timeout_seconds": timeout,
                    **(profile_fields or {}), **options}
@@ -1195,6 +1199,7 @@ class Worktrees:
     def _execute_verifier(
         self, head: str, argv: list[str], timeout: int, *, report=None, failure_source=None,
         diagnostic_head_bytes=None, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES, test_summaries=True,
+        unavailable_exit_codes=(),
     ) -> dict[str, Any]:
         empty = {"returncode": None, "stdout": "", "stderr": "", "timed_out": False}
         with tempfile.TemporaryDirectory(prefix="wairu-verify-", ignore_cleanup_errors=True) as storage:
@@ -1226,7 +1231,9 @@ class Worktrees:
                 preserved = unchanged()
             except ValueError:
                 preserved = False
-            verdict = verifier_exit_outcome(result, test_summaries=test_summaries, argv=argv)
+            verdict = verifier_exit_outcome(
+                result, test_summaries=test_summaries, argv=argv, unavailable_exit_codes=unavailable_exit_codes,
+            )
             if not preserved and result["returncode"] == 0 and not result["timed_out"]:
                 verdict = {"state": "snapshot_changed"}
             result.update(verdict)

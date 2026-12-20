@@ -764,6 +764,49 @@ def test_unqualified_verifier_outcomes_remain_inspectable(workspace, tmp_path, s
     assert (path / "left.txt").read_text() == "new file contents\n"
 
 
+def test_profile_retains_launcher_failure_and_rechecks_the_same_candidate(workspace, tmp_path):
+    from wairu.sessions.swarm_draft_checks import _feedback, _run_draft_verifier
+
+    ready = tmp_path / "verifier-ready"
+    argv = [sys.executable, "-B", "-c",
+            f"from pathlib import Path; raise SystemExit(0 if Path({str(ready)!r}).exists() else 125)"]
+    profile = tmp_path / "checks.toml"
+    profile.write_text('version = 1\n[[checks]]\nname = "acceptance"\n'
+                       f'argv = {json.dumps(argv)}\ntimeout_seconds = 10\nunavailable_exit_codes = [125]\n')
+    path = tmp_path / "candidate"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt",
+                         "--require-verification", "--verifier-profile", profile)
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "new file contents\n")
+    verify = ("verify-profile", aid, "--base", base, "--head", head)
+    result = call(*verify)
+    assert result.exit_code == 1, result.output
+    unavailable = json.loads(result.output)
+    [check] = unavailable["checks"]
+    receipt = command("verification", aid, check["run"])
+    assert unavailable["state"] == check["state"] == receipt["state"] == "unavailable"
+    assert receipt["returncode"] == 125 and receipt["unavailable_exit_codes"] == [125]
+    assert call(*approval_args(aid, base, head, check["seq"])).exit_code != 0
+    origin, journal = workspace
+    manager = Worktrees(journal, origin)
+    pinned = assignment["verification_profile"]["checks"][0]
+    draft = _run_draft_verifier(manager, head, pinned, {})
+    feedback = _feedback({"check": "acceptance"}, check["run"], head, draft)
+    assert (feedback["state"], feedback["exit_code"]) == ("unavailable", 125)
+    assert "The configured launcher could not run this check" in feedback["guidance"]
+    assert "source_excerpts" not in feedback
+    ordinary_check = {key: value for key, value in pinned.items() if key != "unavailable_exit_codes"}
+    assert _run_draft_verifier(manager, head, ordinary_check, {})["state"] == "failed"
+
+    ready.touch()
+    assert json.loads(call(*verify).output) == unavailable
+    rechecked = command(*verify, "--round-id", "c" * 32)
+    [passing] = rechecked["checks"]
+    assert rechecked["state"] == passing["state"] == "passed"
+    assert rechecked["head"] == unavailable["head"] == head
+    assert command(*approval_args(aid, base, head, passing["seq"]))["verifications"] == [passing["seq"]]
+
+
 @pytest.mark.parametrize("test_summaries", [True, False])
 @pytest.mark.parametrize("runner", ["pytest", "unittest"])
 def test_verifier_profile_handles_masked_test_failure(workspace, tmp_path, test_summaries, runner):

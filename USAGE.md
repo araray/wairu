@@ -12236,6 +12236,15 @@ verifier receipt for the runner and retained counts. Set
 `test_summaries = false` on a check whose executable defines its verdict
 entirely by its exit code.
 
+A verifier wrapper can reserve an exit code for an infrastructure
+failure, such as a missing sandbox interpreter. Set
+`unavailable_exit_codes = [125]` on that named check if the executable
+uses 125 for that outcome. Wairu retains the actual exit and classifies
+the check as `unavailable`. A time limit still reports `timed_out`.
+Approval requires a passing check. Once the launcher is available,
+use `worktree verify-profile --round-id ID` to check the same commit
+again under the pinned profile.
+
 For a Swarm writer, new verifier profiles allow up to `1024` UTF-8
 bytes of checked source around a reported failure. Set
 `diagnostic_source_bytes` on a named check to change that allowance,

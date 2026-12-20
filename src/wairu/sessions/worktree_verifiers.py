@@ -141,7 +141,9 @@ def _shell_verifier_script(argv):
     return None
 
 
-def verifier_exit_outcome(result, *, test_summaries=True, argv=()):
+def verifier_exit_outcome(result, *, test_summaries=True, argv=(), unavailable_exit_codes=()):
+    if unavailable_exit_codes and not result["timed_out"] and result["returncode"] in unavailable_exit_codes:
+        return {"state": "unavailable"}
     if test_summaries and (script := _shell_verifier_script(argv)):
         result = record_test_pipeline_exit(result, {"command": script}, pipefail=False)
     verdict = settled_shell_verdict(
@@ -196,6 +198,7 @@ def _profile_payload(document):
     optional = {
         "report", "goal_feedback", "goal_baseline", "diagnostic_source_bytes",
         "diagnostic_context_lines", "diagnostic_head_bytes", "diagnostic_bytes", "review_purpose", "test_summaries",
+        "unavailable_exit_codes",
     }
     for check in checks:
         if not isinstance(check, dict) or not fields <= check.keys() <= fields | optional:
@@ -204,6 +207,12 @@ def _profile_payload(document):
             raise ValueError("The verifier report must use counters-v1")
         if "test_summaries" in check and type(check["test_summaries"]) is not bool:
             raise ValueError("Verifier test_summaries must be true or false")
+        if "unavailable_exit_codes" in check:
+            codes = check["unavailable_exit_codes"]
+            if (not isinstance(codes, list) or not 1 <= len(codes) <= 16
+                    or any(type(code) is not int or not 1 <= code <= 255 for code in codes)
+                    or len(set(codes)) != len(codes)):
+                raise ValueError("Verifier unavailable_exit_codes requires 1 to 16 distinct exit codes from 1 through 255")
         if "review_purpose" in check:
             purpose = check["review_purpose"]
             if (not isinstance(purpose, str) or not purpose.strip() or not purpose.isprintable()
@@ -390,6 +399,11 @@ def round_summary(profile, admission, runs, *, superseded=False):
         state = "unconfirmed"
     elif "pending" in states:
         state = "pending"
+    elif states <= {"passed", "unavailable"} and any(
+        run.get("state") == "unavailable" and run.get("returncode") in spec.get("unavailable_exit_codes", ())
+        for spec in profile["checks"] if (run := by_name.get(spec["name"]))
+    ):
+        state = "unavailable"
     else:
         state = "passed" if states == {"passed"} else "failed"
     return {**admission, "state": state, "checks": checks}
@@ -426,6 +440,7 @@ def failed_check(events, profile, base, head, run_id):
             or selected.get("diagnostic_head_bytes") != spec.get("diagnostic_head_bytes")
             or selected.get("diagnostic_bytes") != spec.get("diagnostic_bytes")
             or selected.get("test_summaries") != spec.get("test_summaries")
+            or selected.get("unavailable_exit_codes") != spec.get("unavailable_exit_codes")
             or not (failed_verifier_exit({**selected, "exit_code": selected.get("returncode")})
                     or (state == "timed_out" and type(selected.get("returncode")) is int
                         and selected["returncode"] != 0))):
