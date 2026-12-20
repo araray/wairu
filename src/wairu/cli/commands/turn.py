@@ -375,7 +375,7 @@ def repair_turn(
                                      focus_unchanged_failure=focused, max_tool_rounds=max_tool_rounds,
                                      caller_seconds=caller_seconds, files=files)
         rounds = repair["max_tool_rounds"]
-        repair.update(repair_edit_checkpoint_fields(wairu.get("protocol"), rounds))
+        repair.update(repair_edit_checkpoint_fields(protocol, rounds, focus=repair.get("headless_repair_focus")))
         if plan:
             from wairu.sessions.headless_compaction import headless_compaction_policy, repair_compaction_settings
 

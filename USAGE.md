@@ -15973,15 +15973,16 @@ exact verifier. Individual approvals belong to their own turn. The
 opening identifies the source turn and verifier receipt. A normal
 `--resume-turn` reopens the new repair if it is interrupted.
 
-Set `[wairu.protocol].repair_verify_after_edit = true` to run the exact
-required verifier after settled repair tool groups with verified
-workspace edits. Wairu checks the live postimages, records each check
-and keeps an ordinary correction round and the final reserve. The
-`repair_edit_check_limit` setting defaults to two early checks.
-This needs at least four tool rounds. The verifier retains its recorded
-timeout and normal approval policy. `turn repair --plan` shows the
-latest round eligible for the early check. A fresh passing result can
-finish the turn.
+Post-edit verification runs the exact required verifier after a settled
+edit while there is still time to correct it. Focused repair enables
+this by default with at least five tool rounds, including its opening
+read. Wairu verifies the changed files and reserves a correction round
+and the final check. Set `[wairu.protocol].repair_verify_after_edit = false`
+to opt out or set it to `true` to enable early verification for ordinary
+repairs with at least four tool rounds. `repair_edit_check_limit` caps
+early checks and defaults to two. The verifier keeps its recorded
+timeout and approval policy. `turn repair --plan` shows the latest
+eligible checkpoint round. A current passing result can finish the turn.
 
 If a repair also fails, use its new turn ID for the next repair. Wairu
 uses the first task in the chain, the latest failure details, and any

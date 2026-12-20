@@ -32,16 +32,17 @@ _INHERITED_FIELDS = (
 _LOCAL_REPAIR_TOOLS = (LOCAL_FILE_READS - {"read_editor_lines"}) | NATIVE_EDIT_TOOLS | {"read_file", "run_command"}
 
 
-def repair_edit_checkpoint_fields(protocol, rounds):
+def repair_edit_checkpoint_fields(protocol, rounds, *, focus=None):
     settings = protocol or {}
-    enabled = settings.get("repair_verify_after_edit", False)
+    enabled = settings.get("repair_verify_after_edit", bool(focus))
     if type(enabled) is not bool:
         raise ValueError("[wairu.protocol].repair_verify_after_edit must be a boolean.")
-    # Leave the checkpoint itself, an ordinary repair round and the final reserve.
+    # A read-first focus uses a round for evidence before its first edit.
+    minimum_rounds = 5 if (focus or {}).get("read_first") else 4
     return ({
         "repair_verify_after_edit": True, "check_after_rounds": rounds - 3,
         "repair_edit_check_limit": repair_edit_check_limit(settings),
-    } if enabled and rounds >= 4 else {})
+    } if enabled and rounds >= minimum_rounds else {})
 
 
 def repair_edit_check_limit(settings):
