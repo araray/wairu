@@ -139,6 +139,7 @@ from wairu.sessions.mcp_output import (
 )
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_bytes, contract_digest
+from wairu.sessions.journal import keep_coding_journal_open_from_config as keep_coding_journal_open_from_config
 from wairu.sessions.research_recovery import (
     RESEARCH_CLAIM_RECOVERED,
     RESEARCH_JOB_RECOVERED,
@@ -556,13 +557,6 @@ def tool_role_mode_from_config(section: Any) -> str:
         return value
     logger.warning("[wairu.protocol] tool_role=%r not recognized — using 'auto'", value)
     return "auto"
-
-
-def keep_coding_journal_open_from_config(section: Any) -> bool:
-    value = section.get("keep_journal_open", True) if isinstance(section, dict) else True
-    if type(value) is not bool:
-        raise ValueError("Set wairu.protocol.keep_journal_open to true or false")
-    return value
 
 
 def stream_text_from_config(section: Any) -> bool:

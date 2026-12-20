@@ -421,8 +421,8 @@ headless_native_response_repair = false
 # Apply the same correction format to new recorded interactive Lite turns.
 interactive_native_response_repair = false
 
-# Keep one idle connection open during a recorded Lite or Darwin coding turn. Each
-# transaction still commits independently with full SQLite durability.
+# Keep one idle journal connection during recorded coding and across an editor
+# connection. Each receipt commits independently with full SQLite durability.
 # keep_journal_open = true
 
 # Recorded direct streams stop being live once the model stops sending

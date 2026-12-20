@@ -9,7 +9,7 @@ import re
 import sqlite3
 import sys
 from base64 import b64decode
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
@@ -40,6 +40,7 @@ from acp.schema import (
 )
 
 from wairu import __version__
+from wairu.config.resolver import resolve_config
 from wairu.host.acp_prompt import prepare_attachments, prompt_caption
 from wairu.host.acp_questions import (
     BACKGROUND_ADDRESS,
@@ -79,7 +80,7 @@ from wairu.sessions.editor_edit import (
     EDITOR_EDIT_CONFLICT,
 )
 from wairu.sessions.foreground_goals import ForegroundGoalDriver, format_goal_driver
-from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
+from wairu.sessions.journal import JournalConflict, contract_digest, default_journal, keep_coding_journal_open_from_config
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.managed_jobs import START_MANAGED_JOB
 from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_CONTROL_TOOLS, ProcessJobs
@@ -1873,6 +1874,14 @@ class WairuAcp:
             await bridge.cancel()
 
 
+def _keep_acp_journal_open(config, workspace):
+    _, settings = resolve_config(config, scope="runtime", workspace=workspace).lookup(("wairu", "protocol"))
+    # Keep offline commands and recovery available if the coding setting is invalid.
+    with suppress(ValueError):
+        return keep_coding_journal_open_from_config(settings)
+    return False
+
+
 async def serve_acp(workspace, config, *, engine="lite", edit_handoff=False, trace_options=None):
     """Give protocol framing its own pipe descriptor and send all other output to stderr."""
     loop = asyncio.get_running_loop()
@@ -1888,14 +1897,15 @@ async def serve_acp(workspace, config, *, engine="lite", edit_handoff=False, tra
         from wairu.host.acp_darwin import DarwinAcp
 
         agent_class = DarwinAcp
-    agent = agent_class(workspace, config, edit_handoff=edit_handoff, trace_options=trace_options)
-    try:
+    async with AsyncExitStack() as lifetime:
+        lifetime.callback(protocol_pipe.close)
+        lifetime.callback(read_transport.close)
+        keep_wal = await asyncio.to_thread(_keep_acp_journal_open, config, workspace)
+        agent = agent_class(workspace, config, edit_handoff=edit_handoff, trace_options=trace_options)
+        await lifetime.enter_async_context(agent.journal.retain_wal(enabled=keep_wal))
+        lifetime.push_async_callback(agent.close)
         transport, protocol = await loop.connect_write_pipe(
             lambda: asyncio.streams.FlowControlMixin(loop=loop), protocol_pipe,
         )
         writer = asyncio.StreamWriter(transport, protocol, None, loop)
         await run_agent(agent, writer, reader, observers=[agent._advertise_commands_after_setup])
-    finally:
-        await agent.close()
-        read_transport.close()
-        protocol_pipe.close()

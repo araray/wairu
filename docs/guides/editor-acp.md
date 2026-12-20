@@ -36,6 +36,11 @@ Open a Wairu thread and type `/` in the editor's message box to see the
 commands for that session's engine. The command list is also available
 when you reopen the thread.
 
+Wairu keeps an idle SQLite journal connection open while the editor is
+connected. Each receipt commits independently. Set
+`[wairu.protocol].keep_journal_open = false` in the launch profile and
+reconnect to use per-operation connections.
+
 ## Run recorded Darwin in the editor
 
 Add `--engine darwin` after `acp` in a separate agent entry. Create a new

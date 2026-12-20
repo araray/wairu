@@ -217,6 +217,13 @@ class UnknownJournalStream(ValueError):
     """No stream exists at this address in the requested scope."""
 
 
+def keep_coding_journal_open_from_config(section: Any) -> bool:
+    value = section.get("keep_journal_open", True) if isinstance(section, dict) else True
+    if type(value) is not bool:
+        raise ValueError("Set wairu.protocol.keep_journal_open to true or false")
+    return value
+
+
 class _RetainedWal:
     """Own idle WAL connections for a single producer scope."""
 

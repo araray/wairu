@@ -312,6 +312,44 @@ async def test_acp_advertises_commands_after_the_session_reply(tmp_path, engine)
         assert names == sorted(set(names)) and "resume" in names
 
 
+@pytest.mark.parametrize("keep_open", [True, False])
+async def test_acp_retains_the_journal_across_editor_sessions(tmp_path, keep_open):
+    workspace = tmp_path.resolve()
+    data = workspace / "data"
+    journal = data / "wairu" / "journal" / "sessions.sqlite3"
+    wal = journal.with_suffix(".sqlite3-wal")
+    config = workspace / "profile.toml"
+    await asyncio.to_thread(config.write_text, f"[wairu.protocol]\nkeep_journal_open = {str(keep_open).lower()}\n")
+    env = {**os.environ, "HOME": str(workspace), "XDG_DATA_HOME": str(data)}
+    entry = str(Path(sys.executable).with_name("wairu"))
+
+    def connect():
+        return acp.spawn_agent_process(EditorClient(workspace), entry, "--config", str(config), "acp",
+                                       env=env, cwd=workspace)
+
+    sessions, identities = [], []
+    async with connect() as (connection, process):
+        await _initialize(connection)
+        assert not journal.exists()
+        for _ in range(2):
+            created = await asyncio.wait_for(connection.new_session(cwd=str(workspace), mcp_servers=[]), timeout=30)
+            sessions.append(created.session_id)
+            if keep_open:
+                stat = await asyncio.to_thread(wal.stat)
+                identities.append((stat.st_dev, stat.st_ino))
+        assert wal.exists() == keep_open
+        if keep_open:
+            assert len(set(identities)) == 1
+            process.kill()
+            await process.wait()
+
+    async with connect() as (connection, _):
+        await _initialize(connection)
+        for session_id in sessions:
+            await asyncio.wait_for(connection.load_session(cwd=str(workspace), session_id=session_id,
+                                                           mcp_servers=[]), timeout=30)
+
+
 async def _wait_for_cut(work, path, *, timeout=20):
     async with asyncio.timeout(timeout):
         while not path.exists():
