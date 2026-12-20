@@ -7140,6 +7140,14 @@ offer across restarts. A new preview gets a fresh number, and automatically
 resolved offers can leave gaps. Native program reviews show the workflow's
 approval ID. Alt+R opens the exact review for either kind of offer. Use
 `/cancel` during a turn and `/quit` to leave.
+
+In a recorded Lite conversation, `/quit` gives an already visible
+tools-disabled reply up to two seconds to settle. A second `/quit`
+exits immediately. Use `/quit --after-turn` to wait for the active
+turn, including tool work. Set
+`[wairu.interactive].quit_reply_grace_seconds` to change the short
+wait, or set it to `0` for immediate `/quit`.
+
 The preview uses the existing Wairu session, permissions and slash commands. The AVUI
 checkout's wheel currently carries version 0.0.0. The tested consumer used Python 3.12.
 
