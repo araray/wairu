@@ -5,7 +5,7 @@ import json
 from wairu.sessions.journal import JournalConflict, contract_bytes, contract_digest
 from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_control import member_stops_in
-from wairu.sessions.swarm_evidence import verify_member_read_result
+from wairu.sessions.swarm_evidence import MISSING_FOREGROUND_READS, verify_member_read_result
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import (
     member_worktrees,
@@ -155,6 +155,9 @@ def validate_member_result_in(db, receipt, manifest, body):
     """Apply the same evidence checks on live publication and offline recovery."""
     verify_member_read_result(db, receipt, body)
     result = body["result"]
+    if (manifest.get("foreground_required_reads") and not (result.get("read_evidence") or {}).get("verified")
+            and result.get("summary") != MISSING_FOREGROUND_READS):
+        raise ValueError("A foreground result without its required reads cannot publish a worker report")
     ordinal = body["ordinal"]
     bindings = member_worktrees(manifest)
     binding = bindings[ordinal - 1] if bindings else None

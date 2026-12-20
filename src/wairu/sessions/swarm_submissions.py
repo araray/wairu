@@ -705,10 +705,22 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "required_edit_path_progress",
+        if body.keys() & {"model_comparison", "member_required_findings", "required_edit_path_progress",
                           "worker_generation_budget", "opening_sources", "required_evidence_retry_turns",
                           "required_evidence_retry_findings_only"}:
             raise ValueError("This checked roster requires an operator swarm admission")
+        if "foreground_required_reads" in body:
+            from wairu.sessions.swarm_evidence import validate_foreground_reads
+
+            effect = body.get("parent_effect")
+            if (body["foreground_required_reads"] is not True or not isinstance(effect, dict) or "turn" not in effect
+                    or {"goal", "workflow", "review", "root_batch"} & effect.keys()
+                    or body.keys() & {"spec_board", "task_board", "peer_group", "member_worktrees", "continuations"}
+                    or not (body.get("worker_checkpoint") or body.get("worker_transport"))):
+                raise ValueError("Required source ranges need fresh read-only workers under a recorded foreground call")
+            validate_foreground_reads(body.get("member_required_reads"), len(body["items"]), admitted=True)
+        elif "member_required_reads" in body:
+            raise ValueError("Required reads need an operator submission or a recorded foreground grant")
         if "foreground_required_edits" in body:
             member_worktrees(body)
         elif body.keys() & {"required_edit_baselines", "required_edit_guidance",
@@ -735,6 +747,8 @@ def operator_admission(body, workspace):
         return None
     if "foreground_required_edits" in body:
         raise ValueError("Operator and foreground required edits use separate admission records")
+    if "foreground_required_reads" in body:
+        raise ValueError("Operator and foreground required reads use separate admission records")
     if "foreground_draft_checks" in body:
         raise ValueError("Operator and foreground draft checks use separate admission records")
     marker = body["operator_submission"]

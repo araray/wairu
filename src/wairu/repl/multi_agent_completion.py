@@ -227,7 +227,8 @@ def multi_agent_completions(session, command, suffix):
         if completed[-1:] == ["--route"]:
             options = _value_options(session, command, "--route", fragment)
         else:
-            options = [("--route", "Grant a configured worker route")]
+            options = [("--require-reads", "Require numbered source evidence for every fresh reviewer"),
+                       ("--route", "Grant a configured worker route")]
     elif (command, action) in {("swarm", "launch"), ("council", "run"), ("council", "ask")}:
         if command == "swarm":
             from wairu.repl.swarm_launch import LAUNCH_OPTIONS

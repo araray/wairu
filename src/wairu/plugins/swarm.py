@@ -50,6 +50,7 @@ from wairu.sessions.swarm_index import (
     preview_review_index,
     reviewed_index,
 )
+from wairu.sessions.swarm_evidence import MAX_RANGES, MISSING_FOREGROUND_READS, validate_foreground_reads
 from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_files, reviewed_commits
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import MAX_MEMBERS, check_member_timeout
@@ -331,6 +332,7 @@ class LocalSwarm:
         self.worktree_grants: tuple[str, ...] = ()
         self.required_edit_worktrees: tuple[str, ...] = ()
         self.review_readers: tuple[str, ...] = ()
+        self.require_reads = False
         self._worker_tool_schema: dict = {}
         self.darwin_worker_policy: dict | None = None
         self.board_draft_checks: dict = {}
@@ -422,6 +424,7 @@ class LocalSwarm:
         worktree_grants: list[str] | None = None,
         required_edit_worktrees: list[str] | None = None,
         review_readers: list[str] | None = None,
+        require_reads: bool = False,
         board_draft_checks: dict | None = None,
         foreground_draft_checks: dict | None = None,
         nested_reviewers: int | None = None,
@@ -442,6 +445,11 @@ class LocalSwarm:
             check_member_timeout(member_timeout_seconds)
         if review_readers is not None:
             validate_review_readers(review_readers)
+        if require_reads:
+            if (require_reads is not True or worktree_grants or task_board or allow_peers or peer_group
+                    or nested_reviewers):
+                raise ValueError("Required reads need independent read-only Swarm assignments")
+            review_readers = sorted(set(review_readers or ()) | {"read_file_lines"})
         schema_policy = {}
         if enabled and (guarded_streams or not (allow_peers or peer_group)):
             if worker_tool_schema is not None:
@@ -618,6 +626,7 @@ class LocalSwarm:
         self.worktree_grants = tuple(dict.fromkeys(worktree_grants or [])) if enabled else ()
         self.required_edit_worktrees = tuple(required_edit_worktrees or ()) if enabled else ()
         self.review_readers = tuple(review_readers or ()) if enabled else ()
+        self.require_reads = enabled and require_reads
         self.board_draft_checks = deepcopy(board_draft_checks or {}) if enabled else {}
         self.foreground_draft_checks = deepcopy(foreground_draft_checks or {}) if enabled else {}
         self.code_index = code_index if enabled else None
@@ -701,6 +710,27 @@ class LocalSwarm:
             properties.pop("resume_agent_ids", None)
         if "board_tasks" in properties:
             self._tool.parameters["required"] = ["description"]
+        if self.require_reads:
+            self._tool.description += " Every item requires pinned numbered source ranges before its report can complete."
+            properties.pop("resume_agent_ids", None)
+            properties["items"]["minItems"] = 1
+            properties["member_required_reads"] = {
+                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
+                "description": "One nonempty list of source ranges per item, in item order. "
+                               "Use workspace-relative paths and inclusive line numbers.",
+                "items": {
+                    "type": "array", "minItems": 1, "maxItems": MAX_RANGES,
+                    "items": {
+                        "type": "object", "additionalProperties": False, "required": ["path", "start", "end"],
+                        "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 512},
+                                       "start": {"type": "integer", "minimum": 1},
+                                       "end": {"type": "integer", "minimum": 1}},
+                    },
+                },
+            }
+            self._tool.parameters["required"] = ["description", "prompt_template", "items", "member_required_reads"]
+        else:
+            properties.pop("member_required_reads", None)
         self.role_grants = tuple(pins.values()) if enabled else ()
         self._worker_role_bindings = deepcopy(worker_role_bindings) if archived_roles else {}
         self._archived_roles = archived_roles
@@ -763,10 +793,13 @@ class LocalSwarm:
             properties.pop("fork", None)
 
     def review_scope(self, *, workspace_only: str | None = None):
-        return self.plugin.review_scope(
+        scoped, policy = self.plugin.review_scope(
             **({"workspace_only": workspace_only} if workspace_only is not None else {}),
             **({"granted_readers": self.review_readers} if self.review_readers else {}),
         )
+        if self.require_reads and not policy.get("readers", {}).get("read_file_lines"):
+            raise ValueError("Required source ranges need read_file_lines in the worker's workspace policy")
+        return scoped, policy
 
     def preview_code_index(self, reference):
         if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
@@ -891,6 +924,8 @@ class LocalSwarm:
             lines.append("Granted routes: " + ", ".join(self.route_grants))
         if self.guarded_streams:
             lines.append("Guarded native streaming enabled for new batches.")
+        if self.require_reads:
+            lines.append("New read-only batches require numbered source evidence for every worker.")
         if self.allow_fork:
             lines.append("Parent-history forks are enabled for this session.")
         budget_id = self.budget_id
@@ -1114,6 +1149,7 @@ class LocalSwarm:
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
             **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {}),
             **({"review_readers": list(self.review_readers)} if self.review_readers else {}),
+            **({"require_reads": True} if self.require_reads else {}),
             **({"board_draft_checks": deepcopy(self.board_draft_checks)} if self.board_draft_checks else {}),
             **({"foreground_draft_checks": deepcopy(self.foreground_draft_checks)} if self.foreground_draft_checks else {}),
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
@@ -1224,9 +1260,15 @@ class LocalSwarm:
             return {**arguments, "board": binding["id"], "assignments": prompts,
                     **({"draft_checks": checks} if checks else {}),
                     **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {})}
-        items, _, _ = _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
-                                     arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
-                                     minimum=1)
+        items, _, continued = _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
+                                             arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
+                                             minimum=1)
+        if self.require_reads:
+            if continued:
+                raise ValueError("Use fresh Swarm items with required source ranges")
+            validate_foreground_reads(arguments.get("member_required_reads"), len(items))
+        elif "member_required_reads" in arguments:
+            raise ValueError("The foreground Swarm grant must enable required source ranges")
         self._review_member_options(arguments, len(items))
         if self.required_edit_worktrees or self.foreground_draft_checks:
             return {
@@ -1811,6 +1853,7 @@ class LocalSwarm:
         tower_launch = _operator_submission is not None and _operator_submission.tower_plan is not None
         compare_models = _operator_submission is not None and _operator_submission.compare_models
         nested_parent = _parent_effect if _delegating_worker else None
+        foreground_reads = self.require_reads and _operator_submission is None
         wake_scope = None
         if _wake_request:
             wake_scope = await asyncio.to_thread(
@@ -1839,8 +1882,9 @@ class LocalSwarm:
                     items=items, continuations=resume_agent_ids, fork=fork, worktrees=member_worktrees,
                 )
                 prompt_template = ITEM
-            solo_allowed = spec_board is not None or _operator_submission is not None or goal_round or nested_parent or (
-                workflow_review and workflow_review.get("discovery")
+            solo_allowed = (
+                foreground_reads or spec_board is not None or _operator_submission is not None or goal_round
+                or nested_parent or (workflow_review and workflow_review.get("discovery"))
             )
             items, prompts, requests = _review_inputs(
                 description, prompt_template, items, resume_agent_ids,
@@ -1861,7 +1905,13 @@ class LocalSwarm:
                         or workflow_review or goal_round or nested_parent):
                     raise ValueError("The recorded parent must grant Darwin workers before choosing member engines")
                 native_engines = fresh_worker_engines(member_engines, len(items), member_worktrees)
-            if member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
+            if foreground_reads:
+                if (not _parent_effect or "turn" not in _parent_effect or workflow_review or goal_round
+                        or nested_parent or _wake_request or board_tasks is not _OMITTED or requests
+                        or member_worktrees is not _OMITTED):
+                    raise ValueError("Required source ranges need a recorded foreground call with fresh read-only items")
+                member_required_reads = validate_foreground_reads(member_required_reads, len(items))
+            elif member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
                 from wairu.sessions.swarm_evidence import align_member_evidence, validate_required_reads
 
                 if not _operator_submission or not _operator_submission.requires_reads or tower_launch:
@@ -2062,6 +2112,8 @@ class LocalSwarm:
                     worker_store = self.plugin.buffered_worker_store()
                 if _operator_submission and not (guarded or worker_store):
                     raise ValueError("Operator swarms require a persistent llmcore session store for recovery")
+                if foreground_reads and not (guarded or worker_store):
+                    raise ValueError("Required foreground reads need a persistent llmcore session store or guarded transport")
                 if (worker_store and _parent_effect and not routes and not requests
                         and (self.worker_compaction or {}).get("rolling_tokenizer") == "provider"):
                     inherited = await asyncio.to_thread(self._inherited_tokenizer_route)
@@ -2371,7 +2423,7 @@ class LocalSwarm:
                 if member_required_reads:
                     from wairu.sessions.swarm_evidence import bind_committed_required_reads, bind_required_reads
 
-                    if _operator_submission.review_commits:
+                    if _operator_submission and _operator_submission.review_commits:
                         required_reads = await bind_committed_required_reads(member_required_reads, git_reader, packets)
                     else:
                         required_reads = await asyncio.to_thread(
@@ -2689,6 +2741,7 @@ class LocalSwarm:
                         **submission,
                         **({"model_comparison": True} if compare_models else {}),
                         **({"member_required_reads": required_reads} if required_reads else {}),
+                        **({"foreground_required_reads": True} if foreground_reads else {}),
                         **({"required_evidence_retry_turns": evidence_retries} if evidence_retries else {}),
                         **({"required_evidence_retry_findings_only": True} if evidence_retries_findings_only else {}),
                         **({"member_required_findings": member_required_findings}
@@ -2756,6 +2809,7 @@ class LocalSwarm:
                     worker_generation_budget=worker_generation_budget,
                     worker_tool_schema=worker_tool_schema,
                     member_required_reads=required_reads,
+                    foreground_required_reads=foreground_reads,
                     member_required_findings=member_required_findings,
                     required_evidence_retry_turns=evidence_retries,
                     evidence_retries_findings_only=evidence_retries_findings_only,
@@ -3260,6 +3314,7 @@ class LocalSwarm:
                     worker_generation_budget=manifest.get("worker_generation_budget"),
                     worker_tool_schema=manifest.get("worker_tool_schema"),
                     member_required_reads=manifest.get("member_required_reads"),
+                    foreground_required_reads=manifest.get("foreground_required_reads", False),
                     member_required_findings=manifest.get("member_required_findings"),
                     required_evidence_retry_turns=manifest.get("required_evidence_retry_turns", 0),
                     evidence_retries_findings_only=manifest.get("required_evidence_retry_findings_only", False),
@@ -3608,6 +3663,7 @@ class LocalSwarm:
         worker_generation_budget: dict | None = None,
         worker_tool_schema: dict | None = None,
         member_required_reads: list | None = None,
+        foreground_required_reads: bool = False,
         member_required_findings: list | None = None,
         required_evidence_retry_turns: int = 0,
         evidence_retries_findings_only: bool = False,
@@ -3698,6 +3754,9 @@ class LocalSwarm:
             require_edit = ordinal in required_edits
             draft_check = draft_checks.get(ordinal)
             worker = recorded_workers[position - 1] if recorded_workers else None
+            if (foreground_required_reads and result is not None
+                    and not (result.read_evidence or {}).get("verified")):
+                result.summary = MISSING_FOREGROUND_READS
             darwin_archive = (
                 worker is not None and worker.engine is not None
                 and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)

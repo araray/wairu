@@ -51,12 +51,14 @@ def test_headless_darwin_scope_blocks_unadvertised_native_proposal(tmp_path):
 
 
 @pytest.mark.parametrize("engine", ["lite", "darwin"])
-def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path, engine):
+@pytest.mark.parametrize("require_reads", [False, True])
+def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path, engine, require_reads):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "source.txt").write_text("WORKER-READ-VERIFIED\n")
     prompt = "Ask the two workers for their saved findings and report both."
     parent_answer = "Both findings reached the original parent."
+    required_reads = [[{"path": "source.txt", "start": 1, "end": 1}]] * 2
     worker_calls = []
     provider = Script()
 
@@ -66,6 +68,7 @@ def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path,
         if any(message["role"] == "user" and prompt in message["content"] for message in messages):
             if body.get("tools"):
                 assert {tool["function"]["name"] for tool in body["tools"]} == {"agent_swarm"}
+                assert ("member_required_reads" in body["tools"][0]["function"]["parameters"]["required"]) == require_reads
             if "strategic planning agent" in wire:
                 return "1. Run the two reviewers.\n2. Report their findings."
             if "Saved worker evidence" in wire and "Recovered worker evidence" in wire:
@@ -75,6 +78,7 @@ def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path,
             return "scoped-swarm", "agent_swarm", {
                 "description": "Recover both workers", "items": ["originally-saved", "unknown-at-cut"],
                 "prompt_template": "Review the assignment {{item}}.",
+                **({"member_required_reads": required_reads} if require_reads else {}),
             }
         ordinal = 1 if "Review the assignment originally-saved." in wire else 2
         worker_calls.append(ordinal)
@@ -132,7 +136,7 @@ main()
             assert not expired, (out, err, provider.failures)
             return status, out, err
 
-        if engine == "lite":
+        if engine == "lite" and not require_reads:
             refused = invoke(workspace, env, profile, "--engine", "lite", "--swarm", "--tool-scope", "agent_swarm",
                              "-p", prompt, "--allowed-tools", "agent_swarm")
             assert refused.returncode != 0 and "headless Lite Swarm needs a workspace reader" in refused.stderr
@@ -140,7 +144,8 @@ main()
                              "--swarm-readers", "glob", "-p", prompt, "--allowed-tools", "agent_swarm")
             assert refused.returncode != 0 and "Swarm readers unavailable" in refused.stderr
             assert not provider.requests
-        scope = ("--tool-scope", "agent_swarm", "--swarm-readers", "read_file_lines")
+        scope = ("--tool-scope", "agent_swarm",
+                 *(("--swarm-require-reads",) if require_reads else ("--swarm-readers", "read_file_lines")))
         code, out, err = crash("before-recovery", "--engine", engine, "--record-turn", "--swarm", *scope, "-p", prompt,
                                "--allowed-tools", "agent_swarm", "--output-format", "jsonl")
         assert code == 74 and worker_calls == [1, 1], (out, err, provider.failures)
@@ -155,6 +160,7 @@ main()
         status = invoke(workspace, env, profile, "turn", "show", turn)
         assert status.returncode == 0
         assert json.loads(status.stdout)["swarm_readers"] == ["read_file_lines"]
+        assert json.loads(status.stdout).get("swarm_require_reads", False) == require_reads
         refused = invoke(workspace, env, profile, *replay, "--swarm-readers", "grep,read_file_lines")
         assert refused.returncode != 0 and "originally recorded --swarm-readers" in (refused.stdout + refused.stderr)
         assert len(provider.requests) == sent
@@ -185,6 +191,70 @@ main()
         assert roster["state"] == "completed" and roster["generation"] == 2
         assert worker_calls == [1, 1, 2, 2]
         assert [row["agent_id"] for row in roster["members"]] == [row["agent_id"] for row in before["members"]]
+        if require_reads:
+            assert opening["body"]["foreground_required_reads"] is True
+            for member in roster["members"]:
+                [pinned] = member["required_reads"]
+                assert pinned["revision"].startswith("sha256:")
+                assert member["result"]["read_evidence"]["verified"] is True
+
+
+@pytest.mark.parametrize("engine", ["lite", "darwin"])
+def test_foreground_swarm_keeps_unread_claims_out_of_parent_feedback(tmp_path, engine):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "source.txt").write_text("EXACT-LINE\n")
+    prompt = "Delegate two source questions."
+    bad_claim = "UNVERIFIED MEASUREMENT"
+    provider = Script()
+
+    def respond(body):
+        messages = body["messages"]
+        wire = json.dumps(messages)
+        if any(message["role"] == "user" and prompt in message["content"] for message in messages):
+            if "strategic planning agent" in wire:
+                return "1. Consult the reviewers.\n2. Summarize their findings."
+            if "Required source lines were not verified" in wire:
+                assert bad_claim not in wire and "EXACT-LINE" in wire
+                if "You are a reflective AI agent" in wire:
+                    return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+                return "Final Answer: One finding is verified." if engine == "darwin" else "One finding is verified."
+            return "swarm", "agent_swarm", {
+                "description": "Read the exact source", "items": ["skip", "repair"],
+                "prompt_template": "Handle assignment {{item}}.",
+                "member_required_reads": [[{"path": "source.txt", "start": 1, "end": 1}]] * 2,
+            }
+        if "Handle assignment repair." in wire and "Required evidence is still missing" in wire:
+            if any(message["role"] == "tool" for message in messages):
+                assert "EXACT-LINE" in wire
+                return "EXACT-LINE GOAL_COMPLETE"
+            return "read", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+        return f"{bad_claim} GOAL_COMPLETE"
+
+    provider.answer = respond
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        profile.write_text(profile.read_text() + '\n[wairu.subagents]\nmax_parallel=2\nmax_iterations_per_child=2\n'
+                           'allow_tools=["read_file_lines"]\n'
+                           f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(workspace))}]\n')
+        result = invoke(workspace, env, profile, "--engine", engine, "--swarm", "--swarm-require-reads",
+                        "--tool-scope", "agent_swarm", "-p", prompt, "--allowed-tools", "agent_swarm",
+                        "--output-format", "json", timeout=90)
+        assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
+        assert json.loads(result.stdout)["response"] == "One finding is verified."
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        skipped, repaired = read_swarm(journal, str(workspace), batch["id"])["members"]
+        assert skipped["state"] == "failed"
+        assert skipped["result"]["iterations"] == 2
+        assert skipped["result"]["error"] == "required_read_evidence_missing"
+        assert skipped["result"]["read_evidence"]["verified"] is False
+        assert bad_claim not in skipped["result"]["summary"]
+        assert repaired["state"] == "completed"
+        assert repaired["result"]["iterations"] == 2
+        assert repaired["result"]["read_evidence"]["verified"] is True
 
 
 @pytest.mark.parametrize("boundary", ["parent", "parent-tools", "partial", "retained", "seal", "stream-seal", "denied"])

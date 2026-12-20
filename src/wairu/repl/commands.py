@@ -2669,7 +2669,8 @@ class REPLCommandHandler:
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
-            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--worker-engine darwin] [--require-edit ASSIGNMENT] "
+            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--require-reads] "
+            "[--worktree ASSIGNMENT] [--worker-engine darwin] [--require-edit ASSIGNMENT] "
             "[--draft-check ASSIGNMENT=CHECK] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
             "/swarm presets [NAME] | roles [ID]\n"
@@ -2952,6 +2953,7 @@ class REPLCommandHandler:
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
+                require_reads = False
                 peer_group = board = None
                 preset_selector = code_index = None
                 nested_reviewers = nested_depth = None
@@ -2964,6 +2966,8 @@ class REPLCommandHandler:
                         option = tokens.pop(0)
                         if option == "--fork" and not allow_fork:
                             allow_fork = True
+                        elif option == "--require-reads" and not require_reads:
+                            require_reads = True
                         elif option == "--peer-messages" and not allow_peers:
                             allow_peers = True
                         elif option == "--peer-group" and peer_group is None and tokens and not tokens[0].startswith("-"):
@@ -3013,6 +3017,8 @@ class REPLCommandHandler:
                         raise ValueError("Swarm history forks and specification boards use the recorded Lite parent.")
                     if (required_edits or draft_checks) and not recorded:
                         raise ValueError("Record the parent turn to bind required edits or draft checks.")
+                    if require_reads and not recorded:
+                        raise ValueError("Record the parent turn to bind required source ranges.")
                     preset = None
                     if preset_selector is not None:
                         from wairu.sessions.swarm_presets import resolve_swarm_preset
@@ -3050,6 +3056,7 @@ class REPLCommandHandler:
                         **({"worktree_grants": worktrees} if worktrees else {}),
                         **({"allow_darwin_workers": True} if worker_engine == "darwin" else {}),
                         **({"required_edit_worktrees": required_edits} if required_edits else {}),
+                        **({"require_reads": True} if require_reads else {}),
                         **({("board_draft_checks" if board else "foreground_draft_checks"): check_pins} if check_pins else {}),
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
@@ -3080,6 +3087,8 @@ class REPLCommandHandler:
                 console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)
             if swarm.enabled and getattr(swarm, "guarded_streams", False) is True:
                 console.print("Guarded native streaming is enabled for new worker batches.", markup=False)
+            if swarm.enabled and getattr(swarm, "require_reads", False) is True:
+                console.print("New read-only batches require numbered source evidence for every worker.", markup=False)
             if swarm.enabled and getattr(swarm, "darwin_worker_policy", None):
                 console.print("Darwin is available for workers with a granted worktree.")
             if swarm.enabled and getattr(swarm, "allow_peers", False) is True:

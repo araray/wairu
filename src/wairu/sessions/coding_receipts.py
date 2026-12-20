@@ -6262,6 +6262,7 @@ class CodingReceipts(JournalWriter):
             **({"headless_review_only": self.opened["headless_review_only"]} if "headless_review_only" in self.opened else {}),
             **({"headless_tool_scope": self.opened["headless_tool_scope"]} if "headless_tool_scope" in self.opened else {}),
             **({"swarm_readers": readers} if (readers := self.opened.get("swarm_scope", {}).get("review_readers")) else {}),
+            **({"swarm_require_reads": True} if self.opened.get("swarm_scope", {}).get("require_reads") else {}),
             **({"headless_repair_source": self.opened["headless_repair_source"]}
                if "headless_repair_source" in self.opened else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),

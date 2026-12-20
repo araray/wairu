@@ -10,6 +10,7 @@ from uuid import uuid4
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.deferred_tools import normalize_member_eager_tools, valid_tool_names, validate_worker_tool_schema
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_evidence import validate_foreground_reads
 from wairu.sessions.swarm_index import parse_review_index, reviewed_index
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_nested import (
@@ -45,7 +46,7 @@ def validate_review_readers(names):
 
 
 def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None, worktrees=None,
-                         required_edits=None, review_readers=None):
+                         required_edits=None, review_readers=None, require_reads=False):
     return {
         "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
         "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
@@ -54,6 +55,7 @@ def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_sch
         **({"worktree_grants": worktrees} if worktrees else {}),
         **({"required_edit_worktrees": required_edits} if required_edits else {}),
         **({"review_readers": review_readers} if review_readers is not None else {}),
+        **({"require_reads": True} if require_reads else {}),
     }
 
 
@@ -66,6 +68,7 @@ def _headless_base_scope(scope, route):
             scope["budget_id"], route, compaction=scope.get("worker_compaction"),
             worker_tool_schema=scope.get("worker_tool_schema"), worktrees=scope.get("worktree_grants"),
             required_edits=scope.get("required_edit_worktrees"), review_readers=scope.get("review_readers"),
+            require_reads=scope.get("require_reads", False),
         ),
         **roles,
         **({"darwin_worker_policy": scope["darwin_worker_policy"]} if "darwin_worker_policy" in scope else {}),
@@ -127,7 +130,7 @@ def validate_swarm_scope(scope, session):
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
                 "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
-                "darwin_worker_policy", "worker_role_bindings", "review_readers"}
+                "darwin_worker_policy", "worker_role_bindings", "review_readers", "require_reads"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
@@ -136,6 +139,11 @@ def validate_swarm_scope(scope, session):
         validate_worker_tool_schema(scope["worker_tool_schema"])
     if "review_readers" in scope:
         validate_review_readers(scope["review_readers"])
+    if "require_reads" in scope and (
+        scope["require_reads"] is not True or "read_file_lines" not in scope.get("review_readers", ())
+        or any(scope.get(key) for key in ("worktree_grants", "task_board", "allow_peers", "peer_group", "nested_reviewers"))
+    ):
+        raise ValueError("Required source ranges need a recorded read-only Swarm grant with read_file_lines")
     if "darwin_worker_policy" in scope:
         from wairu.sessions.swarm_darwin import read_darwin_binding
 
@@ -445,7 +453,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         inherited = opened.get("inherited_worker_route")
         check_launch = ("worker_tool_schema" in scope or "member_tool_schema_eager" in opened.get("worker_tool_schema", {})
                         or "darwin_worker_policy" in scope or "member_engines" in opened
-                        or "worker_role_bindings" in scope)
+                        or "worker_role_bindings" in scope
+                        or "require_reads" in scope or "foreground_required_reads" in opened)
         if inherited or check_launch:
             step = effect["step"]
             settled = db.execute(
@@ -469,6 +478,7 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             _require_worker_tool_schema(scope, opened, call["arguments"])
             _require_worker_engines(scope, opened, call["arguments"])
             require_parent_worker_roles(scope, opened, call["arguments"])
+            _require_foreground_reads(scope, opened, call["arguments"])
         _require_scope_manifest(scope, receipt, effect, opened)
     return started["seq"]
 
@@ -516,6 +526,7 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
         _require_worker_tool_schema(scope, opened, arguments)
         _require_worker_engines(scope, opened, arguments)
         require_parent_worker_roles(scope, opened, arguments)
+        _require_foreground_reads(scope, opened, arguments)
         if inherited := opened.get("inherited_worker_route"):
             route = FlyDarwinRoute.from_extra(opening)
             if (inherited != {"instance": route.provider, "model": route.model}
@@ -535,6 +546,17 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
                 raise ValueError("The opened reviewers differ from the recorded Darwin route or transport")
         _require_scope_manifest(scope, receipt, effect, opened)
     return rows[1]["seq"]
+
+
+def _require_foreground_reads(scope, opened, arguments):
+    if scope.get("require_reads", False) != opened.get("foreground_required_reads", False):
+        raise ValueError("Required source ranges differ from the recorded parent grant")
+    if scope.get("require_reads"):
+        count = len(opened["items"])
+        approved = validate_foreground_reads(arguments.get("member_required_reads"), count)
+        pinned = validate_foreground_reads(opened.get("member_required_reads"), count, admitted=True)
+        if [[{key: row[key] for key in ("path", "start", "end")} for row in member] for member in pinned] != approved:
+            raise ValueError("Required source ranges differ from the approved parent proposal")
 
 
 def _require_worker_tool_schema(scope, opened, arguments):

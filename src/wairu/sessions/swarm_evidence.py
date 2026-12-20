@@ -1,4 +1,4 @@
-"""Operator-selected file coverage for native review workers."""
+"""Pinned file coverage for native review workers."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.swarm_source import REVIEW_FILE_READER, valid_committed_source
 
 MAX_RANGES = 16
+MISSING_FOREGROUND_READS = "Required source lines were not verified."
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _RANGE_FIELDS = {"path", "start", "end"}
 _WORKSPACE_RANGE = re.compile(r"(.+):([1-9][0-9]{0,9})-([1-9][0-9]{0,9})")
@@ -53,6 +54,13 @@ def validate_required_reads(value, count, *, admitted=False, commits=None):
         kind = "committed" if commits else "workspace"
         raise ValueError(f"Supply up to {MAX_RANGES} distinct {kind} file ranges per member in member_required_reads")
     return value
+
+
+def validate_foreground_reads(value, count, *, admitted=False):
+    rows = validate_required_reads(value, count, admitted=admitted)
+    if not all(rows):
+        raise ValueError("Name at least one required source range for every foreground Swarm item")
+    return rows
 
 
 def parse_committed_read_ranges(specs):

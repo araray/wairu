@@ -325,6 +325,9 @@ def main_callback(
         None, "--swarm-readers", metavar="TOOL[,TOOL...]",
         help="Grant exact workspace readers to Swarm workers independently of the parent tool scope.",
     ),
+    swarm_require_reads: bool = typer.Option(
+        False, "--swarm-require-reads", help="Require an observed numbered source read for each fresh Swarm assignment.",
+    ),
     swarm_worktree: list[str] = typer.Option(
         [], "--swarm-worktree", metavar="ASSIGNMENT", help="Grant a managed checkout to the headless Swarm. Repeat for more workers.",
     ),
@@ -611,6 +614,8 @@ def main_callback(
         raise typer.BadParameter("--tool-scope requires --print or --resume-turn.")
     if swarm_readers is not None and resume_turn is None and (print_prompt is None or not swarm):
         raise typer.BadParameter("--swarm-readers requires --swarm on a new --print prompt or --resume-turn.")
+    if swarm_require_reads and (print_prompt is None or not swarm or resume_turn is not None):
+        raise typer.BadParameter("--swarm-require-reads requires --swarm on a new --print prompt.")
     if allow_questions and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-questions requires a new headless turn with -p")
     if trace_draft and (print_prompt is None or resume_turn is not None or preview_context or trace_file is None):
@@ -670,6 +675,7 @@ def main_callback(
                 **({"allow_questions": True} if allow_questions else {}),
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_readers": swarm_readers} if swarm_readers is not None else {}),
+                **({"swarm_require_reads": True} if swarm_require_reads else {}),
                 **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),
                 **({"swarm_worker_engine": swarm_worker_engine} if swarm_worker_engine is not None else {}),
                 **({"swarm_required_edits": swarm_require_edit} if swarm_require_edit else {}),

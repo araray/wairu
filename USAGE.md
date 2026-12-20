@@ -336,6 +336,26 @@ displays the parent scope and any separate reader grant. Reopening restores
 the saved lists. If you supply `--swarm-readers` on resume, the list must
 match the original grant.
 
+For source-dependent assignments, add `--swarm-require-reads` on the new
+headless turn, or use `/swarm on --require-reads` in a recorded terminal
+session. Wairu grants the workspace's numbered reader to the workers if
+their policy allows it. Ask for the file and inclusive line range in each
+assignment.
+
+```sh
+wairu --engine lite --swarm --swarm-require-reads --tool-scope agent_swarm \
+  --allowed-tools agent_swarm \
+  -p 'Assign one reviewer to read pyproject.toml lines 1–24 and report the project metadata.'
+```
+
+The native proposal lists a nonempty set of ranges for each fresh,
+read-only item. Wairu pins the file revisions at batch admission and
+retains the same requirements through resume. Within their normal
+iteration allowance, workers can correct a report that lacks the required
+reads. The parent receives a failure in place of the unverified report if
+the worker cannot finish. The receipts verify which source lines reached
+the worker. Use the cited lines to check the report's interpretation.
+
 #### Recover an interactive coding turn
 
 Enable recording with `--record-turns` or the [interactive profile](#save-an-interactive-profile).

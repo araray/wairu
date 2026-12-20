@@ -283,6 +283,7 @@ def print_command(
     batch_reads_default: bool = False,
     swarm: bool = False,
     swarm_readers: str | None = None,
+    swarm_require_reads: bool = False,
     swarm_route: str | None = None,
     swarm_budget: str | None = None,
     swarm_worktrees: list[str] | None = None,
@@ -569,6 +570,11 @@ def print_command(
             validate_review_readers(reader_grant)
             if resume_turn is None and (not swarm or (headless_tool_scope is not None and "agent_swarm" not in headless_tool_scope)):
                 raise ValueError("Grant --swarm and allow agent_swarm in the parent tool scope to use --swarm-readers.")
+        if swarm_require_reads:
+            if (not swarm or resume_turn is not None
+                    or (headless_tool_scope is not None and "agent_swarm" not in headless_tool_scope)):
+                raise ValueError("Use --swarm-require-reads on a new recorded prompt with agent_swarm allowed.")
+            reader_grant = sorted(set(reader_grant or ()) | {"read_file_lines"})
         if swarm_worktrees or swarm_required_edits or swarm_worker_engine is not None or swarm_roles:
             if not swarm or resume_turn is not None:
                 raise ValueError("Use Swarm grants with --swarm on a new --print prompt.")
@@ -595,7 +601,8 @@ def print_command(
             worker_tool_schema = worker_tool_schema_from_config(wairu_config.get("subagents", {}))
             swarm_scope = headless_swarm_scope(budget, worker_route, compaction=compaction,
                                                worker_tool_schema=worker_tool_schema, worktrees=swarm_worktrees,
-                                               required_edits=swarm_required_edits, review_readers=reader_grant)
+                                               required_edits=swarm_required_edits, review_readers=reader_grant,
+                                               require_reads=swarm_require_reads)
             validate_headless_swarm_scope(swarm_scope, budget, pool)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
