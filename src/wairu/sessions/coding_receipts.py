@@ -618,6 +618,7 @@ def _shell_grant_review(turn, request, grant) -> bool:
 
 def reconcile_edit(
     call: dict[str, Any], definition: Any, proof: dict[str, Any] | None, *, publication=None,
+    require_confirmed_publication: bool = False,
 ) -> dict[str, Any]:
     detail = f"Tool {call['name']} ({call['id']}) has no settled result"
     if not proof or not local_edit(definition):
@@ -631,6 +632,8 @@ def reconcile_edit(
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise UnsettledTurn("outcome_unknown", detail + " and its publication evidence could not be checked") from exc
         if error := PUBLICATION_OUTCOMES.get(state):
+            if require_confirmed_publication:
+                raise UnsettledTurn("outcome_unknown", f"{detail}. {PUBLICATION_FAILURES[error]}")
             return {"call_id": call["id"], "tool_name": call["name"], "recovery": error,
                     **tool_failure(error, PUBLICATION_FAILURES[error])}
         matched = state == "confirmed"
@@ -4443,6 +4446,10 @@ class CodingReceipts(JournalWriter):
     def native_patch_proposals(self, step, call_id):
         return self.steps.get(step, {}).get("calls", ())
 
+    @property
+    def file_publication_enabled(self) -> bool:
+        return (self.step_scoped and self.stream_category == "coding" and not self.opened.get("editor_buffer_guard"))
+
     def check_native_file_effect(self, body):
         step, call_id, proof = body.get("step"), body["call_id"], body["proof"]
         key = self.call_key(step, call_id)
@@ -4463,7 +4470,7 @@ class CodingReceipts(JournalWriter):
                 or {field: proof.get(field) for field in ("path", "before", "after")} != approval.get("file")
                 or not any(call["id"] == call_id and call["name"] in MUTATING_FILE_TOOLS for call in calls)):
             raise ValueError("Recorded file images differ from the approved edit")
-        if "publication" in proof and (self.stream_category != "coding" or self.opened.get("editor_buffer_guard")
+        if "publication" in proof and (not self.file_publication_enabled
                                        or proof["before"] == proof["after"] or proof["publication"] is not True):
             raise ValueError("Invalid single-file publication policy")
         if "undo_token" in proof and (self.stream_category != "coding" or proof["before"] == proof["after"]

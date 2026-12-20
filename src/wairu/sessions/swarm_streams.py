@@ -91,6 +91,7 @@ from wairu.sessions.swarm_worktrees import (
     required_edit_members,
 )
 from wairu.sessions.tool_outcomes import (
+    BATCH_PATCH_REVISION_POLICIES,
     BATCH_PATCH_REVISION_POLICY,
     FOCUSED_ANCHOR_READ,
     FOCUSED_REVISION_READ,
@@ -100,7 +101,8 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
-    TOOL_REJECTED, output_limited_answer, tool_outcome_ok, valid_tool_proposal_issue,
+    TOOL_REJECTED, WORKER_FILE_PUBLICATION_BY_POLICY, WORKER_FILE_PUBLICATION_POLICIES,
+    output_limited_answer, tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES, SteeringAdvanced
 from wairu.sessions.usage import nonnegative_usd
@@ -449,6 +451,16 @@ class RecordedWorkerTurn(CodingReceipts):
     # The running worker's member deadline, when its live runner enforces one.
     cutoff = None
 
+    @property
+    def file_publication_enabled(self) -> bool:
+        return self.step_scoped and self.opened.get("host_tool_validation") in WORKER_FILE_PUBLICATION_POLICIES
+
+    def check_native_file_effect(self, body):
+        super().check_native_file_effect(body)
+        proof = body["proof"]
+        if proof.get("publication") and not self.worker.checkout.owns(Path(proof["path"])):
+            raise ValueError("The recorded publication is outside the worker's admitted worktree paths")
+
     def allows_patch_targets(self, files: list[dict]) -> bool:
         checkout = self.worker.checkout
         return checkout is not None and all(checkout.owns(Path(file["path"])) for file in files)
@@ -545,6 +557,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 validate_batch_event(self, kind, body)
             elif "darwin_blocked_by" in body:
                 raise ValueError("Darwin skips require a recorded native batch")
+        if kind == "effect.started" and self.file_publication_enabled:
+            proof = body.get("proof") or {}
+            if ({"path", "before", "after"} <= proof.keys() and proof["before"] != proof["after"]
+                    and proof.get("publication") is not True):
+                raise ValueError("A managed file publication requires its staged file identity")
         if kind == "tool.result" and {"focused_after_review", "focused_review_checkpoint"} & body["result"].keys():
             self._validate_review_reread(body)
         if kind == "tool.result" and "deferred_tool_search" in body:
@@ -558,6 +575,10 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
+            if body.get("host_tool_validation") in WORKER_FILE_PUBLICATION_POLICIES and (
+                self.worker.engine is not None or self.worker.checkout is None
+            ):
+                raise ValueError("The file publication policy requires a managed Lite writer")
             if "finding_carry" in body and not self._valid_finding_carry(body["finding_carry"]):
                 raise ValueError("The worker opening has an invalid findings carry")
             version = guarded_worker_context_version(body)
@@ -1294,7 +1315,7 @@ class RecordedWorkerTurn(CodingReceipts):
             from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
 
             paths = result["focused_read_paths"]
-            if (self.opened.get("host_tool_validation") != BATCH_PATCH_REVISION_POLICY
+            if (self.opened.get("host_tool_validation") not in BATCH_PATCH_REVISION_POLICIES
                     or call["name"] != PATCH_FILES or code != FOCUSED_REVISION_READ or not isinstance(paths, list)
                     or not 2 <= len(paths) <= READ_FILE_RANGES_LIMIT
                     or not all(self.focused_edit_read_candidate(step - 1, call, path, reason=code,
@@ -1493,7 +1514,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 continue
             approval = self.approvals.get(key, {})
             if (approval.get("approved") is not True
-                    or set(proof) - {"path", "before", "after", "failed_edits"}
+                    or set(proof) - {"path", "before", "after", "failed_edits", "publication"}
                     or not {"path", "before", "after"} <= set(proof)
                     or approval.get("file") != {field: proof[field] for field in ("path", "before", "after")}
                     or not checkout.owns(Path(proof["path"]))
@@ -1576,6 +1597,8 @@ class RecordedWorkerTurn(CodingReceipts):
         validation_policy = HOST_TOOL_VALIDATION_POLICY
         if focused_revision_read_retry and focused_edits and self.worker.engine is None and self.worker.checkout is not None:
             validation_policy = BATCH_PATCH_REVISION_POLICY if focused_batch_revision_read_retry else FOCUSED_PATCH_REVISION_POLICY
+        if self.worker.engine is None and self.worker.checkout is not None:
+            validation_policy = WORKER_FILE_PUBLICATION_BY_POLICY[validation_policy]
         context = {}
         inherit_steering = guarded_context and version == GUARDED_WORKER_STEERING_TURN_VERSION and (
             self.iteration > 0 or self.worker.forked

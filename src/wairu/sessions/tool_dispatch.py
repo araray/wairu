@@ -271,7 +271,7 @@ from wairu.sessions.tool_outcomes import (
     FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     FOCUSED_ANCHOR_READ,
-    BATCH_PATCH_REVISION_POLICY,
+    BATCH_PATCH_REVISION_POLICIES,
     FOCUSED_PATCH_REVISION_POLICIES,
     FOCUSED_REVISION_READ,
     HOST_TOOL_REJECTION,
@@ -4340,7 +4340,7 @@ class ToolDispatcher:
             focused_tools = WORKTREE_EDITS | {PATCH_FILES}
             if focus_reads or focused_read_recovery:
                 focused_tools |= {"read_file_lines"}
-            if host_validation_policy == BATCH_PATCH_REVISION_POLICY:
+            if host_validation_policy in BATCH_PATCH_REVISION_POLICIES:
                 focused_tools |= {"read_file_ranges"}
             tool_entries = [(td, source) for td, source in tool_entries if td.name in focused_tools]
         schema_budget = 0 if planning or advice_turn else (
@@ -4803,7 +4803,7 @@ class ToolDispatcher:
         ) if focused_read_recovery else None
         focused_range_reader = next(
             (tool for tool in llmcore_tools or () if tool.name == "read_file_ranges"), None,
-        ) if focus_reads is not None and host_validation_policy == BATCH_PATCH_REVISION_POLICY else None
+        ) if focus_reads is not None and host_validation_policy in BATCH_PATCH_REVISION_POLICIES else None
         focused_patch = False
         if focused_reader is not None and host_validation_policy in FOCUSED_PATCH_REVISION_POLICIES:
             definition, source = self._resolve_tool(PATCH_FILES, tool_entries)
@@ -8132,7 +8132,7 @@ class ToolDispatcher:
         paths = tuple(sources)
         if not 1 <= len(paths) <= READ_FILE_RANGES_LIMIT:
             return None
-        if len(paths) > 1 and receipts.opened.get("host_tool_validation") != BATCH_PATCH_REVISION_POLICY:
+        if len(paths) > 1 and receipts.opened.get("host_tool_validation") not in BATCH_PATCH_REVISION_POLICIES:
             return None
         error = StaleProposalRevision("Reviewed file changed", paths[0]) if len(paths) == 1 else PatchSourceRevisions(paths)
         feedback = self._focused_edit_feedback(entries, receipts, step, call, error, after_review=True)
@@ -8818,7 +8818,10 @@ class ToolDispatcher:
 
                     token = single_edit_undo_token(receipts.id, step, call_id)
                     publication = FilePublication(receipts.journal, receipts.workspace, receipts.id, token, proof)
-                result = await asyncio.to_thread(reconcile_edit, call, definition, proof, publication=publication)
+                result = await asyncio.to_thread(
+                    reconcile_edit, call, definition, proof, publication=publication,
+                    require_confirmed_publication=isinstance(receipts, RecordedWorkerTurn),
+                )
             executed.append(result)
         elif moderation_reason is not None:
             (result,) = await self._moderation_blocked_round([call], moderation_reason)
@@ -9594,7 +9597,7 @@ class ToolDispatcher:
                         if not receipts or not receipts.step_scoped or batch.worker_checkout is not checkout:
                             raise ValueError("The patch requires its recorded workspace binding")
                         if (isinstance(receipts, RecordedWorkerTurn)
-                                and receipts.opened.get("host_tool_validation") == BATCH_PATCH_REVISION_POLICY
+                                and receipts.opened.get("host_tool_validation") in BATCH_PATCH_REVISION_POLICIES
                                 and receipts.may_offer_focused_edit_read(step, reason=FOCUSED_REVISION_READ)
                                 and self._focused_edit_reader(tool_entries, receipts)
                                 and self._focused_patch_range_reader(tool_entries, receipts)):
@@ -10134,8 +10137,7 @@ class ToolDispatcher:
                     }
                     if preview is not None and preview.failed_edits is not None:
                         proof["failed_edits"] = preview.failed_edits
-                    if (receipts.step_scoped and receipts.stream_category == "coding"
-                            and not receipts.opened.get("editor_buffer_guard") and proof["before"] != proof["after"]):
+                    if receipts.file_publication_enabled and proof["before"] != proof["after"]:
                         from wairu.sessions.file_publication import FilePublication
                         from wairu.sessions.patch_undo import single_edit_undo_token
 

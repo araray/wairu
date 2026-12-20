@@ -244,6 +244,10 @@ async def before_continuation_dispatch(self, command, kind, body, **options):
     return result
 
 SwarmReceipts.record = before_continuation_dispatch
+if os.getenv("LEGACY_WORKER_PUBLICATION"):
+    from wairu.sessions.swarm_streams import WORKER_FILE_PUBLICATION_BY_POLICY
+
+    WORKER_FILE_PUBLICATION_BY_POLICY.update({policy: policy for policy in WORKER_FILE_PUBLICATION_BY_POLICY})
 main()
 """
 
@@ -1656,7 +1660,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
 
 
 @pytest.mark.parametrize("case", [
-    "patch-result", "edit-written", "patch-drift", "edit-admitted",
+    "patch-result", "edit-written", "edit-replaced", "legacy-written", "patch-drift", "edit-admitted",
     "two-results", "two-last-written", "two-first-written", "two-first-result", "two-first-result-drift",
     "two-first-result-unpinned", "single-approved", "single-approved-two-cuts",
     "two-last-approved", "two-last-approved-drift",
@@ -1671,6 +1675,7 @@ def test_resume_lite_single_file_edits(tmp_path, case):
     paths = ("first.txt", "second.txt") if case.startswith("two-") else ("first.txt",)
     before, after = b"original\n", b"updated\n"
     unpinned = case == "two-first-result-unpinned"
+    replaced = case == "edit-replaced"
     approved = "-approved" in case
     two_cuts = case == "single-approved-two-cuts"
     pending_drift = case in {"two-first-result-drift", "two-last-approved-drift"}
@@ -1700,7 +1705,9 @@ def test_resume_lite_single_file_edits(tmp_path, case):
                 catalog = {entry["function"]["name"] for entry in body["tools"]}
                 assert all(name in catalog for _, name, _ in calls)
                 return calls
-            assert len(self.requests) == 2 and case not in {"patch-drift", "edit-admitted"} and not (pending_drift or two_cuts)
+            assert len(self.requests) == 2 and case not in {"patch-drift", "edit-admitted"} and not (
+                pending_drift or two_cuts or replaced
+            )
             for call_id, name, arguments in calls:
                 [proposal, reply] = fixture.native_feedback(body["messages"], call_id)
                 assert proposal == ("call", name)
@@ -1728,7 +1735,7 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         owned = [entry for path in paths for entry in ("--owns", path)]
         code, assignment, error = run("worktree", "create", str(checkout), "--target", "main", *owned)
         assert code == 0, error
-        if case.endswith("-written"):
+        if case.endswith("-written") or replaced:
             cut = {"CUT_SINGLE_EDIT_WRITE": "1" if case == "two-first-written" else str(len(calls))}
         elif case == "edit-admitted":
             cut = {"CUT_SINGLE_EDIT_ADMISSION": "1"}
@@ -1738,6 +1745,8 @@ def test_resume_lite_single_file_edits(tmp_path, case):
             cut = {"CUT_SINGLE_EDIT_RESULT": calls[0][0]}
         else:
             cut = {"CUT_SINGLE_EDIT_RESULT": calls[-1][0]}
+        if case == "legacy-written":
+            cut["LEGACY_WORKER_PUBLICATION"] = "1"
         code, _, error = run("swarm", "run", "--task", "Update the assigned file contents.",
                              "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
                              cut=cut)
@@ -1751,6 +1760,16 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         assert recovery["workers"][0]["retry_unknown"] is unpinned, recovery
         if case == "patch-drift":
             (checkout / paths[0]).write_bytes(b"operator edit\n")
+        if replaced:
+            target = checkout / paths[0]
+            same_bytes = target.with_suffix(".editor-save")
+            assert target.read_bytes() == after
+            installed = target.stat()
+            same_bytes.write_bytes(after)
+            same_bytes.chmod(installed.st_mode & 0o777)
+            same_bytes.replace(target)
+            editor_inode = target.stat().st_ino
+            assert editor_inode != installed.st_ino
         if pending_drift:
             (checkout / paths[1]).write_bytes(b"operator edit\n")
         resume = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
@@ -1774,9 +1793,13 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         elif case == "edit-admitted" or two_cuts:
             assert code == 1 and member["result"]["recovery_state"] == "outcome_unknown"
             assert "approved post-image is absent" in member["result"]["error"]
+        elif replaced:
+            assert code == 1 and member["result"]["recovery_state"] == "outcome_unknown"
+            assert "could not confirm that its staged file was installed" in member["result"]["error"]
+            assert target.stat().st_ino == editor_inode
         else:
             assert code == 0 and member["state"] == "completed", (result, error)
-        assert len(script.requests) == (1 if case in {"patch-drift", "edit-admitted"} or pending_drift or two_cuts else 2)
+        assert len(script.requests) == (1 if case in {"patch-drift", "edit-admitted"} or pending_drift or two_cuts or replaced else 2)
         expected = {"patch-drift": b"operator edit\n", "edit-admitted": before}.get(case, before if two_cuts else after)
         if pending_drift:
             assert [(checkout / path).read_bytes() for path in paths] == [after, b"operator edit\n"]
@@ -1788,6 +1811,10 @@ def test_resume_lite_single_file_edits(tmp_path, case):
             effects, = db.execute(
                 "SELECT count(*) FROM events WHERE kind='effect.started' AND json_type(body, '$.proof.path')='text'"
             ).fetchone()
+            pinned, = db.execute(
+                "SELECT count(*) FROM events WHERE kind='effect.started' AND json_extract(body, '$.proof.publication')=1"
+            ).fetchone()
+            assert pinned == (0 if case == "legacy-written" else effects)
             if approved:
                 decisions, = db.execute(
                     "SELECT count(*) FROM events WHERE kind='approval.decided' AND json_extract(body, '$.call_id')=?",
