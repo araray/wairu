@@ -2429,6 +2429,9 @@ and finding checks in `delegate_review`. Wairu checks the sealed child
 result and its original read receipts, then sends only cited lines
 within the final findings manifest into Darwin's decision context.
 The journal keeps the original child and source receipts for replay.
+New nested Darwin reviews accept one fenced JSON report with surrounding
+prose. Set `[wairu.protocol].repl_nested_findings_allow_fenced_prose`
+to `false` for a strict report envelope on new reviews.
 
 For checked workspace reviews, the numbered reader fills a missing
 `limit` from the assigned range that covers the requested offset. If
