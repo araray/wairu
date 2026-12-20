@@ -630,7 +630,7 @@ class WairuAvui:
         diff = getattr(getattr(context, "preview", None), "diff", None)
         if diff:
             details += f"\n{diff}"
-        self._approval_content = (f"Review approval {self.decision_id} · {tool_def.name}", details)
+        self._approval_content = (f"Review approval {self.decision_id} · {tool_def.name}", details, diff)
         self._append(TranscriptRole.SYSTEM, f"{prompt}\n{details}")
         try:
             return await future
@@ -675,10 +675,11 @@ class WairuAvui:
                 approval_context.remember_shell = True
             future.set_result(approved)
 
-        title, details = self._approval_content
+        title, details, diff = self._approval_content
         remember = partial(decide, True, remember=True) if getattr(approval_context, "can_remember_shell", False) else None
-        view = ApprovalView(title, details, self._close_approval_view, decide=decide, remember=remember)
-        self._mount_view(view, view.details)
+        view = ApprovalView(title, details, self._close_approval_view, diff=diff, workspace=Path.cwd(),
+                            decide=decide, remember=remember)
+        self._mount_view(view, view.review_focus)
         self.approval_view = view
 
     def _close_approval_view(self, view):

@@ -541,7 +541,7 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
             if script.fragment_tools:
                 script.interruption["streamed_proposal_sequence"] = stream["seq"]
             peer = stack.enter_context(open_terminal([*base_flags, "--record-turns"], "reopened.terminal.log"))
-            peer.terminal(b"Use /resume --pending to reopen one.")
+            peer.terminal(b"Use /resume --pending")
             peer.send(b"/resume --pending\r")
             peer.terminal(b"Pending conversations")
             peer.terminal(b"Fix quote.py so each item")

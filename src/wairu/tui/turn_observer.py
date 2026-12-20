@@ -1797,7 +1797,7 @@ class TurnObserver:
 
         try:
             async with self._operator_connection():
-                title, details, pin, writable = await self._read_approval(seq)
+                title, details, diff, pin, writable = await self._read_approval(seq)
             tree = self.surface.tree
             if tree is None or tree.focused_widget is not self.composer:
                 return
@@ -1808,12 +1808,13 @@ class TurnObserver:
                 async with self._operator_connection():
                     await self._decide(seq, approved)
 
-            view = ApprovalView(title, details, self._close_approval_view, decide=decide if writable else None)
+            view = ApprovalView(title, details, self._close_approval_view, diff=diff, workspace=self.workspace,
+                                decide=decide if writable else None)
             tree.mount(self.surface, view)
             self.approval_view, self.review = view, pin
             self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
             self.root.set_visibility(Visibility.HIDDEN)
-            tree.focus_manager.request_focus(view.details, "review-approval")
+            tree.focus_manager.request_focus(view.review_focus, "review-approval")
         except (OSError, ValueError) as exc:
             self.status.set_text(str(exc))
             self.notices.waiting(str(exc))
@@ -1830,7 +1831,7 @@ class TurnObserver:
                 self.surface.set_tracks([Length.fill(), Length.cells(0)])
 
     async def _review(self, seq):
-        title, details, self.review, writable = await self._read_approval(seq)
+        title, details, _, self.review, writable = await self._read_approval(seq)
         self.model.append_block(TranscriptRole.SYSTEM, f"{title}\n{details}", int(datetime.now().timestamp() * 1000))
         if writable:
             self.status.set_text(f"Reviewed {seq} · /allow {seq} or /deny {seq}")
@@ -1859,7 +1860,7 @@ class TurnObserver:
             diff = view.get("diff") or (view.get("file") or {}).get("diff")
             text = _review_details(title, view.get("coordination") or view.get("shell") or view["arguments"], diff)
             pin = _AttachedReview(seq, engine, turn_id, request_id, request["seq"])
-            return title, text, pin, "darwin.review.decide" in client.hello["capabilities"]
+            return title, text, diff, pin, "darwin.review.decide" in client.hello["capabilities"]
         client = self._connected("interaction.read")
         record = await client.call("interaction.read", turn_id=turn_id, request_id=request_id)
         if (
@@ -1868,9 +1869,10 @@ class TurnObserver:
         ):
             raise ValueError("Approval has changed. Wait for the transcript to refresh")
         title = f"{record['tool']} review {seq}"
-        text = _review_details(title, interaction_arguments(record), record.get("diff"))
+        diff = record.get("diff")
+        text = _review_details(title, interaction_arguments(record), diff)
         pin = _AttachedReview(seq, engine, turn_id, request_id, record["through_seq"], record["arguments_sha256"])
-        return title, text, pin, "interaction.decide" in client.hello["capabilities"]
+        return title, text, diff, pin, "interaction.decide" in client.hello["capabilities"]
 
     async def _decide(self, seq, approved, *, reason=None):
         pin = self.review

@@ -538,6 +538,69 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request(monke
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_file_approval_reviews_diff_and_exact_arguments_in_a_narrow_terminal(tmp_path, monkeypatch):
+    from avui.runtime import EventEmitter, VirtualClock
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "quotes" / "price.py"
+    diff = (f"--- a/{str(path).lstrip('/')}\n+++ b/{str(path).lstrip('/')}\n"
+            "@@ -1 +1 @@\n-old_price = 5\n+new_price = 6\n"
+            "@@ -12 +12 @@\n-old_limit = 8\n+new_limit = 9\n")
+
+    class PatchReview(ReviewSession):
+        async def _chat(self, prompt):
+            context = SimpleNamespace(preview=SimpleNamespace(diff=diff), recorded_number=1)
+            allowed = await self.ui.approve(SimpleNamespace(name="patch_file"), {"path": str(path)}, context)
+            self.ui.assistant_message("Approved patch." if allowed else "Denied patch.")
+
+    backend = HeadlessBackend(HeadlessConfig(Size(60, 18)))
+    host = WairuAvui(PatchReview(), backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "approval-diff-test")
+
+    def press(key):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text("Upgrade fixture prices.")
+        assert host.composer.submit()
+        await wait_for(lambda: host.pending is not None)
+        pending = host.pending
+        press("Alt+R")
+        await wait_for(lambda: "Tab details" in backend.plain_text())
+        view = host.approval_view
+        assert view.diff_view.model.hunks[0].new_path == "quotes/price.py"
+        assert "new_price = 6" in backend.plain_text()
+        press("Right")
+        await wait_for(lambda: view.diff_view.current_hunk_index == 1)
+        press("Tab")
+        await wait_for(lambda: "Tab diff" in backend.plain_text())
+        assert host.surface.tree.focused_widget is view.details
+        assert '"path":' in backend.plain_text()
+        assert host.pending is pending and not pending.done()
+        press("Tab")
+        await wait_for(lambda: "Tab details" in backend.plain_text())
+        assert view.diff_view.current_hunk_index == 1
+        press("Alt+A")
+        await wait_for(lambda: "Approved patch." in backend.plain_text())
+        assert host.approval_view is None
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
+@pytest.mark.parametrize("diff", [
+    "--- a/quote.py\n+++ b/quote.py\n@@ -1,2 +1,2 @@\n-old\n+new\n",
+    "Create empty file prices.json\n\n--- a/quote.py\n+++ b/quote.py\n@@ -1 +1 @@\n-old\n+new\n",
+])
+def test_approval_keeps_raw_details_when_the_diff_view_would_omit_changes(diff):
+    from wairu.tui.approval_view import ApprovalView
+
+    view = ApprovalView("Review approval 1", diff, lambda _: None, diff=diff)
+    assert view.diff_view is None and view.review_focus is view.details
+
+
 async def test_owner_steering_recovers_lost_acknowledgement_without_retargeting(tmp_path, monkeypatch):
     from avui.runtime import Event
 
