@@ -328,6 +328,14 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             assert status == 0 and not expired, error.decode(errors="replace")
             return json.loads(output)
 
+        def wait_for_closed_turn(peer, turn):
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            deadline = time.monotonic() + timeout
+            while not any(event["kind"] == "turn.closed" for event in journal.events(str(workspace), "coding", turn)):
+                assert peer.process.poll() is None and time.monotonic() < deadline, "Turn did not settle after streaming"
+                time.sleep(0.02)
+            assert cli("turn", "show", turn)["closed"]
+
         def worker_events(report, member):
             runs = {row["number"]: row["run"] for row in report["captures"]}
             rows = []
@@ -558,7 +566,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 else:
                     peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
                     if mixed:
-                        assert cli("turn", "show", turn)["closed"]
+                        wait_for_closed_turn(peer, turn)
                     else:
                         peer.terminal(b"turn 1")
                         operate(b"/swarm status\r")
@@ -569,12 +577,17 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 assert armed["generation"] == 3
                 assert [row["state"] for row in armed["members"]] == ["completed", "queued", "queued"]
                 assert [row["stream_origin"] for row in armed["members"]] == [1, 1, 3]
+                journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+                [admission] = [event["body"] for event in journal.events(str(workspace), "swarm", batch)
+                               if event["kind"] == "batch.resumed" and event["body"]["generation"] == 3]
+                assert admission["retry_unknown"] is False and admission["retry_unknown_members"] == [2]
+                assert admission["restart_members"] == [3]
                 choice, *_ = cli("swarm", "recovery", batch)["choices"]
                 assert choice == {"action": "resume_admission", "members": [2, 3],
                                   "command": f"wairu run --resume-turn {turn}"}
                 with tty("mixed-reopened", "--resume-turn", turn, *trace_workers) as peer:
                     peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
-                    assert cli("turn", "show", turn)["closed"]
+                    wait_for_closed_turn(peer, turn)
         elif cut in {"open", "partial"}:
             with tty("suspended", "--resume-turn", turn) as peer:
                 peer.terminal(b"swarm_pending")
