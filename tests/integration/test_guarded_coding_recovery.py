@@ -352,7 +352,10 @@ main()
                     with selectors.DefaultSelector() as ready:
                         ready.register(child.stdout, selectors.EVENT_READ)
                         deadline = time.monotonic() + 20
-                        while b"Preparing the edit." not in prefix:
+                        markers = [b"Preparing the edit."]
+                        if hasattr(AttemptObservation, "budget_admission_ns"):
+                            markers.append(b'"budget_admission"')
+                        while any(marker not in prefix for marker in markers):
                             assert ready.select(max(0, deadline - time.monotonic())), bytes(prefix)
                             fragment = os.read(child.stdout.fileno(), 8192)
                             if not fragment:
@@ -381,7 +384,8 @@ main()
         saved = {event["seq"]: event for event in journal.replay(str(tmp_path), "coding", turn)}
         if hasattr(AttemptObservation, "budget_admission_ns"):
             attempts = read_turn_attempts(journal, str(tmp_path), turn, include_headless=True)["requests"]
-            timings = [request["provider_outcome"]["routes"][0]["budget_admission"] for request in attempts]
+            timings = [request["provider_outcome"]["routes"][0]["budget_admission"]
+                       for request in sorted(attempts, key=lambda request: request["request_sequence"])]
             trace_admissions = [attempt["budget_admission_ns"] for attempt in inspect_trace(trace)["provider_attempts"]]
             assert len(timings) == 2 and all(timing["state"] == "admitted" for timing in timings)
             assert [timing["elapsed_ns"] for timing in timings] == trace_admissions
