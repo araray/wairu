@@ -17,6 +17,7 @@ from wairu.sessions.swarm_nested import (
     NESTED_COMPACTION_VERSION,
     NESTED_PEER_VERSION,
     NESTED_WAKE_VERSION,
+    NESTED_WORKER_GUIDANCE_VERSION,
     nested_parent_start,
     validate_nested_depth,
     validate_nested_limit,
@@ -140,6 +141,7 @@ def validate_swarm_scope(scope, session):
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
+                "nested_worker_system",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
                 "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
@@ -231,6 +233,10 @@ def validate_swarm_scope(scope, session):
         validate_nested_limit(scope["nested_reviewers"])
         if not scope["guarded_streams"] or not scope["budget_id"] or "worktree_grants" in scope:
             raise ValueError("Nested review grants require guarded read-only workers and a workspace budget")
+    if "nested_worker_system" in scope:
+        system = scope["nested_worker_system"]
+        if "nested_reviewers" not in scope or (system is not None and (not isinstance(system, str) or not system.strip())):
+            raise ValueError("Nested worker guidance requires a nested review grant")
     if "nested_depth" in scope:
         validate_nested_depth(scope["nested_depth"])
         if "nested_reviewers" not in scope:
@@ -680,6 +686,11 @@ def _require_scope_manifest(scope, receipt, effect, opened):
         raise ValueError("Worker compaction differs from the recorded parent grant")
     if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):
         raise ValueError("Nested capacity or depth differs from the recorded parent grant")
+    if "nested_worker_system" in scope:
+        system = scope["nested_worker_system"]
+        version = NESTED_WORKER_GUIDANCE_VERSION if system else None
+        if (opened.get("nested_worker_system"), opened.get("nested_worker_guidance")) != (system, version):
+            raise ValueError("Nested worker guidance differs from the recorded parent grant")
     if opened.get("nested_compaction") != scope.get("nested_compaction"):
         raise ValueError("Nested compaction differs from the recorded parent grant")
     if opened.get("nested_peers") != scope.get("nested_peers"):

@@ -807,6 +807,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         retry = ""
         if cut == "sent":
             if depth is None:
+                [opening] = journal.events(str(workspace), "coding", turn["id"], limit=1)
+                assert opening["body"]["swarm_scope"]["nested_worker_system"] == script.lead_system
                 with (tmp_path / "wairu.toml").open("a") as config:
                     config.write("\n[wairu.subagents]\nnested_worker_guidance=false\n")
             with Peer([*command[:3], *launch, "--resume-turn", turn["id"]],

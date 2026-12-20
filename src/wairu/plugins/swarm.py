@@ -73,6 +73,8 @@ from wairu.sessions.swarm_nested import (
     NESTED_COMPACTION_VERSION,
     NESTED_PEER_VERSION,
     NESTED_WAKE_VERSION,
+    NESTED_WORKER_GUIDANCE_VERSION,
+    has_nested_worker_guidance,
     nested_binding,
     validate_nested_depth,
     validate_nested_limit,
@@ -323,6 +325,7 @@ class LocalSwarm:
         self.max_batches_per_turn = 0
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
+        self._nested_worker_system = _OMITTED
         self.nested_compaction: int | None = None
         self.nested_peers: int | None = None
         self.nested_peer_group: str | None = None
@@ -432,6 +435,7 @@ class LocalSwarm:
         foreground_draft_checks: dict | None = None,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
+        nested_worker_system: object = _OMITTED,
         worker_preset: dict | None = None,
         worker_preset_routes: list[dict] | None = None,
         worker_default: str | dict | None = None,
@@ -503,6 +507,14 @@ class LocalSwarm:
             validate_nested_limit(nested_reviewers)
             if not guarded_streams or not budget_id or worktree_grants:
                 raise ValueError("Nested reviews require guarded read-only workers and a workspace budget")
+            if nested_worker_system is _OMITTED:
+                from wairu.subagents import subagent_system_prompt
+
+                config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+                guidance = config.get("wairu", {}).get("subagents", {}).get("nested_worker_guidance", True)
+                if type(guidance) is not bool:
+                    raise ValueError("wairu.subagents.nested_worker_guidance must be a boolean")
+                nested_worker_system = subagent_system_prompt(nested_reviews=True, runtime=self.runtime) if guidance else None
         if enabled and nested_depth is not None:
             validate_nested_depth(nested_depth)
             if nested_reviewers is None:
@@ -614,6 +626,7 @@ class LocalSwarm:
         self.max_batches_per_turn = max_batches_per_turn if enabled else 0
         self.nested_reviewers = nested_reviewers if enabled else None
         self.nested_depth = nested_depth if enabled else None
+        self._nested_worker_system = nested_worker_system if self.nested_reviewers is not None else _OMITTED
         self.nested_compaction = NESTED_COMPACTION_VERSION if self.nested_reviewers and compaction else None
         self.nested_peers = NESTED_PEER_VERSION if self.nested_reviewers and self.allow_peers else None
         self.peer_group = peer_group if enabled else None
@@ -1169,6 +1182,7 @@ class LocalSwarm:
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
+            **({"nested_worker_system": self._nested_worker_system} if self._nested_worker_system is not _OMITTED else {}),
             **({"nested_compaction": self.nested_compaction} if self.nested_compaction is not None else {}),
             **({"nested_peers": self.nested_peers} if self.nested_peers is not None else {}),
             **({"nested_peer_group": self.nested_peer_group} if self.nested_peer_group else {}),
@@ -1205,7 +1219,7 @@ class LocalSwarm:
         validate_swarm_scope(scope, self.dispatcher.session_id)
         self.set_enabled(
             True, accept_attached_retries=accept_attached_retries, accept_worker_wakes=accept_worker_wakes,
-            **{key: value for key, value in {"worker_tool_schema": {}, **scope}.items()
+            **{key: value for key, value in {"worker_tool_schema": {}, "nested_worker_system": None, **scope}.items()
                if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers",
                               "nested_peer_group", "nested_peer_wakes"}},
         )
@@ -1214,6 +1228,7 @@ class LocalSwarm:
         self.nested_peers = scope.get("nested_peers")
         self.nested_peer_group = scope.get("nested_peer_group")
         self.nested_peer_wakes = scope.get("nested_peer_wakes")
+        self._nested_worker_system = scope.get("nested_worker_system", _OMITTED)
         if history := scope["history"]:
             self._history = ParentHistory(**{**history, "message_ids": tuple(history["message_ids"])})
         if self.recorded_scope() != scope:
@@ -1888,17 +1903,8 @@ class LocalSwarm:
         spec_board = None
         member_eager = []
         native_engines = None
-        nested_worker_system = None
+        nested_worker_system = self._nested_worker_system if nested_limit and isinstance(self._nested_worker_system, str) else None
         try:
-            if nested_limit:
-                from wairu.subagents import subagent_system_prompt
-
-                config = getattr(self.dispatcher._llmcore, "config", {}) or {}
-                guidance = config.get("wairu", {}).get("subagents", {}).get("nested_worker_guidance", True)
-                if type(guidance) is not bool:
-                    raise ValueError("wairu.subagents.nested_worker_guidance must be a boolean")
-                if guidance:
-                    nested_worker_system = subagent_system_prompt(nested_reviews=True, runtime=self.runtime)
             if board_tasks is not _OMITTED:
                 if not task_board or not _parent_effect or _parent_effect.get("board_tasks") != board_tasks:
                     raise ValueError("An approved recorded parent must select the exact board tasks.")
@@ -2681,8 +2687,6 @@ class LocalSwarm:
                     if nested_limit:
                         nested["nested_reviewers"] = nested_limit
                         if nested_worker_system:
-                            from wairu.sessions.swarm_nested import NESTED_WORKER_GUIDANCE_VERSION
-
                             nested["nested_worker_system"] = nested_worker_system
                             nested["nested_worker_guidance"] = NESTED_WORKER_GUIDANCE_VERSION
                     if nested_parent:
@@ -4112,8 +4116,6 @@ class LocalSwarm:
                 default_system = workflow_review["system"]
             use_default_system = bool(checkouts or workflow_review)
             if default_system and (nested_reviewers or nested_parent):
-                from wairu.sessions.swarm_nested import has_nested_worker_guidance
-
                 root = nested_parent["root_batch"] if nested_parent else receipt.id
                 use_default_system |= await asyncio.to_thread(has_nested_worker_guidance, receipt, root)
             for pos, packet in enumerate(packets or ([None] * len(items) if use_default_system else [])):
