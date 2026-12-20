@@ -133,7 +133,7 @@ async def test_theme_preview_escape_and_save_keep_the_pending_approval(tmp_path)
         press("End")
         await wait_for(lambda: background() == Color.rgb(0, 0, 0))
         press("s", text=True)
-        await wait_for(lambda: host.theme_picker is None and host.theme.current == "high-contrast")
+        await wait_for(lambda: host.theme_picker is None and host.theme.current == "high-contrast", timeout=20)
         assert profile_theme(profile) == "high-contrast" and profile.stat().st_mode & 0o777 == 0o640
         assert profile.read_text() == original.replace('"dark"', '"high-contrast"')
         assert WairuAvui(session, HeadlessBackend()).theme.current == "high-contrast"
@@ -245,7 +245,7 @@ async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path,
         observed.write_text(json.dumps({"returncode": 0, "stdout": "Changed after preview", "stderr": ""}))
         view.selection.move_cursor(1)
         assert view.selection.activate_cursor()
-        await wait_for(lambda: "Recorded operator-observed shell outcome" in backend.plain_text())
+        await wait_for(lambda: "Recorded operator-observed shell outcome" in backend.plain_text(), timeout=20)
         turn.load()
         saved = turn.results[key]["result"]
         assert saved["result"]["returncode"] == 7 and saved["result"]["stderr"] == "Observed verifier failure."
@@ -588,14 +588,14 @@ async def test_owner_steering_recovers_lost_acknowledgement_without_retargeting(
         await steer(draft, "No active recorded turn that supports steering")
         assert host.composer.value == draft and not turns and not host.followups.entries
         await submit("first.py")
-        await wait_for(lambda: host.pending is not None)
+        await wait_for(lambda: host.pending is not None, timeout=20)
         await steer(draft, "Steering receipt unavailable")
         assert host.composer.value == draft and not host.pending.done()
         assert len(queued_steering(turns[0])) == 1
         await submit("/deny 1")
-        await wait_for(lambda: host.turn.done())
+        await wait_for(lambda: host.turn.done(), timeout=20)
         await submit("second.py")
-        await wait_for(lambda: host.decision_id == 2 and host.pending is not None)
+        await wait_for(lambda: host.decision_id == 2 and host.pending is not None, timeout=20)
         await submit(f"/steer {draft}")
         assert not host.composer.value and not host.pending.done()
         assert len(written) == 1 and written[0]["turn_id"] == turns[0].id

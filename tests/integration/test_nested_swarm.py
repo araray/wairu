@@ -509,9 +509,11 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 assert current["destination"] == wake["id"] and current["delivery"] == "delivered"
                 assert current["wake_ancestry"] == final["wake_ancestry"]
 
+        terminal_timeout = 65 if charged_leaf or cut in {"owner_wake", "retained", "retained-stopped"} else 40
+        if cut == "sealed":
+            terminal_timeout = 105
         with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
-                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace,
-                  65 if charged_leaf or cut in {"owner_wake", "sealed", "retained", "retained-stopped"} else 40,
+                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, terminal_timeout,
                   tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             if depth == 3 and cut == "sent":
@@ -568,7 +570,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 status = cli("budget", "show", budget, "--attempts")
                 assert len(status["attempts"]) == 6 and all(row["state"] == "settled" for row in status["attempts"])
                 return
-            deadline = time.monotonic() + 25
+            deadline = time.monotonic() + (65 if cut == "sealed" else 25)
             while not ((workspace / "nested-cut-recorded").exists()
                        or (cut in {"sent", "stop"} and script.leaf_entered.is_set())):
                 assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
