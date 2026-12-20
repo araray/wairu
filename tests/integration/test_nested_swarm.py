@@ -409,7 +409,7 @@ class NestedScript:
                            "claim": "Wrong evidence claim." if wrong else "The numbered line contains the sample."}
                 if wrong:
                     finding["value"] = "Wrong evidence value."
-                return json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+                return "Private draft notes.\n\n" + json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
             return "Leaf confirmed original sample. GOAL_COMPLETE"
         if last["tool_call_id"].startswith("branch-"):
             result = json.loads(last["content"])
@@ -432,7 +432,7 @@ class NestedScript:
                 assert not result["ok"] and not member["ok"] and member["read_evidence"]["verified"]
                 assert member["summary"] == "sample: literal not verified"
                 assert member["finding_evidence"] == {"findings": []}
-                assert "Wrong evidence" not in last["content"]
+                assert "Wrong evidence" not in last["content"] and "Private draft notes" not in last["content"]
                 assert sibling["ok"] and sibling["summary"] == self.checked_summary
                 assert sibling["finding_evidence"]["findings"][0]["value"] == ORIGINAL
                 return "Only the sibling supplied a verified finding. GOAL_COMPLETE"
@@ -446,6 +446,7 @@ class NestedScript:
             summary = "Branch confirmed the leaf." if self.depth > 1 else "Leaf confirmed original sample."
             if self.checked:
                 summary = self.checked_summary
+                assert "Private draft notes" not in last["content"]
             assert result["ok"] and result["members"][0]["summary"] == summary
             return "overflow", "delegate_review", {
                 "description": "Another opinion", "prompt_template": "Inspect {{item}}", "items": ["overflow leaf"],
@@ -933,7 +934,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 profile = config.read_text().replace("[wairu.protocol]\n",
                                                      "[wairu.protocol]\nrequired_read_page_defaults=false\n")
                 config.write_text(profile + '\n[wairu.subagents]\nnested_worker_guidance=false\nnested_read_policy="off"\n'
-                                  'nested_findings=false\nnested_findings_repair_excerpt_bytes=0\n')
+                                  'nested_findings=false\nnested_findings_allow_prose=false\n'
+                                  'nested_findings_repair_excerpt_bytes=0\n')
             with Peer([*command[:3], *launch, "--resume-turn", turn["id"]],
                       env, workspace, 35, tmp_path / "declined.log") as peer:
                 peer.terminal(b"swarm_pending")

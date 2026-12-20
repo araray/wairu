@@ -2418,6 +2418,9 @@ worker to submit it as a value. `wairu swarm status CHILD_BATCH` retains
 the full check evidence. Set `[wairu.subagents].nested_findings` to
 `false` to disable this field on new grants. The opening read and the
 repair and synthesis excerpt limits are also configurable there.
+Set `nested_findings_allow_prose = false` to require the report to
+start without introductory text. The lead only receives the checked
+report projection in either mode.
 
 For checked workspace reviews, the numbered reader fills a missing
 `limit` from the assigned range that covers the requested offset. If

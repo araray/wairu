@@ -700,6 +700,7 @@ warn_usd = 0.0
 # nested_worker_guidance = true          # Pin the tool-aware system prompt when opening a nested Swarm tree.
 # nested_read_policy = "optional"        # off, optional, or required source ranges in nested assignments.
 # nested_findings = true                  # Enable exact quote and literal checks for nested source reviews.
+# nested_findings_allow_prose = true      # Check a final report envelope after introductory text.
 # nested_findings_opening_read = true     # Begin a checked finding with its numbered reader.
 # nested_findings_repair_excerpt_bytes = 4096
 # nested_findings_synthesis_excerpt_bytes = 2048

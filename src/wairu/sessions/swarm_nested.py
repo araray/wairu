@@ -35,10 +35,11 @@ def validate_nested_read_policy(policy):
 
 def validate_nested_findings_policy(policy, read_policy):
     if (read_policy not in {"optional", "required"} or not isinstance(policy, dict)
-            or policy.keys() != {"prompt_version", "require_opening_read", "correction_excerpt_bytes",
-                                 "synthesis_excerpt_bytes"}
+            or policy.keys() - {"allow_surrounding_prose"} != {"prompt_version", "require_opening_read",
+                                                               "correction_excerpt_bytes", "synthesis_excerpt_bytes"}
             or type(policy["prompt_version"]) is not int or policy["prompt_version"] != COMPACT_FINDING_PROMPT_VERSION
             or type(policy["require_opening_read"]) is not bool
+            or type(policy.get("allow_surrounding_prose", False)) is not bool
             or any(type(policy[key]) is not int or not 0 <= policy[key] <= MAX_EXCERPT_BYTES
                    for key in ("correction_excerpt_bytes", "synthesis_excerpt_bytes"))):
         raise ValueError("Nested findings need source ranges, a supported prompt and bounded excerpt settings")
@@ -56,6 +57,7 @@ def nested_findings_from_config(settings, read_policy, protocol):
         return None
     return validate_nested_findings_policy({
         "prompt_version": COMPACT_FINDING_PROMPT_VERSION,
+        "allow_surrounding_prose": settings.get("nested_findings_allow_prose", True),
         "require_opening_read": settings.get("nested_findings_opening_read", protocol.get("required_read_tool_opening", True)),
         "correction_excerpt_bytes": settings.get("nested_findings_repair_excerpt_bytes", DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES),
         "synthesis_excerpt_bytes": settings.get("nested_findings_synthesis_excerpt_bytes", DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES),
