@@ -2031,10 +2031,13 @@ class LocalSwarm:
                 opening_read = protocol.get("required_read_tool_opening", True)
                 if type(opening_read) is not bool:
                     raise ValueError("wairu.protocol.required_read_tool_opening must be a boolean")
+                calculation_feedback = protocol.get("worker_findings_calculation_feedback", True)
+                if type(calculation_feedback) is not bool:
+                    raise ValueError("wairu.protocol.worker_findings_calculation_feedback must be a boolean")
                 member_required_findings = [
                     {"expand_literal_citations": True, "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
                      "require_opening_read": opening_read,
-                     **policy, "prompt_version": finding_prompt_version(policy)}
+                     **policy, "prompt_version": finding_prompt_version(policy, calculation_feedback=calculation_feedback)}
                     if policy is not None else None
                     for policy in member_required_findings
                 ]

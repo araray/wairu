@@ -19,7 +19,9 @@ EXPLICIT_VALUE_FINDING_PROMPT_VERSION = 2
 COMPACT_FINDING_PROMPT_VERSION = 3
 FINDING_PROMPT_VERSION = COMPACT_FINDING_PROMPT_VERSION
 CALCULATION_FINDING_PROMPT_VERSION = 4
-_FOCUSED_FINDING_PROMPTS = (COMPACT_FINDING_PROMPT_VERSION, CALCULATION_FINDING_PROMPT_VERSION)
+CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION = 5
+_CALCULATION_FINDING_PROMPTS = (CALCULATION_FINDING_PROMPT_VERSION, CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION)
+_FOCUSED_FINDING_PROMPTS = (COMPACT_FINDING_PROMPT_VERSION, *_CALCULATION_FINDING_PROMPTS)
 _FINDING_PROMPT_VERSIONS = (EXPLICIT_VALUE_FINDING_PROMPT_VERSION, *_FOCUSED_FINDING_PROMPTS)
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
 # Treat earlier code examples as separate blocks when the reply ends with a report.
@@ -62,9 +64,9 @@ def finding_source_ranges(checks):
     return {index for check in checks for index in check.get("evidence_ranges", check["ranges"])}
 
 
-def finding_prompt_version(policy):
+def finding_prompt_version(policy, *, calculation_feedback=False):
     if any(check.get("allow_calculation") is True for check in policy["checks"]):
-        return CALCULATION_FINDING_PROMPT_VERSION
+        return CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION if calculation_feedback else CALCULATION_FINDING_PROMPT_VERSION
     return FINDING_PROMPT_VERSION
 
 
@@ -142,7 +144,7 @@ def validate_member_findings(value, reads, *, admitted=False):
             seen.add(key)
         if admitted and (
             (finding_prompt_version(policy) == CALCULATION_FINDING_PROMPT_VERSION)
-            != (policy.get("prompt_version") == CALCULATION_FINDING_PROMPT_VERSION)
+            != (policy.get("prompt_version") in _CALCULATION_FINDING_PROMPTS)
         ):
             raise ValueError("The saved calculation policy and finding prompt version must agree")
     return value
@@ -252,6 +254,7 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
              for index, row in enumerate(ranges, 1) if not focused or index in active_ranges]
     typed_checks = any("expected_value" in check for check in checks)
     allows_calculation = focused and any(check.get("allow_calculation") for check in checks)
+    calculation_feedback = allows_calculation and policy.get("prompt_version") == CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION
     requires_value = typed_checks or any("literal" in check for check in checks)
     explicit_value = requires_value and policy.get("prompt_version") in _FINDING_PROMPT_VERSIONS
     citation_literal = any("citation_literal" in check for check in checks)
@@ -320,9 +323,11 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
             statement += ' Citation-only check. Put the source text in "citation.quote" and omit "value".'
         lines.append(statement)
     if allows_calculation:
+        value_fields = 'For an enabled check, return "calculation" or "value". If you supply both, they must agree exactly.'
+        if calculation_feedback:
+            value_fields = 'For an enabled check, provide exactly one of "calculation" and "value" in the correction.'
         lines.append(
-            'For an enabled check, return "calculation" or "value". If you supply both, they must agree exactly.'
-            ' A calculation is one string with numbers'
+            f'{value_fields} A calculation is one string with numbers'
             ' from the source, parentheses, comparisons, +, -, *, //, %, min and max.'
             f' It must yield the requested integer or boolean and fit within {MAX_QUOTE} characters.'
             ' For example, "(41 - 2) * 13" yields an integer and "41 % 13 != 0" yields a boolean.'
@@ -408,9 +413,9 @@ def literal_repair_guidance(policy, report):
 
 
 def finding_repair_guidance(policy, report, response):
-    """Describe a new correction using verified literals and safe parser diagnostics."""
+    """Describe a rejection using verified evidence and bounded diagnostics."""
     if not any(row.get("issue") == "invalid_report" for row in report["findings"]):
-        return literal_repair_guidance(policy, report)
+        return literal_repair_guidance(policy, report) + _calculation_conflict_guidance(policy, report, response)
 
     from wairu.sessions.response_schema import _json
 
@@ -428,6 +433,36 @@ def finding_repair_guidance(policy, report, response):
         + " Send one plain JSON object with only the \"findings\" field. Close each citation, finding, "
         "the array and the outer object once. Include each requested ID, then put "
         + GOAL_COMPLETE + " on its own line. Omit prefaces, code fences and afterwords."
+    )
+
+
+def _calculation_conflict_guidance(policy, report, response):
+    """Explain conflicts using only numbers derived from the worker's preceding reply."""
+    if (policy.get("prompt_version") != CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION
+            or report.get("response_sha256") != sha256(response.encode()).hexdigest()):
+        return ""
+    rejected = {row["id"] for row in report["findings"] if row.get("issue") == "calculation_value_mismatch"
+                and row.get("read_receipts") and row.get("citation")}
+    if not rejected:
+        return ""
+    rows = _report(response, policy, completion_required=False) or {}
+    conflicts = []
+    for check in policy["checks"]:
+        ident = check["id"]
+        previous = rows.get(ident, {})
+        scalar = previous.get("value")
+        if (ident not in rejected or not check.get("allow_calculation") or "calculation" not in previous
+                or type(scalar) not in (bool, int) or not valid_expected_value(scalar)):
+            continue
+        calculated, issue = _evaluate_typed_value(previous, check["expected_value"])
+        if issue == "calculation_value_mismatch" and valid_expected_value(calculated):
+            conflicts.append({"id": ident, "calculation_evaluated_to": calculated, "submitted_value": scalar})
+    if not conflicts:
+        return ""
+    return (
+        "\n\nThe numbers below describe only your rejected reply. Recheck the expression against the verified sources. "
+        'If you submit "calculation", leave out "value" and do not repeat the previous number in your claim. '
+        "Previous calculation conflicts: " + _dump(conflicts)
     )
 
 
@@ -741,7 +776,7 @@ def _evaluate_typed_value(finding, expected):
     if type(value) is not type(expected):
         return None, "expected_value_type"
     if "calculation" in finding and "value" in finding and not _matches_expected(finding["value"], value):
-        return None, "calculation_value_mismatch"
+        return value, "calculation_value_mismatch"
     return value, None
 
 
@@ -992,7 +1027,7 @@ def valid_finding_report(report, policy, response=None):
                 for row, check in zip(report["findings"], policy["checks"], strict=True))
         and sum(len(contract_bytes(item)) for item in report["excerpts"]) <= policy["correction_excerpt_bytes"]
     )
-    if not valid or response is None or policy.get("prompt_version") != CALCULATION_FINDING_PROMPT_VERSION:
+    if not valid or response is None or policy.get("prompt_version") not in _CALCULATION_FINDING_PROMPTS:
         return valid
     submitted = _report(response, policy, completion_required=False) or {}
     for row in report["findings"]:

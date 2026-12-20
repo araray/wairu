@@ -9,6 +9,7 @@ import pytest
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_findings import (
+    CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION,
     CALCULATION_FINDING_PROMPT_VERSION,
     EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
     FINDING_PROMPT_VERSION,
@@ -595,6 +596,43 @@ def test_calculated_finding_checks_expression_after_evidence(expected, expressio
     disabled = {**policy, "prompt_version": FINDING_PROMPT_VERSION,
                 "checks": [{**check, "allow_calculation": False}]}
     assert not findings_pass(check_findings_from_rows(disabled, _RANGES, available, answer))
+
+
+def test_calculation_feedback_explains_only_values_from_the_bound_reply():
+    check = {"id": "limit", "question": "Compute the limit.", "ranges": [2],
+             "expected_value": 108, "evidence_ranges": [1, 2], "allow_calculation": True}
+    inputs = {**_POLICY, "checks": [check]}
+    version = finding_prompt_version(inputs, calculation_feedback=True)
+    assert version == CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION
+    policy = {**inputs, "prompt_version": version}
+    legacy = {**policy, "prompt_version": CALCULATION_FINDING_PROMPT_VERSION}
+    assert validate_member_findings([policy], [_RANGES], admitted=True) == [policy]
+    assert finding_prompt(policy, _RANGES) == finding_prompt(legacy, _RANGES)
+    available = {(index, line): ([f"read-{index}"], "base = 100" if index == 2 else "step = 8")
+                 for index, span in enumerate(_RANGES, 1) for line in range(span["start"], span["end"] + 1)}
+    finding = {"id": "limit", "claim": _INJECTED, "value": 50, "calculation": "100 + 9",
+               "citation": {"range": 2, "line": 40, "quote": "base = 100"}}
+    response = json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+    report = check_findings_from_rows(policy, _RANGES, available, response)
+    assert report["findings"][0]["issue"] == "calculation_value_mismatch"
+    assert not findings_pass(report) and valid_finding_report(report, policy, response)
+    prompt = finding_prompt(policy, _RANGES, report)
+    assert 'provide exactly one of "calculation" and "value"' in prompt
+    guidance = finding_repair_guidance(policy, report, response)
+    assert '{"calculation_evaluated_to":109,"id":"limit","submitted_value":50}' in guidance
+    for excluded in ("108", "100 + 9", _INJECTED):
+        assert excluded not in prompt + guidance
+    assert finding_repair_guidance(policy, report, response + "\n") == ""
+    assert finding_repair_guidance(legacy, report, response) == ""
+    incomplete = check_findings_from_rows(policy, _RANGES, {(2, 40): available[2, 40]}, response)
+    assert finding_repair_guidance(policy, incomplete, response) == ""
+
+    finding.update(calculation="100 + 8", claim="Apply the adjustment.")
+    finding.pop("value")
+    corrected = json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+    verified = check_findings_from_rows(policy, _RANGES, available, corrected)
+    assert valid_finding_report(verified, policy, corrected) and findings_pass(verified)
+    assert verified["findings"][0]["checked_value"] == 108
 
 
 def test_headless_finding_report_projects_counts_without_copying_findings():

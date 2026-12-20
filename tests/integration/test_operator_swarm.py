@@ -3442,6 +3442,8 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
     incorrect_value = 50 if computed else "50"
     correct_value = 108 if computed else "100"
     value_issue = "expected_value_mismatch" if computed else "literal_not_verified"
+    if calculated:
+        value_issue = "calculation_value_mismatch"
     workspace = tmp_path / "work"
     workspace.mkdir()
     source = workspace / "api.txt"
@@ -3496,13 +3498,17 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 assert replacement.native_feedback(messages, "read-source")
                 result = [finding("default", incorrect_value, 1, 1, ', 100)'), ceiling,
                           finding("digest", "verify_digests=False", 1, 1, ', 100)')]
+                if calculated:
+                    result[0]["calculation"] = "100 + 9"
             else:
                 assert step == 3 and "Correct the failed findings" in query
                 assert value_issue in query and "invalid_finding_or_scope" in query
                 assert "Verified source excerpts" in query and "verify_digests=False" in query
                 assert "outside the required ranges" not in query and "replacement source" not in query
                 if computed:
-                    assert "Recompute each mismatched value" in query and not re.search(r"\b108\b", query)
+                    assert not re.search(r"\b108\b", query)
+                    if not calculated:
+                        assert "Recompute each mismatched value" in query
                     if cross_source:
                         line = next(line for line in query.splitlines() if line.startswith("Verified source excerpts"))
                         assert '"range":3,"text":"configured_adjustment = 8"' in line
@@ -3512,7 +3518,9 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 result = [finding("default", correct_value, 1, 1, ', 100)'), ceiling,
                           finding("digest", "verify_digests=False", 2, 2, "verify_digests=False")]
                 if calculated:
-                    assert 'Prefer "calculation"' in query
+                    assert 'provide exactly one of "calculation" and "value"' in query
+                    assert ('Previous calculation conflicts: '
+                            '[{"calculation_evaluated_to":109,"id":"default","submitted_value":50}]') in query
                     result[0].pop("value")
                     result[0].update(calculation="100 + 8", claim="The default plus the configured adjustment")
             report = json.dumps({"findings": result})
@@ -3601,13 +3609,18 @@ main()
                 assert watched_member["read_coverage"]["confirmed"] == (3 if cross_source else 2)
                 assert watched_member["finding_progress"] == {
                     "state": "settled" if settled else "last_checked", "required": 3, "cited": 2, "verified": 1,
-                    "issue_counts": {"expected_value_mismatch": 1, "invalid_finding_or_scope": 1},
+                    "issue_counts": {value_issue: 1, "invalid_finding_or_scope": 1},
                 }
                 assert b'"checked_value"' not in watched and b'"claim"' not in watched and b'"expected_value"' not in watched
                 assert len(script.requests) == 2
             source.write_text("replacement source\n")
             contract.unlink()
             resume = [*common, "resume", batch_id, "--generation", "1", "--member", "1"]
+            if calculated:
+                config = Path(flags[1])
+                config.write_text(config.read_text().replace(
+                    "[wairu.protocol]\n", "[wairu.protocol]\nworker_findings_calculation_feedback=false\n",
+                ))
             if repair_cut:
                 if cross_source and not offline_stop:
                     code, expired, output, error = replacement.invoke(
