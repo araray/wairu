@@ -1045,7 +1045,7 @@ class SubagentRunner:
                     iteration_limit = max(iteration_limit, turns + 1)
                     retained = (turn_admission.get("finding_carry") or {}).get("accepted", ())
                     message = finding_prompt(finding_policy, required_reads, result.finding_evidence,
-                                             retained_ids=(row["id"] for row in retained))
+                                             retained_ids=(row["id"] for row in retained), assignment=description)
                     finding_repair = finding_repair_guidance(finding_policy, result.finding_evidence, text)
                     continue
             if turn.draft_repair:

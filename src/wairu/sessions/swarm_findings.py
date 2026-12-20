@@ -15,12 +15,15 @@ MAX_FINDINGS = 16
 MAX_QUOTE = 512
 MAX_EXCERPT_BYTES = 16_384
 MAX_REPORT_BYTES = 32_768
+DEFAULT_CALCULATION_ASSIGNMENT_BYTES = 4_096
 EXPLICIT_VALUE_FINDING_PROMPT_VERSION = 2
 COMPACT_FINDING_PROMPT_VERSION = 3
 FINDING_PROMPT_VERSION = COMPACT_FINDING_PROMPT_VERSION
 CALCULATION_FINDING_PROMPT_VERSION = 4
 CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION = 5
-_CALCULATION_FINDING_PROMPTS = (CALCULATION_FINDING_PROMPT_VERSION, CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION)
+CALCULATION_CONTEXT_FINDING_PROMPT_VERSION = 6
+_CALCULATION_FEEDBACK_PROMPTS = (CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION, CALCULATION_CONTEXT_FINDING_PROMPT_VERSION)
+_CALCULATION_FINDING_PROMPTS = (CALCULATION_FINDING_PROMPT_VERSION, *_CALCULATION_FEEDBACK_PROMPTS)
 _FOCUSED_FINDING_PROMPTS = (COMPACT_FINDING_PROMPT_VERSION, *_CALCULATION_FINDING_PROMPTS)
 _FINDING_PROMPT_VERSIONS = (EXPLICIT_VALUE_FINDING_PROMPT_VERSION, *_FOCUSED_FINDING_PROMPTS)
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
@@ -64,9 +67,15 @@ def finding_source_ranges(checks):
     return {index for check in checks for index in check.get("evidence_ranges", check["ranges"])}
 
 
-def finding_prompt_version(policy, *, calculation_feedback=False):
+def valid_calculation_assignment_bytes(value):
+    return type(value) is int and 0 <= value <= MAX_EXCERPT_BYTES
+
+
+def finding_prompt_version(policy, *, calculation_feedback=False, assignment_bytes=0):
     if any(check.get("allow_calculation") is True for check in policy["checks"]):
-        return CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION if calculation_feedback else CALCULATION_FINDING_PROMPT_VERSION
+        if calculation_feedback:
+            return CALCULATION_CONTEXT_FINDING_PROMPT_VERSION if assignment_bytes else CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION
+        return CALCULATION_FINDING_PROMPT_VERSION
     return FINDING_PROMPT_VERSION
 
 
@@ -100,7 +109,7 @@ def validate_member_findings(value, reads, *, admitted=False):
             continue
         optional = {"allow_surrounding_prose", "expand_literal_citations", "synthesis_excerpt_bytes", "require_opening_read"}
         if admitted:
-            optional.add("prompt_version")
+            optional.update(("prompt_version", "correction_assignment_bytes"))
         if (not isinstance(policy, dict) or policy.keys() - optional != {"checks", "correction_excerpt_bytes"}
                 or type(policy.get("allow_surrounding_prose", False)) is not bool
                 or type(policy.get("expand_literal_citations", False)) is not bool
@@ -111,6 +120,11 @@ def validate_member_findings(value, reads, *, admitted=False):
         if "prompt_version" in policy and (type(policy["prompt_version"]) is not int
                                           or policy["prompt_version"] not in _FINDING_PROMPT_VERSIONS):
             raise ValueError("Unsupported saved finding prompt version")
+        contextual = policy.get("prompt_version") == CALCULATION_CONTEXT_FINDING_PROMPT_VERSION
+        assignment_bytes = policy.get("correction_assignment_bytes", 0)
+        if (not valid_calculation_assignment_bytes(assignment_bytes)
+                or contextual != ("correction_assignment_bytes" in policy) or contextual and not assignment_bytes):
+            raise ValueError("The saved calculation prompt requires its bounded assignment byte limit")
         if (type(budget := policy.get("synthesis_excerpt_bytes", 0)) is not int
                 or not 0 <= budget <= MAX_EXCERPT_BYTES):
             raise ValueError("synthesis_excerpt_bytes must be a bounded nonnegative byte count")
@@ -243,7 +257,7 @@ def valid_accepted_findings(rows, policy, ranges):
     return True
 
 
-def finding_prompt(policy, ranges, review=None, *, completion_required=True, retained_ids=()):
+def finding_prompt(policy, ranges, review=None, *, completion_required=True, retained_ids=(), assignment=""):
     """Render a reproducible instruction from the original policy and sealed correction."""
     focused = review is not None and policy.get("prompt_version") in _FOCUSED_FINDING_PROMPTS
     retained = (set(retained_ids) | {row["id"] for row in review["findings"] if "issue" not in row}) if focused else set()
@@ -254,7 +268,7 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
              for index, row in enumerate(ranges, 1) if not focused or index in active_ranges]
     typed_checks = any("expected_value" in check for check in checks)
     allows_calculation = focused and any(check.get("allow_calculation") for check in checks)
-    calculation_feedback = allows_calculation and policy.get("prompt_version") == CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION
+    calculation_feedback = allows_calculation and policy.get("prompt_version") in _CALCULATION_FEEDBACK_PROMPTS
     requires_value = typed_checks or any("literal" in check for check in checks)
     explicit_value = requires_value and policy.get("prompt_version") in _FINDING_PROMPT_VERSIONS
     citation_literal = any("citation_literal" in check for check in checks)
@@ -299,6 +313,14 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
         "Required source ranges: " + _dump(scope),
         "Checks to answer:",
     ]
+    if allows_calculation and assignment and (assignment_bytes := policy.get("correction_assignment_bytes")):
+        from wairu.sessions.headless_compaction import worker_assignment_guidance
+
+        guidance = worker_assignment_guidance(None, assignment)
+        if len(guidance.encode("utf-8")) <= assignment_bytes:
+            lines.insert(1, guidance)
+        else:
+            lines.insert(1, "The original worker assignment exceeds the configured correction byte limit.")
     for check in checks:
         ranges_text = ", ".join(map(str, check["ranges"]))
         statement = f'- {check["id"]}: {check["question"]} Allowed citation ranges are {ranges_text}.'
@@ -438,7 +460,7 @@ def finding_repair_guidance(policy, report, response):
 
 def _calculation_conflict_guidance(policy, report, response):
     """Explain conflicts using only numbers derived from the worker's preceding reply."""
-    if (policy.get("prompt_version") != CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION
+    if (policy.get("prompt_version") not in _CALCULATION_FEEDBACK_PROMPTS
             or report.get("response_sha256") != sha256(response.encode()).hexdigest()):
         return ""
     rejected = {row["id"] for row in report["findings"] if row.get("issue") == "calculation_value_mismatch"

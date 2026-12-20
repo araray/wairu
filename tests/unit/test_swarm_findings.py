@@ -9,6 +9,7 @@ import pytest
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_findings import (
+    CALCULATION_CONTEXT_FINDING_PROMPT_VERSION,
     CALCULATION_FEEDBACK_FINDING_PROMPT_VERSION,
     CALCULATION_FINDING_PROMPT_VERSION,
     EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
@@ -633,6 +634,33 @@ def test_calculation_feedback_explains_only_values_from_the_bound_reply():
     verified = check_findings_from_rows(policy, _RANGES, available, corrected)
     assert valid_finding_report(verified, policy, corrected) and findings_pass(verified)
     assert verified["findings"][0]["checked_value"] == 108
+
+
+def test_arithmetic_correction_carries_the_complete_assignment_within_its_saved_byte_limit():
+    check = {"id": "limit", "question": "Compute the limit.", "ranges": [2],
+             "expected_value": 108, "evidence_ranges": [1, 2], "allow_calculation": True}
+    inputs = {**_POLICY, "checks": [check]}
+    assignment = "Round up for the last crate. Keep the stated minimum. Référence locale."
+    exact_bytes = len(f"Original worker assignment:\n{assignment}".encode())
+    legacy = {**inputs, "prompt_version": finding_prompt_version(inputs, calculation_feedback=True)}
+    policy = {**inputs, "correction_assignment_bytes": exact_bytes,
+              "prompt_version": finding_prompt_version(inputs, calculation_feedback=True, assignment_bytes=exact_bytes)}
+    assert policy["prompt_version"] == CALCULATION_CONTEXT_FINDING_PROMPT_VERSION
+    assert validate_member_findings([policy], [_RANGES], admitted=True) == [policy]
+    with pytest.raises(ValueError, match="assignment byte limit"):
+        validate_member_findings([{**policy, "correction_assignment_bytes": 0}], [_RANGES], admitted=True)
+    with pytest.raises(ValueError, match="assignment byte limit"):
+        validate_member_findings([{**policy, "prompt_version": legacy["prompt_version"]}], [_RANGES], admitted=True)
+
+    review = _review([{"id": "limit", "issue": "calculation_value_mismatch"}])
+    prompt = finding_prompt(policy, _RANGES, review, assignment=assignment)
+    assert f"Original worker assignment:\n{assignment}" in prompt
+    assert assignment not in finding_prompt(legacy, _RANGES, review, assignment=assignment)
+    assert assignment not in finding_prompt(policy, _RANGES, assignment=assignment)
+    limited = finding_prompt({**policy, "correction_assignment_bytes": exact_bytes - 1},
+                             _RANGES, review, assignment=assignment)
+    assert "exceeds the configured correction byte limit" in limited
+    assert "Round up" not in limited and "Référence" not in limited
 
 
 def test_headless_finding_report_projects_counts_without_copying_findings():

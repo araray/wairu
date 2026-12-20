@@ -3444,6 +3444,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
     value_issue = "expected_value_mismatch" if computed else "literal_not_verified"
     if calculated:
         value_issue = "calculation_value_mismatch"
+    assignment = "Check the viewer's reported defaults. Apply the adjustment from the configuration."
     workspace = tmp_path / "work"
     workspace.mkdir()
     source = workspace / "api.txt"
@@ -3521,6 +3522,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                     assert 'provide exactly one of "calculation" and "value"' in query
                     assert ('Previous calculation conflicts: '
                             '[{"calculation_evaluated_to":109,"id":"default","submitted_value":50}]') in query
+                    assert f"Original worker assignment:\n{assignment}" in query
                     result[0].pop("value")
                     result[0].update(calculation="100 + 8", claim="The default plus the configured adjustment")
             report = json.dumps({"findings": result})
@@ -3569,7 +3571,7 @@ main()
             ledger = BudgetLedger(journal, str(workspace))
             budget_id = ledger.create(1_000_000_000, 320)
             budget = ["--budget", budget_id]
-        launch = [*common, "run", "--task", "Check the viewer's reported defaults", "--model",
+        launch = [*common, "run", "--task", assignment, "--model",
                   f"deepseek:{replacement.MODEL}", "--findings", str(contract),
                   "--require-workspace-read", "api.txt:1-1", "--require-workspace-read", "api.txt:2-2",
                   *(["--require-workspace-read", "api.txt:3-3"] if cross_source else []),
@@ -3619,7 +3621,8 @@ main()
             if calculated:
                 config = Path(flags[1])
                 config.write_text(config.read_text().replace(
-                    "[wairu.protocol]\n", "[wairu.protocol]\nworker_findings_calculation_feedback=false\n",
+                    "[wairu.protocol]\n", "[wairu.protocol]\nworker_findings_calculation_feedback=false\n"
+                    "worker_findings_calculation_assignment_bytes=0\n",
                 ))
             if repair_cut:
                 if cross_source and not offline_stop:

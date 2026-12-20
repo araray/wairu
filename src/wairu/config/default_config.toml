@@ -506,6 +506,7 @@ interactive_native_response_repair = false
 # worker_retry_unsent_once = true  # retry one direct buffered worker request when the transport proves it never sent
 # required_read_tool_opening = true  # start eligible buffered vLLM finding assignments with the numbered reader
 # worker_findings_calculation_feedback = true  # show evaluated conflicts during checked arithmetic corrections
+# worker_findings_calculation_assignment_bytes = 4096  # retain the complete assignment within this limit; 0 disables it
 # required_read_tool_opening_batch = true  # group 2–4 required ranges when read_file_ranges is admitted
 # required_read_page_defaults = true      # fill omitted native numbered page bounds from a checked worker's admitted range
 # required_read_tool_repair = true  # require the numbered reader on the first request of a buffered vLLM evidence repair

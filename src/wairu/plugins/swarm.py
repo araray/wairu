@@ -2018,7 +2018,14 @@ class LocalSwarm:
                 from wairu.sessions.council_sources import passage_type
                 from wairu.sessions.findings_source_guidance import DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES
                 from wairu.sessions.swarm_evidence import align_member_evidence
-                from wairu.sessions.swarm_findings import finding_prompt_version, validate_member_findings
+                from wairu.sessions.swarm_findings import (
+                    CALCULATION_CONTEXT_FINDING_PROMPT_VERSION,
+                    DEFAULT_CALCULATION_ASSIGNMENT_BYTES,
+                    MAX_EXCERPT_BYTES,
+                    finding_prompt_version,
+                    valid_calculation_assignment_bytes,
+                    validate_member_findings,
+                )
 
                 if (not _operator_submission or not _operator_submission.requires_findings
                         or tower_launch or _operator_submission.worktrees or member_worktrees is not _OMITTED):
@@ -2034,13 +2041,25 @@ class LocalSwarm:
                 calculation_feedback = protocol.get("worker_findings_calculation_feedback", True)
                 if type(calculation_feedback) is not bool:
                     raise ValueError("wairu.protocol.worker_findings_calculation_feedback must be a boolean")
-                member_required_findings = [
-                    {"expand_literal_citations": True, "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
-                     "require_opening_read": opening_read,
-                     **policy, "prompt_version": finding_prompt_version(policy, calculation_feedback=calculation_feedback)}
-                    if policy is not None else None
-                    for policy in member_required_findings
-                ]
+                assignment_bytes = protocol.get("worker_findings_calculation_assignment_bytes", DEFAULT_CALCULATION_ASSIGNMENT_BYTES)
+                if not valid_calculation_assignment_bytes(assignment_bytes):
+                    raise ValueError("wairu.protocol.worker_findings_calculation_assignment_bytes must be an integer "
+                                     f"from 0 to {MAX_EXCERPT_BYTES}")
+                admitted_findings = []
+                for policy in member_required_findings:
+                    if policy is None:
+                        admitted_findings.append(None)
+                        continue
+                    version = finding_prompt_version(
+                        policy, calculation_feedback=calculation_feedback, assignment_bytes=assignment_bytes,
+                    )
+                    admitted = {"expand_literal_citations": True,
+                                "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
+                                "require_opening_read": opening_read, **policy, "prompt_version": version}
+                    if version == CALCULATION_CONTEXT_FINDING_PROMPT_VERSION:
+                        admitted["correction_assignment_bytes"] = assignment_bytes
+                    admitted_findings.append(admitted)
+                member_required_findings = admitted_findings
                 passage_type()
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
