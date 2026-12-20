@@ -7219,6 +7219,8 @@ class ToolDispatcher:
                     runtime_digest, prepared_options.get("provider") or self._provider,
                     prepared_options.get("model") or self._model, prepared_options.get("tools"), tool_inventory, sources,
                 )
+            if receipts.exit_after_reply:
+                raise UnsettledTurn("quit_before_next_reply", "Resume this recorded turn to request another model reply.")
             try:
                 await receipts.add(
                     "attempt.started", attempt, step=step,

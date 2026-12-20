@@ -1,6 +1,7 @@
 """Inspect a live budgeted turn through its installed AVUI terminal."""
 
 import json
+import os
 import shlex
 import signal
 import subprocess
@@ -513,7 +514,12 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
     assert private.encode() not in log.read_bytes()
 
 
-def test_avui_quit_waits_for_a_final_answer_being_recorded(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("boundary", "mode"), [
+    ("attempt.settled", "drain"), ("turn.closed", "drain"), ("attempt.settled", "force"),
+    ("attempt.settled", "timeout"), ("attempt.settled", "tools"), ("attempt.settled", "disabled"),
+    ("attempt.settled", "redraft"),
+])
+def test_avui_quit_waits_for_a_final_answer_being_recorded(tmp_path, monkeypatch, boundary, mode):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -530,11 +536,12 @@ from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
 
 write = CodingReceipts.add
+boundary = sys.argv.pop(1)
 started = Path(sys.argv.pop(1))
 ready = Path(sys.argv.pop(1))
 
 async def wait_to_write(self, kind, key, **body):
-    if kind == 'turn.closed':
+    if kind == boundary:
         started.write_text(self.id)
         while not ready.exists():
             await asyncio.sleep(.01)
@@ -545,12 +552,31 @@ main()
 """
     started, ready = tmp_path / "sealing", tmp_path / "allow-seal"
     model = Script()
+    if mode == "redraft":
+        completion = fixture.completion
+
+        def clipped_answer(body, answer, **kwargs):
+            content_type, payload = completion(body, answer, **kwargs)
+            return content_type, payload.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+
+        monkeypatch.setattr(fixture, "completion", clipped_answer)
     with fixture.serve(model) as endpoint:
-        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        if mode in {"timeout", "disabled", "redraft"}:
+            profile = Path(flags[1])
+            settings = {
+                "timeout": "[wairu.interactive]\nquit_reply_grace_seconds=0.75",
+                "disabled": "[wairu.interactive]\nquit_reply_grace_seconds=0",
+                "redraft": "stream_tools=true\nmax_output_tokens=128",
+            }
+            with profile.open("a") as file:
+                file.write(settings[mode] + "\n")
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
-        command = [sys.executable, "-B", "-c", host, str(started), str(ready), "--config", str(tmp_path / "wairu.toml"),
+        command = [sys.executable, "-B", "-c", host, boundary, str(started), str(ready), *flags[:2],
                    "run", "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner",
-                   "--record-turns", "--tui-backend", "avui"]
+                   "--record-turns", "--tui-backend", "avui", "--max-tool-rounds", "3" if mode == "tools" else "0"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         with Peer(command, env, tmp_path, 45, tmp_path / "quitting.log") as peer:
             peer.terminal(b"Enter sends")
@@ -558,17 +584,29 @@ main()
             peer.terminal(b"Wairu route verified.")
             deadline = time.monotonic() + 5
             while not started.is_file():
-                assert time.monotonic() < deadline, "The reply did not reach its local close write"
+                assert time.monotonic() < deadline, f"The reply did not reach {boundary}"
                 time.sleep(.02)
             turn = CodingReceipts(journal, str(tmp_path), started.read_text(), parent="owner")
             peer.send(b"/quit\r")
-            peer.terminal(b"Saving the completed turn")
-            turn.load()
-            assert turn.closed is None and peer.process.poll() is None
-            ready.touch()
+            if mode not in {"tools", "disabled"}:
+                label = b"Saving the completed turn" if boundary == "turn.closed" else b"Waiting for the final reply"
+                peer.terminal(label)
+                turn.load()
+                assert turn.closed is None and peer.process.poll() is None
+                if mode == "force":
+                    peer.send(b"/quit\r")
+                elif mode != "timeout":
+                    ready.touch()
             assert peer.process.wait(timeout=10) == 0
         turn.load()
-        assert turn.closed["response"] == "Wairu route verified."
+        if mode == "drain":
+            assert turn.closed["response"] == "Wairu route verified."
+        else:
+            assert turn.closed is None
+            if mode == "redraft":
+                assert turn.inflight is None and turn.final_redraft[0] == 1
+            else:
+                assert turn.inflight == 0
     assert len(model.requests) == 1 and not model.failures
 
 

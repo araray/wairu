@@ -2775,6 +2775,11 @@ class REPLSession:
         profile = self._wairu_config_section("interactive").get("trace_capture")
         return profile if profile in ("metadata", "http", "context") else "off"
 
+    @property
+    def quit_reply_grace_seconds(self) -> float:
+        seconds = self._wairu_config_section("interactive").get("quit_reply_grace_seconds", 2.0)
+        return float(seconds) if type(seconds) in (int, float) and 0 <= seconds <= threading.TIMEOUT_MAX else 2.0
+
     def trace_capture_status(self) -> str:
         """Describe capture for the next turn in this terminal."""
         if not self._trace_capture_supported():

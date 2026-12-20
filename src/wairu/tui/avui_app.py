@@ -1536,17 +1536,28 @@ class WairuAvui:
                 self.app.stop(reason="exit requested again")
             return
         owner, target = self.turn, self._recorded_turn
-        sealing = (target is not None and target.owner is owner
-                   and (target.receipts.sealing_reply or target.receipts.closed is not None))
-        if owner is None or owner.done() or not (after_turn or sealing):
+        owns_recording = target is not None and target.owner is owner
+        sealing = owns_recording and (target.receipts.sealing_reply or target.receipts.closed is not None)
+        request = self._model_request
+        visible_answer = (
+            owns_recording and self.streaming_block is not None and request is not None
+            and request.first_visible_ms is not None
+            and (attempt := target.receipts.provider_attempt or {}).get("sequence") == request.sequence
+            and attempt.get("tool_inventory", {}).get("counts", {}).get("requested") == 0
+        )
+        grace = getattr(self.session, "quit_reply_grace_seconds", 2.0)
+        if owner is None or owner.done() or not (after_turn or (grace and (sealing or visible_answer))):
             self.app.stop(reason="operator quit")
             return
-        if sealing and not after_turn:
+        if not after_turn:
             target.receipts.exit_after_reply = True
         self._closing = True
-        message = "Quitting after the current turn" if after_turn else "Saving the completed turn"
+        if after_turn:
+            message = "Quitting after the current turn"
+        else:
+            message = "Saving the completed turn" if sealing else "Waiting for the final reply"
         self.notices.announce(f"{message} · /quit exits now")
-        self._quit_wait = asyncio.create_task(self._exit_when_settled(owner, timeout=None if after_turn else 2.0))
+        self._quit_wait = asyncio.create_task(self._exit_when_settled(owner, timeout=None if after_turn else grace))
 
     async def _exit_when_settled(self, owner, *, timeout):
         await asyncio.wait({owner}, timeout=timeout)

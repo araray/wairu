@@ -61,6 +61,8 @@ tui = false
 record_turns = false
 # Provider trace capture for recorded turns: "off", "metadata", or "http".
 trace_capture = "off"
+# AVUI can finish saving an already visible tools-disabled reply for this long on /quit.
+# quit_reply_grace_seconds = 2.0
 
 # Extra attempts to read a confirmed peer receipt after a temporary host error.
 peer_receipt_retries = 2
