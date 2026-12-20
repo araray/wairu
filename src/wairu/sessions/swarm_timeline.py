@@ -480,6 +480,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     deliveries = {}
     draft_checks = {}
     draft_repairs = {}
+    draft_completion_at = None
     limit_reasons = {}
     reverted_edits = []
     findings = {}
@@ -493,7 +494,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     inherited_instructions = 0
 
     def bound_rows():
-        nonlocal previous_cut, legacy_roster, inherited_instructions, finding_carry
+        nonlocal previous_cut, legacy_roster, inherited_instructions, finding_carry, draft_completion_at
         for row in rows:
             if row["kind"] == "turn.opened" and isinstance(selection := row["body"].get("inherited_operator_instructions"), list):
                 inherited_instructions = len(selection)
@@ -542,6 +543,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 }
             if row["kind"] == "turn.closed" and row["body"].get("required_edit_reverted") is True:
                 reverted_edits.append(row["seq"])
+            if row["kind"] == "turn.closed" and "verified_draft_completion" in row["body"]:
+                draft_completion_at = row["seq"]
             if (worker.engine is not None and row["kind"] == "turn.closed"
                     and valid_darwin_limit_reason(reason := row["body"].get("darwin_limit_reason"))):
                 limit_reasons[row["seq"]] = reason
@@ -683,6 +686,12 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entries[sequence]["output_truncated"] = True
     for sequence, report in findings.items():
         entries[sequence]["required_findings"] = report
+    if draft_completion_at is not None:
+        generation = max(g for (ordinal, g), start in starts.items()
+                         if ordinal == worker.member and start["origin"] == worker.origin)
+        replayed = replay_worker_turn(worker, worker_turn.iteration, manifest, generation)
+        replayed.load_in(db, through=draft_completion_at)
+        entries[draft_completion_at]["verified_draft_completion"] = replayed.closed["verified_draft_completion"]
     if finding_carry is not None:
         entries[1]["finding_carry"] = finding_carry
     for sequence in reverted_edits:
@@ -1209,6 +1218,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + "  Native tool allowance exhausted · report from settled evidence"
     if reason := entry.get("darwin_limit_reason"):
         details += ("\n" if details else "") + f"  Hosted finalization · {reason.replace('_', ' ')}"
+    if proof := entry.get("verified_draft_completion"):
+        details += ("\n" if details else "") + f"  Completed from passing draft check · {proof['check']} · edit #{proof['edit_receipt']}"
     if budget := entry.get("darwin_budget"):
         details += ("\n" if details else "") + (
             f"  Allowance at dispatch · {budget['tool_positions']} tool positions · "

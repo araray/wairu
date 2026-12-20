@@ -780,6 +780,7 @@ reserve_edit_tool_positions = 1  # Protect native calls for a required edit. Zer
 narrow_edit_corrections = true  # Show only admitted editors when no inspection positions remain.
 scope_reserved_edit_decisions = false  # Hide inspections before a decision when only reserved edit positions remain.
 correct_reserved_edit_proposals = false  # Correct an unchanged patch or text-only close within a scoped reserved decision.
+complete_verified_draft = false  # Let a passing named check complete a required edit after an unmarked worker report.
 edit_correction_excerpt_chars = 0  # Include one complete verified source window with an edit-only decision when positive.
 edit_correction_probe_bytes = 262144  # Max on-disk file size for checking the window's revision.
 max_iterations = 6

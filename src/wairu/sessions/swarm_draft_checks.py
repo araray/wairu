@@ -11,7 +11,7 @@ from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, _is_contention, contract_digest
 from wairu.sessions.required_edits import native_edit_images
-from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
+from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION, worker_completion, worker_escalation
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
@@ -384,6 +384,36 @@ def checked_draft_for_summary(turn, *, db=None):
 def checked_summary_pin(draft):
     evidence = draft["evidence"]
     return {key: evidence[key] for key in ("run", "check", "draft_commit", "state")}
+
+
+def draft_completion_proof(turn, response, *, db=None, confirm_checkout=False):
+    """Bind an unmarked worker report to the passing check of its admitted edit."""
+    worker = turn.worker
+    if (not (worker.engine or {}).get("complete_verified_draft") or worker.draft_check is None
+            or worker.required_reads or worker.finding_policy is not None
+            or not isinstance(response, str) or not response.strip()
+            or worker_completion(response) is not None or worker_escalation(response) is not None):
+        return None
+    draft = checked_draft_for_summary(turn, db=db)
+    if draft is None:
+        return None
+    checkpoint, check = draft["checkpoint"], draft["evidence"]
+    if confirm_checkout:
+        checkout = worker.checkout
+        if checkout is None:
+            return None
+        baseline = checkout.edit_baseline or checkout.binding.get("checkpoint")
+        if baseline is None or checkpoint == baseline:
+            return None
+        if paths := checkout.required_edit_paths:
+            from wairu.sessions.swarm_required_paths import checked_worker_path_edits
+
+            path_checkpoint, paths_report = checked_worker_path_edits(worker, paths, turn.iteration + 1)
+            if path_checkpoint != checkpoint or paths_report["missing"]:
+                return None
+        require_draft_checkpoint(checkout, checkpoint, check)
+    return {**checked_summary_pin(draft), "edit_receipt": draft["edit_receipt"],
+            "checkpoint_sha256": contract_digest(checkpoint)}
 
 
 def checked_summary_prompt(check):

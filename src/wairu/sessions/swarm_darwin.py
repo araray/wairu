@@ -175,7 +175,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
-        "max_draft_repair_turns", "show_spend_availability",
+        "complete_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
         LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY,
@@ -274,6 +274,7 @@ def read_darwin_binding(binding):
         or ("correct_reserved_edit_proposals" in binding and (
             binding["correct_reserved_edit_proposals"] is not True or not binding.get("scope_reserved_edit_decisions")
         ))
+        or ("complete_verified_draft" in binding and binding["complete_verified_draft"] is not True)
         or ("edit_correction_evidence" in binding and (
             not (binding.get("narrow_edit_corrections") or binding.get("scope_reserved_edit_decisions"))
             or not _valid_edit_correction_evidence(binding["edit_correction_evidence"])
@@ -336,6 +337,8 @@ def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations)
         engine["apply_edit_tool_reserve"] = True
     if not required_edit:
         engine.pop("correct_reserved_edit_proposals", None)
+    if not (checked and required_edit):
+        engine.pop("complete_verified_draft", None)
     return engine
 
 
@@ -442,6 +445,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     correct_reserved = config.get("correct_reserved_edit_proposals", False)
     if type(correct_reserved) is not bool:
         raise ValueError("Set wairu.swarm_darwin.correct_reserved_edit_proposals to true or false")
+    complete_verified = config.get("complete_verified_draft", False)
+    if type(complete_verified) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.complete_verified_draft to true or false")
     edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
     edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
     if (
@@ -591,6 +597,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
+        **({"complete_verified_draft": True} if complete_verified else {}),
         **reserve,
         **evidence,
     })

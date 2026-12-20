@@ -2501,6 +2501,7 @@ class ToolTurnResult:
     read_evidence: dict[str, Any] | None = None
     finding_evidence: dict[str, Any] | None = None
     draft_repair: dict[str, Any] | None = None
+    verified_draft_completion: dict[str, Any] | None = None
     focus_draft_repair: bool = False
     required_edit_reverted: bool = False
     checked_summary_finish: str | None = None

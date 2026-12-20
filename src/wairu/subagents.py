@@ -58,6 +58,7 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.signals import (
     strip_worker_control_tokens,
+    token_regex,
     worker_can_continue_after_hosted_limit,
     worker_can_continue_after_tool_limit,
     worker_escalation,
@@ -989,6 +990,8 @@ class SubagentRunner:
                     result.terminal_output_pin = worker_output
                 break
             completion = finding_completion(text, finding_policy)
+            if turn.verified_draft_completion:
+                completion = token_regex(_COMPLETE_MARKER).sub("", text).strip()
             summary_retried = turn.checked_summary_finish is not None
             final_answer = turn.checked_summary_finish in (None, "stop")
             complete = completion is not None and final_answer
@@ -1347,6 +1350,7 @@ class SubagentRunner:
                         focus_draft_repair=bool(repair and receipts.opened.get("focus_failed_draft")),
                         required_edit_reverted=receipts.closed.get("required_edit_reverted", False),
                         checked_summary_finish=receipts.checked_summary_finish,
+                        verified_draft_completion=receipts.closed.get("verified_draft_completion"),
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
                         darwin_limit_reason=receipts.closed.get("darwin_limit_reason"),
                     ), receipts.closed["output_pin"], receipts.opened, path_images())
@@ -1540,6 +1544,14 @@ class SubagentRunner:
                         logger.debug("Required edit checkpoint unavailable (%s)", type(exc).__name__)
                 if self._cutoff is not None:
                     self._cutoff.begin_local_close()
+                if (not complete and not (result.output_truncated or result.tool_stop or result.draft_repair
+                                          or result.required_edit_reverted or result.darwin_host_handoff)
+                        and (self._recorded_worker.engine or {}).get("complete_verified_draft")):
+                    from wairu.sessions.swarm_draft_checks import draft_completion_proof
+
+                    result.verified_draft_completion = await asyncio.to_thread(
+                        draft_completion_proof, receipts, result.response_text, confirm_checkout=True,
+                    )
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
                                    **({"output_truncated": True} if result.output_truncated else {}),
@@ -1550,6 +1562,7 @@ class SubagentRunner:
                                       if result.darwin_limit_reason else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"required_edit_reverted": True} if result.required_edit_reverted else {}),
+                                   **({"verified_draft_completion": proof} if (proof := result.verified_draft_completion) else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))
                 result.boundary_argument_issue = receipts.boundary_argument_issue()

@@ -877,6 +877,8 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def load_in(self, db, *, through=None):
         super().load_in(db, through=through)
+        if self.closed is not None:
+            self._check_verified_draft_completion(db, self.closed)
         if self.review_invalidation is None:
             return
         row = db.execute(
@@ -888,6 +890,16 @@ class RecordedWorkerTurn(CodingReceipts):
         review = json.loads(row["body"]).get("parent_effect", {}).get("review") if row else None
         if not review or self.review_invalidation != review["files"][self.worker.member - 1]:
             raise ValueError("The invalidated read differs from the original workflow approval")
+
+    def _check_verified_draft_completion(self, db, body):
+        if "verified_draft_completion" not in body:
+            return
+        from wairu.sessions.swarm_draft_checks import draft_completion_proof
+
+        if ({"output_truncated", "tool_stop", "draft_repair", "required_edit_reverted", "darwin_host_handoff"} & body.keys()
+                or (proof := draft_completion_proof(self, body["response"], db=db)) is None
+                or body["verified_draft_completion"] != proof):
+            raise ValueError("The worker's completion does not match its passing draft receipt")
 
     def _last_numbered_review_read(self):
         for step, proposal in reversed(self.steps.items()):
@@ -1804,6 +1816,7 @@ class RecordedWorkerTurn(CodingReceipts):
             if kind == "turn.closed" and "read_evidence" in body and body["read_evidence"] != self._read_evidence_in(db):
                 raise JournalConflict("Required read evidence changed before worker settlement")
             if kind == "turn.closed":
+                self._check_verified_draft_completion(db, body)
                 self._validate_finding_close(body)
                 if ("finding_evidence" in body
                         and body["finding_evidence"] != self._finding_evidence_in(db, body["response"])):

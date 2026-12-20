@@ -999,6 +999,130 @@ main()
     assert [row["status"] for row in rejected] == (["required_edit_pending"] if correct else [])
 
 
+@pytest.mark.parametrize("scenario", ["resume", "stale-draft", "blocker", "missing-path", "failed-check"])
+def test_darwin_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path, scenario):
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu")
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    source = b"state=pending\n"
+    (origin / "assigned.txt").write_bytes(source)
+    (origin / "neighbour.txt").write_text("unchanged\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    check = tmp_path / "checks.toml"
+    ran = tmp_path / "verifier-runs.txt"
+    expected = "state=other\n" if scenario == "failed-check" else "state=done\n"
+    script = (f"from pathlib import Path\nwith Path({str(ran)!r}).open('a') as log: print('ran', file=log)\n"
+              f"assert Path('assigned.txt').read_text() == {expected!r}\n")
+    check.write_text('version=1\n[[checks]]\nname="state-check"\ntimeout_seconds=10\nargv='
+                     + json.dumps([sys.executable, "-B", "-c", script]) + "\n")
+    cut_after_close = scenario in {"resume", "stale-draft"}
+    report = "I updated the assigned file."
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            if phase == 1:
+                return "read-assignment", "read_file_lines", {"path": "assigned.txt"}
+            if phase == 2:
+                return "edit-assignment", "patch_file", {
+                    "path": "assigned.txt", "old_string": "pending", "new_string": "done",
+                    "expected_revision": byte_revision(source),
+                }
+            assert phase == 3 and not wire.get("tools")
+            if scenario == "blocker":
+                return "Final Answer: The edit passed the check.\n\nNEEDS_ESCALATION: The owner must resolve a remaining requirement."
+            return "Final Answer: " + report
+
+    model = Writer()
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+save = RecordedWorkerTurn.add
+async def cut(self, kind, key, **extra):
+    result = await save(self, kind, key, **extra)
+    if kind == 'turn.closed' and extra.get('verified_draft_completion'):
+        os._exit(76)
+    return result
+
+RecordedWorkerTurn.add = cut
+main()
+"""]
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config_file = Path(flags[1])
+        config = config_file.read_text() + (
+            f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+            "\n[wairu.swarm_darwin]\nplanning_mode=\"on_failure\"\nreflection_mode=\"on_failure\"\n"
+            "max_tool_attempts=2\nfinalize_on_tool_limit=true\ncontinue_after_limit=false\n"
+            "max_draft_repair_turns=0\ncomplete_verified_draft=true\n"
+        )
+        if scenario in {"missing-path", "failed-check"}:
+            config += "\n[wairu.subagents]\nmax_iterations_per_child=1\n"
+        config_file.write_text(config)
+
+        def command(*args, expected=0):
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 65)
+            assert not expired and code == expected, (model.failures, out, err)
+            return json.loads(out)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt",
+                             "--owns", "neighbour.txt", "--verifier-profile", str(check))
+        launch = ["swarm", "run", "--task", "Update and verify the assigned state", "--worktree", f"1={assignment['assignment']}",
+                  "--member-engine", "1=darwin", "--model", f"deepseek:{fixture.MODEL}", "--require-edit", "1",
+                  "--require-edit-path", "1=assigned.txt", "--draft-check", "1=state-check"]
+        if scenario == "missing-path":
+            launch.extend(["--require-edit-path", "1=neighbour.txt"])
+        if cut_after_close:
+            code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *flags[:2], *launch], env, origin, 65)
+            assert not expired and code == 76, (model.failures, out, err)
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            [saved] = journal.streams(str(origin), "swarm")
+            config_file.write_text(config.replace("complete_verified_draft=true", "complete_verified_draft=false"))
+            if scenario == "stale-draft":
+                (checkout / "assigned.txt").write_text("state=external\n")
+            result = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1",
+                             expected=1 if scenario == "stale-draft" else 0)
+        else:
+            result = command(*launch)
+        timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
+    assert not model.failures and len(model.requests) == 3
+    assert ran.read_text() == "ran\n"
+    [member] = result["members"]
+    assert (result["state"] == "completed") is (scenario == "resume"), result
+    assert (origin / "assigned.txt").read_bytes() == source
+    proofs = [row["verified_draft_completion"] for row in timeline["worker_events"] if "verified_draft_completion" in row]
+    if cut_after_close:
+        [proof] = proofs
+        assert proof["state"] == "passed" and proof["check"] == "state-check"
+    else:
+        assert not proofs
+    if scenario == "resume":
+        assert member["result"]["summary"] == report and member["result"]["iterations"] == 1
+        assert member["result"]["verified_draft"]["run"] == proof["run"]
+    if scenario == "stale-draft":
+        assert "verified_draft" not in member["result"]
+        assert member["result"]["required_edits"]["missing"] == ["assigned.txt"]
+        assert (checkout / "assigned.txt").read_text() == "state=external\n"
+    if scenario == "blocker":
+        assert member["result"]["error"] == "subagent requested escalation"
+    if scenario == "missing-path":
+        assert member["result"]["required_edits"]["missing"] == ["neighbour.txt"]
+    if scenario == "failed-check":
+        assert "failed_draft" in member["result"]
+
+
 @pytest.mark.parametrize("ending", ["ordinary", "step-limit", "unmarked-step-limit", "tool-limit", "operator-blocker",
                                      "model-claimed-limit", "inspection-only", "historical-archive", "archive-scope-withdrawn",
                                      "refreshed-iteration"])

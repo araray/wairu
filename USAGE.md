@@ -3639,6 +3639,13 @@ positive to let the worker correct an unchanged patch or a text-only reply
 before spending its edit position. An explicit `NEEDS_ESCALATION` report
 still reaches the operator. Resume preserves the original setting.
 
+Set `complete_verified_draft = true` in `[wairu.swarm_darwin]` when the
+selected draft check defines completion for a required edit. A worker can
+then finish from its passing check, confirmed edits and saved report even
+if the report omits `GOAL_COMPLETE`. Wairu still requires every named edit
+and a current checkout. `swarm timeline` shows the check and edit receipt
+that authorized completion.
+
 In `wairu swarm attach BATCH_ID`, Tab focuses the composer. Type
 `1 2 Check the old schema.` to address generation one, member two. The address
 stays in the draft as the graph refreshes. Enter submits it. The member detail
