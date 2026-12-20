@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from acp import RequestError, run_agent
+from acp.connection import StreamDirection, StreamEvent
 from acp.schema import (
     AgentCapabilities,
     AgentMessageChunk,
@@ -767,6 +768,7 @@ class WairuAcp:
         self.elicit_form = False
         self.sessions = set()
         self.loading = set()
+        self._command_setup_requests: dict[int | str | None, str | None] = {}
         self.active = {}
         self.replayed_tools = {}
         self.inbox_monitor = None
@@ -842,8 +844,30 @@ class WairuAcp:
 
     async def _command_palette(self, session_id):
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
-            AvailableCommand(name=name, description=description) for name, description in self.commands.items()
+            AvailableCommand(name=name, description=description) for name, description in sorted(self.commands.items())
         ]))
+
+    def _advertise_commands_after_setup(self, event: StreamEvent):
+        # Editors register a new session from its reply. The SDK observes the
+        # outgoing reply only after writing it, before we publish the catalog.
+        message = event.message
+        if "id" not in message or type(request_id := message["id"]) not in (int, str, type(None)):
+            return None
+        if event.direction is StreamDirection.INCOMING:
+            if message.get("method") == "session/new":
+                self._command_setup_requests[request_id] = None
+            elif message.get("method") == "session/load" and isinstance(params := message.get("params"), dict):
+                if isinstance(session_id := params.get("sessionId"), str):
+                    self._command_setup_requests[request_id] = session_id
+            return None
+        if "method" in message or request_id not in self._command_setup_requests:
+            return None
+        session_id = self._command_setup_requests.pop(request_id)
+        if isinstance(result := message.get("result"), dict):
+            session_id = session_id or result.get("sessionId")
+            if isinstance(session_id, str) and session_id in self.sessions and not self.closing:
+                return self._command_palette(session_id)
+        return None
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
         self._check_scope(cwd, additional_directories, mcp_servers)
@@ -852,7 +876,6 @@ class WairuAcp:
         if self.engine == "lite":
             await self._prime_job_notices(session_id)
         self.sessions.add(session_id)
-        await self._command_palette(session_id)
         return NewSessionResponse(session_id=session_id)
 
     async def load_session(self, cwd, session_id, mcp_servers=None, additional_directories=None, **kwargs):
@@ -909,7 +932,6 @@ class WairuAcp:
                         **({"response_schema_sha256": submission.response_schema["sha256"]}
                            if submission.response_schema is not None else {}),
                     })
-            await self._command_palette(session_id)
             self.sessions.add(session_id)
             return LoadSessionResponse(field_meta=meta or None)
         finally:
@@ -1872,7 +1894,7 @@ async def serve_acp(workspace, config, *, engine="lite", edit_handoff=False, tra
             lambda: asyncio.streams.FlowControlMixin(loop=loop), protocol_pipe,
         )
         writer = asyncio.StreamWriter(transport, protocol, None, loop)
-        await run_agent(agent, writer, reader)
+        await run_agent(agent, writer, reader, observers=[agent._advertise_commands_after_setup])
     finally:
         await agent.close()
         read_transport.close()

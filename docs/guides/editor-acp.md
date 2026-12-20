@@ -32,6 +32,10 @@ placeholders):
 - Global options such as `--config` go **before** `acp`.
 - Model, tools, and hooks come from the Wairu profile, not the editor.
 
+Open a Wairu thread and type `/` in the editor's message box to see the
+commands for that session's engine. The command list is also available
+when you reopen the thread.
+
 ## Run recorded Darwin in the editor
 
 Add `--engine darwin` after `acp` in a separate agent entry. Create a new

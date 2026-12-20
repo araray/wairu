@@ -186,7 +186,6 @@ class DarwinAcp(WairuAcp):
                 await self._replay_dialogue(bridge, turn)
                 if turn.pending and bridge.activity_position is not None:
                     self.replayed_tools[session_id] = bridge.activity_position
-            await self._command_palette(session_id)
             self.sessions.add(session_id)
             meta = {"wairu.dev/engine": self.engine}
             if turn and turn.pending:

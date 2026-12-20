@@ -271,6 +271,47 @@ async def _prompt(connection, session_id, text, *, timeout=30):
     )
 
 
+@pytest.mark.parametrize("engine", ["lite", "darwin"])
+async def test_acp_advertises_commands_after_the_session_reply(tmp_path, engine):
+    workspace = tmp_path.resolve()
+    env = {**os.environ, "HOME": str(workspace), "XDG_DATA_HOME": str(workspace / "data"),
+           "XDG_CONFIG_HOME": str(workspace / "config")}
+    recorded = []
+    advertised = asyncio.Event()
+
+    def observe(event):
+        recorded.append(event.message)
+        if event.message.get("params", {}).get("update", {}).get("sessionUpdate") == "available_commands_update":
+            advertised.set()
+
+    entry = str(Path(sys.executable).with_name("wairu"))
+    async with acp.spawn_agent_process(EditorClient(workspace), entry, "acp", "--engine", engine,
+                                       cwd=workspace, env=env, observers=[observe]) as (connection, _):
+        await _initialize(connection)
+        recorded.clear()
+        created = await asyncio.wait_for(connection.new_session(cwd=str(workspace), mcp_servers=[]), timeout=30)
+        await asyncio.wait_for(advertised.wait(), timeout=5)
+        new_wire = recorded.copy()
+
+        recorded.clear()
+        advertised.clear()
+        await asyncio.wait_for(connection.load_session(cwd=str(workspace), session_id=created.session_id,
+                                                       mcp_servers=[]), timeout=30)
+        await asyncio.wait_for(advertised.wait(), timeout=5)
+
+    for wire, method in ((new_wire, "session/new"), (recorded, "session/load")):
+        [request] = [message for message in wire if message.get("method") == method]
+        [response_index] = [index for index, message in enumerate(wire) if message.get("id") == request["id"]
+                            and "result" in message]
+        [(update_index, params)] = [(index, message["params"]) for index, message in enumerate(wire)
+                                    if message.get("params", {}).get("update", {}).get("sessionUpdate")
+                                    == "available_commands_update"]
+        assert response_index < update_index
+        assert params["sessionId"] == created.session_id
+        names = [command["name"] for command in params["update"]["availableCommands"]]
+        assert names == sorted(set(names)) and "resume" in names
+
+
 async def _wait_for_cut(work, path, *, timeout=20):
     async with asyncio.timeout(timeout):
         while not path.exists():
