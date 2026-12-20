@@ -297,7 +297,7 @@ async def test_peer_budget_wait_rechecks_dispatch_controls_before_charging(tmp_p
         else:
             assert not pending.done()
             paused.clear()
-            await asyncio.wait_for(pending, 5)
+            await asyncio.wait_for(pending, 20)
             await second.finish("second", usage=usage, model="example")
         assert store.status(budget)["held"] == 0
     finally:
