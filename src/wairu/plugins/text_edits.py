@@ -121,7 +121,6 @@ def apply_text_edits(
             errors.append(f"edit {i}: not an object")
             continue
         old = edit.get("old")
-        new = edit.get("new", "")
         if not isinstance(old, str) or not old:
             errors.append(
                 f"edit {i}: 'old' requires nonempty text already in the file. "
@@ -129,6 +128,12 @@ def apply_text_edits(
                 "with the insertion before or after it"
             )
             continue
+        # Older callers can delete with an old-only entry. An entry with other
+        # fields may contain a misspelled replacement and cannot mean deletion.
+        if "new" not in edit and edit.keys() != {"old"}:
+            errors.append(f"edit {i}: supply the replacement as 'new'. Use 'new': \"\" to delete text.")
+            continue
+        new = edit.get("new", "")
         if not isinstance(new, str):
             errors.append(f"edit {i}: replacement must be text")
             continue

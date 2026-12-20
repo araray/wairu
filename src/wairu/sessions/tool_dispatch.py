@@ -267,6 +267,7 @@ from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
     EXCLUSIVE_TOOL_REPAIR_POLICIES,
+    EXPLICIT_EDIT_REPLACEMENT_POLICIES,
     FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
     FOCUSED_ANCHOR_READ,
@@ -870,9 +871,14 @@ def _catalog_before_atomic_edits(definitions: list[Any]) -> list[Any]:
     ]
 
 
-def _with_named_edit_fields(tool):
+def _with_named_edit_fields(tool, *, explicit_replacement=False):
     if tool.name != "edit_file" or not local_edit(tool):
         return tool
+    replacement = {"type": "string", "description": "Replacement text. Use an empty string to delete."}
+    required = ["old", "new"]
+    if not explicit_replacement:
+        replacement.update(default="", description="Replacement text. Omit or leave empty to delete.")
+        required = ["old"]
     return replace(
         tool,
         description=(
@@ -890,9 +896,9 @@ def _with_named_edit_fields(tool):
                     "type": "object",
                     "properties": {
                         "old": {"type": "string", "description": "Unique, nonempty text to find."},
-                        "new": {"type": "string", "default": "", "description": "Replacement text. Omit or leave empty to delete."},
+                        "new": replacement,
                     },
-                    "required": ["old"],
+                    "required": required,
                     "additionalProperties": {"type": "string"},
                 },
             },
@@ -916,7 +922,9 @@ def _coding_builtin_defaults(tool, source, validation_policy):
     if source is None:
         tool = _with_atomic_edit_default(tool)
         if validation_policy in NAMED_EDIT_FIELDS_POLICIES:
-            tool = _with_named_edit_fields(tool)
+            tool = _with_named_edit_fields(
+                tool, explicit_replacement=validation_policy in EXPLICIT_EDIT_REPLACEMENT_POLICIES,
+            )
         if validation_policy in WORKSPACE_PATH_POLICIES:
             tool = _with_workspace_read_paths(tool)
         if (validation_policy in SHELL_WORKSPACE_PATH_POLICIES and _is_builtin_shell(tool)

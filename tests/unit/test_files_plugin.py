@@ -894,6 +894,19 @@ class TestEditFile:
         assert "errors" in result
         assert f.read_text() == "x\nx\n"
 
+    async def test_edit_file_distinguishes_a_missing_replacement_from_deletion(self, initialized_plugin, tmp_path):
+        target = tmp_path / "quote.py"
+        target.write_text("before\nkeep\n")
+        malformed = [{"old": "before\n", "new_string": "after\n"}]
+        refused = await initialized_plugin.edit_file(str(target), malformed, atomic=True)
+        assert refused["applied"] == 0 and refused["failed"] == 1
+        assert "supply the replacement as 'new'" in refused["error"]
+        assert target.read_text() == "before\nkeep\n"
+
+        deleted = await initialized_plugin.edit_file(str(target), [{"old": "before\n", "new": ""}], atomic=True)
+        assert deleted["applied"] == 1
+        assert target.read_text() == "keep\n"
+
     @pytest.mark.parametrize("atomic", [False, True])
     async def test_edit_file_mixed_success_and_ambiguity(self, initialized_plugin, tmp_path, atomic):
         f = tmp_path / "mixed.txt"

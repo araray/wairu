@@ -215,7 +215,7 @@ from wairu.sessions.tool_outcomes import (
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, TOOL_DIAGNOSIS_POLICIES,
     LIVE_SUMMARY_SOURCE_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY, SUMMARY_SOURCE_HISTORY_POLICIES,
-    WORKSPACE_SEARCH_HISTORY_POLICY, foreground_source_validation,
+    WORKSPACE_SEARCH_HISTORY_POLICY, foreground_source_validation, source_history_validation_policy,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES, TOOL_SCHEMA_STRING_RULES,
     FOREGROUND_TOOL_CUTOFF_RETRY_POLICY, OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
     REQUIRED_CHECK_TOOL_CUTOFF_RETRY_POLICY, TOOL_CUTOFF_RETRY_POLICIES,
@@ -1377,9 +1377,10 @@ class CodingReceipts(JournalWriter):
                 ).get("retire_stale_sources"))
             ):
                 raise ValueError("Invalid whole-file source history policy")
+            source_policy = source_history_validation_policy(body.get("host_tool_validation"))
             if "search_source_history" in body and (
                 body["search_source_history"] is not True or self.stream_category != "coding" or version == 1
-                or body.get("host_tool_validation") not in (
+                or source_policy not in (
                     WORKSPACE_SEARCH_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY, *SUMMARY_SOURCE_HISTORY_POLICIES,
                 )
                 or (body.get("retire_recent_sources") is not True and not (
@@ -1387,21 +1388,21 @@ class CodingReceipts(JournalWriter):
                 ).get("retire_stale_sources"))
             ):
                 raise ValueError("Invalid workspace search history policy")
-            if ("staged_search_source_history" in body or body.get("host_tool_validation") == STAGED_SEARCH_HISTORY_POLICY) and (
+            if ("staged_search_source_history" in body or source_policy == STAGED_SEARCH_HISTORY_POLICY) and (
                 body.get("staged_search_source_history") is not True or body.get("search_source_history") is not True
-                or body.get("host_tool_validation") not in (STAGED_SEARCH_HISTORY_POLICY, *SUMMARY_SOURCE_HISTORY_POLICIES)
+                or source_policy not in (STAGED_SEARCH_HISTORY_POLICY, *SUMMARY_SOURCE_HISTORY_POLICIES)
             ):
                 raise ValueError("Invalid staged workspace search policy")
-            if ("summary_source_history" in body or body.get("host_tool_validation") in SUMMARY_SOURCE_HISTORY_POLICIES) and (
-                body.get("summary_source_history") is not True or body.get("host_tool_validation") not in SUMMARY_SOURCE_HISTORY_POLICIES
+            if ("summary_source_history" in body or source_policy in SUMMARY_SOURCE_HISTORY_POLICIES) and (
+                body.get("summary_source_history") is not True or source_policy not in SUMMARY_SOURCE_HISTORY_POLICIES
                 or self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
                 or (not body.get("history_handoff") and (body.get("compaction") or {}).get("auto") != "model")
             ):
                 raise ValueError("Invalid model summary source policy")
-            if "summary_live_limits" in body or body.get("host_tool_validation") == LIVE_SUMMARY_SOURCE_HISTORY_POLICY:
+            if "summary_live_limits" in body or source_policy == LIVE_SUMMARY_SOURCE_HISTORY_POLICY:
                 from wairu.sessions.summary_live_sources import valid_live_limits
 
-                if (body.get("host_tool_validation") != LIVE_SUMMARY_SOURCE_HISTORY_POLICY
+                if (source_policy != LIVE_SUMMARY_SOURCE_HISTORY_POLICY
                         or not valid_live_limits(body.get("summary_live_limits"))):
                     raise ValueError("Invalid live model summary source policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():

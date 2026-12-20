@@ -310,7 +310,9 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
         turn_id = _command([*scope, "turn", "list"])[0]["id"]
         legacy = CodingReceipts(journal, str(root), turn_id, parent="owner")
         legacy.load()
-        assert legacy.opened["host_tool_validation"] == 36
+        from wairu.sessions.tool_outcomes import SUMMARY_SOURCE_HISTORY_POLICY, source_history_validation_policy
+
+        assert source_history_validation_policy(legacy.opened["host_tool_validation"]) == SUMMARY_SOURCE_HISTORY_POLICY
         assert "summary_source_snapshot" not in legacy.provider_attempt
 
 

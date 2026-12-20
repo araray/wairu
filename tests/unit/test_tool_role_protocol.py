@@ -910,7 +910,9 @@ async def test_native_edit_declaration_names_item_fields_and_keeps_deletion_argu
 
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.sessions.tool_dispatch import _coding_builtin_defaults, tool_argument_schema
-    from wairu.sessions.tool_outcomes import BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, NAMED_EDIT_FIELDS_POLICY
+    from wairu.sessions.tool_outcomes import (
+        BOUNDED_TOOL_PROPOSAL_REPAIR_POLICY, HOST_TOOL_VALIDATION_POLICY, NAMED_EDIT_FIELDS_POLICY,
+    )
 
     plugin = FilesPlugin()
     await plugin.initialize()
@@ -928,6 +930,14 @@ async def test_native_edit_declaration_names_item_fields_and_keeps_deletion_argu
     assert not check.is_valid({"path": "sample", "edits": [{"new": "b"}]})
     assert not check.is_valid({"edits": [{"path": "sample", "edits": [{"old": "a", "new": "b"}]}]})
     assert _coding_builtin_defaults(definition, object(), NAMED_EDIT_FIELDS_POLICY) is definition
+
+    explicit = _coding_builtin_defaults(definition, None, HOST_TOOL_VALIDATION_POLICY)
+    schema = tool_argument_schema(explicit)
+    assert schema["properties"]["edits"]["items"]["required"] == ["old", "new"]
+    check = Draft202012Validator(schema)
+    assert not check.is_valid({"path": "sample", "edits": [{"old": "a"}]})
+    assert not check.is_valid({"path": "sample", "edits": [{"old": "a", "new_string": "b"}]})
+    assert check.is_valid({"path": "sample", "edits": [{"old": "a", "new": ""}]})
 
 
 async def test_workspace_shell_guidance_is_pinned_to_local_builtin_declarations():

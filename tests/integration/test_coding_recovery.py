@@ -937,7 +937,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             if reject_case in {"fields-dictionary", "fields-legacy"}:
                 assert "properties" not in items
             else:
-                assert set(items["properties"]) == {"old", "new"} and items["required"] == ["old"]
+                assert set(items["properties"]) == {"old", "new"} and items["required"] == ["old", "new"]
                 assert '"path":"example.txt"' in edit.description
             correct = {"path": "answer.py", "edits": [{"old": "value = 1", "new": "value = 2"}]}
             if repairing:
@@ -947,6 +947,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "fields-required": "`path` is required.",
                     "fields-legacy": "Call 1 did not match the tool's argument schema.",
                     "fields-nested-edit": "`edits[0].old` is required.",
+                    "fields-replacement": "`edits[0].new` is required.",
                 }[reject_case]
                 assert expected in request
                 if reject_case == "fields-nested-edit":
@@ -958,6 +959,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     rejected = {"edits": [{"old": "value = 1", "new": "private-value-marker"}]}
                 elif reject_case == "fields-nested-edit":
                     rejected = {"edits": [{"path": "private-path-marker", "edits": correct["edits"]}]}
+                elif reject_case == "fields-replacement":
+                    rejected = {"path": "answer.py", "edits": [{"old": "value = 1", "new_string": "private-replacement"}]}
                 calls = [("invalid", rejected), ("blocked-sibling", correct)]
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": key, "type": "function", "function": {"name": "edit_file", "arguments": json.dumps(args)},
@@ -2805,7 +2808,7 @@ def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(worksp
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
-@pytest.mark.parametrize("case", ["fields-dictionary", "fields-required", "fields-legacy", "fields-nested-edit"])
+@pytest.mark.parametrize("case", ["fields-dictionary", "fields-required", "fields-legacy", "fields-nested-edit", "fields-replacement"])
 def test_named_schema_constraints_survive_edit_proposal_recovery(workspace, case):
     from base64 import b64decode
 
@@ -2831,10 +2834,13 @@ def test_named_schema_constraints_survive_edit_proposal_recovery(workspace, case
         expected = {**base, "tool": "edit_file", "violations": [{"path": ["path"], "rule": "required"}]}
     elif case == "fields-nested-edit":
         expected = {**base, "tool": "edit_file", "violations": [
+            {"path": ["edits", 0, "new"], "rule": "required"},
             {"path": ["edits", 0, "old"], "rule": "required"},
             {"path": ["edits", 0], "rule": "additional_type", "expected": "string"},
             {"path": ["path"], "rule": "required"},
         ]}
+    elif case == "fields-replacement":
+        expected = {**base, "tool": "edit_file", "violations": [{"path": ["edits", 0, "new"], "rule": "required"}]}
     assert turn.steps[0]["tool_rejection"] == {"reason": "rejected", "repair": True, "issue": expected}
     assert turn.steps[0]["calls"] == []
     assert "private-" not in json.dumps(turn.steps)
