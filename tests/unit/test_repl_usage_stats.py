@@ -1266,6 +1266,40 @@ async def test_mixed_usage_compares_closed_turns_with_matching_measurements(tmp_
     assert usage["total_coverage"] == usage["provider_reported_total_coverage"] == 1
 
 
+async def test_reopened_darwin_usage_keeps_each_token_field_and_fee_coverage(tmp_path):
+    from wairu.repl.usage_stats import format_reopened_darwin_usage
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, str(tmp_path), "usage", INTERACTIVE_DARWIN_RECORDING)
+    turn = DarwinRecording(writer)
+    route = FlyDarwinRoute("deepseek", "fixture", "0" * 64)
+    await turn.open({"prompt": "private fixture"}, route, None)
+    assert format_reopened_darwin_usage(turn) is None
+    attempts = turn.model_attempts()
+    for result in (
+        {"outcome": "completed", "prompt_tokens": 0, "completion_tokens": 5, "cost": .001},
+        {"outcome": "completed", "total_tokens": 17, "reported_cost_usd": 0},
+        {"outcome": "completed", "prompt_tokens": 2},
+        {"outcome": "interrupted"},
+    ):
+        number = await attempts.begin(route.provider, route.model, instance=route.provider, phase="think")
+        await attempts.finish(number, result)
+    await turn.complete({"response": "Done"})
+    reopened = DarwinRecording(writer)
+    reopened.load()
+    before = reopened.writer.tail
+    line = format_reopened_darwin_usage(reopened)
+    assert "in 2 (2/4 observed) / out 5 (1/4 observed)" in line
+    assert "total 22 (2/4 observed)" in line
+    assert "Estimate $0.001000 USD · 1/4 priced" in line
+    assert "Provider fees $0.000000 USD · 1/4 reported" in line
+    assert "private fixture" not in line
+    assert format_reopened_darwin_usage(reopened) == line and reopened.writer.tail == before
+
+
 async def test_darwin_native_timing_reopens_with_coverage_and_keeps_visible_text_separate(tmp_path, monkeypatch):
     from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording

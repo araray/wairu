@@ -175,23 +175,29 @@ def _request(recording, number, spending_state):
     return record
 
 
+def darwin_token_coverage(records):
+    """Count each token direction and only include fully measured totals."""
+    coverage = {"input": sum("prompt_tokens" in row for row in records),
+                "output": sum("completion_tokens" in row for row in records)}
+    totals = [attempt_total_tokens(row) for row in records
+              if "total_tokens" in row or {"prompt_tokens", "completion_tokens"} <= row.keys()]
+    coverage["total"] = len(totals)
+    return coverage, sum(totals) if totals else None
+
+
 def _summary(recording):
     records = recording.attempts.values()
     effects = Counter((row["tool"], row["state"]) for row in recording.native_effects.values())
     details = TokenDetails()
     for row in records:
         details.merge(TokenDetails.observed(row))
-    coverage = {"input": sum("prompt_tokens" in row for row in records),
-                "output": sum("completion_tokens" in row for row in records)}
-    totals = [attempt_total_tokens(row) for row in records
-              if "total_tokens" in row or {"prompt_tokens", "completion_tokens"} <= row.keys()]
-    coverage["total"] = len(totals)
+    coverage, total = darwin_token_coverage(records)
     streams = native_stream_summary(recording.native_stream_timings.values())
     return {
         "usage": recording.usage_summary(),
         "model_attempt_outcomes": dict(Counter(row["outcome"] for row in records)),
         "token_coverage": coverage,
-        "measured_total_tokens": sum(totals) if totals else None,
+        "measured_total_tokens": total,
         "token_details": {key: {"tokens": details.tokens[key], "samples": samples}
                           for key, samples in details.samples.items()},
         "cache_read_input_tokens": details.cache_read_input,

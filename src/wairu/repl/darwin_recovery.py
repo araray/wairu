@@ -655,9 +655,7 @@ def _steering_admission(cfg, ui, *, editor):
 async def resume_recorded_darwin(
     session, recording, *, retry_provider_at: int | None = None, reviewed_at: int | None = None,
 ) -> str:
-    from wairu.sessions.darwin_response import recover_unpublished_darwin_response
-    from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
-    from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
+    from wairu.repl.usage_stats import format_reopened_darwin_usage
 
     keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
     async with AsyncExitStack() as turn_scope:
@@ -673,60 +671,72 @@ async def resume_recorded_darwin(
             if latest.opening.get("editor_buffer_guard", False) is not editor:
                 raise ValueError("Resume this recorded Darwin turn from its original editor or terminal surface.")
             await turn_scope.enter_async_context(latest.writer.journal.retain_wal(enabled=keep_wal))
-        if latest.pending and latest.opening.get(SHARED_DARWIN_PAUSE) and not latest.paused:
-            if receipt := await move_darwin_pause(latest):
-                if receipt["state"] == "paused":
-                    return _paused_reply(latest)
-        if retry_provider_at is None and (authorization := latest.pending_shared_provider_retry):
-            retry_provider_at = authorization["attempt"]
-        if retry_provider_at is not None or latest.completed is None:
-            latest.assert_can_resume(retry_provider_at)
-        if latest.completed is not None:
-            return await _render(session, latest, latest.completed)
-        if not latest.paused:
-            await restore_verifier_job(latest)
+        response = await _resume_darwin_turn(session, latest, retry_provider_at)
+        if latest.completed is not None and not latest.opening.get("editor_buffer_guard"):
+            if usage := format_reopened_darwin_usage(latest):
+                session._recorded_notice(usage)
+        return response
+
+
+async def _resume_darwin_turn(session, latest, retry_provider_at):
+    from wairu.sessions.darwin_response import recover_unpublished_darwin_response
+    from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
+    from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
+
+    if latest.pending and latest.opening.get(SHARED_DARWIN_PAUSE) and not latest.paused:
+        if receipt := await move_darwin_pause(latest):
+            if receipt["state"] == "paused":
+                return _paused_reply(latest)
+    if retry_provider_at is None and (authorization := latest.pending_shared_provider_retry):
+        retry_provider_at = authorization["attempt"]
+    if retry_provider_at is not None or latest.completed is None:
+        latest.assert_can_resume(retry_provider_at)
+    if latest.completed is not None:
+        return await _render(session, latest, latest.completed)
+    if not latest.paused:
+        await restore_verifier_job(latest)
+    if latest.opening.get("verify_after_edits"):
+        await DarwinEditGate(latest).close_from_pass()
+    if (payload := latest.recover_completion()) is not None:
+        return await _finish_recovered_darwin(session, latest, payload)
+    authority_matches = latest.opening["authority"] == _authority(session)
+    if retry_provider_at is None and authority_matches:
+        terminal_check = terminal_verifier_pending(latest)
+        if terminal_check or latest.response_contract is not None and latest.final_response_snapshot() is not None:
+            moderation = session._darwin_recovery_moderation()
+            if terminal_check:
+                if (interrupted := await _resume_interactive_terminal_check(session, latest, moderation)) is not None:
+                    return interrupted
+            payload = latest.recover_completion() or await recover_unpublished_darwin_response(latest, moderation=moderation)
+            if payload is not None:
+                return await _finish_recovered_darwin(session, latest, payload)
+    await recover_retained_parent_usage(latest)
+    if session._llmcore is None:
+        raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
+    saved = FlyDarwinRoute.from_extra(latest.opening)
+    if FlyDarwinRoute.from_client(session._llmcore, saved.provider, saved.model) != saved:
+        raise ValueError("The recorded Darwin provider configuration changed. Restore the original profile.")
+    if not authority_matches:
+        raise ValueError("The recorded Darwin persona or tool policy changed. Restore the original profile.")
+    if (manager := await session._ensure_repl_darwin_manager()) is None:
+        raise ValueError("Could not start the terminal Darwin tool bridge.")
+    check = None
+    if arguments := latest.opening.get("verifier_arguments"):
+        check = DarwinCompletionCheck(arguments, test_policy=latest.verifier_test_policy)
+    if check is not None:
+        session._bind_darwin_verifier(check, manager)
+    if latest.paused:
+        await move_darwin_pause(latest, resume=True)
+        latest.assert_can_resume(retry_provider_at)
+    if pending_verifier_job(latest):
+        tool = check.bind_native_shell(session._plugin_registry.get_all_tools())
+        await restore_verifier_job(latest, shell=tool.handler.__self__, hooks=session._hook_runner)
         if latest.opening.get("verify_after_edits"):
             await DarwinEditGate(latest).close_from_pass()
         if (payload := latest.recover_completion()) is not None:
             return await _finish_recovered_darwin(session, latest, payload)
-        authority_matches = latest.opening["authority"] == _authority(session)
-        if retry_provider_at is None and authority_matches:
-            terminal_check = terminal_verifier_pending(latest)
-            if terminal_check or latest.response_contract is not None and latest.final_response_snapshot() is not None:
-                moderation = session._darwin_recovery_moderation()
-                if terminal_check:
-                    if (interrupted := await _resume_interactive_terminal_check(session, latest, moderation)) is not None:
-                        return interrupted
-                payload = latest.recover_completion() or await recover_unpublished_darwin_response(latest, moderation=moderation)
-                if payload is not None:
-                    return await _finish_recovered_darwin(session, latest, payload)
-        await recover_retained_parent_usage(latest)
-        if session._llmcore is None:
-            raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
-        saved = FlyDarwinRoute.from_extra(latest.opening)
-        if FlyDarwinRoute.from_client(session._llmcore, saved.provider, saved.model) != saved:
-            raise ValueError("The recorded Darwin provider configuration changed. Restore the original profile.")
-        if not authority_matches:
-            raise ValueError("The recorded Darwin persona or tool policy changed. Restore the original profile.")
-        if (manager := await session._ensure_repl_darwin_manager()) is None:
-            raise ValueError("Could not start the terminal Darwin tool bridge.")
-        check = None
-        if arguments := latest.opening.get("verifier_arguments"):
-            check = DarwinCompletionCheck(arguments, test_policy=latest.verifier_test_policy)
-        if check is not None:
-            session._bind_darwin_verifier(check, manager)
-        if latest.paused:
-            await move_darwin_pause(latest, resume=True)
-            latest.assert_can_resume(retry_provider_at)
-        if pending_verifier_job(latest):
-            tool = check.bind_native_shell(session._plugin_registry.get_all_tools())
-            await restore_verifier_job(latest, shell=tool.handler.__self__, hooks=session._hook_runner)
-            if latest.opening.get("verify_after_edits"):
-                await DarwinEditGate(latest).close_from_pass()
-            if (payload := latest.recover_completion()) is not None:
-                return await _finish_recovered_darwin(session, latest, payload)
-        session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")
-        return await _drive(session, manager, latest, saved, check)
+    session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")
+    return await _drive(session, manager, latest, saved, check)
 
 
 async def _resume_interactive_terminal_check(session, recording, moderation):

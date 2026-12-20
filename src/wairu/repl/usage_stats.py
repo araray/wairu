@@ -1609,6 +1609,36 @@ def _format_darwin_observation(record) -> str:
     return " · ".join(parts)
 
 
+def format_reopened_darwin_usage(recording) -> str | None:
+    """Read the complete turn's accounting from the receipts already loaded for recovery."""
+    from wairu.sessions.darwin_turn_usage import darwin_token_coverage
+
+    usage = recording.usage_summary()
+    attempts = usage["model_attempts"]
+    if not attempts:
+        return None
+    coverage, total = darwin_token_coverage(recording.attempts.values())
+
+    def counts(key, value):
+        observed = coverage[key]
+        amount = f"{value:,}" if observed else "unavailable"
+        return amount if observed == attempts else f"{amount} ({observed:,}/{attempts:,} observed)"
+
+    parts = [
+        f"Recorded Darwin turn {recording.writer.id[:8]}",
+        f"tokens: in {counts('input', usage['input_tokens'])} / out {counts('output', usage['output_tokens'])}",
+        f"total {counts('total', total)}",
+        f"{attempts:,} recorded attempts",
+    ]
+    if refused := usage.get("input_refusals"):
+        parts.append(f"{refused:,} not sent")
+    if estimate := format_estimated_cost(usage["estimated_cost_usd"], usage["priced_attempts"], attempts):
+        parts.append(f"Estimate {estimate}")
+    if fees := format_reported_fees(usage.get("reported_fees_usd"), usage.get("fee_calls", 0), attempts):
+        parts.append(f"Provider fees {fees}")
+    return " · ".join(parts)
+
+
 def darwin_turn_usage_rows(report) -> Rows:
     """Render the same verified Darwin turn observations in CLI and chat."""
     from wairu.sessions.journal import format_elapsed_us

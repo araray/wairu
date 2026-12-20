@@ -261,6 +261,7 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
                 events = journal.events(str(workspace), "darwin-interactive", run["id"])
                 assert [event["body"]["pending_approval"] for event in events if event["body"].get("pending_approval")][-1] == pending
                 peer.send(b"/allow 1\r")
+                peer.terminal(f"Recorded Darwin turn {run['id'][:8]} · tokens: in ".encode())
                 peer.terminal("Findings · Verified · 2/2".encode())
         assert not provider.failures, provider.failures
         before = len(provider.requests)
@@ -321,4 +322,7 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             peer.terminal(initial)
             peer.send(b"/findings show\r")
             peer.terminal(b"answer = 42" if checked else b"source unavailable")
+            if nested_followup or mode == "classic-direct":
+                peer.send(b"/resume-turn\r")
+                peer.terminal(f"Recorded Darwin turn {turn[:8]} · tokens: in ".encode())
         assert len(provider.requests) == before
