@@ -19,6 +19,7 @@ from wairu.sessions.darwin_findings import (
 )
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.trace_catalog import recorded_worker_captures
 
 
 @pytest.mark.parametrize("mode", ["avui-swarm", "avui-partial", "avui-followup", "avui-nested", "avui-nested-wrong",
@@ -152,6 +153,9 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         launcher = [str(Path(sys.executable).with_name("wairu")), "--config", str(profile), "run",
                     "--engine", "darwin", "--session", "findings-review",
                     *(["--tui-backend", "avui"] if swarm else ["--no-tui"])]
+        if nested:
+            launcher.extend(["--trace-dir", str(tmp_path / "traces"), "--trace-context", "--trace-http"])
+            launcher.extend(["--trace-workers"] if checked else ["--trace-worker-http-bodies", "1"])
         initial = b"Enter sends" if swarm else b">"
         command = f'/findings run "{manifest.name}" --repairs 0'
         command += " --swarm-only" if swarm else ""
@@ -198,6 +202,8 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         assert report["observed_lines"] == (3 if followup else int(checked))
         if nested:
             [child, root] = journal.streams(str(workspace), "swarm")
+            assert len(recorded_worker_captures(journal, str(workspace), child["id"])) == 1
+            assert len(recorded_worker_captures(journal, str(workspace), root["id"])) == 2
             result = read_swarm(journal, str(workspace), child["id"])
             [leaf] = result["members"]
             assert leaf["result"]["read_evidence"]["verified"]

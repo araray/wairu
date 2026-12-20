@@ -1264,7 +1264,7 @@ def run(
         raise typer.BadParameter("--budget requires a new recorded Lite or Darwin conversation.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
         raise typer.BadParameter("--pool requires --budget and selects the route for recorded turns.")
-    darwin_capture = normalize_engine(engine) in ("darwin", "auto") and not (trace_workers or trace_worker_http_bodies)
+    darwin_capture = normalize_engine(engine) in ("darwin", "auto")
     if trace_dir is not None and not (recording or resume_turn or reopening_conversation or darwin_capture):
         raise typer.BadParameter("--trace-dir requires recorded Lite turns, a saved conversation, or --engine darwin/auto.")
     schema = None

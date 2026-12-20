@@ -4822,7 +4822,7 @@ draft, use `worktree.review_base` when reviewing or verifying the recovered
 commit against its original target.
 
 For richer provider and prepared-input traces, add `--trace-workers` to a
-recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`
+recorded or resumed Lite or Darwin run with `--trace-dir`. Use `--trace-http`
 to include native exchange metadata. Use `--trace-worker-http-bodies MINUTES`
 to enable worker capture and opt into retaining the supported request and
 response bodies. Use the same options when reopening the parent to capture
