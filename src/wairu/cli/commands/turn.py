@@ -340,6 +340,8 @@ def repair_turn(
     instruction: str = typer.Option("", "--instruction", help="Add an instruction to this repair."),
     diagnostic_bytes: int = typer.Option(DEFAULT_DIAGNOSTIC_BYTES, "--diagnostic-bytes", min=0, max=RANGE_LIMIT,
                                          help="Bytes to read per verifier output stream. Zero omits output excerpts."),
+    compiler_source_bytes: int | None = typer.Option(None, "--compiler-source-bytes", min=0,
+                                                     help="Byte budget for current source at recorded compiler locations."),
     focus: bool | None = typer.Option(None, "--focus/--full-scope", help="Focus on one prior edit when the failure repeats."),
     max_tool_rounds: int | None = typer.Option(None, "--max-tool-rounds", min=2, help="Override the original round cap."),
     output_format: str = typer.Option("text", "--output-format", help="Use text, json or jsonl."),
@@ -364,7 +366,7 @@ def repair_turn(
         protocol = wairu.get("protocol")
         focused = repair_focus_enabled(protocol) if focus is None else focus
         caller_seconds = repair_caller_seconds(protocol) if focused else 0
-        compiler_context = compiler_repair_settings(protocol)
+        compiler_context = compiler_repair_settings(protocol, byte_override=compiler_source_bytes)
         files = compiler_files = None
         if caller_seconds or compiler_context[0]:
             file_settings = workspace_plugin_config(wairu.get("plugins")).get("files")

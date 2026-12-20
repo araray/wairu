@@ -1,5 +1,13 @@
 from wairu.plugins.text_edits import byte_revision
-from wairu.sessions.repair_compiler_context import compiler_repair_context
+from wairu.sessions.repair_compiler_context import compiler_repair_context, compiler_repair_settings
+
+
+def test_compiler_repair_settings_allow_per_request_opt_in_and_out():
+    assert compiler_repair_settings({}) == (0, 2)
+    profile = {"repair_compiler_source_bytes": 4096, "repair_compiler_source_radius": 3}
+    assert compiler_repair_settings(profile) == (4096, 3)
+    assert compiler_repair_settings(profile, byte_override=0) == (0, 3)
+    assert compiler_repair_settings({}, byte_override=2048) == (2048, 2)
 
 
 def test_compiler_repair_excerpts_keep_exact_lines_and_file_revision(tmp_path):

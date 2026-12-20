@@ -9,13 +9,12 @@ from wairu.sessions.repair_callers import read_repair_source
 from wairu.sessions.required_edits import valid_edit_paths
 
 COMPILER_REPAIR_READERS = frozenset({"read_file_lines"})
-DEFAULT_COMPILER_SOURCE_BYTES = 4096
 MAX_COMPILER_SOURCE_BYTES = 16_384
 
 
-def compiler_repair_settings(protocol):
+def compiler_repair_settings(protocol, *, byte_override=None):
     policy = protocol or {}
-    byte_limit = policy.get("repair_compiler_source_bytes", DEFAULT_COMPILER_SOURCE_BYTES)
+    byte_limit = policy.get("repair_compiler_source_bytes", 0) if byte_override is None else byte_override
     radius = policy.get("repair_compiler_source_radius", 2)
     if type(byte_limit) is not int or not 0 <= byte_limit <= MAX_COMPILER_SOURCE_BYTES:
         raise ValueError(f"[wairu.protocol].repair_compiler_source_bytes must be an integer from 0 to {MAX_COMPILER_SOURCE_BYTES}.")

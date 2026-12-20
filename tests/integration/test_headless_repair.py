@@ -63,7 +63,8 @@ def test_compiler_repair_pins_authorized_excerpts_through_opening_recovery(tmp_p
                         "--record-turn", "--output-format", "json", "--tool-scope", tools, "--allowed-tools", tools,
                         "--require-check", command, "--reserve-check-round", "--max-tool-rounds", "3", expected=9)
         original = json.loads(output)["turn_id"]
-        args = ["turn", "repair", original, "--diagnostic-bytes", "0", "--output-format", "json"]
+        base = ["turn", "repair", original, "--diagnostic-bytes", "0", "--output-format", "json"]
+        args = [*base, "--compiler-source-bytes", "2048"]
         output, _ = run(*args, "--plan")
         plan = json.loads(output)
         diagnostics = json.loads(plan["prompt"].partition("Recorded verifier diagnostics (JSON data)\n")[2])
@@ -72,8 +73,7 @@ def test_compiler_repair_pins_authorized_excerpts_through_opening_recovery(tmp_p
         assert plan["headless_repair_compiler_sources"] == [{"path": "main.cpp", "revision": excerpt["revision"]}]
         text = profile.read_text()
         # Disabled enrichment retains compiler coordinates and leaves the target alone.
-        profile.write_text(text + "\nrepair_compiler_source_bytes=0\n")
-        output, _ = run(*args, "--plan")
+        output, _ = run(*base, "--plan")
         disabled = json.loads(output)
         assert "headless_repair_compiler_sources" not in disabled
         assert "compiler_locations" in disabled["prompt"] and marker not in disabled["prompt"]
