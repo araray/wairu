@@ -180,6 +180,8 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 
 
 def needs_replay_authority(member):
+    if member.get("transport_no_send"):
+        return False
     if member.get("pending_buffered_reply"):
         return True
     boundary = member.get("dispatch_state")

@@ -2232,7 +2232,7 @@ main()
             script.release.set()
 
 
-@pytest.mark.parametrize("mode", ["live", "restart", "disabled", "twice"])
+@pytest.mark.parametrize("mode", ["live", "restart", "observed", "uncertified", "disabled", "twice"])
 def test_buffered_worker_retries_only_a_proven_unsent_request(tmp_path, mode):
     import llmcore
     from llmcore.providers.openai_provider import OpenAIProvider
@@ -2260,14 +2260,21 @@ def test_buffered_worker_retries_only_a_proven_unsent_request(tmp_path, mode):
 import os
 import signal
 import socket
+from contextlib import asynccontextmanager
 import httpx
+import llmcore.providers.openai_provider as openai_provider
 from wairu.cli.main import main
+from wairu.sessions import recorded_provider
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 mode = os.environ['WAIRU_UNSENT_TEST_MODE']
 original_send = httpx.AsyncHTTPTransport.handle_async_request
 original_record = RecordedWorkerTurn.add
+original_observe = recorded_provider.record_provider_outcomes
 calls = 0
+
+if mode == 'uncertified':
+    openai_provider.ProviderRequestNotSent = openai_provider.ProviderError
 
 async def send(transport, request):
     global calls
@@ -2290,8 +2297,20 @@ async def record(turn, kind, key, **body):
     if mode == 'restart' and kind == 'attempt.buffered_unsent_retry':
         os.killpg(os.getpid(), signal.SIGKILL)
 
+@asynccontextmanager
+async def observe(turn, step, sequence, **options):
+    try:
+        async with original_observe(turn, step, sequence, **options) as observation:
+            yield observation
+    except openai_provider.ProviderError:
+        if (mode in {'observed', 'uncertified'} and turn.category == 'swarm-turn' and step == 1):
+            # The provider outcome is durable. The retry event has not started.
+            os.killpg(os.getpid(), signal.SIGKILL)
+        raise
+
 httpx.AsyncHTTPTransport.handle_async_request = send
 RecordedWorkerTurn.add = record
+recorded_provider.record_provider_outcomes = observe
 main()
 """)
     host.chmod(0o700)
@@ -2312,13 +2331,27 @@ main()
             return json.loads(output) if output else None
 
         launch = ("run", "--task", "Read evidence.txt", "--model", f"deepseek:{replacement.MODEL}")
-        report = run(*launch, entry=host, status=-signal.SIGKILL if mode == "restart" else 0)
-        if mode == "restart":
+        interrupted = mode in {"restart", "observed", "uncertified"}
+        report = run(*launch, entry=host, status=-signal.SIGKILL if interrupted else 0)
+        if interrupted:
             assert len(script.requests) == 1
             [opened] = run("list")
             recovery = run("recovery", opened["id"])
-            assert recovery["workers"][0]["retry_unknown"] is False
+            assert recovery["workers"][0]["retry_unknown"] is (mode == "uncertified")
+            if mode == "observed":
+                assert recovery["workers"][0]["transport_no_send"] == "connect"
+            if mode != "restart":
+                usage = run("usage", opened["id"], "--attempts")
+                [unsettled] = [row for row in usage["attempts"] if row["step"] == 1]
+                assert unsettled["state"] == ("not_sent" if mode == "observed" else "unconfirmed")
             profile.write_text(profile.read_text().replace("worker_retry_unsent_once=true", "worker_retry_unsent_once=false"))
+            if mode == "uncertified":
+                run("resume", opened["id"], "--generation", "1", "--member", "1", status=2)
+                timeline = run("timeline", opened["id"])["worker_events"]
+                assert sum(row["kind"] == "tool.result" for row in timeline) == 1
+                assert all(row["kind"] != "attempt.buffered_unsent_retry" for row in timeline)
+                assert len(script.requests) == 1
+                return
             report = run("resume", opened["id"], "--generation", "1", "--member", "1")
         [member] = report["members"]
         timeline = run("timeline", report["batch_id"])["worker_events"]
@@ -2332,7 +2365,7 @@ main()
             usage = run("usage", report["batch_id"], "--attempts")
             [original] = [row for row in usage["attempts"] if row["start_sequence"] == retry["original_attempt_sequence"]]
             assert original["state"] == "not_sent" and original["usage"] is None
-        if mode in {"live", "restart"}:
+        if mode in {"live", "restart", "observed"}:
             assert member["state"] == "completed" and len(script.requests) == 2
         else:
             assert member["result"]["recovery_state"] == "provider_outcome_unknown" and len(script.requests) == 1

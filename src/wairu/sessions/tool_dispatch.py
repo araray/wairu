@@ -7091,6 +7091,7 @@ class ToolDispatcher:
                         async with live, record_provider_outcomes(
                             receipts, step, receipts.tail, on_stream_drain=cutoff.received if cutoff is not None else None,
                             feedback_probe=foreground_feedback if require_findings else None,
+                            certify_buffered_no_send=bool(worker_turn and worker_turn.buffered_unsent_retry_scope()),
                         ):
                             dispatch_options = prepared_options
                             if verifier_cache:
@@ -7332,12 +7333,8 @@ class ToolDispatcher:
                             else:
                                 if recovered is not None:
                                     return None, recovered
-                                if receipts.buffered_unsent_retry_scope():
-                                    from llmcore.exceptions import ProviderRequestNotSent
-
-                                    if (isinstance(exc, ProviderRequestNotSent)
-                                            and await receipts.authorize_buffered_unsent_retry(cursor)):
-                                        continue
+                                if await receipts.authorize_buffered_unsent_retry(cursor):
+                                    continue
                                 if receipts.buffered_retry_scope(failure):
                                     await receipts.authorize_buffered_retry(cursor, failure)
                                     continue

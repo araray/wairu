@@ -19,8 +19,10 @@ from wairu.sessions.recorded_provider import (
     compare_input_tokens,
     format_input_comparison,
     provider_diagnostic_lines,
+    provider_outcomes_in,
     provider_outcomes_for_turn_in,
     provider_summary,
+    recorded_buffered_no_send,
     valid_provider_outcome,
 )
 from wairu.sessions.spending import BudgetLedger, format_usd, managed_charge_options
@@ -408,6 +410,12 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 db, workspace, receipt.id, pending["generation"], ordinal, stream, pending["start_sequence"],
             ):
                 pending.update(state="not_sent", deadline_scope="route_queue", batch_deadline_sequence=deadline)
+            elif pending["source"] == "buffered_step" and worker.engine is None and isinstance(worker.route, MemberRoute):
+                observed = observations.get(pending["start_sequence"]) or provider_outcomes_in(
+                    db, stream, attempt_sequence=pending["start_sequence"], step=pending["step"],
+                )
+                if recorded_buffered_no_send(observed, worker.route.instance or worker.route.provider, worker.route.model):
+                    pending["state"] = "not_sent"
             _admitted_route_fallback(pending, worker.route)
             yield pending
 

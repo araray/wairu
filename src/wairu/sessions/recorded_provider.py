@@ -83,6 +83,7 @@ _ROUTE_ATTACHMENTS = {
     "native_input": "native_input",
     "route_transport_failures": "transport_failure",
     "route_connection_scopes": CONNECTION_SCOPE_FIELD,
+    "buffered_no_send_scopes": "buffered_no_send",
     "numbered_feedback": "numbered_feedback",
     "budget_admission": "budget_admission",
 }
@@ -472,6 +473,9 @@ def _valid_route(route):
             route["transport_failure"], route["outcome"], route.get("status_code"),
         ))
         and (CONNECTION_SCOPE_FIELD not in route or valid_route_connection_scope(route[CONNECTION_SCOPE_FIELD], route))
+        and ("buffered_no_send" not in route or (
+            route["buffered_no_send"] in ("connect", "pool") and route["buffered_no_send"] == buffered_no_send_scope(route)
+        ))
         and ("http" not in route or valid_wire(route["http"]))
         and ("http_transfers" not in route or valid_wire_transfers(route["http_transfers"], route.get("http")))
         and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
@@ -485,6 +489,29 @@ def _valid_route(route):
         and ("stream_drain" not in route or _valid_stream_drain(route["stream_drain"], route))
         and ("client_timing" not in route or _valid_client_timing(route["client_timing"], route))
     )
+
+
+def buffered_no_send_scope(route):
+    """Check whether complete wire observations corroborate a no-send exception."""
+    http = route.get("http") or {}
+    if (route.get("outcome") != "failed" or "status_code" in route
+            or http.get("missing") != 0 or http.get("limited") is not False
+            or http.get("exchanges") != [{"exchange": 1, "outcome": "unconfirmed"}]):
+        return None
+    failure = route.get("transport_failure") or {}
+    if failure.get("kind") == "connection" and route.get(CONNECTION_SCOPE_FIELD) == "connect":
+        return "connect"
+    if failure.get("kind") == "timeout" and failure.get("timeout_scope") in ("connect", "pool"):
+        return failure["timeout_scope"]
+    return None
+
+
+def recorded_buffered_no_send(outcome, instance, model, *, certified=True):
+    if outcome and outcome["observed_routes"] == 1:
+        [route] = outcome["routes"]
+        if (route["instance"], route["model"]) == (instance, model):
+            return route.get("buffered_no_send") if certified else buffered_no_send_scope(route)
+    return None
 
 
 def _valid_numbered_feedback(values, route):
@@ -711,7 +738,7 @@ async def batch_provider_checkpoints(journal: SessionJournal, limit: int):
 @asynccontextmanager
 async def record_provider_outcomes(
     writer, step, sequence, *, start_kind="attempt.started", on_stream_drain=None, prepared_counts=False,
-    feedback_probe=None,
+    feedback_probe=None, certify_buffered_no_send=False,
 ):
     """Persist the latest boundary without making the provider callback wait for disk."""
     pending = task = first_text_ns = None
@@ -799,6 +826,7 @@ async def record_provider_outcomes(
                                       started_ns=started_ns, feedback_probe=feedback_probe)
     token = _active.set(observation)
     failure = None
+    certified_no_send = False
     live_wait = getattr(activity, "route_wait", None)
 
     def route_wait(instance, model, state):
@@ -811,6 +839,12 @@ async def record_provider_outcomes(
         with observe_schedule_wait(route_wait), observe_swarm_budget_request(worker_request):
             yield observation
     except Exception as exc:
+        if certify_buffered_no_send:
+            from llmcore import exceptions
+
+            # A transport diagnosis can describe the final exchange of a
+            # multi-request operation. Require the adapter's own exception.
+            certified_no_send = isinstance(exc, getattr(exceptions, "ProviderRequestNotSent", ()))
         try:
             failure = provider_failure_metadata(exc)
         except Exception as unavailable:
@@ -822,6 +856,10 @@ async def record_provider_outcomes(
             transfer_timer.cancel()
             deferred = transfer_timer = None
         summary = observation.summary(include_transfers=True)
+        if certified_no_send and summary and summary["observed_routes"] == 1:
+            [route] = summary["routes"]
+            if scope := buffered_no_send_scope(route):
+                summary["routes"] = [{**route, "buffered_no_send": scope}]
         if failure is not None:
             summary = {**(summary or {"observed_routes": 0, "routes": []}), "failure": failure}
         if summary is not None:
@@ -1108,6 +1146,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, value in _evidence_items(result, raw, row["route_connection_scopes"]):
                 if valid_route_connection_scope(value, route):
                     route[CONNECTION_SCOPE_FIELD] = value
+        if "buffered_no_send_scopes" in columns:
+            for route, scope in _evidence_items(result, raw, row["buffered_no_send_scopes"]):
+                if scope in ("connect", "pool") and scope == buffered_no_send_scope(route):
+                    route["buffered_no_send"] = scope
     return result
 
 

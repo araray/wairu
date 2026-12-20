@@ -1047,6 +1047,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
         ):
             return {"dispatch_state": SAVED_CAPACITY_REQUEST}
+        if scope := turn.buffered_unsent_scope_in(db):
+            return {"dispatch_state": SAVED_PROVIDER_RETRY, "transport_no_send": scope}
         retry = turn.pending_provider_retry or {}
         if retry.get("source") in {"buffered_transport", "buffered_unsent", "spend_ledger", "darwin_context"} or (
             worker.engine and retry.get("retry_generation")

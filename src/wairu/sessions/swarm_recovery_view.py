@@ -185,6 +185,9 @@ def _worker_action(roster, member, *, findings_required=False):
     elif member.get("dispatch_state") == SAVED_PROVIDER_RETRY:
         action = "resume"
         reason = "The retry is authorized. Resume to continue from the saved request."
+        if scope := member.get("transport_no_send"):
+            row["transport_no_send"] = scope
+            reason = "The provider request never left the client. Resume can retry the same saved input."
         if preflight := member.get("pool_input_preflight"):
             row["pool_input_preflight"] = preflight
             if "preparation_source" in preflight:

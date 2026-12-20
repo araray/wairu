@@ -576,6 +576,7 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "attempt.buffered_unsent_retry" and (
             not self.buffered_unsent_retry_scope() or body.get("transport_scope") not in ("connect", "pool")
+            or ("certified" in body and body["certified"] is not True)
         ):
             raise ValueError("Invalid unsent buffered worker retry authorization")
         if kind == "turn.opened":
@@ -932,7 +933,7 @@ class RecordedWorkerTurn(CodingReceipts):
         super().load_in(db, through=through)
         for retry in self.provider_retries.values():
             if retry.get("source") == "buffered_unsent" and retry["transport_scope"] != self._unsent_scope_in(
-                db, retry["attempt_sequence"], retry["step"],
+                db, retry["attempt_sequence"], retry["step"], certified=retry.get("certified") is True,
             ):
                 raise ValueError("The unsent retry no longer matches its original provider observation")
         self._check_verified_draft_baseline(db, self.opened)
@@ -2370,53 +2371,45 @@ class RecordedWorkerTurn(CodingReceipts):
             and not any(retry.get("source") == "buffered_unsent" for retry in self.provider_retries.values())
         )
 
-    def _unsent_scope_in(self, db, attempt_sequence, step):
-        from wairu.sessions.provider_failure import CONNECTION_SCOPE_FIELD
-        from wairu.sessions.recorded_provider import provider_outcomes_in
+    def _unsent_scope_in(self, db, attempt_sequence, step, *, certified):
+        from wairu.sessions.recorded_provider import provider_outcomes_in, recorded_buffered_no_send
 
         saved = provider_outcomes_in(db, self.id, attempt_sequence=attempt_sequence, step=step)
-        if not saved or saved["observed_routes"] != 1:
-            return None
-        [observed] = saved["routes"]
         route = self.worker.route
-        http = observed.get("http") or {}
-        if (observed["outcome"] != "failed" or "status_code" in observed
-                or observed["instance"] != (route.instance or route.provider) or observed["model"] != route.model
-                or http.get("missing") != 0 or http.get("limited") is not False
-                or http.get("exchanges") != [{"exchange": 1, "outcome": "unconfirmed"}]):
+        # Older retry events were authorized with the typed exception in memory.
+        return recorded_buffered_no_send(saved, route.instance or route.provider, route.model, certified=certified)
+
+    def buffered_unsent_scope_in(self, db):
+        if not self.buffered_unsent_retry_scope():
             return None
-        failure = observed.get("transport_failure") or {}
-        if failure.get("kind") == "connection" and observed.get(CONNECTION_SCOPE_FIELD) == "connect":
-            return "connect"
-        if failure.get("kind") == "timeout" and failure.get("timeout_scope") in ("connect", "pool"):
-            return failure["timeout_scope"]
-        return None
+        attempt = self.provider_attempt
+        return self._unsent_scope_in(db, attempt["sequence"], attempt["step"], certified=True)
 
     async def authorize_buffered_unsent_retry(self, observed_sequence: int) -> bool:
         if observed_sequence != self.tail or not self.buffered_unsent_retry_scope():
             return False
         attempt = self.provider_attempt
-        args = attempt["sequence"], attempt["step"]
-
         def observe():
             with self.journal.transaction() as db:
-                return self._unsent_scope_in(db, *args)
+                return self.buffered_unsent_scope_in(db)
 
         if (scope := await asyncio.to_thread(observe)) is None:
             return False
 
         def fence(db):
-            if self._unsent_scope_in(db, *args) != scope:
+            if self.buffered_unsent_scope_in(db) != scope:
                 raise JournalConflict("The original unsent provider observation changed before retry")
 
         await self.add(
             "attempt.buffered_unsent_retry", str(observed_sequence), step=attempt["step"],
             attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
-            observed_sequence=observed_sequence, transport_scope=scope, before_insert=fence,
+            observed_sequence=observed_sequence, transport_scope=scope, certified=True, before_insert=fence,
         )
         return True
 
     async def retry_unanswered(self) -> None:
+        if await self.authorize_buffered_unsent_retry(self.tail):
+            return
         attempt = self.provider_attempt
 
         def retry_kind():
