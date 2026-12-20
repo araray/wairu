@@ -23,10 +23,12 @@ from wairu.sessions.trace_catalog import recorded_worker_captures
 
 
 @pytest.mark.parametrize("mode", ["avui-swarm", "avui-partial", "avui-followup", "avui-nested", "avui-nested-wrong",
+                                  "avui-nested-deep",
                                   "classic-direct", "classic-unsupported"])
 def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
     swarm = mode.startswith("avui-")
     nested = mode.startswith("avui-nested")
+    deep = mode == "avui-nested-deep"
     partial = mode == "avui-partial"
     followup = mode == "avui-followup"
     checked = mode not in {"classic-unsupported", "avui-nested-wrong"}
@@ -62,6 +64,13 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             "member_required_reads": [[row] for row in ranges],
         }
 
+    checked_child = {
+        "description": "Check the exact assignment", "prompt_template": "Check child {{item}}.",
+        "items": ["answer"], "member_required_reads": [[interval(1, 2)]],
+        "member_required_findings": [[{"id": "child-answer", "question": "Quote the assignment.",
+                                       "ranges": [1], "citation_literal": "42"}]],
+    }
+
     def answer(body):
         messages = body["messages"]
         text = "\n".join(str(message["content"]) for message in messages)
@@ -75,14 +84,20 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
                         assert "Unassigned source line" not in text
                         return "Nested checks settled. GOAL_COMPLETE"
                     assert "delegate_review" in tools
-                    return "delegate", "delegate_review", {
-                        "description": "Check the exact assignment", "prompt_template": "Check child {{item}}.",
-                        "items": ["answer"], "member_required_reads": [[interval(1, 2)]],
-                        "member_required_findings": [[{"id": "child-answer", "question": "Quote the assignment.",
-                                                       "ranges": [1], "citation_literal": "42"}]],
-                    }
+                    if deep:
+                        return "delegate", "delegate_review", {"description": "Check the branch handoff",
+                                                               "prompt_template": "Check child {{item}}.",
+                                                               "items": ["branch"], "member_required_reads": [[interval(2)]]}
+                    return "delegate", "delegate_review", checked_child
                 if "Lead the review observer." in text:
                     return "Independent observer complete. GOAL_COMPLETE"
+                if "Check child branch." in text:
+                    if replacement.native_feedback(messages, "branch-delegate"):
+                        return "Branch checks settled. GOAL_COMPLETE"
+                    if not replacement.native_feedback(messages, "branch-read"):
+                        return "branch-read", "read_file_lines", {"path": "source.py"}
+                    assert "Unassigned source line" in text and "delegate_review" in tools
+                    return "branch-delegate", "delegate_review", checked_child
                 assert "Check child answer." in text and "delegate_review" not in tools
                 if not replacement.native_feedback(messages, "child-read"):
                     return "child-read", "read_file_lines", {"path": "source.py"}
@@ -164,8 +179,9 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             create = invoke(workspace, env, profile, "budget", "create", "--usd", "1", "--max-output-tokens", "320")
             assert create.returncode == 0, create.stderr
             budget = json.loads(create.stdout)["budget_id"]
+            depth = 2 if deep else 1
             grant = (f"/swarm on --guarded-stream --budget {budget} --route deepseek/{replacement.MODEL} "
-                     "--nested-reviewers 1 --require-nested-reads --max-batches 1\r").encode()
+                     f"--nested-reviewers {depth} --nested-depth {depth} --require-nested-reads --max-batches 1\r").encode()
         else:
             grant = b"/swarm on --require-reads --max-batches 2\r"
         with Peer(launcher, env, workspace, 90, tmp_path / "review.log") as peer:
@@ -201,7 +217,8 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         assert verify.returncode == int(not checked) and report["verified"] == (2 if followup else int(checked))
         assert report["observed_lines"] == (3 if followup else int(checked))
         if nested:
-            [child, root] = journal.streams(str(workspace), "swarm")
+            [child, *intermediate, root] = journal.streams(str(workspace), "swarm")
+            assert len(intermediate) == int(deep)
             assert len(recorded_worker_captures(journal, str(workspace), root["id"])) == 2
             result = read_swarm(journal, str(workspace), child["id"])
             [leaf] = result["members"]
