@@ -479,9 +479,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
         usage_timing = usage_report["request_transitions"]
         latency = usage_report["provider_latency"]
         assert latency["coverage"]["requests_with_routes"] == latency["coverage"]["observed_http_exchanges"] == 2
-        queue_stages = {"route_queue_to_admission", "route_queue_to_exit"}
+        unused_admission_stages = {"route_queue_to_admission", "route_queue_to_exit", "budget_admission"}
         for name, stage in latency["stages"].items():
-            if name in queue_stages:
+            if name in unused_admission_stages:
                 assert stage == {"measured": 0, "possible": 2, "p50_ns": None, "p95_ns": None, "longest": None}
                 continue
             assert stage["measured"] == stage["possible"] == 2
