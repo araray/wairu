@@ -1372,6 +1372,13 @@ class SubagentRunner:
                     output_limit, protocol, default_reserve=defaults.get("reserved_response_tokens"),
                 )
                 retry_buffered = (protocol or {}).get("worker_retry_buffered_once", False)
+                retry_unsent = (protocol or {}).get("worker_retry_unsent_once", True)
+                if type(retry_unsent) is not bool:
+                    raise ValueError("wairu.protocol.worker_retry_unsent_once must be a boolean")
+                if retry_unsent and receipts.supports_buffered_retry():
+                    instance = route.instance or route.provider
+                    adapter = self._llmcore.get_provider(instance)
+                    retry_unsent = getattr(adapter, "supports_buffered_request_not_sent", False) is True
                 if retry_buffered is True and receipts.supports_buffered_retry():
                     from llmcore.providers.vllm_provider import VLLMProvider
 
@@ -1476,6 +1483,7 @@ class SubagentRunner:
                     focused_revision_read_retry=(protocol or {}).get("focused_revision_read_retry", True),
                     focused_batch_revision_read_retry=(protocol or {}).get("focused_batch_revision_read_retry", True),
                     retry_buffered_once=retry_buffered,
+                    retry_unsent_once=retry_unsent,
                     feedback_assignment_bytes=(protocol or {}).get("worker_feedback_assignment_bytes", 0),
                     feedback_guidance_after_bytes=(protocol or {}).get(
                         "worker_feedback_guidance_after_bytes",

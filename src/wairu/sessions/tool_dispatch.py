@@ -4597,6 +4597,10 @@ class ToolDispatcher:
                 if not isinstance(active_provider, VLLMProvider):
                     raise UnsettledTurn("contract_changed", "The saved buffered retry requires its original vLLM adapter")
                 runtime["worker_retry_buffered_once"] = True
+            if worker_turn and worker_turn.opened.get("worker_retry_unsent_once"):
+                if getattr(active_provider, "supports_buffered_request_not_sent", False) is not True:
+                    raise UnsettledTurn("contract_changed", "Restore the direct transport admitted for unsent retries")
+                runtime["worker_retry_unsent_once"] = True
             if required_read_choice and not self.supports_required_read_tool():
                 raise UnsettledTurn("contract_changed", "Restore the original native route for the required read")
             if repair_tools:
@@ -7132,6 +7136,7 @@ class ToolDispatcher:
                                     **({"recorded_transport": transport} if transport is not None else {}),
                                     **({"single_attempt": True} if (
                                         owner_retry or streaming or throttle or receipts.opened.get("worker_retry_buffered_once")
+                                        or receipts.opened.get("worker_retry_unsent_once")
                                     ) else {}),
                                 )
                             finally:
@@ -7327,6 +7332,12 @@ class ToolDispatcher:
                             else:
                                 if recovered is not None:
                                     return None, recovered
+                                if receipts.buffered_unsent_retry_scope():
+                                    from llmcore.exceptions import ProviderRequestNotSent
+
+                                    if (isinstance(exc, ProviderRequestNotSent)
+                                            and await receipts.authorize_buffered_unsent_retry(cursor)):
+                                        continue
                                 if receipts.buffered_retry_scope(failure):
                                     await receipts.authorize_buffered_retry(cursor, failure)
                                     continue

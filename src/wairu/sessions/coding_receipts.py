@@ -2400,7 +2400,7 @@ class CodingReceipts(JournalWriter):
             self.pending_provider_retry = retry
         elif kind in {
             "attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry",
-            "attempt.throttled_retry", "attempt.idle_retry", "attempt.buffered_retry",
+            "attempt.throttled_retry", "attempt.idle_retry", "attempt.buffered_retry", "attempt.buffered_unsent_retry",
         }:
             attempt = self.provider_attempt or {}
             if (
@@ -2417,7 +2417,7 @@ class CodingReceipts(JournalWriter):
                     replay_pin=body["replay_pin"], observed_sequence=body["observed_sequence"],
                     cursor=sequence - 1,
                 ))
-                or (kind == "attempt.buffered_retry" and self.category != "swarm-turn")
+                or (kind in ("attempt.buffered_retry", "attempt.buffered_unsent_retry") and self.category != "swarm-turn")
                 or (kind == "attempt.capacity_retry" and (not attempt.get("capacity_queue")
                     or attempt.get("http_read_timeout") != body.get("http_read_timeout")))
                 or (kind == "attempt.undispatched_retry" and (
@@ -2448,6 +2448,8 @@ class CodingReceipts(JournalWriter):
                 retry["source"] = "stream_idle"
             elif kind == "attempt.buffered_retry":
                 retry["source"] = "buffered_transport"
+            elif kind == "attempt.buffered_unsent_retry":
+                retry["source"] = "buffered_unsent"
             self.provider_retries[body["observed_sequence"]] = retry
             self.pending_provider_retry = retry
             self.inflight = None

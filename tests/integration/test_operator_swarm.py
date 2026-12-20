@@ -2232,6 +2232,112 @@ main()
             script.release.set()
 
 
+@pytest.mark.parametrize("mode", ["live", "restart", "disabled", "twice"])
+def test_buffered_worker_retries_only_a_proven_unsent_request(tmp_path, mode):
+    import llmcore
+    from llmcore.providers.openai_provider import OpenAIProvider
+
+    from benchmarks import replacement
+
+    if not hasattr(OpenAIProvider, "supports_buffered_request_not_sent"):
+        pytest.skip("Requires scoped direct transport proof")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Archived evidence.\n")
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            assert not body["stream"]
+            if len(self.requests) == 1:
+                return "read", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+            call, feedback = replacement.native_feedback(body["messages"], "read")
+            assert call == ("call", "read_file_lines")
+            assert json.loads(feedback[1])["lines"] == ["1|Archived evidence."]
+            return "Verified the saved evidence. GOAL_COMPLETE"
+
+    host = tmp_path / "refuse-connect"
+    host.write_text(f"#!{sys.executable}\n" + """
+import os
+import signal
+import socket
+import httpx
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+mode = os.environ['WAIRU_UNSENT_TEST_MODE']
+original_send = httpx.AsyncHTTPTransport.handle_async_request
+original_record = RecordedWorkerTurn.add
+calls = 0
+
+async def send(transport, request):
+    global calls
+    if not request.url.path.endswith('/chat/completions'):
+        return await original_send(transport, request)
+    calls += 1
+    if calls != 2 and not (mode == 'twice' and calls == 3):
+        return await original_send(transport, request)
+    url = request.url
+    with socket.socket() as unused:
+        unused.bind(('127.0.0.1', 0))
+        request.url = url.copy_with(port=unused.getsockname()[1])
+        try:
+            return await original_send(transport, request)
+        finally:
+            request.url = url
+
+async def record(turn, kind, key, **body):
+    await original_record(turn, kind, key, **body)
+    if mode == 'restart' and kind == 'attempt.buffered_unsent_retry':
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+httpx.AsyncHTTPTransport.handle_async_request = send
+RecordedWorkerTurn.add = record
+main()
+""")
+    host.chmod(0o700)
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["WAIRU_UNSENT_TEST_MODE"] = mode
+        env["PYTHONPATH"] = os.pathsep.join(str(Path(module.__file__).resolve().parents[1]) for module in (wairu, llmcore))
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            "[providers.deepseek]\n", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\n',
+        ).replace('thinking="disabled"\n', '').replace(
+            "[wairu.protocol]\n", f"[wairu.protocol]\nworker_retry_unsent_once={str(mode != 'disabled').lower()}\n",
+        ))
+
+        def run(*args, entry=Path(sys.executable).with_name("wairu"), status=0):
+            code, expired, output, error = replacement.invoke(entry, [*flags[:2], "swarm", *args], env, workspace, 45)
+            assert code == status and not expired and not script.failures, (output, error, script.failures)
+            return json.loads(output) if output else None
+
+        launch = ("run", "--task", "Read evidence.txt", "--model", f"deepseek:{replacement.MODEL}")
+        report = run(*launch, entry=host, status=-signal.SIGKILL if mode == "restart" else 0)
+        if mode == "restart":
+            assert len(script.requests) == 1
+            [opened] = run("list")
+            recovery = run("recovery", opened["id"])
+            assert recovery["workers"][0]["retry_unknown"] is False
+            profile.write_text(profile.read_text().replace("worker_retry_unsent_once=true", "worker_retry_unsent_once=false"))
+            report = run("resume", opened["id"], "--generation", "1", "--member", "1")
+        [member] = report["members"]
+        timeline = run("timeline", report["batch_id"])["worker_events"]
+        retries = [row for row in timeline if row["kind"] == "attempt.buffered_unsent_retry"]
+        assert sum(row["kind"] == "tool.result" for row in timeline) == 1
+        if mode == "disabled":
+            assert not retries
+        else:
+            [retry] = retries
+            assert retry["transport_scope"] == "connect"
+            usage = run("usage", report["batch_id"], "--attempts")
+            [original] = [row for row in usage["attempts"] if row["start_sequence"] == retry["original_attempt_sequence"]]
+            assert original["state"] == "not_sent" and original["usage"] is None
+        if mode in {"live", "restart"}:
+            assert member["state"] == "completed" and len(script.requests) == 2
+        else:
+            assert member["result"]["recovery_state"] == "provider_outcome_unknown" and len(script.requests) == 1
+
+
 def test_numbered_worker_feedback_resumes_after_journal_contention(tmp_path):
     from benchmarks import replacement
 

@@ -574,6 +574,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("Invalid saved Swarm tool discovery result")
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
+        if kind == "attempt.buffered_unsent_retry" and (
+            not self.buffered_unsent_retry_scope() or body.get("transport_scope") not in ("connect", "pool")
+        ):
+            raise ValueError("Invalid unsent buffered worker retry authorization")
         if kind == "turn.opened":
             if body.get("host_tool_validation") in WORKER_FILE_PUBLICATION_POLICIES and (
                 self.worker.engine is not None or self.worker.checkout is None
@@ -760,6 +764,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["worker_retry_buffered_once"] is not True or not self.supports_buffered_retry()
             ):
                 raise ValueError("A buffered retry requires an unbudgeted direct vLLM worker")
+            if "worker_retry_unsent_once" in body and (
+                body["worker_retry_unsent_once"] is not True or not self.supports_buffered_retry()
+            ):
+                raise ValueError("An unsent retry requires an unbudgeted direct Lite worker")
             if "required_read_tool_repair" in body and (
                 body["required_read_tool_repair"] is not True
                 or self.iteration == 0 or not self.allows_required_read_tool(body["rounds"])
@@ -922,6 +930,11 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def load_in(self, db, *, through=None):
         super().load_in(db, through=through)
+        for retry in self.provider_retries.values():
+            if retry.get("source") == "buffered_unsent" and retry["transport_scope"] != self._unsent_scope_in(
+                db, retry["attempt_sequence"], retry["step"],
+            ):
+                raise ValueError("The unsent retry no longer matches its original provider observation")
         self._check_verified_draft_baseline(db, self.opened)
         if self.closed is not None:
             self._check_verified_draft_completion(db, self.closed)
@@ -1549,7 +1562,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    repair_timed_out_draft=True, complete_verified_lite_draft=False,
                    native_argument_repair_hint=True,
                    native_argument_nested_repair_hint=True,
-                   native_argument_repair_scope="selected", retry_buffered_once=False,
+                   native_argument_repair_scope="selected", retry_buffered_once=False, retry_unsent_once=False,
                    retry_argument_at_boundary=False, focused_anchor_read_retry=True, focused_revision_read_retry=True,
                    focused_batch_anchor_read_retry=True,
                    focused_batch_revision_read_retry=True,
@@ -1718,6 +1731,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 and self.worker.engine is None and self.worker.checkout is not None and not self.worker.peer_effects
             ) else {}),
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
+            **({"worker_retry_unsent_once": True} if retry_unsent_once and self.supports_buffered_retry() else {}),
             **({"required_read_tool_repair": True} if required_read_tool_repair else {}),
             **({"required_read_tool_opening": True} if required_read_tool_opening else {}),
             **({"required_read_tool_opening_batch": True} if required_read_tool_opening_batch else {}),
@@ -2344,6 +2358,63 @@ class RecordedWorkerTurn(CodingReceipts):
             attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
             observed_sequence=observed_sequence, failure=failure,
         )
+
+    def buffered_unsent_retry_scope(self) -> bool:
+        attempt = self.provider_attempt or {}
+        completion = attempt.get("completion") or {}
+        return (
+            self.opened.get("worker_retry_unsent_once") is True and self.provider_retry_eligible
+            and self.supports_buffered_retry() and bool(completion)
+            and not (completion.get("stream") or completion.get("spend"))
+            and attempt.get("owner_retry_sequence") is None
+            and not any(retry.get("source") == "buffered_unsent" for retry in self.provider_retries.values())
+        )
+
+    def _unsent_scope_in(self, db, attempt_sequence, step):
+        from wairu.sessions.provider_failure import CONNECTION_SCOPE_FIELD
+        from wairu.sessions.recorded_provider import provider_outcomes_in
+
+        saved = provider_outcomes_in(db, self.id, attempt_sequence=attempt_sequence, step=step)
+        if not saved or saved["observed_routes"] != 1:
+            return None
+        [observed] = saved["routes"]
+        route = self.worker.route
+        http = observed.get("http") or {}
+        if (observed["outcome"] != "failed" or "status_code" in observed
+                or observed["instance"] != (route.instance or route.provider) or observed["model"] != route.model
+                or http.get("missing") != 0 or http.get("limited") is not False
+                or http.get("exchanges") != [{"exchange": 1, "outcome": "unconfirmed"}]):
+            return None
+        failure = observed.get("transport_failure") or {}
+        if failure.get("kind") == "connection" and observed.get(CONNECTION_SCOPE_FIELD) == "connect":
+            return "connect"
+        if failure.get("kind") == "timeout" and failure.get("timeout_scope") in ("connect", "pool"):
+            return failure["timeout_scope"]
+        return None
+
+    async def authorize_buffered_unsent_retry(self, observed_sequence: int) -> bool:
+        if observed_sequence != self.tail or not self.buffered_unsent_retry_scope():
+            return False
+        attempt = self.provider_attempt
+        args = attempt["sequence"], attempt["step"]
+
+        def observe():
+            with self.journal.transaction() as db:
+                return self._unsent_scope_in(db, *args)
+
+        if (scope := await asyncio.to_thread(observe)) is None:
+            return False
+
+        def fence(db):
+            if self._unsent_scope_in(db, *args) != scope:
+                raise JournalConflict("The original unsent provider observation changed before retry")
+
+        await self.add(
+            "attempt.buffered_unsent_retry", str(observed_sequence), step=attempt["step"],
+            attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
+            observed_sequence=observed_sequence, transport_scope=scope, before_insert=fence,
+        )
+        return True
 
     async def retry_unanswered(self) -> None:
         attempt = self.provider_attempt

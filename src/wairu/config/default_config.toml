@@ -492,6 +492,7 @@ interactive_native_response_repair = false
 # max_output_tokens = 8192  # recorded direct turns, including unguarded Swarm workers
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 # worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
+# worker_retry_unsent_once = true  # retry one direct buffered worker request when the transport proves it never sent
 # required_read_tool_opening = true  # start eligible buffered vLLM finding assignments with the numbered reader
 # required_read_tool_opening_batch = true  # group 2–4 required ranges when read_file_ranges is admitted
 # required_read_page_defaults = true      # fill omitted native numbered page bounds from a checked worker's admitted range
