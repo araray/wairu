@@ -16,6 +16,7 @@ from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from wairu.plugins.text_edits import (
     EditReadLocation,
@@ -37,7 +38,8 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_DIFF_BYTES = 64 * 1024
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _REVISION_REQUIRED = "Each patch file requires its exact expected_revision or absent"
-_PATCH_WRITER = Lock()
+_DIRECTORY_LOCKS = WeakValueDictionary()
+_DIRECTORY_LOCKS_GUARD = Lock()
 _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
 _FILE_PUBLICATION = ContextVar("wairu_file_publication", default=None)
 _DIRECTORY_RETRY_GUARD = ContextVar("wairu_directory_retry_guard", default=None)
@@ -71,6 +73,12 @@ class PatchSourceRevisions(ValueError):
 
 class PatchDirectoryBusy(ValueError):
     """Another writer holds a required directory before file installation."""
+
+    def __init__(self, path: Path):
+        super().__init__(
+            f"Another writer holds the patch directory: {path}. "
+            "Wait for that writer to finish, then re-read the target before proposing another edit."
+        )
 
     def tool_result(self) -> dict[str, str]:
         return {"error": str(self), "error_code": DIRECTORY_BUSY}
@@ -290,6 +298,25 @@ def _stream_revision(stream, *, size: int | None = None) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+@contextmanager
+def _patch_directories(paths: Set[Path], *, wait: bool = False):
+    """Coordinate writers and observers that share a target directory in this process."""
+    with _DIRECTORY_LOCKS_GUARD:
+        locks = []
+        for path in sorted(paths):
+            lock = _DIRECTORY_LOCKS.get(path)
+            if lock is None:
+                lock = Lock()
+                _DIRECTORY_LOCKS[path] = lock
+            locks.append((path, lock))
+    with ExitStack() as leases:
+        for path, lock in locks:
+            if not lock.acquire(blocking=wait):
+                raise PatchDirectoryBusy(path)
+            leases.callback(lock.release)
+        yield
+
+
 def _open_write_parents(paths: set[Path], cleanup: ExitStack, *, create: bool = False,
                         allow_missing: Set[Path] = frozenset()) -> dict[Path, int | None]:
     parents = {}
@@ -314,10 +341,7 @@ def _open_write_parents(paths: set[Path], cleanup: ExitStack, *, create: bool = 
             # The opened descriptor holds the lock until ExitStack closes it.
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise PatchDirectoryBusy(
-                f"Another writer holds the patch directory: {path}. "
-                "Wait for that writer to finish, then re-read the target before proposing another edit."
-            ) from exc
+            raise PatchDirectoryBusy(path) from exc
         except OSError as exc:
             if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
                 raise
@@ -428,7 +452,7 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
     if not expected:
         if _FILE_STAGE_GATE.get() is not None or _FILE_PUBLICATION.get() is not None:
             raise ValueError("The approved file write requires its original revision")
-        with _PATCH_WRITER:
+        with _patch_directories({_absolute_patch_path(path).parent}):
             _check_file_stop(stop)
             if create_parents:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -438,7 +462,7 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
 
     expected = canonical_file_revision(expected)
     create = expected == "absent"
-    with _PATCH_WRITER, ExitStack() as cleanup:
+    with _patch_directories({_absolute_patch_path(path).parent}), ExitStack() as cleanup:
         _check_file_stop(stop)
         parents = _open_write_parents({path.parent}, cleanup, create=create and create_parents)
         revision = byte_revision(data)
@@ -492,8 +516,12 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
     return revision
 
 
+def _absolute_patch_path(raw: str | Path) -> Path:
+    return Path(os.path.abspath(Path(raw).expanduser()))
+
+
 def _path(resolve, raw: str) -> Path:
-    target = Path(os.path.abspath(Path(raw).expanduser()))
+    target = _absolute_patch_path(raw)
     if target != resolve(raw, write=True) or target.is_symlink():
         raise ValueError(f"Patch requires a path without symbolic links: {raw}")
     return target
@@ -635,7 +663,9 @@ def inspect_single_publication(path: Path, revision: str, token: str, identity, 
                                before: str | None = None, before_bytes: int | None = None,
                                after_bytes: int | None = None):
     """Inspect an interrupted single-file publication through stable file handles."""
-    with _PATCH_WRITER, _open_target(path, allow_missing_parent=True) as target:
+    with _patch_directories({_absolute_patch_path(path).parent}, wait=True), _open_target(
+        path, allow_missing_parent=True,
+    ) as target:
         if target is None:
             return "before" if before == "absent" else None
         target.check_parent()
@@ -663,15 +693,19 @@ def inspect_single_publication(path: Path, revision: str, token: str, identity, 
 
 def inspect_patch_files(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None) -> list[dict]:
     """Classify observed images. A token also allows cleanup of matching stages."""
-    with _PATCH_WRITER:
-        return _inspect_locked(
+    directories = set()
+    for row in manifest:
+        with suppress(OSError, ValueError, RuntimeError):
+            directories.add(_absolute_patch_path(row["path"]).parent)
+    with _patch_directories(directories, wait=True):
+        return _inspect_targets(
             manifest, token, resolve, size_limits=size_limits, publications=publications,
             sync_postimages=token is not None,
         )
 
 
-def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None,
-                    sync_postimages=False) -> list[dict]:
+def _inspect_targets(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None,
+                     sync_postimages=False) -> list[dict]:
     rows = []
     for index, receipt in enumerate(manifest):
         state = "diverged"
@@ -715,9 +749,14 @@ def apply_prepared_files(
     manifest = [edit.receipt() for edit in plan]
     failure = None
     installed = {} if record_removal is not None else None
-    with _PATCH_WRITER:
+    with ExitStack() as leases:
+        directories = {_absolute_patch_path(edit.path).parent for edit in plan}
+        try:
+            leases.enter_context(_patch_directories(directories))
+        except PatchDirectoryBusy as exc:
+            return {"files": _inspect_targets(manifest, None, resolve), "status": "stopped", **exc.tool_result()}
         if resume:
-            _inspect_locked(manifest, token, resolve)
+            _inspect_targets(manifest, token, resolve)
         try:
             with ExitStack() as stack:
                 if stop.is_set():
@@ -796,7 +835,7 @@ def apply_prepared_files(
             failure = exc.tool_result()
         except (OSError, ValueError, RuntimeError) as exc:
             failure = {"error": str(exc)}
-        observed = _inspect_locked(manifest, token, resolve, publications=installed)
+        observed = _inspect_targets(manifest, token, resolve, publications=installed)
     if failure is None and all(row["state"] == "after" for row in observed):
         return {"files": observed, "status": "applied"}
     if not failure or not failure["error"]:

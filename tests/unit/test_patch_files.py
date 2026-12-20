@@ -1,5 +1,6 @@
 import errno
 import os
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event, get_ident
 from types import SimpleNamespace
 
@@ -293,6 +294,81 @@ def test_pinned_writer_and_batch_respect_a_competing_directory_lock(tmp_path, re
 
     patch_files.write_revision(target, b"proposed", operand["expected_revision"])
     assert target.read_text() == "proposed"
+
+
+@pytest.mark.parametrize("peer", ["write", "batch", "inspect"])
+def test_disjoint_directory_makes_progress_while_a_writer_is_staged(tmp_path, resolve, monkeypatch, peer):
+    slow = tmp_path / "slow" / "answer.py"
+    fast = tmp_path / "fast" / "answer.py"
+    for path in (slow, fast):
+        path.parent.mkdir()
+        path.write_bytes(b"original")
+    before = byte_revision(b"original")
+    plan = patch_files.prepare_files([observed(fast, "original", "changed")], resolve)
+    entered, release = Event(), Event()
+    stage = patch_files._Target.stage_bytes
+
+    def pause(target, *args, **kwargs):
+        info = stage(target, *args, **kwargs)
+        if target.path == slow:
+            entered.set()
+            assert release.wait(5)
+        return info
+
+    def run_peer():
+        if peer == "write":
+            return patch_files.write_revision(fast, b"changed", before)
+        if peer == "batch":
+            return patch_files.apply_prepared_files(plan, TOKEN, resolve, Event())["status"]
+        return patch_files.inspect_patch_files([plan[0].receipt()], None, resolve)[0]["state"]
+
+    monkeypatch.setattr(patch_files._Target, "stage_bytes", pause)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        owner = workers.submit(patch_files.write_revision, slow, b"changed", before)
+        try:
+            assert entered.wait(2)
+            independent = workers.submit(run_peer)
+            expected = {"write": byte_revision(b"changed"), "batch": "applied", "inspect": "before"}
+            assert independent.result(timeout=2) == expected[peer]
+            assert not owner.done() and slow.read_bytes() == b"original"
+        finally:
+            release.set()
+        assert owner.result(timeout=2) == byte_revision(b"changed")
+
+
+def test_contended_batch_releases_its_other_directory_without_staging(tmp_path, resolve, monkeypatch):
+    free = tmp_path / "a-free" / "answer.py"
+    busy = tmp_path / "z-busy" / "answer.py"
+    for path in (free, busy):
+        path.parent.mkdir()
+        path.write_bytes(b"original")
+    plan = patch_files.prepare_files([observed(path, "original", "batch") for path in (free, busy)], resolve)
+    before = byte_revision(b"original")
+    entered, release = Event(), Event()
+    stage = patch_files._Target.stage_bytes
+
+    def pause(target, *args, **kwargs):
+        info = stage(target, *args, **kwargs)
+        if target.path == busy:
+            entered.set()
+            assert release.wait(5)
+        return info
+
+    monkeypatch.setattr(patch_files._Target, "stage_bytes", pause)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        owner = workers.submit(patch_files.write_revision, busy, b"changed", before)
+        try:
+            assert entered.wait(2)
+            batch = workers.submit(patch_files.apply_prepared_files, plan, TOKEN, resolve, Event())
+            result = batch.result(timeout=2)
+            assert result["status"] == "stopped" and result["error_code"] == "directory_busy"
+            assert [file["state"] for file in result["files"]] == ["before", "before"]
+            assert set(tmp_path.rglob(".wairu-patch-*")) == set(busy.parent.glob(".wairu-patch-*"))
+            independent = workers.submit(patch_files.write_revision, free, b"changed", before)
+            assert independent.result(timeout=2) == byte_revision(b"changed")
+        finally:
+            release.set()
+        assert owner.result(timeout=2) == byte_revision(b"changed")
 
 
 @pytest.mark.parametrize("cancelled", [True, False], ids=["cancel-during-wait", "admission-revoked"])
