@@ -356,6 +356,22 @@ reads. The parent receives a failure in place of the unverified report if
 the worker cannot finish. The receipts verify which source lines reached
 the worker. Use the cited lines to check the report's interpretation.
 
+On recorded Darwin turns, checked Swarms keep complete worker reports that
+fit in the admitted report history. The result lists any omitted members.
+When using an exact headless tool scope, include `read_swarm_report` so
+Darwin can open those reports by batch, generation and member.
+
+```sh
+wairu --engine darwin --swarm --swarm-require-reads \
+  --tool-scope agent_swarm,read_swarm_report --allowed-tools agent_swarm \
+  -p 'Review pyproject.toml lines 1–24 and use the saved reports for the answer.'
+```
+
+`[wairu.darwin].swarm_report_context_bytes` defaults to 16,384 for checked
+Swarms. Set a positive limit to use the projection for an ordinary Swarm
+or zero to use the earlier history view. `swarm_report_page_bytes`
+controls the maximum encoded size of each saved report page.
+
 #### Recover an interactive coding turn
 
 Enable recording with `--record-turns` or the [interactive profile](#save-an-interactive-profile).
