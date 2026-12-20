@@ -315,16 +315,22 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
 
     workspace = tmp_path / "work"
     workspace.mkdir()
-    target = workspace / "answer.txt"
-    target.write_text("old\n")
+    target = workspace / "answer.py"
+    original_source = 'def answer(rows):\n    return "old"\n'
+    ineffective_source = original_source.replace('"old"', '"old  "')
+    repaired_source = original_source.replace('"old"', '"new"')
+    target.write_text(original_source)
     (workspace / "other.txt").write_text("preserve this\n")
+    caller = workspace / "caller.py"
+    caller_source = "from answer import answer\n\ndef report(records):\n    return answer(item for item in records)\n"
+    caller.write_text(caller_source)
     (workspace / "verify.py").write_text(
-        'from pathlib import Path\n'
-        'if Path("answer.txt").read_text().strip() != "new":\n'
+        'from answer import answer\n'
+        'if answer(()).strip() != "new":\n'
         '    raise SystemExit("expected a new answer")\n'
     )
     command = f"{shlex.quote(sys.executable)} verify.py"
-    scope = "edit_file,read_file_lines,run_command,glob"
+    scope = "edit_file,read_file_lines,run_command,glob,grep"
 
     class Script:
         def __init__(self):
@@ -338,20 +344,22 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
             if step in (2, 5, 10):
                 return "The verifier passed." if step == 10 else "The verifier failed."
             if step == 3:
-                return "ineffective", "edit_file", {"path": "answer.txt", "edits": [{"old": "old", "new": "old  "}]}
+                return "ineffective", "edit_file", {"path": "answer.py", "edits": [{"old": '"old"', "new": '"old  "'}]}
             if step == 6:
                 assert [tool["function"]["name"] for tool in body["tools"]] == ["read_file_lines"]
-                return [("read-answer", "read_file_lines", {"path": "answer.txt"}),
+                assert "answer(item for item in records)" in json.dumps(body["messages"])
+                return [("read-answer", "read_file_lines", {"path": "answer.py"}),
                         ("read-contract", "read_file_lines", {"path": "other.txt"})]
             if step == 7:
                 tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body["tools"]}
                 assert set(tools) == {"edit_file", "read_file_lines", "run_command"}
                 assert tools["edit_file"]["properties"]["edits"]["maxItems"] == 1
-                assert tools["edit_file"]["properties"]["path"]["enum"] == ["answer.txt"]
-                assert "preserve this" in json.dumps(body["messages"])
+                assert tools["edit_file"]["properties"]["path"]["enum"] == ["answer.py"]
+                messages = json.dumps(body["messages"])
+                assert "preserve this" in messages and "answer(item for item in records)" in messages
                 return "wrong", "edit_file", {"path": "other.txt", "edits": [{"old": "preserve", "new": "changed"}]}
             assert step == 8
-            return "right", "edit_file", {"path": "answer.txt", "edits": [{"old": "old  ", "new": "new"}]}
+            return "right", "edit_file", {"path": "answer.py", "edits": [{"old": '"old  "', "new": '"new"'}]}
 
     with fixture.serve(script := Script()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -372,12 +380,13 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
                         "--output-format", "json", "--allowed-tools", scope, "--tool-scope", scope,
                         "--require-check", command], 9)
         first = run(["turn", "repair", original["turn_id"], "--output-format", "json"], 9)
-        assert target.read_text() == "old  \n"
+        assert target.read_text() == ineffective_source
         base = ["turn", "repair", first["turn_id"]]
         assert "headless_repair_focus" not in run([*base, "--plan"], 0)
         plan = run([*base, "--focus", "--plan"], 0)
         focused = plan["headless_repair_focus"]
-        assert focused["path"] == "answer.txt" and focused["editor"] == "edit_file" and focused["read_first"] is True
+        assert focused["path"] == "answer.py" and focused["editor"] == "edit_file" and focused["read_first"] is True
+        assert sorted(row["path"] for row in focused["caller_revisions"]) == ["caller.py", "verify.py"]
         assert plan["task_turn_id"] == original["turn_id"] and plan["focused_tools"] == [
             "edit_file", "read_file_lines", "run_command",
         ]
@@ -390,8 +399,31 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
         assert "headless_repair_focus" not in run([*base, "--plan", "--max-tool-rounds", "2"], 0)
         target.write_text("external change\n")
         assert "headless_repair_focus" not in run([*base, "--plan"], 0)
-        target.write_text("old  \n")
+        target.write_text(ineffective_source)
         assert len(script.requests) == 5
+
+        if not after_restart:
+            change_caller = """
+from pathlib import Path
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import next_main
+
+original = print_cmd._open_headless_turn
+
+async def open_turn(receipts, opening, **options):
+    if (opening.get('headless_repair_focus') or {}).get('caller_revisions'):
+        Path('caller.py').write_text('from answer import answer\\nanswer(())\\n')
+    await original(receipts, opening, **options)
+
+print_cmd._open_headless_turn = open_turn
+next_main()
+"""
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-c", change_caller, *flags[:2], *base, "--output-format", "json"], env, workspace, 60,
+            )
+            assert code != 0 and not expired and b"caller evidence changed" in out + err, (out, err)
+            assert len(script.requests) == 5
+            caller.write_text(caller_source)
 
         if after_restart:
             cut = """
@@ -416,12 +448,12 @@ next_main()
             )
             assert code == -signal.SIGKILL and not expired and not script.failures, (out, err, script.failures)
             opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
-            assert len(script.requests) == 6 and target.read_text() == "old  \n"
+            assert len(script.requests) == 6 and target.read_text() == ineffective_source
             result = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
             assert result["turn_id"] == opened["turn_id"]
         else:
             result = run([*base, "--max-tool-rounds", "5", "--output-format", "json"], 0)
-        assert target.read_text() == "new\n" and (workspace / "other.txt").read_text() == "preserve this\n"
+        assert target.read_text() == repaired_source and (workspace / "other.txt").read_text() == "preserve this\n"
         assert result["required_check"]["status"] == "passed"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         saved = list(journal.replay(str(workspace), "coding", result["turn_id"]))
