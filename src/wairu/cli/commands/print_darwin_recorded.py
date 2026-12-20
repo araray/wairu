@@ -117,6 +117,10 @@ def run_recorded_darwin(
             ownership.enter_context(recording.writer.journal.retain_wal_sync(enabled=keep_journal_open))
             if resume:
                 recording.load()
+                saved_tool_scope = recording.opening.get("headless_tool_scope")
+                if options.get("tool_scope") is not None and options["tool_scope"] != saved_tool_scope:
+                    raise ValueError("Resume with the originally recorded Darwin tool scope.")
+                options["tool_scope"] = saved_tool_scope
                 if options.get("swarm_retry") is not None:
                     effect = recording.extra.get("darwin_effect") or {}
                     if (not recording.pending or effect.get("state") not in {"started", "unknown"}

@@ -365,11 +365,11 @@ def print_command(
         if not valid_tool_names(headless_tool_scope):
             print("Error: --tool-scope requires distinct comma-separated tool names.", file=sys.stderr)
             return EXIT_FATAL
-        if darwin_recording is not None or engine not in (None, "lite", "auto"):
-            print("Error: --tool-scope requires a headless Lite turn.", file=sys.stderr)
+        if engine not in (None, "lite", "auto", "darwin"):
+            print("Error: --tool-scope requires a headless Lite or Darwin turn.", file=sys.stderr)
             return EXIT_FATAL
         if resume_turn is None:
-            engine = "lite"
+            engine = "darwin" if engine == "darwin" else "lite"
             record_turn |= not preview_context
     required_findings = None
     if require_findings_path is not None:
@@ -979,6 +979,7 @@ def print_command(
                 "prompt": resolved_prompt, "provider": effective_provider, "model": effective_model, "config": config,
                 "approval_callback": approval_callback, "hooks": hook_runner, "moderation": moderation_guard,
                 "persona_tool_allow": persona_tool_allow, "plugin_config": plugin_config, "grimoire_config": grimoire_section,
+                "tool_scope": headless_tool_scope,
                 "attachments": attachments, "direct_route": True, "effort": effort, "permission_mode": permission_mode,
                 "darwin_config": darwin_section, "darwin_limits": darwin_limits, "darwin_verifier": darwin_verifier,
                 "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
@@ -2236,6 +2237,7 @@ async def _run_headless(
                     "request_guidance": request_guidance, "darwin_config": recorded_config,
                     "verifier_arguments": darwin_verifier, "effort": route_options.get("effort"),
                     "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
+                    **({"headless_tool_scope": tool_scope} if tool_scope is not None else {}),
                     **({PARENT_SPEND: parent_scope} if parent_scope is not None else {}),
                     **({"local_hook_recovery": True} if recover_hooks else {}),
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
@@ -2468,6 +2470,13 @@ async def _run_headless(
                     registry, dispatcher, provider, model, swarm_scope,
                     receipts.journal if receipts else default_journal(), runtime, worker_capture, stream,
                 )
+                if tool_scope is not None and "agent_swarm" in tool_scope and not swarm_scope.get("worktree_grants"):
+                    readers, _ = await asyncio.to_thread(swarm_source.plugin.review_scope)
+                    if not readers:
+                        raise UnsettledTurn(
+                            "contract_changed", "A headless Lite Swarm needs a workspace reader allowed by "
+                                                "--tool-scope, the persona and [wairu.subagents].allow_tools.",
+                        )
                 dispatcher.add_source(swarm_source)
             admit_tasks = receipts is not None and receipts.headless_task_profile and receipts.headless_prompt is None
             task_policy = (dispatcher.recorded_task_policy()

@@ -383,6 +383,12 @@ async def run_headless_darwin_turn(
             if any(tool.name in headless_question_tools for tool in tools):
                 raise ValueError("A plugin conflicts with an admitted Darwin question tool.")
             tools = (*tools, *definitions)
+        if scope := recording.opening.get("headless_tool_scope"):
+            available = {tool.name for tool in tools if persona_tool_allow is None or tool.name in persona_tool_allow}
+            if unavailable := set(scope) - available:
+                raise ValueError("Darwin tool scope names unavailable tools: " + ", ".join(sorted(unavailable)))
+            tools = tuple(tool for tool in tools if tool.name in scope)
+            persona_tool_allow = scope
         if interactive is None and (limit := headless_stream_decision_limit(darwin_config)):
             if not supports_native_decision_stream(llmcore, llmcore.get_provider(provider), model):
                 raise DarwinUnavailable("The saved headless Darwin route needs verifiable native streams.")

@@ -18,6 +18,38 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_receipts import read_swarm
 
 
+def test_headless_darwin_scope_blocks_unadvertised_native_proposal(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    attempted_write = False
+
+    def respond(body):
+        nonlocal attempted_write
+        wire = json.dumps(body["messages"])
+        if "strategic planning agent" in wire:
+            return "1. Inspect the tool scope.\n2. Report the outcome."
+        if not attempted_write and body.get("tools"):
+            assert {tool["function"]["name"] for tool in body["tools"]} == {"read_file_lines"}
+            attempted_write = True
+            return "outside-scope", "write_file", {"path": "excluded.txt", "content": "outside scope"}
+        if "You are a reflective AI agent" in wire:
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+        return "Final Answer: The tool scope was inspected."
+
+    provider.answer = respond
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        result = invoke(workspace, env, profile, "--engine", "darwin", "--tool-scope", "read_file_lines",
+                        "--permission-mode", "approve-all", "-p", "Report whether the tool scope can be inspected.",
+                        "--output-format", "json", timeout=75)
+        assert not provider.failures and attempted_write, (result.stderr, provider.failures)
+        assert result.returncode == 0 and json.loads(result.stdout)["response"] == "The tool scope was inspected."
+        assert not (workspace / "excluded.txt").exists()
+
+
 @pytest.mark.parametrize("engine", ["lite", "darwin"])
 def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path, engine):
     workspace = tmp_path / "workspace"
@@ -31,6 +63,8 @@ def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path,
         messages = body["messages"]
         wire = json.dumps(messages)
         if any(message["role"] == "user" and prompt in message["content"] for message in messages):
+            if engine == "darwin" and body.get("tools"):
+                assert {tool["function"]["name"] for tool in body["tools"]} == {"agent_swarm"}
             if "strategic planning agent" in wire:
                 return "1. Run the two reviewers.\n2. Report their findings."
             if "Saved worker evidence" in wire and "Recovered worker evidence" in wire:
@@ -95,7 +129,13 @@ main()
             assert not expired, (out, err, provider.failures)
             return status, out, err
 
-        code, out, err = crash("before-recovery", "--engine", engine, "--record-turn", "--swarm", "-p", prompt,
+        if engine == "lite":
+            refused = invoke(workspace, env, profile, "--engine", "lite", "--swarm", "--tool-scope", "agent_swarm",
+                             "-p", prompt, "--allowed-tools", "agent_swarm")
+            assert refused.returncode != 0 and "headless Lite Swarm needs a workspace reader" in refused.stderr
+            assert not provider.requests
+        scope = ("--tool-scope", "agent_swarm") if engine == "darwin" else ()
+        code, out, err = crash("before-recovery", "--engine", engine, "--record-turn", "--swarm", *scope, "-p", prompt,
                                "--allowed-tools", "agent_swarm", "--output-format", "jsonl")
         assert code == 74 and worker_calls == [1], (out, err, provider.failures)
         opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
@@ -106,6 +146,11 @@ main()
         replay = ["--resume-turn", turn, "--output-format", "json"]
         cmd = f"{batch} --generation 1 --member 1 --member 2"
         sent = len(provider.requests)
+        if engine == "darwin":
+            status = invoke(workspace, env, profile, "turn", "show", turn)
+            assert status.returncode == 0 and json.loads(status.stdout)["headless_tool_scope"] == ["agent_swarm"]
+            refused = invoke(workspace, env, profile, *replay, "--tool-scope", "agent_swarm,read_file_lines")
+            assert "originally recorded Darwin tool scope" in refused.stderr and len(provider.requests) == sent
         refused = invoke(workspace, env, profile, *replay, "--swarm-retry", cmd + " --retry-unknown-member 1")
         assert refused.returncode != 0 and len(provider.requests) == sent, (refused.stdout, refused.stderr)
         before = read_swarm(journal, str(workspace), batch)

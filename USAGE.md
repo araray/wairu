@@ -304,6 +304,25 @@ Native Lite prompts use the admitted tool schemas as their catalog. The
 `wairu/tools/native_guidance` Grimoire spell supplies concise workspace and
 verification guidance that applies across tool rounds.
 
+#### Choose an exact tool scope in a headless turn
+
+Use `--tool-scope` for tasks with a known tool list. This option records
+the turn. An explicit Darwin launch can expose just the parent Swarm tool
+while reviewers use their configured read-only tools.
+
+```sh
+wairu --engine darwin --swarm --tool-scope agent_swarm --allowed-tools agent_swarm \
+  -p 'Use a Swarm to review the CLI and API error paths independently.'
+```
+
+`--tool-scope` limits the model's catalog. `--allowed-tools` controls
+automatic approval. The persona still limits the tools the parent can use.
+For Lite Swarm, also name the readers the workers need, for example
+`--tool-scope agent_swarm,read_file_lines`. A Lite Swarm with an explicit
+scope and no eligible reader fails before the model is called unless it
+has a separately granted worktree. `wairu turn show TURN_ID` displays the
+scope. Reopening a turn restores its saved selection.
+
 #### Recover an interactive coding turn
 
 Enable recording with `--record-turns` or the [interactive profile](#save-an-interactive-profile).

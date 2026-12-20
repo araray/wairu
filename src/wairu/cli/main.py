@@ -317,7 +317,7 @@ def main_callback(
     ),
     tool_scope: str | None = typer.Option(
         None, "--tool-scope", metavar="TOOL[,TOOL...]",
-        help="Limit the visible and callable tools for a headless Lite task. Records the scope on launch.",
+        help="Limit visible and callable tools for a recorded headless Lite or Darwin turn.",
     ),
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose an independent Swarm to a new recorded prompt."),

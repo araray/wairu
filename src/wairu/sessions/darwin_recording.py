@@ -114,6 +114,7 @@ _DARWIN_NAMED_EDIT_RETURN_OFFSET = 67108864
 _DARWIN_NAMED_EDIT_SETTLE_OFFSET = 134217728
 _DARWIN_NAMED_EDIT_SCHEMA_OFFSET = 268435456
 _DARWIN_NAMED_EDIT_CORRECT_OFFSET = 536870912
+_DARWIN_HEADLESS_TOOL_SCOPE_OFFSET = 1073741824
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -131,7 +132,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_PLAN_TOOL_GUIDANCE_OFFSET | _DARWIN_SNAPSHOT_HISTORY_OFFSET | _DARWIN_PLAN_REPAIR_EVIDENCE_OFFSET
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
     | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
-    | _DARWIN_NAMED_EDIT_CORRECT_OFFSET
+    | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -435,6 +436,15 @@ class DarwinRecording:
             if type(version) is not int or version not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
             recorded_version = body["version"] & ~_DARWIN_RECORDING_FEATURE_BITS
+            scoped = "headless_tool_scope" in body
+            if scoped != bool(body["version"] & _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET):
+                raise ValueError("The Darwin opening has an invalid tool scope version.")
+            if scoped:
+                from wairu.sessions.deferred_tools import valid_tool_names
+
+                scope = body["headless_tool_scope"]
+                if interactive or not scope or not valid_tool_names(scope) or scope != sorted(scope):
+                    raise ValueError("Invalid tool scope for the recorded headless Darwin turn.")
             if bool(body["version"] & _DARWIN_READ_DECISION_OFFSET) != recover_read_decisions(body.get("darwin_config", {})):
                 raise ValueError("The Darwin opening has an invalid read-decision recovery policy.")
             hook_scope = body.get("darwin_config", {}).get("read_post_hook_scope")
@@ -1296,6 +1306,8 @@ class DarwinRecording:
             version += _DARWIN_HEADLESS_PROMPT_OFFSET
         if self.writer.category == DARWIN_RECORDING and "verify_after_edits" in body:
             version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
+        if "headless_tool_scope" in body:
+            version += _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET
         if body.get("darwin_config", {}).get("headless_named_edit_progress") is True:
             version += _DARWIN_EDIT_PROGRESS_OFFSET
         if repair_evidence_limit(body.get("darwin_config", {})):
@@ -1728,6 +1740,7 @@ class DarwinRecording:
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
             **parent_pool_operator_status(self),
             **({"native_decision_stream_bytes": stream_bytes} if stream_bytes else {}),
+            **({"headless_tool_scope": self.opening["headless_tool_scope"]} if "headless_tool_scope" in self.opening else {}),
             **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
                                    "guarded": worker_scope["guarded_streams"]}}
                if (worker := worker_scope.get("worker_default")) else {}),
