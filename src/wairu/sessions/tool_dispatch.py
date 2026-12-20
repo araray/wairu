@@ -4915,7 +4915,8 @@ class ToolDispatcher:
             if check_step is not None and _round >= check_step:
                 llmcore_tools = None
             ordinary_tools, ordinary_exclusive = llmcore_tools, exclusive
-            if repair_focus and repair_focus.get("read_first") and _round == 0:
+            opening_repair_read = bool(repair_focus and repair_focus.get("read_first") and _round == 0)
+            if opening_repair_read:
                 llmcore_tools = [tool for tool in llmcore_tools or () if tool.name == "read_file_lines"]
             if verifier_round:
                 command = receipts.checkpoint_command(_round) if checkpoint_round else receipts.opened["required_check"]
@@ -5621,6 +5622,8 @@ class ToolDispatcher:
                 local_verifier = True
             if local_verifier:
                 response_text, tool_rejection = "", None
+            if opening_repair_read:
+                llmcore_tools = ordinary_tools
             if not tool_calls:
                 if repair_catalog is not None:
                     llmcore_tools = repair_catalog
