@@ -8447,6 +8447,7 @@ class ToolDispatcher:
         observed_activity: list[tuple[ObservedToolArguments, str]] = []
         post_tool = []
         staged_page_reads: list[str] = []
+        paired_whole_file_reads: dict[str, dict] = {}
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
@@ -8958,6 +8959,7 @@ class ToolDispatcher:
                     native_read_advice_version=native_read_advice_version,
                     verifier_preflight=verifier_preflight,
                     staged_page_reads=staged_page_reads,
+                    paired_whole_file_reads=paired_whole_file_reads,
                 )
         instruction_target = {}
         if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
@@ -9027,8 +9029,11 @@ class ToolDispatcher:
                             body["spec_check_inputs"] = observed["inputs"]
                             if observed["tasks_sha256"] is not None:
                                 body["spec_tasks_sha256"] = observed["tasks_sha256"]
-            if call_id in staged_page_reads:
-                await receipts.add_call("tool.result", step, call_id, paired_page_read=True, **body)
+            if call_id in staged_page_reads or call_id in paired_whole_file_reads:
+                if call_id in staged_page_reads:
+                    await receipts.add_call("tool.result", step, call_id, paired_page_read=True, **body)
+                else:
+                    await receipts.settle_whole_file_read(step, call, paired_whole_file_reads[call_id], body)
                 if recorder:
                     recorder.tool_event(
                         "effect.started", ref, journal_seq=receipts.effect_sequences[key], step=step,
@@ -9329,6 +9334,7 @@ class ToolDispatcher:
         native_read_advice_version: int | None = None,
         verifier_preflight: bool = False,
         staged_page_reads: list[str] | None = None,
+        paired_whole_file_reads: dict[str, dict] | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -10107,6 +10113,11 @@ class ToolDispatcher:
                 )
             if repeat_read and "local_whole_file_read" in repeat_read and repeat_read != whole_file_proof:
                 raise UnsettledTurn("whole_file_scope_changed", "Restore the recorded whole-file read scope before resuming")
+            pair_whole_file_read = (
+                paired_whole_file_reads is not None and whole_file_proof is not None and repeat_read is None
+                and getattr(handler_owner, "pair_whole_file_read_receipts", False)
+                and receipts.can_pair_whole_file_read(receipts.call_key(step, call["id"]))
+            )
             if (isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded
                     and not has_tool_hooks and not repeatable_file_read):
                 from wairu.plugins.builtin.files import FilesPlugin
@@ -10160,7 +10171,7 @@ class ToolDispatcher:
             file_effect = None
             if receipts and not (
                 pure_output_read or pure_catalog_read or pure_worker_read or pure_managed_read or planning_read or repeat_read
-                or pure_swarm_result_read or stage_page_read
+                or pure_swarm_result_read or stage_page_read or pair_whole_file_read
             ):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
@@ -10333,6 +10344,9 @@ class ToolDispatcher:
                 except StopBeforeDispatch:
                     raise asyncio.CancelledError(MEMBER_STOP) from None
                 staged_page_reads.append(call["id"])
+            if pair_whole_file_read:
+                await receipts.check_whole_file_read(step, call["id"])
+                paired_whole_file_reads[call["id"]] = whole_file_proof
 
             def trace_effect_start(started_sequence=None):
                 if recorder is None:
@@ -10347,7 +10361,7 @@ class ToolDispatcher:
                             "approval_sequence": receipts.approval_sequences.get(key),
                         }
                 recorder.tool_event("effect.started", ref, **link, **pre_trace)
-            if file_effect is None and record_foreground_start is None and not stage_page_read:
+            if file_effect is None and record_foreground_start is None and not (stage_page_read or pair_whole_file_read):
                 trace_effect_start()
             file_stage = file_effect.stage(trace_effect_start) if file_effect is not None else nullcontext()
             logger.info("Executing tool %s", tool_def.name)

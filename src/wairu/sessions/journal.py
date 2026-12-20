@@ -947,10 +947,15 @@ class JournalWriter:
                 raise cancelled
             return sequence
 
-    async def record_group(self, events: list[tuple[str, str, dict[str, Any]]]) -> list[int]:
+    async def record_group(
+        self, events: list[tuple[str, str, dict[str, Any]]], *,
+        before_insert: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> list[int]:
         """Publish ready events in order under one stream cursor and commit."""
         async with self._lock:
             def append(db):
+                if before_insert is not None:
+                    before_insert(db)
                 sequences = []
                 tail = self.tail
                 for command, kind, body in events:

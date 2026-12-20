@@ -1582,6 +1582,12 @@ history and can reopen an unfinished turn at the same path.
 journal_mode = "wal"
 ```
 
+For fresh built-in local `read_file` calls with an exact scope, recorded
+Lite commits the effect and its result in one transaction. Resume can
+repeat a read interrupted before that commit and reuse a committed
+result. Set `pair_whole_file_read_receipts = false` under
+`[wairu.plugins.shell]` to use separate commits for these reads.
+
 On a recorded headless Lite turn using vLLM's direct HTTPX transport, you can
 set a different read timeout for the authorized request while reusing the
 saved route, input and tool results. Use the `through_seq` from `turn recovery`.

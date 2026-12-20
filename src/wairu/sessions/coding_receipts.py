@@ -5607,6 +5607,58 @@ class CodingReceipts(JournalWriter):
             body["step"] = step
         await self.add(kind, self.call_key(step, wire_id), **body)
 
+    def can_pair_whole_file_read(self, key: str) -> bool:
+        return (self.stream_category == "coding" and self.repeatable_file_reads
+                and not any(self.opened.get(flag) for flag in ("editor_buffer_guard", "editor_edit_handoff", "editor_patch"))
+                and all(key not in table for table in (self.requests, self.approvals, self.effects, self.results)))
+
+    def _admit_whole_file_read(self, db, key: str) -> None:
+        from wairu.sessions.turn_cancellation import require_no_cancel
+
+        if not self.can_pair_whole_file_read(key):
+            raise JournalConflict("The local file read is no longer fresh")
+        if self.cancellation_enabled:
+            require_no_cancel(db, self.workspace, self.id, "effect.started")
+            if self.opened.get("headless_pause"):
+                require_no_pause(db, self.workspace, self.id)
+
+    async def check_whole_file_read(self, step: int, call_id: str) -> None:
+        """Check admission before reading, without writing an incomplete receipt."""
+        if self.cancellation_enabled:
+            key = self.call_key(step, call_id)
+
+            def check():
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    self._admit_whole_file_read(db, key)
+
+            await asyncio.to_thread(check)
+
+    async def settle_whole_file_read(self, step: int, call: dict, proof: dict, body: dict) -> None:
+        """Publish both receipts for a completed local read in one transaction."""
+        call_id = call["id"]
+        key = self.call_key(step, call_id)
+        binding = proof.get("local_whole_file_read", {})
+        result = body["result"]
+        if (not self.can_pair_whole_file_read(key) or call["name"] != "read_file"
+                or call not in self.steps.get(step, {}).get("calls", ())
+                or proof.keys() != {"local_whole_file_read"} or binding.keys() != {"scope_sha256", "arguments_sha256"}
+                or not _valid_digest(binding["scope_sha256"])
+                or binding["arguments_sha256"] != contract_digest(call["arguments"])
+                or body.get("executed") is not True or body.get("pending") is not None
+                or result.get("tool_name") != "read_file" or result.get("call_id") != call_id):
+            raise ValueError("The result does not belong to a fresh, scoped whole-file read")
+        events = [
+            (f"effect.started/{key}", "effect.started", {"step": step, "call_id": call_id, "proof": proof}),
+            (f"tool.result/{key}", "tool.result", {**body, "step": step}),
+        ]
+
+        sequences = await self.record_group(events, before_insert=lambda db: self._admit_whole_file_read(db, key))
+        for (_, kind, payload), sequence in zip(events, sequences, strict=True):
+            self._apply(kind, payload, sequence)
+            if self._on_receipt is not None:
+                self._on_receipt(self.id, kind, payload, sequence)
+
     def _valid_managed_review(self, body):
         if not self.step_scoped or self.stream_category != "coding" or self.planning:
             return False

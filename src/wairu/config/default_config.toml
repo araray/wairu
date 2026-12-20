@@ -1339,6 +1339,8 @@ retrieval_config = {}
 # Make an upstream failure count in a local run_command pipeline (requires /bin/bash).
 # [wairu.plugins.shell]
 # pipefail = false
+# Publish the start and result of a completed local whole-file read together.
+# pair_whole_file_read_receipts = true
 # Pause a command's output pipes while this many capture bytes await storage.
 # spill_buffer_bytes = 262144
 

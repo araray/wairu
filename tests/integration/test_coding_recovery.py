@@ -708,7 +708,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             if feedback:
                 [result] = feedback
                 assert result.tool_call_id == "whole-read"
-                assert result.content == "File size: 6 bytes\n--- content ---\nafter"
+                assert result.content == "File size: 6 bytes\n--- content ---\nafter", result.content
                 return {"message": {"role": "assistant", "content": "Read the recovered source."}}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "whole-read", "type": "function", "function": {
@@ -1810,6 +1810,15 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
+    if crash in {"paired-read-result", "check-text-read"}:
+        settle = CodingReceipts.settle_whole_file_read
+
+        async def stop_after_paired_read(self, *args, **kwargs):
+            await settle(self, *args, **kwargs)
+            reached.set()
+            await asyncio.Event().wait()
+
+        CodingReceipts.settle_whole_file_read = stop_after_paired_read
     if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "check.repair_needed", "second-check-result",
                  "check.local_fallback",
                  "check-text-read", "edit-reminder"}:
@@ -6051,7 +6060,9 @@ def test_resume_an_interrupted_whole_file_read(workspace, case):
     source.parent.mkdir()
     source.write_text("before\n")
     config = workspace / "fixture.toml"
-    original = config.read_text() + f"max_read_size={-1 if case == 'unbounded' else 512}\n"
+    original = config.read_text() + (
+        f"max_read_size={-1 if case == 'unbounded' else 512}\npair_whole_file_read_receipts=false\n"
+    )
     if case == "roots":
         for directory in ("extra", "alternate"):
             (workspace / directory).mkdir()
@@ -6113,6 +6124,29 @@ def test_resume_an_interrupted_whole_file_read(workspace, case):
     assert run_host(workspace, command)[:2] == (code, result)
     assert (workspace / "handlers").read_text().splitlines() == ["read_file", "read_file"]
     assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_resume_a_paired_whole_file_read(workspace, committed):
+    (workspace / "text-reads").write_text("recovery-paired")
+    source = workspace / "sources" / "private.txt"
+    source.parent.mkdir()
+    source.write_text("after\n" if committed else "before\n")
+    turn = interrupted(workspace, "paired-read-result" if committed else "read_file")
+    key = turn.call_key(0, "whole-read")
+    if committed:
+        assert turn.result_sequences[key] == turn.effect_sequences[key] + 1
+    else:
+        assert not turn.effects and not turn.results
+        source.write_text("after\n")
+
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Read the recovered source.", (result, stderr)
+    turn.load()
+    assert turn.result_sequences[key] == turn.effect_sequences[key] + 1
+    assert turn.results[key]["result"]["result"]["content"] == "after\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file"] * (1 if committed else 2)
 
 
 def test_resume_context_refusal_reuses_completed_patch_without_another_provider_send(workspace):

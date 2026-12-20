@@ -116,6 +116,7 @@ class ShellPlugin(WairuPlugin):
         max_output = 50000      # max stdout/stderr chars
         spill_buffer_bytes = 262144  # pending bytes before pausing both output pipes
         max_read_size = 1000000 # max file read size in chars
+        pair_whole_file_read_receipts = true  # commit recorded local reads and their results together
         pipefail = false        # opt in to Bash pipeline exit statuses
         isolation = "host"     # "workspace" enables the local Linux sandbox
         runtime_read_only = []  # additional absolute runtime paths inside that sandbox
@@ -136,6 +137,9 @@ class ShellPlugin(WairuPlugin):
         self.workspace_shell = WorkspaceShell.from_config(self.config)
         if type(self.config.get("native_read_advice", False)) is not bool:
             raise ValueError("[wairu.plugins.shell] native_read_advice must be a boolean")
+        self.pair_whole_file_read_receipts = self.config.get("pair_whole_file_read_receipts", True)
+        if type(self.pair_whole_file_read_receipts) is not bool:
+            raise ValueError("[wairu.plugins.shell] pair_whole_file_read_receipts must be a boolean")
         self.pipefail = self.config.get("pipefail", False)
         if type(self.pipefail) is not bool:
             raise ValueError("[wairu.plugins.shell] pipefail must be a boolean")
