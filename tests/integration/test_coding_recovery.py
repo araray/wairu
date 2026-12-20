@@ -935,9 +935,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 "id": "next-range" if feedback else "range", "type": "function",
                 "function": {"name": "read_file_ranges", "arguments": json.dumps(args)},
             }]}}
-        if reject_case in {"patch-group-hint", "patch-group-no-hint"}:
+        if reject_case and reject_case.startswith("patch-group-"):
+            single_file = reject_case == "patch-group-single"
             if feedback:
                 assert [row.tool_call_id for row in feedback] == ["fixed"]
+                assert "patch_files" in {tool.name for tool in tools}
                 return {"message": {"role": "assistant", "content": "Applied the corrected edit."}}
             request = context[-1].content
             repair = request.startswith("Your last native tool proposal was rejected")
@@ -946,6 +948,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert "private-input-marker" not in request
                 assert "`files` must have JSON type `array`" in request
                 assert ("start with one `patch_file` call" in request) is (reject_case == "patch-group-hint")
+                assert ([tool.name for tool in tools] == ["patch_file"]) is single_file
                 name, args = "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
             else:
                 name, args = "patch_files", {"files": '[{"path":"private-input-marker"}]'}
@@ -3032,20 +3035,25 @@ def test_named_schema_constraints_survive_edit_proposal_recovery(workspace, case
     assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == expected
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_invalid_patch_group_can_suggest_single_file_edit_after_restart(workspace, enabled):
+@pytest.mark.parametrize("mode", ["hint", "no-hint", "single"])
+def test_invalid_patch_group_can_suggest_single_file_edit_after_restart(workspace, mode):
     from llmcore import LLMCore
 
     if not getattr(LLMCore, "supports_tool_proposal_schema_fields", False):
         pytest.skip("requires saved schema-field diagnoses")
-    (workspace / "proposal-repair").write_text("patch-group-hint" if enabled else "patch-group-no-hint")
+    (workspace / "proposal-repair").write_text(f"patch-group-{mode}")
     profile = workspace / "fixture.toml"
     base = profile.read_text() + "\n[wairu.protocol]\n"
-    profile.write_text(base + f"native_patch_group_repair_hint = {str(enabled).lower()}\n")
+    enabled = mode != "no-hint"
+    scope = "single-file" if mode == "single" else "full"
+    profile.write_text(base + f"native_patch_group_repair_hint = {str(enabled).lower()}\n"
+                       f"native_patch_group_repair_scope = {json.dumps(scope)}\n")
     turn = interrupted(workspace, "response-saved/0")
     assert turn.opened.get("native_patch_group_repair_hint", False) is enabled
+    assert turn.opened.get("native_patch_group_repair_scope", "full") == scope
     assert (workspace / "answer.py").read_text() == "value = 1\n"
-    profile.write_text(base + f"native_patch_group_repair_hint = {str(not enabled).lower()}\n")
+    profile.write_text(base + f"native_patch_group_repair_hint = {str(not enabled).lower()}\n"
+                       f"native_patch_group_repair_scope = {json.dumps('full' if mode == 'single' else 'single-file')}\n")
     code, result, error = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Applied the corrected edit.", (result, error)
     turn.load()

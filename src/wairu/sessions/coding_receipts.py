@@ -1038,6 +1038,13 @@ class CodingReceipts(JournalWriter):
                 or body["native_patch_group_repair_hint"] is not True
             ):
                 raise ValueError("Invalid foreground patch group repair policy")
+            if "native_patch_group_repair_scope" in body and (
+                self.stream_category != "coding" or "plan_policy" in body
+                or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
+                or body.get("native_argument_repair_hint") is not True
+                or body["native_patch_group_repair_scope"] != "single-file"
+            ):
+                raise ValueError("Invalid foreground patch group repair scope")
             if "native_argument_enum_repair_hint" in body and (
                 self.stream_category != "coding" or "plan_policy" in body
                 or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES

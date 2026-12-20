@@ -517,6 +517,7 @@ interactive_native_response_repair = false
 # saved_text_requires_selector = true  # expose the archived text reader once a recorded Lite request has a reference
 # native_argument_nested_repair_hint = true  # include declared objects and arrays implicated by a native argument rejection
 # native_patch_group_repair_hint = true  # offer single-file edits after an invalid multi-file array when the tool is available
+# native_patch_group_repair_scope = "full"  # use "single-file" to offer only patch_file for one grouped-array correction
 # defer_rejection_check_until_edits = true  # skip the automatic verifier after an invalid proposal while required edits are missing
 # native_argument_enum_repair_hint = true  # diagnose rejected enumerated arguments without echoing their values
 # retry_argument_at_boundary = true  # permit one correction after a verified schema rejection at the last ordinary round

@@ -355,10 +355,13 @@ def foreground_argument_repair_options(section, client=None):
     hints = section.get("native_argument_repair_hint", True)
     nested = section.get("native_argument_nested_repair_hint", True)
     single_file = section.get("native_patch_group_repair_hint", True)
+    patch_group_scope = section.get("native_patch_group_repair_scope", "full")
     enum = section.get("native_argument_enum_repair_hint", True)
     boundary = section.get("retry_argument_at_boundary", True)
     if any(type(setting) is not bool for setting in (hints, nested, single_file, enum, boundary)):
         raise ValueError("Native argument repair settings must be booleans")
+    if patch_group_scope not in ("full", "single-file"):
+        raise ValueError("[wairu.protocol].native_patch_group_repair_scope must be full or single-file")
     if client is None:
         from llmcore.api import LLMCore
 
@@ -368,6 +371,7 @@ def foreground_argument_repair_options(section, client=None):
     return {"native_argument_repair_hint": hints,
             **({"native_argument_nested_repair_hint": True} if hints and nested else {}),
             **({"native_patch_group_repair_hint": True} if hints and single_file else {}),
+            **({"native_patch_group_repair_scope": "single-file"} if hints and patch_group_scope == "single-file" else {}),
             **({"native_argument_enum_repair_hint": BRIEF_ENUM_ARGUMENT_REPAIR} if hints and enum
                and getattr(client, "supports_tool_proposal_enum_constraints", False) is True else {}),
             **({"retry_argument_at_boundary": True} if boundary

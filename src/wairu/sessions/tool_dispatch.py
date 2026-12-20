@@ -1797,6 +1797,11 @@ class _ToolProposalError(ValueError):
         self.issue = {"code": code, "call": call}
 
 
+def _invalid_patch_group_array(issue: dict) -> bool:
+    violation = {"path": ["files"], "rule": "type", "expected": "array"}
+    return issue.get("tool") == PATCH_FILES and violation in issue.get("violations", ())
+
+
 def argument_schema_issue(error: ValueError, tool: str, *, call: int = 1) -> dict:
     """Project declared schema constraints without retaining proposed arguments."""
     issue = {"code": "argument_schema", "call": call}
@@ -4862,6 +4867,7 @@ class ToolDispatcher:
         proposal_rejections = ({number: step["tool_rejection"] for number, step in receipts.steps.items()
                                 if "tool_rejection" in step} if receipts else {})
         select_argument_repair_tool = bool(worker_turn and worker_turn.opened.get("native_argument_repair_scope"))
+        single_file_group_repair = bool(receipts and receipts.opened.get("native_patch_group_repair_scope") == "single-file")
         if receipts and receipts.boundary_argument_repair_step is not None:
             max_tool_rounds = receipts.tool_round_limit
             ordinary_round_limit = receipts.ordinary_tool_round_limit
@@ -5002,15 +5008,19 @@ class ToolDispatcher:
             if llmcore_tools and receipts and (editor := focused_correction_editor(receipts, _round)):
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name == editor] or None
             repair_catalog = None
-            if select_argument_repair_tool and llmcore_tools and not verifier_round:
+            if (select_argument_repair_tool or single_file_group_repair) and llmcore_tools and not verifier_round:
                 # Rebuild the one-request catalog from the settled rejection on replay.
                 rejection = proposal_rejections.get(_round - 1, {})
                 issue = rejection.get("issue", {})
                 violations = issue.get("violations", ())
-                if rejection.get("repair") and violations and all(
+                name = None
+                if rejection.get("repair") and single_file_group_repair and _invalid_patch_group_array(issue):
+                    name = "patch_file"
+                elif rejection.get("repair") and select_argument_repair_tool and violations and all(
                     item["rule"] == "required" and len(item["path"]) == 1 for item in violations
                 ):
                     name = issue["tool"]
+                if name is not None:
                     selected = next((tool for tool in llmcore_tools if tool.name == name), None)
                     definition, _ = self._resolve_tool(name, tool_entries)
                     if selected is not None and local_edit(definition):
@@ -5695,6 +5705,16 @@ class ToolDispatcher:
                         elif issue := tool_rejection.get("issue"):
                             request_text += "\n" + format_tool_proposal_issue(issue)
                         issue = tool_rejection.get("issue", {})
+                        if (single_file_group_repair and _invalid_patch_group_array(issue)
+                                and any(tool.name == "patch_file" for tool in llmcore_tools or ())):
+                            definition, _ = self._resolve_tool("patch_file", tool_entries)
+                            if local_edit(definition):
+                                request_text += (
+                                    "\nThe next correction uses `patch_file` for one independent literal replacement. "
+                                    "Provide `path`, `old_string`, and `new_string` as separate JSON strings. "
+                                    "Use the saved file text to select a unique replacement."
+                                )
+                                continue
                         scoped_verifier_rejection = (
                             verifier_opening and issue.get("tool") == "run_command"
                             and any(item["path"] == ["command"] and item["rule"] == "enum"
@@ -5714,9 +5734,7 @@ class ToolDispatcher:
                                     if receipts.opened.get("native_argument_nested_repair_hint"):
                                         if nested := format_nested_tool_argument_contract(tool.parameters, issue["violations"]):
                                             request_text += "\n" + nested
-                                    if (receipts.opened.get("native_patch_group_repair_hint")
-                                            and tool.name == PATCH_FILES
-                                            and {"path": ["files"], "rule": "type", "expected": "array"} in issue["violations"]
+                                    if (receipts.opened.get("native_patch_group_repair_hint") and _invalid_patch_group_array(issue)
                                             and any(option.name == "patch_file" for option in llmcore_tools)):
                                         request_text += (
                                             "\nFor independent replacements, start with one `patch_file` call on the next file. "
