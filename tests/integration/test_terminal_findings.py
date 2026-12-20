@@ -11,13 +11,21 @@ import pytest
 from benchmarks import replacement
 from tests.integration.test_recorded_darwin import invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
-from wairu.sessions.darwin_findings import FINDINGS_SWARM_EXCERPTS, darwin_history_rows
+from wairu.sessions.darwin_findings import (
+    FINDINGS_SOURCE_EXCERPTS,
+    FINDINGS_SWARM_EXCERPTS,
+    FINDINGS_SWARM_GAPS,
+    darwin_history_rows,
+)
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_receipts import read_swarm
 
 
-@pytest.mark.parametrize("mode", ["avui-swarm", "avui-partial", "classic-direct", "classic-unsupported"])
+@pytest.mark.parametrize("mode", ["avui-swarm", "avui-partial", "avui-followup", "classic-direct", "classic-unsupported"])
 def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
     swarm = mode.startswith("avui-")
     partial = mode == "avui-partial"
+    followup = mode == "avui-followup"
     checked = mode != "classic-unsupported"
     if swarm:
         pytest.importorskip("avui")
@@ -26,16 +34,28 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    content = b"answer = 42\n"
+    content = b"answer = 42\nstatus = 'ready'\n# end\n" if followup else b"answer = 42\n"
     source = workspace / "source.py"
     source.write_bytes(content)
     manifest = workspace / "audit scope.json"
-    manifest.write_text(json.dumps({
-        "ranges": [{"path": "source.py", "revision": "sha256:" + sha256(content).hexdigest(), "start": 1, "end": 1}],
-        "checks": [{"id": "answer", "question": "Which integer is assigned?", "ranges": [1], "expected_value": 42}],
-    }))
+    indices = [1, 2, 3] if followup else [1]
+    manifest_range = {"path": "source.py", "revision": "sha256:" + sha256(content).hexdigest(), "start": 1, "end": indices[-1]}
+    second_check = {"id": "status", "question": "Which status is assigned?", "ranges": [1], "expected_value": "ready"}
+    checks = [{"id": "answer", "question": "Which integer is assigned?", "ranges": [1], "expected_value": 42}]
+    if followup:
+        checks.append(second_check)
+    manifest.write_text(json.dumps({"ranges": [manifest_range], "checks": checks}))
     prompt = "Check the assignment. Preserve the author's wording."
     provider = Script()
+
+    def interval(first, last=None):
+        return {"path": "source.py", "start": first, "end": last if last is not None else first}
+
+    def swarm_call(description, items, ranges):
+        return "review", "agent_swarm", {
+            "description": description, "items": items, "prompt_template": "Read the assignment {{item}}.",
+            "member_required_reads": [[row] for row in ranges],
+        }
 
     def answer(body):
         messages = body["messages"]
@@ -45,11 +65,14 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         if prompt not in text:
             if "Read the assignment missing." in text:
                 return "Unverified worker text. GOAL_COMPLETE"
-            if replacement.native_feedback(messages, "read"):
-                assert "answer = 42" in text
-                return "Read verified. GOAL_COMPLETE"
-            assert "Read the assignment answer." in text
-            return "read", "read_file_lines", {"path": "source.py", "offset": 1, "limit": 1}
+            targets = {"answer": (1, "answer = 42"), "status": (2, "status = 'ready'"), "tail": (3, "# end")}
+            for label, (line, expected) in targets.items():
+                if f"Read the assignment {label}." in text:
+                    if replacement.native_feedback(messages, "read"):
+                        assert expected in text
+                        return "Read verified. GOAL_COMPLETE"
+                    return "read", "read_file_lines", {"path": "source.py", "offset": line, "limit": 1}
+            raise AssertionError("A rejected follow-up reached a worker")
         if swarm:
             assert all(tool["function"]["name"] == "agent_swarm" for tool in body.get("tools", []))
         if "strategic planning agent" in text:
@@ -58,27 +81,36 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
         if mode == "classic-direct" and "1|answer = 42" not in text:
             return "read", "read_file_lines", {"path": "source.py", "offset": 1, "limit": 1}
-        excerpts = [item[FINDINGS_SWARM_EXCERPTS]["rows"] for item in darwin_history_rows(messages)
-                    if FINDINGS_SWARM_EXCERPTS in item]
-        if swarm and not excerpts:
+        rows = list(darwin_history_rows(messages))
+        excerpts = [item[FINDINGS_SWARM_EXCERPTS]["rows"] for item in rows if FINDINGS_SWARM_EXCERPTS in item]
+        if swarm and not excerpts and not any(FINDINGS_SOURCE_EXCERPTS in item for item in rows):
+            if followup:
+                return swarm_call("Initial review", ["answer", "missing", "tail"], [interval(line) for line in indices])
             items = ["answer", "missing"] if partial else ["answer"]
-            return "review", "agent_swarm", {
-                "description": "Check the assignment", "items": items,
-                "prompt_template": "Read the assignment {{item}}.",
-                "member_required_reads": [[{"path": "source.py", "start": 1, "end": 1}]] * len(items),
-            }
-        assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if swarm else [])
+            return swarm_call("Check the assignment", items, [interval(1)] * len(items))
+        if followup and (gaps := [item[FINDINGS_SWARM_GAPS] for item in rows if FINDINGS_SWARM_GAPS in item]):
+            assert gaps == [{"ranges": [interval(2)], "omitted": 0}]
+            if "Follow-up Swarm reads must target only uncovered lines" not in text:
+                return swarm_call("Redundant proposal", ["whole source"], [interval(1, 3)])
+            return swarm_call("Read the missing line", ["status"], [interval(2)])
+        expected_row = {"range": 1, "line": 2, "text": "status = 'ready'"} if followup else {
+            "range": 1, "line": 1, "text": "answer = 42",
+        }
+        assert excerpts == ([[expected_row]] if swarm else [])
         if swarm:
             assert "Unverified worker text" not in text
             assert not body.get("tools")
-        return "Final Answer: " + json.dumps({
-            "findings": [{"id": "answer", "claim": "The line assigns an integer.", "value": 42,
-                          "citation": {"range": 1, "line": 1, "quote": "answer = 42"}}],
-        })
+        findings = [{"id": "answer", "claim": "The line assigns an integer.", "value": 42,
+                     "citation": {"range": 1, "line": 1, "quote": "answer = 42"}}]
+        if followup:
+            findings.append({"id": "status", "claim": "The line assigns a status.", "value": "ready",
+                             "citation": {"range": 1, "line": 2, "quote": "status = 'ready'"}})
+        return "Final Answer: " + json.dumps({"findings": findings})
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
         if path := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = path
@@ -98,12 +130,21 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
                 peer.send(command)
                 peer.terminal(b"Enable checked Swarm reads")
                 assert not provider.requests
-                peer.send(b"/swarm on --require-reads\r")
+                peer.send(b"/swarm on --require-reads --max-batches 2\r")
                 peer.terminal(b"Local swarm on.")
             peer.send(command)
             if swarm:
                 peer.terminal(b"/deny 1")
                 peer.send(b"/allow 1\r")
+            if followup:
+                peer.terminal(b"/deny 2")
+                [run] = journal.streams(str(workspace), "darwin-interactive")
+                events = journal.events(str(workspace), "darwin-interactive", run["id"])
+                approvals = [event["body"]["pending_approval"] for event in events
+                             if event["body"].get("pending_approval")]
+                proposal = approvals[-1]["act"]["action"]["arguments"]
+                assert proposal["member_required_reads"] == [[interval(2)]]
+                peer.send(b"/allow 2\r")
             peer.terminal(b"tokens:" if checked else b"source unavailable")
         assert not provider.failures, provider.failures
         before = len(provider.requests)
@@ -113,16 +154,14 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         source.write_text("answer = 43\n")
         verify = invoke(workspace, env, profile, "turn", "verify-findings", turn, str(manifest), "--json")
         report = json.loads(verify.stdout)
-        assert verify.returncode == int(not checked) and report["verified"] == int(checked)
-        assert report["observed_lines"] == int(checked)
+        assert verify.returncode == int(not checked) and report["verified"] == (2 if followup else int(checked))
+        assert report["observed_lines"] == (3 if followup else int(checked))
         if partial:
-            from wairu.sessions.journal import SessionJournal
-            from wairu.sessions.swarm_receipts import read_swarm
-
-            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
             [batch] = journal.streams(str(workspace), "swarm")
             result = read_swarm(journal, str(workspace), batch["id"])
             assert [member["state"] for member in result["members"]] == ["completed", "failed"]
+        if followup:
+            assert len(journal.streams(str(workspace), "swarm")) == 2
         manifest.unlink()
         with Peer(launcher, env, workspace, 60, tmp_path / "reopened.log") as peer:
             peer.terminal(initial)

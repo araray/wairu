@@ -1975,6 +1975,16 @@ def build_darwin_tool_handler(
                 return ToolFailure(SWARM_BATCH_LIMIT_MESSAGE, kind=SWARM_BATCH_LIMIT_CODE)
             if any(key.startswith("_") for key in arguments):
                 raise PermissionError("Internal Swarm arguments are unavailable to the model.")
+            findings = usage.findings if usage is not None else None
+            if findings is not None and findings.target_missing and not restored_review:
+                try:
+                    problem = await asyncio.to_thread(findings.check_swarm_followup, arguments)
+                except ValueError as exc:
+                    problem = str(exc)
+                if problem:
+                    result = tool_failure("invalid_arguments", problem)
+                    _emit_outcome(on_outcome, name, False, False, result)
+                    return _rejected_arguments(problem)
             coordination_review, swarm_routes = await swarm.review(arguments)
         hook_checkpoint = checkpoint if (
             checkpoint is not None and checkpoint.record_tool_hooks

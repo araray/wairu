@@ -8,11 +8,15 @@ from pathlib import Path
 
 from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
 from wairu.sessions.darwin_findings_swarm import verified_swarm_finding_rows
-from wairu.sessions.darwin_read_observation import DarwinReadObservation, SOURCE_READERS
+from wairu.sessions.darwin_read_observation import SOURCE_READERS, DarwinReadObservation
 from wairu.sessions.findings_source_guidance import joined_finding_line
 from wairu.sessions.journal import contract_bytes
 from wairu.sessions.swarm_findings import MAX_QUOTE, check_findings_from_rows, findings_pass
-from wairu.sessions.turn_findings import finding_contract, findings_verdict, valid_findings_excerpt_bytes
+from wairu.sessions.turn_findings import (
+    finding_contract,
+    findings_verdict,
+    valid_findings_excerpt_bytes,
+)
 
 DARWIN_FINDINGS = "darwin_findings"
 REQUIRED_FINDINGS = "required_findings"
@@ -20,13 +24,14 @@ FINDINGS_FEEDBACK = "findings_feedback"
 FINDINGS_DEFERRAL = "findings_deferral"
 FINDINGS_SOURCE_EXCERPTS = "required_findings_source_excerpts"
 FINDINGS_SWARM_EXCERPTS = "required_findings_swarm_source_excerpts"
+FINDINGS_SWARM_GAPS = "required_findings_swarm_gaps"
 FINDINGS_DECISION_PHASES = frozenset({"think", "think.activity", "think_activity", "finalize"})
 DEFAULT_FINDINGS_READ_BYTES = 16_384
 
 
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
-    optional = {"from_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches"}
+    optional = {"from_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches", "target_missing"}
     if (not isinstance(contract, dict) or contract.keys() - optional != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
@@ -35,6 +40,9 @@ def check_darwin_findings_contract(contract):
             or ("swarm_only" in contract and (contract["swarm_only"] is not True or contract.get("from_swarm") is not True))
             or ("include_partial_batches" in contract and (
                 contract["include_partial_batches"] is not True or contract.get("from_swarm") is not True
+            ))
+            or ("target_missing" in contract and (
+                contract["target_missing"] is not True or contract.get("swarm_only") is not True
             ))
             or ("synthesize_when_covered" in contract and (
                 contract["synthesize_when_covered"] is not True or contract.get("swarm_only") is not True
@@ -70,6 +78,28 @@ def _read_payload(content):
     return payload if isinstance(payload, dict) else {}
 
 
+def _uncovered_lines(first, last, covered):
+    for line in sorted(covered):
+        if first < line:
+            yield first, line - 1
+        first = line + 1
+    if first <= last:
+        yield first, last
+
+
+def _merge_lines(spans):
+    first, last = None, None
+    for start, end in sorted(spans):
+        if first is None or start > last + 1:
+            if first is not None:
+                yield first, last
+            first, last = start, end
+        else:
+            last = max(last, end)
+    if first is not None:
+        yield first, last
+
+
 class DarwinFindings:
     def __init__(self, recording, contract, read_limit):
         self.recording = recording
@@ -82,6 +112,7 @@ class DarwinFindings:
         self.swarm_only = contract.get("swarm_only", False)
         self.synthesize_when_covered = contract.get("synthesize_when_covered", False)
         self.include_partial_batches = contract.get("include_partial_batches", False)
+        self.target_missing = contract.get("target_missing", False)
         self.relevant_ranges = {index for check in self.policy["checks"] for index in check["ranges"]}
         self.deferrals = set()
         self.join_fragments = self.manifest.get("join_numbered_fragments", True)
@@ -108,6 +139,58 @@ class DarwinFindings:
             )
         return self._swarm_cache[batch]
 
+    def _swarm_candidates(self, available):
+        candidates, conflicts = {}, set()
+        for batch in self._swarm_effects:
+            for key, source in self._swarm_sources(batch).items():
+                if key in available or key[0] not in self.relevant_ranges:
+                    continue
+                prior = candidates.setdefault(key, source)
+                if source["text"] != prior["text"]:
+                    conflicts.add(key)
+        return {key: row for key, row in candidates.items() if key not in conflicts}
+
+    def _swarm_missing(self, available, candidates):
+        covered = defaultdict(set)
+        for index, line in available.keys() | candidates.keys():
+            covered[index].add(line)
+        gaps = defaultdict(list)
+        for index in sorted(self.relevant_ranges):
+            scope = self.ranges[index - 1]
+            gaps[scope["path"]].extend(_uncovered_lines(scope["start"], scope["end"], covered[index]))
+        return [{"path": path, "start": first, "end": last}
+                for path, spans in sorted(gaps.items()) for first, last in _merge_lines(spans)]
+
+    def _gap_view(self, gaps, budget):
+        view = {"ranges": [], "omitted": len(gaps)}
+        for row in gaps:
+            view["ranges"].append(row)
+            view["omitted"] -= 1
+            if len(contract_bytes(view)) > budget:
+                view["ranges"].pop()
+                view["omitted"] += 1
+                break
+        return view if len(contract_bytes(view)) <= budget else None
+
+    def check_swarm_followup(self, arguments):
+        """Validate new assignments before requesting approval or launching any worker."""
+        if not self.target_missing or not self._swarm_effects:
+            return None
+        from wairu.sessions.swarm_evidence import validate_foreground_reads
+
+        available = self.available_rows()
+        gaps = self._swarm_missing(available, self._swarm_candidates(available))
+        items = arguments.get("items")
+        proposed = validate_foreground_reads(arguments.get("member_required_reads"), len(items) if isinstance(items, list) else 0)
+        if all(any(row["path"] == gap["path"] and gap["start"] <= row["start"] <= row["end"] <= gap["end"]
+                   for gap in gaps) for member in proposed for row in member):
+            return None
+        if not gaps:
+            return "Every required source line already has verified evidence. Use the numbered excerpts for the findings."
+        view = self._gap_view(gaps, self.synthesis_bytes)
+        message = "Follow-up Swarm reads must target only uncovered lines in the findings manifest."
+        return f"{message} Missing source ranges: {contract_bytes(view).decode()}" if view and view["ranges"] else message
+
     def prepare_history(self, visible):
         self._swarm_projection = None
         self._swarm_rows = []
@@ -121,18 +204,13 @@ class DarwinFindings:
                 "rows": [],
             }
             available = self.available_rows()
-            candidates = {}
-            conflicts = set()
-            for batch in self._swarm_effects:
-                for key, source in self._swarm_sources(batch).items():
-                    if key in available or key[0] not in self.relevant_ranges:
-                        continue
-                    prior = candidates.setdefault(key, source)
-                    if source["text"] != prior["text"]:
-                        conflicts.add(key)
-            for key, source in sorted(candidates.items()):
-                if key in conflicts:
-                    continue
+            candidates = self._swarm_candidates(available)
+            if self.target_missing:
+                gaps = self._swarm_missing(available, candidates)
+                if gaps and (gap_view := self._gap_view(gaps, budget // 2)) and gap_view["ranges"]:
+                    fields[FINDINGS_SWARM_GAPS] = gap_view
+                    budget -= len(contract_bytes(gap_view))
+            for _, source in sorted(candidates.items()):
                 rows = [*self._swarm_rows, source]
                 if len(contract_bytes(rows)) > budget:
                     continue
@@ -156,8 +234,8 @@ class DarwinFindings:
         projection = self.prepare_history(True)
         locations = {
             (row["range"], row["line"])
-            for view in projection.values()
-            for row in view["rows"]
+            for field in (FINDINGS_SOURCE_EXCERPTS, FINDINGS_SWARM_EXCERPTS)
+            for row in projection.get(field, {}).get("rows", ())
             if row.get("complete_line", True)
         }
         counts = Counter(index for index, _ in locations)

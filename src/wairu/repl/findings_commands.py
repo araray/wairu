@@ -47,6 +47,9 @@ def prepare_findings_request(session, args):
     synthesize_when_covered = protocol.get("repl_findings_synthesize_when_covered", True)
     if type(synthesize_when_covered) is not bool:
         raise ValueError("repl_findings_synthesize_when_covered must be a boolean.")
+    target_missing = protocol.get("repl_findings_target_missing", True)
+    if type(target_missing) is not bool:
+        raise ValueError("repl_findings_target_missing must be a boolean.")
     repairs = protocol.get("repl_findings_repairs", 1)
     seen = set()
     flags = iter(flags)
@@ -74,6 +77,7 @@ def prepare_findings_request(session, args):
         **({"from_swarm": True, "include_partial_batches": True} if from_swarm else {}),
         **({"swarm_only": True} if swarm_only else {}),
         **({"synthesize_when_covered": True} if swarm_only and synthesize_when_covered else {}),
+        **({"target_missing": True} if swarm_only and target_missing else {}),
     }
     check_darwin_findings_contract(contract)
     return prompt, contract

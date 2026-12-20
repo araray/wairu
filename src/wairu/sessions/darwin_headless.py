@@ -354,6 +354,11 @@ async def run_headless_darwin_turn(
             )
         if findings.synthesize_when_covered:
             initial_context += "\nOnce all required lines fit in context, the next decision is a tool-free synthesis."
+        if findings.target_missing:
+            initial_context += (
+                "\nAfter a batch settles, use required_findings_swarm_gaps to assign fresh reviewers only the "
+                "uncovered source intervals. Keep the verified lines already supplied by earlier workers."
+            )
     saved_verifier_guard = earlier.get(VERIFIER_PRE_HOOK)
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
