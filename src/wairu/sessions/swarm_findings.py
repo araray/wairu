@@ -18,7 +18,9 @@ MAX_REPORT_BYTES = 32_768
 EXPLICIT_VALUE_FINDING_PROMPT_VERSION = 2
 COMPACT_FINDING_PROMPT_VERSION = 3
 FINDING_PROMPT_VERSION = COMPACT_FINDING_PROMPT_VERSION
-_FINDING_PROMPT_VERSIONS = (EXPLICIT_VALUE_FINDING_PROMPT_VERSION, FINDING_PROMPT_VERSION)
+CALCULATION_FINDING_PROMPT_VERSION = 4
+_FOCUSED_FINDING_PROMPTS = (COMPACT_FINDING_PROMPT_VERSION, CALCULATION_FINDING_PROMPT_VERSION)
+_FINDING_PROMPT_VERSIONS = (EXPLICIT_VALUE_FINDING_PROMPT_VERSION, *_FOCUSED_FINDING_PROMPTS)
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
 # Treat earlier code examples as separate blocks when the reply ends with a report.
 _FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n((?:(?!^```).)*?)\n```\Z", re.MULTILINE | re.DOTALL)
@@ -27,7 +29,8 @@ _REPORT_FENCE = re.compile(r"^```", re.MULTILINE)
 _COMPLETION_NOTE = re.compile(rf"\n[ \t]*{GOAL_COMPLETE}[ \t]*:[ \t]*[^\r\n]+\Z", re.IGNORECASE)
 _VALUE_TYPES = {bool: "boolean", int: "integer", str: "string"}
 _FINDING_ISSUES = frozenset({
-    "citation_literal_ambiguous", "citation_literal_missing", "expected_value_mismatch", "expected_value_type",
+    "calculation_invalid", "calculation_value_mismatch", "citation_literal_ambiguous", "citation_literal_missing",
+    "expected_value_mismatch", "expected_value_type",
     "invalid_finding_or_scope", "invalid_report",
     "literal_not_verified", "missing_finding", "quote_not_verified", "source_unavailable", "source_range_incomplete",
 })
@@ -59,9 +62,15 @@ def finding_source_ranges(checks):
     return {index for check in checks for index in check.get("evidence_ranges", check["ranges"])}
 
 
+def finding_prompt_version(policy):
+    if any(check.get("allow_calculation") is True for check in policy["checks"]):
+        return CALCULATION_FINDING_PROMPT_VERSION
+    return FINDING_PROMPT_VERSION
+
+
 def correction_has_complete_sources(policy, ranges, report, retained_ids=()):
     """Test the actual bounded excerpts supplied for every pending check."""
-    if policy.get("prompt_version") != COMPACT_FINDING_PROMPT_VERSION:
+    if policy.get("prompt_version") not in _FOCUSED_FINDING_PROMPTS:
         return False
     pending = {row["id"] for row in report["findings"] if "issue" in row}.difference(retained_ids)
     checks = [check for check in policy["checks"] if check["id"] in pending]
@@ -106,7 +115,7 @@ def validate_member_findings(value, reads, *, admitted=False):
         seen = set()
         for check in checks:
             if (not isinstance(check, dict)
-                    or check.keys() - {"literal", "citation_literal", "expected_value", "evidence_ranges"}
+                    or check.keys() - {"literal", "citation_literal", "expected_value", "evidence_ranges", "allow_calculation"}
                     != {"id", "question", "ranges"}
                     or not isinstance(key := check["id"], str) or not _CHECK_ID.fullmatch(key) or key in seen
                     or not _text(check["question"], MAX_QUOTE)
@@ -124,7 +133,18 @@ def validate_member_findings(value, reads, *, admitted=False):
                 or not set(check["ranges"]).issubset(check["evidence_ranges"])
             ):
                 raise ValueError("evidence_ranges requires an expected_value and must include all of its citation ranges")
+            if type(check.get("allow_calculation", False)) is not bool:
+                raise ValueError("allow_calculation must be a boolean")
+            if check.get("allow_calculation") and (
+                type(check.get("expected_value")) not in (int, bool) or "evidence_ranges" not in check
+            ):
+                raise ValueError("allow_calculation requires a Boolean or integer expected_value and explicit evidence_ranges")
             seen.add(key)
+        if admitted and (
+            (finding_prompt_version(policy) == CALCULATION_FINDING_PROMPT_VERSION)
+            != (policy.get("prompt_version") == CALCULATION_FINDING_PROMPT_VERSION)
+        ):
+            raise ValueError("The saved calculation policy and finding prompt version must agree")
     return value
 
 
@@ -181,7 +201,7 @@ def _finding_answer(row):
     projected = {key: row[key] for key in _FINDING_KEYS if key in row}
     if "literal_extraction" in row:
         projected.pop("value")
-    if "checked_value" in row:
+    if "checked_value" in row and "calculation" not in row:
         projected["value"] = row["checked_value"]
     return projected
 
@@ -213,15 +233,17 @@ def valid_accepted_findings(rows, policy, ranges):
         check = checks[key]
         if "literal" in check and row.get("value") != check["literal"]:
             return False
-        if "expected_value" in check and not _matches_expected(row.get("value"), check["expected_value"]):
-            return False
+        if "expected_value" in check:
+            outcome, issue = _evaluate_typed_value(row, check["expected_value"])
+            if issue or not _matches_expected(outcome, check["expected_value"]):
+                return False
         seen.add(key)
     return True
 
 
 def finding_prompt(policy, ranges, review=None, *, completion_required=True, retained_ids=()):
     """Render a reproducible instruction from the original policy and sealed correction."""
-    focused = review is not None and policy.get("prompt_version") == COMPACT_FINDING_PROMPT_VERSION
+    focused = review is not None and policy.get("prompt_version") in _FOCUSED_FINDING_PROMPTS
     retained = (set(retained_ids) | {row["id"] for row in review["findings"] if "issue" not in row}) if focused else set()
     checks = [check for check in policy["checks"] if check["id"] not in retained]
     active_ranges = finding_source_ranges(checks)
@@ -229,6 +251,7 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
               **({"side": row["committed_source"]["side"]} if "committed_source" in row else {})}
              for index, row in enumerate(ranges, 1) if not focused or index in active_ranges]
     typed_checks = any("expected_value" in check for check in checks)
+    allows_calculation = focused and any(check.get("allow_calculation") for check in checks)
     requires_value = typed_checks or any("literal" in check for check in checks)
     explicit_value = requires_value and policy.get("prompt_version") in _FINDING_PROMPT_VERSIONS
     citation_literal = any("citation_literal" in check for check in checks)
@@ -243,6 +266,12 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
                      'Use the requested JSON type for each value. For a check without a value, include its ID, claim and citation.')
     elif citation_literal and not requires_value:
         placement = 'Include only "id", "claim" and "citation" in each finding.'
+    if allows_calculation:
+        placement = (
+            'Every finding needs "id", "claim" and "citation".'
+            ' Follow the check-specific instructions for "value" or "calculation".'
+            ' Inside "citation", use "range", "line", "quote" and optional "byte_offset".'
+        )
     value_guidance = ('Copy source-literal values from their quotes. Derive typed values from the assignment and its source evidence.'
                       if typed_checks else 'Copy each requested "value" exactly from within its citation quote.')
     if citation_literal:
@@ -276,13 +305,30 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
             if check["literal"] == check["literal"].strip():
                 statement += ' Omit leading and trailing whitespace in "value".'
         elif "expected_value" in check:
-            statement += f' Include "value" as a JSON {_VALUE_TYPES[type(check["expected_value"])]}.'
+            result_type = _VALUE_TYPES[type(check["expected_value"])]
+            if focused and check.get("allow_calculation"):
+                statement += (
+                    f' Prefer "calculation" for this correction. It must evaluate to a JSON {result_type}.'
+                    f' If you already computed the answer, use a JSON {result_type} in "value".'
+                )
+            else:
+                statement += f' Include "value" as a JSON {result_type}.'
             if "evidence_ranges" in check:
                 evidence = ", ".join(map(str, check["evidence_ranges"]))
                 statement += f" Use every line in source ranges {evidence} to derive the value."
         elif "citation_literal" in check:
             statement += ' Citation-only check. Put the source text in "citation.quote" and omit "value".'
         lines.append(statement)
+    if allows_calculation:
+        lines.append(
+            'For an enabled check, return "calculation" or "value". If you supply both, they must agree exactly.'
+            ' A calculation is one string with numbers'
+            ' from the source, parentheses, comparisons, +, -, *, //, %, min and max.'
+            f' It must yield the requested integer or boolean and fit within {MAX_QUOTE} characters.'
+            ' For example, "(41 - 2) * 13" yields an integer and "41 % 13 != 0" yields a boolean.'
+            ' Resolve branches before writing the expression.'
+            ' Use the source range and line that actually contain the quote.'
+        )
     if review is not None:
         # Successful findings are valid answer examples. Keep ledger fields and
         # failed model text outside the answer-shaped projection.
@@ -299,6 +345,10 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
         lines.append("Saved checks: " + _dump(saved))
         if typed_checks and any(row.get("issue") == "expected_value_mismatch" for row in saved):
             lines.append("Recompute each mismatched value from the assignment and its source evidence.")
+        if any(row.get("issue") == "calculation_invalid" for row in saved):
+            lines.append('The previous calculation could not run. Use the listed operators or provide the typed "value".')
+        if any(row.get("issue") == "calculation_value_mismatch" for row in saved):
+            lines.append('The calculation and supplied value disagreed. Return one corrected "calculation" with your citation.')
         if any(row.get("issue") == "source_range_incomplete" for row in saved):
             lines.append("The referenced inputs need confirmed reads covering their full declared ranges.")
         if any(isinstance(row, dict) and "correction" in row for row in review["findings"]):
@@ -311,7 +361,9 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
             for row in saved for note in row.get("correction", ())
         ):
             lines.append('For each citation with an extra field, keep only "range", "line", "quote" and optional '
-                         '"byte_offset" in "citation". Place the requested "value" at the finding level.')
+                         '"byte_offset" in "citation". ' +
+                         ('Place "value" or "calculation" at the finding level as the check specifies.'
+                          if allows_calculation else 'Place the requested "value" at the finding level.'))
         excerpts = review["excerpts"]
         if focused:
             excerpts = [{key: row[key] for key in ("range", "line", "text")}
@@ -544,7 +596,7 @@ def _complete_row(pieces):
     return None
 
 
-_FINDING_KEYS = ("citation", "claim", "id", "value")
+_FINDING_KEYS = ("citation", "claim", "id", "value", "calculation")
 _CITATION_KEYS = ("byte_offset", "line", "quote", "range")
 # Every string a correction may carry; corrections never repeat submitted text.
 _CORRECTION_WORDS = frozenset({
@@ -568,9 +620,15 @@ def _corrections(finding, check, ranges):
 
     scope = [{"range": index, "lines": [ranges[index - 1]["start"], ranges[index - 1]["end"]]}
              for index in check["ranges"]]
-    fields = [key for key in _FINDING_KEYS if key != "value" or "citation_literal" not in check]
+    fields = list(_FINDING_KEYS[:-1])
+    if "citation_literal" in check:
+        fields.remove("value")
+    if check.get("allow_calculation"):
+        fields.append("calculation")
     if finding.keys() - set(fields):
         note("finding", "unexpected_field", allowed=fields)
+    if "calculation" in finding and check.get("allow_calculation"):
+        text("calculation", finding["calculation"])
     if "claim" not in finding:
         note("claim", "missing")
     else:
@@ -645,6 +703,31 @@ def _citation_literal_spans(source, quote, literal):
             if prefix <= first and last <= end]
 
 
+def _evaluate_typed_value(finding, expected):
+    if "calculation" not in finding:
+        value = finding.get("value")
+    else:
+        from llmcore.agents.tools import calculator
+        from llmcore.exceptions import ToolExecutionError
+
+        try:
+            result = calculator(finding["calculation"])
+        except ToolExecutionError:
+            return None, "calculation_invalid"
+        if result in ("True", "False"):
+            value = result == "True"
+        else:
+            try:
+                value = int(result)
+            except ValueError:
+                return None, "expected_value_type"
+    if type(value) is not type(expected):
+        return None, "expected_value_type"
+    if "calculation" in finding and "value" in finding and not _matches_expected(finding["value"], value):
+        return None, "calculation_value_mismatch"
+    return value, None
+
+
 def _binding(source_type, finding, check, ranges, available, *, expand_literal_citations=False,
              incomplete_sources=frozenset()):
     base = {"id": check["id"]}
@@ -693,11 +776,14 @@ def _binding(source_type, finding, check, ranges, available, *, expand_literal_c
                         literal_extraction={"line_byte_offset": start, "line_byte_end": end})
     elif "expected_value" in check:
         expected = check["expected_value"]
-        if "value" not in finding or type(finding["value"]) is not type(expected):
-            return {**accepted, "issue": "expected_value_type"}
-        if not _matches_expected(finding["value"], expected):
+        value, issue = _evaluate_typed_value(finding, expected)
+        if issue:
+            return {**accepted, "issue": issue}
+        if not _matches_expected(value, expected):
             return {**accepted, "issue": "expected_value_mismatch"}
-        accepted["checked_value"] = finding["value"]
+        accepted["checked_value"] = value
+        if "calculation" in finding:
+            accepted["calculation"] = finding["calculation"]
     return accepted
 
 
@@ -748,7 +834,7 @@ def check_findings_from_rows(
         incomplete = {index for index, (start, end) in bounds.items() if counts.get(index, 0) < end - start + 1}
         verified = [_binding(resolver, report.get(check["id"]), check, ranges, available,
                              expand_literal_citations=expand, incomplete_sources=incomplete) for check in checks]
-    focused = policy.get("prompt_version") == COMPACT_FINDING_PROMPT_VERSION
+    focused = policy.get("prompt_version") in _FOCUSED_FINDING_PROMPTS
     retained = set(retained_ids) if focused else set()
     failed = [check for result, check in zip(verified, checks, strict=True)
               if "issue" in result and check["id"] not in retained]
@@ -812,13 +898,23 @@ def finding_summary(report):
 
 
 def _valid_checked_value(row, check):
+    if "calculation" in row and (
+        check.get("allow_calculation") is not True or "issue" in row or "value" in row
+        or not _text(row["calculation"], MAX_QUOTE)
+    ):
+        return False
     if "expected_value" not in check:
         return "checked_value" not in row
     if "value" in row:
         return False
     if "issue" in row:
         return "checked_value" not in row
-    return _matches_expected(row.get("checked_value"), check["expected_value"])
+    if not _matches_expected(row.get("checked_value"), check["expected_value"]):
+        return False
+    if "calculation" in row:
+        value, issue = _evaluate_typed_value(row, check["expected_value"])
+        return issue is None and value == row["checked_value"]
+    return True
 
 
 def _valid_citation_expansion(row, check, enabled):
@@ -868,12 +964,27 @@ def valid_finding_report(report, policy, response=None):
             or (response is not None and report["response_sha256"] != sha256(response.encode()).hexdigest())
             or not isinstance(report["findings"], list) or not isinstance(report["excerpts"], list)):
         return False
-    return ([row.get("id") if isinstance(row, dict) else None for row in report["findings"]]
-            == [check["id"] for check in policy["checks"]]
-            and all("issue" in row or ("citation" in row and "read_receipts" in row) for row in report["findings"])
-            and all("correction" not in row or _valid_correction(row) for row in report["findings"])
-            and all(_valid_checked_value(row, check)
-                    and _valid_citation_expansion(row, check, policy.get("expand_literal_citations", False))
-                    and _valid_literal_extraction(row, check)
-                    for row, check in zip(report["findings"], policy["checks"], strict=True))
-            and sum(len(contract_bytes(item)) for item in report["excerpts"]) <= policy["correction_excerpt_bytes"])
+    valid = (
+        [row.get("id") if isinstance(row, dict) else None for row in report["findings"]]
+        == [check["id"] for check in policy["checks"]]
+        and all("issue" in row or ("citation" in row and "read_receipts" in row) for row in report["findings"])
+        and all("correction" not in row or _valid_correction(row) for row in report["findings"])
+        and all(_valid_checked_value(row, check)
+                and _valid_citation_expansion(row, check, policy.get("expand_literal_citations", False))
+                and _valid_literal_extraction(row, check)
+                for row, check in zip(report["findings"], policy["checks"], strict=True))
+        and sum(len(contract_bytes(item)) for item in report["excerpts"]) <= policy["correction_excerpt_bytes"]
+    )
+    if not valid or response is None or policy.get("prompt_version") != CALCULATION_FINDING_PROMPT_VERSION:
+        return valid
+    submitted = _report(response, policy, completion_required=False) or {}
+    for row in report["findings"]:
+        if "issue" in row:
+            continue
+        original = submitted.get(row["id"], {})
+        if row.get("calculation") != original.get("calculation"):
+            return False
+        if ("calculation" in row and "value" in original
+                and not _matches_expected(original["value"], row["checked_value"])):
+            return False
+    return True

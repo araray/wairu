@@ -3302,7 +3302,7 @@ main()
     "reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope",
     "reject-expected-value", "recover-expected-value", "resume-settled-expected-value",
     "resume-settled-cut-expected-value", "resume-settled-budget-expected-value", "resume-settled-cut-literal",
-    "resume-settled-guarded-stop-expected-value",
+    "resume-settled-guarded-stop-expected-value", "resume-settled-guarded-stop-calculated-expected-value",
 ])
 def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, monkeypatch):
     from benchmarks import replacement
@@ -3312,7 +3312,8 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
     pytest.importorskip("semantiscan.indexing.passages")
     recover = not mode.startswith("reject-")
     settled = mode.startswith("resume-settled-")
-    offline_stop = mode == "resume-settled-guarded-stop-expected-value"
+    offline_stop = mode.startswith("resume-settled-guarded-stop-")
+    calculated = mode == "resume-settled-guarded-stop-calculated-expected-value"
     repair_cut = mode.startswith("resume-settled-cut-") or offline_stop
     initial_cut = recover and not settled
     exhausted = mode in {"budget-exhausted", "resume-settled-budget-expected-value"}
@@ -3324,6 +3325,8 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 "What is the default limit plus eight?" if computed else "What is the default limit?")
     value_contract = ({"expected_value": 108, "evidence_ranges": [1, 3]} if cross_source else
                       {"expected_value": 108} if computed else {"literal": "100"})
+    if calculated:
+        value_contract["allow_calculation"] = True
     incorrect_value = 50 if computed else "50"
     correct_value = 108 if computed else "100"
     value_issue = "expected_value_mismatch" if computed else "literal_not_verified"
@@ -3372,6 +3375,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 assert '"literal":"100"' not in query
                 if computed:
                     assert 'Include "value" as a JSON integer.' in query
+                    assert 'Prefer "calculation"' not in query
                     assert "expected_value" not in json.dumps(messages) and not re.search(r"\b108\b", query)
                 if cross_source:
                     assert "Allowed citation ranges are 1." in query and "Use every line in source ranges 1, 3" in query
@@ -3395,6 +3399,10 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                     assert 'Verified literal corrections: [{"id":"default","line":1,"range":1,"value":"100"}]' in query
                 result = [finding("default", correct_value, 1, 1, ', 100)'), ceiling,
                           finding("digest", "verify_digests=False", 2, 2, "verify_digests=False")]
+                if calculated:
+                    assert 'Prefer "calculation"' in query
+                    result[0].pop("value")
+                    result[0].update(calculation="100 + 8", claim="The default plus the configured adjustment")
             report = json.dumps({"findings": result})
             if step == 3:
                 if cross_source:
@@ -3534,7 +3542,11 @@ main()
             [reply] = [row["body"] for row in events if row["kind"] == "attempt.settled"]
             assert (reply.get("stream_finish_reason") or reply.get("buffered_finish_reason")) == "stop"
             assert "GOAL_COMPLETE" not in reply["text"]
-            assert json.loads(reply["text"])["findings"][0]["value"] == correct_value
+            raw = json.loads(reply["text"])["findings"][0]
+            if calculated:
+                assert raw["calculation"] == "100 + 8" and "value" not in raw
+            else:
+                assert raw["value"] == correct_value
         assert result["read_evidence"]["verified"]
         if exhausted:
             assert member["state"] == "failed" and "budget_denied" in result["error"]
@@ -3569,6 +3581,8 @@ main()
             assert finding_counts(report) == {"required": 3, "cited": 3, "verified": 3}
             default, ceiling_row, digest = report["findings"]
             assert default["checked_value" if computed else "value"] == correct_value
+            if calculated:
+                assert default["calculation"] == "100 + 8"
             assert [ceiling_row["value"], digest["value"]] == ["500", "verify_digests=False"]
             assert "The stale note" not in result["summary"]
             assert result["summary"].startswith(f"default: {correct_value}")

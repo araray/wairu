@@ -9,8 +9,9 @@ import pytest
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_findings import (
-    FINDING_PROMPT_VERSION,
+    CALCULATION_FINDING_PROMPT_VERSION,
     EXPLICIT_VALUE_FINDING_PROMPT_VERSION,
+    FINDING_PROMPT_VERSION,
     MAX_QUOTE,
     _binding,
     _complete_row,
@@ -21,6 +22,7 @@ from wairu.sessions.swarm_findings import (
     finding_completion,
     finding_counts,
     finding_prompt,
+    finding_prompt_version,
     finding_repair_guidance,
     finding_summary,
     findings_pass,
@@ -514,6 +516,71 @@ def test_expected_value_requires_the_exact_type_and_independent_source_quote(exp
     assert not valid_finding_report(review({**accepted, "checked_value": other_type}), policy)
     assert not valid_finding_report(review({**accepted, "value": expected}), policy)
     assert not valid_finding_report(review({**rejected, "value": expected}), policy)
+
+
+def test_calculated_findings_require_an_opt_in_and_pinned_source_ranges():
+    check = {"id": "limit", "question": "Compute the limit.", "ranges": [2],
+             "expected_value": 108, "evidence_ranges": [1, 2], "allow_calculation": True}
+    policy = {**_POLICY, "checks": [check]}
+    assert validate_member_findings([policy], [_RANGES]) == [policy]
+    assert finding_prompt_version(policy) == CALCULATION_FINDING_PROMPT_VERSION
+    versioned = {**policy, "prompt_version": CALCULATION_FINDING_PROMPT_VERSION}
+    disabled = {**policy, "prompt_version": FINDING_PROMPT_VERSION, "checks": [{**check, "allow_calculation": False}]}
+    assert finding_prompt(versioned, _RANGES) == finding_prompt(disabled, _RANGES)
+    correction = finding_prompt(versioned, _RANGES, _review([{"id": "limit", "issue": "expected_value_mismatch"}]))
+    assert 'Prefer "calculation"' in correction and "108" not in correction
+    previous = {**policy, "prompt_version": FINDING_PROMPT_VERSION}
+    with pytest.raises(ValueError, match="prompt version"):
+        validate_member_findings([previous], [_RANGES], admitted=True)
+    for update in ({"expected_value": "100"}, {"evidence_ranges": [1]}, {"allow_calculation": 1}):
+        with pytest.raises(ValueError):
+            validate_member_findings([{**policy, "checks": [{**check, **update}]}], [_RANGES])
+    with pytest.raises(ValueError, match="explicit evidence_ranges"):
+        validate_member_findings([{**policy, "checks": [
+            {name: value for name, value in check.items() if name != "evidence_ranges"},
+        ]}], [_RANGES])
+
+
+@pytest.mark.parametrize(("expected", "expression", "issue"), [
+    (108, "max(1, 100 + 8)", None), (False, "100 % 8 == 0", None),
+    (108, "100 + 9", "expected_value_mismatch"), (108, "216 / 2", "expected_value_type"),
+    (1, "100 > 8", "expected_value_type"), (108, "100 // 0", "calculation_invalid"),
+    (108, "unavailable(100, 8)", "calculation_invalid"),
+])
+def test_calculated_finding_checks_expression_after_evidence(expected, expression, issue):
+    check = {"id": "limit", "question": "Compute the limit.", "ranges": [2],
+             "expected_value": expected, "evidence_ranges": [1, 2], "allow_calculation": True}
+    policy = {**_POLICY, "prompt_version": CALCULATION_FINDING_PROMPT_VERSION, "checks": [check]}
+    available = {(index, line): ([f"read-{index}"], "base = 100" if index == 2 else "step = 8")
+                 for index, span in enumerate(_RANGES, 1) for line in range(span["start"], span["end"] + 1)}
+    finding = {"id": "limit", "claim": "Apply the adjustment.",
+               "citation": {"range": 2, "line": 40, "quote": "base = 100"}, "calculation": expression}
+    answer = json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
+    report = check_findings_from_rows(policy, _RANGES, available, answer)
+    [row] = report["findings"]
+    assert row.get("issue") == issue
+    assert valid_finding_report(report, policy, answer)
+    if issue:
+        assert "calculation" not in row
+        assert correction_has_complete_sources(policy, _RANGES, report)
+        return
+    assert row["checked_value"] == expected and row["calculation"] == expression
+    assert accepted_findings(report) == [finding]
+    assert valid_accepted_findings([finding], policy, _RANGES)
+    changed = {**report, "findings": [{**row, "calculation": f"({expression})"}]}
+    assert not valid_finding_report(changed, policy, answer)
+    assert findings_pass(report)
+    assert not findings_pass(check_findings_from_rows(policy, _RANGES, {(2, 40): available[2, 40]}, answer))
+    redundant = json.dumps({"findings": [{**finding, "value": expected}]}) + "\nGOAL_COMPLETE"
+    consistent = check_findings_from_rows(policy, _RANGES, available, redundant)
+    assert findings_pass(consistent) and valid_finding_report(consistent, policy, redundant)
+    conflicting = json.dumps({"findings": [{**finding, "value": not expected}]}) + "\nGOAL_COMPLETE"
+    conflict = check_findings_from_rows(policy, _RANGES, available, conflicting)
+    assert conflict["findings"][0]["issue"] == "calculation_value_mismatch"
+    assert valid_finding_report(conflict, policy, conflicting)
+    disabled = {**policy, "prompt_version": FINDING_PROMPT_VERSION,
+                "checks": [{**check, "allow_calculation": False}]}
+    assert not findings_pass(check_findings_from_rows(disabled, _RANGES, available, answer))
 
 
 def test_headless_finding_report_projects_counts_without_copying_findings():

@@ -4560,6 +4560,15 @@ allowed citation ranges in that list. For example, `"ranges": [2],
 the order in range 1. Wairu carries both verified inputs into the
 correction within the configured excerpt budget.
 
+Add `"allow_calculation": true` to an integer or Boolean check with explicit
+`evidence_ranges` when a worker can benefit from local arithmetic. During
+correction, the worker can submit one arithmetic expression string in
+`calculation` or give the typed `value`. If it submits both, they must agree.
+Wairu evaluates the expression using
+llmcore and verifies its result against the expected answer after checking
+the required reads and citation. The checked finding retains the expression
+and result. This also works in zero-tool-round corrections and after resume.
+
 From the REPL, use `/swarm launch --task "Check the default limit" --require-workspace-read config.py:18-24 --findings checks.json`.
 Replace `--task` with `--draft` to write assignments in AVUI, then use
 **F2** and **F8** to inspect the selected worker's required ranges and

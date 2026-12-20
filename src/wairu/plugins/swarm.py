@@ -2018,7 +2018,7 @@ class LocalSwarm:
                 from wairu.sessions.council_sources import passage_type
                 from wairu.sessions.findings_source_guidance import DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES
                 from wairu.sessions.swarm_evidence import align_member_evidence
-                from wairu.sessions.swarm_findings import FINDING_PROMPT_VERSION, validate_member_findings
+                from wairu.sessions.swarm_findings import finding_prompt_version, validate_member_findings
 
                 if (not _operator_submission or not _operator_submission.requires_findings
                         or tower_launch or _operator_submission.worktrees or member_worktrees is not _OMITTED):
@@ -2034,7 +2034,7 @@ class LocalSwarm:
                 member_required_findings = [
                     {"expand_literal_citations": True, "synthesis_excerpt_bytes": DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
                      "require_opening_read": opening_read,
-                     **policy, "prompt_version": FINDING_PROMPT_VERSION}
+                     **policy, "prompt_version": finding_prompt_version(policy)}
                     if policy is not None else None
                     for policy in member_required_findings
                 ]
