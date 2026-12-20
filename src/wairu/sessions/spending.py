@@ -40,7 +40,7 @@ _RESERVATION_AMOUNTS = ("required_nusd", "available_nusd", "held_nusd", "settled
 _OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
     "wairu_openrouter_accounting", default=None,
 )
-_CARD_SETTLEMENTS: ContextVar[tuple[SessionJournal, Callable] | None] = ContextVar("swarm_card_settlements", default=None)
+_CARD_SETTLEMENTS: ContextVar[_CardSettlementBatch | None] = ContextVar("swarm_card_settlements", default=None)
 SPEND_WORKLOAD_LABELS = {
     "coding": "Coding turns",
     "darwin-parent": "Darwin parent turns",
@@ -67,10 +67,32 @@ def openrouter_accounting_scope(attempt, observer, *, defer=False):
         _OPENROUTER_ACCOUNTING.reset(token)
 
 
+@dataclass
+class _CardSettlementBatch:
+    journal: SessionJournal
+    limit: int
+    loop: asyncio.AbstractEventLoop
+    writers: dict[int | None, Callable] = field(default_factory=dict)
+
+    def writer(self, timeout: int | None):
+        if timeout not in self.writers:
+            self.writers[timeout] = self.journal.receipt_batch_writer(self.limit, timeout=timeout)
+        return self.writers[timeout]
+
+
 @contextmanager
 def batch_card_settlements(journal: SessionJournal, limit: int):
-    """Share card reply and charge writes among workers in one Swarm batch."""
-    token = _CARD_SETTLEMENTS.set((journal, journal.receipt_batch_writer(limit)) if limit > 1 else None)
+    """Share ready card writes across a Swarm tree with the same batching policy."""
+    batch = _CARD_SETTLEMENTS.get()
+    if limit > 1:
+        loop = asyncio.get_running_loop()
+        if batch is not None and batch.journal is journal and batch.limit == limit and batch.loop is loop:
+            yield
+            return
+        batch = _CardSettlementBatch(journal, limit, loop)
+    else:
+        batch = None
+    token = _CARD_SETTLEMENTS.set(batch)
     try:
         yield
     finally:
@@ -1432,11 +1454,11 @@ class BudgetGuard:
     def settlement_wait_seconds(self):
         return self._settlement_wait_seconds
 
-    def _card_receipt_writer(self):
+    def _card_receipt_writer(self, timeout: int | None = None):
         batch = _CARD_SETTLEMENTS.get()
-        if (batch is not None and batch[0] is self.ledger.journal and self.owner.startswith("swarm/")
-                and self._settlement_wait_seconds is None):
-            return batch[1]
+        if (batch is not None and batch.journal is self.ledger.journal and self.owner.startswith("swarm/")
+                and batch.loop is asyncio.get_running_loop()):
+            return batch.writer(timeout)
         return None
 
     @property
@@ -1615,7 +1637,7 @@ class BudgetGuard:
                 db, self.budget, self.owner, attempt, pending, encoded,
             ))
 
-        if write := self._card_receipt_writer():
+        if write := self._card_receipt_writer(self._settlement_wait_seconds):
             operation = stage_batched(write)
         else:
             operation = journal.run_write(
@@ -1645,7 +1667,7 @@ class BudgetGuard:
             options["write_timeout"] = self._settlement_wait_seconds
         journal = self.ledger.journal
         try:
-            if not options and usage is not None and (write := self._card_receipt_writer()):
+            if charge is None and usage is not None and (write := self._card_receipt_writer(self._settlement_wait_seconds)):
                 operation = write(lambda db: self.ledger._finish_in(
                     db, self.budget, self.owner, attempt, usage, model,
                 ))

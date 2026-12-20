@@ -32,7 +32,7 @@ def ledger(path):
     return BudgetLedger(SessionJournal(path), "workspace")
 
 
-@pytest.mark.parametrize("wait", [None, 3], ids=["batched", "fixed-wait"])
+@pytest.mark.parametrize("wait", [None, 3, 15], ids=["no-timeout", "fixed-wait", "default-budget-wait"])
 async def test_ready_card_settlements_share_commits_without_losing_retained_replies(tmp_path, monkeypatch, wait):
     store = ledger(tmp_path)
     journal = store.journal
@@ -47,15 +47,18 @@ async def test_ready_card_settlements_share_commits_without_losing_retained_repl
     drafts = [{"version": 1, "attempt": key, "key": key, "quote": asdict(quote), "usage": usage} for key in keys]
 
     async def stage(guard, key, draft):
-        assert await guard.stage_card_native_completion(key, draft) is True
+        with batch_card_settlements(journal, 8):
+            assert await guard.stage_card_native_completion(key, draft) is True
         assert await guard.read_card_native_completion([key]) == (draft, False)
 
     async def settle(guard, key, draft):
-        await guard.finish(key, usage=usage, model=quote.model)
+        with batch_card_settlements(journal, 8):
+            await guard.finish(key, usage=usage, model=quote.model)
         assert await guard.read_card_native_completion([key]) == (draft, True)
 
     original = journal.transaction
     settlements = []
+    staged = []
 
     @contextmanager
     def count_settlements(**options):
@@ -69,7 +72,9 @@ async def test_ready_card_settlements_share_commits_without_losing_retained_repl
                 if options.get("write"):
                     db.set_trace_callback(None)
         if count := sum(sql.startswith("UPDATE spend_attempts SET state=") for sql in statements):
-            settlements.append(count)
+            settlements.append((count, options["timeout"]))
+        if any(sql.startswith("INSERT INTO card_native_completions") for sql in statements):
+            staged.append(options["timeout"])
 
     monkeypatch.setattr(journal, "transaction", count_settlements)
     async with journal.retain_wal():
@@ -83,13 +88,47 @@ async def test_ready_card_settlements_share_commits_without_losing_retained_repl
             )
             assert results[0] is results[2] is None
             assert isinstance(results[1], ValueError) and str(results[1]) == "Invalid provider usage receipt"
-            assert settlements == ([2] if wait is None else [1, 1])
+            assert settlements == [(2, wait)]
+            assert staged and all(timeout == wait for timeout in staged)
             await asyncio.gather(*(guard.discard_card_native_completion(key) for guard, key in zip(guards, keys, strict=True)))
             assert await guards[0].read_card_native_completion([keys[0]]) is None
             assert await guards[1].read_card_native_completion([keys[1]]) is None
             assert await guards[2].read_card_native_completion([keys[2]]) == (drafts[2], False)
     balance = store.status(budget)
     assert balance["settled"] == 28 and balance["held"] == 35
+
+
+async def test_ready_card_settlements_keep_different_waits_in_separate_transactions(tmp_path, monkeypatch):
+    store = ledger(tmp_path)
+    journal = store.journal
+    quote = Quote()
+    usage = {"prompt_tokens": 4, "completion_tokens": 2}
+    waits = (3, 15)
+    budgets = [store.create(70, 5, settlement_wait_seconds=wait) for wait in waits]
+    guards = [store.bind(budget, f"swarm/batch/member/{member}") for member in (1, 2) for budget in budgets]
+    for index, guard in enumerate(guards):
+        await guard.admit(f"attempt-{index}", quote)
+
+    original = journal.write_receipts
+    groups = []
+
+    @contextmanager
+    def observe_commit(*, timeout=None, reuse_with_timeout=False):
+        with original(timeout=timeout, reuse_with_timeout=reuse_with_timeout) as db:
+            yield db
+            settled = db.execute("SELECT count(*) FROM spend_attempts WHERE state='settled'").fetchone()[0]
+        groups.append((timeout, settled))
+
+    monkeypatch.setattr(journal, "write_receipts", observe_commit)
+    with batch_card_settlements(journal, 8):
+        await asyncio.gather(*(guard.finish(f"attempt-{index}", usage=usage, model=quote.model)
+                               for index, guard in enumerate(guards)))
+
+    assert [settled for _, settled in groups] == [2, 4]
+    assert sorted(timeout for timeout, _ in groups) == list(waits)
+    for budget in budgets:
+        balance = store.status(budget)
+        assert balance["settled"] == 28 and balance["held"] == 0
 
 
 async def test_cancelled_card_staging_still_retains_the_verified_reply(tmp_path, monkeypatch):
