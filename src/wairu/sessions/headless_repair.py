@@ -145,7 +145,7 @@ def _repair_authority(db, turn_id, opening):
         if not requests or not (destination := requests[0].get("buffered_retry_route")) or any(
             row.get("buffered_retry_route") != destination for row in requests
         ):
-            raise ValueError("Repair requires a saved direct route or one verified buffered destination.")
+            raise ValueError("No saved direct route or verified buffered destination for repair.")
         read_repair_destination(destination)
     return route, destination, scope
 
@@ -400,7 +400,7 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         "tool_scope": scope, "approval": previous.opened["headless_approval_policy"],
         "review_tools": previous.opened.get("headless_review", False),
         "review_only": previous.opened.get("headless_review_only", []),
-        "max_tool_rounds": max(2, previous.opened["max_tool_rounds"]),
+        "max_tool_rounds": max(2, previous.admitted_tool_round_limit),
         "check": verifier_arguments(previous.opened, command),
         "required_edits": previous.closed.get("required_edits", {}).get("missing", []),
     }
