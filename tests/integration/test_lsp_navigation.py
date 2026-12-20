@@ -437,7 +437,9 @@ async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, 
     model.answer = answer
     editor = UnsavedEditor(workspace)
     async with connect(editor) as (connection, _):
-        turn = await _prompt(connection, await _new(connection, workspace), "Find the definition across my open files.")
+        turn = await _prompt(
+            connection, await _new(connection, workspace), "Find the definition across my open files.", timeout=60,
+        )
         assert turn.stop_reason == "end_turn"
     [report] = reports
     [page] = pages
