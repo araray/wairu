@@ -22,6 +22,8 @@ _FINDING_PROMPT_VERSIONS = (EXPLICIT_VALUE_FINDING_PROMPT_VERSION, FINDING_PROMP
 _CHECK_ID = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
 # Treat earlier code examples as separate blocks when the reply ends with a report.
 _FENCED_REPORT = re.compile(r"^```(?:json)?[ \t]*\n((?:(?!^```).)*?)\n```\Z", re.MULTILINE | re.DOTALL)
+_JSON_REPORT_ENVELOPE = re.compile(r"^```json[ \t]*\n((?:(?!^```).)*?)\n```[ \t]*$", re.MULTILINE | re.DOTALL)
+_REPORT_FENCE = re.compile(r"^```", re.MULTILINE)
 _COMPLETION_NOTE = re.compile(rf"\n[ \t]*{GOAL_COMPLETE}[ \t]*:[ \t]*[^\r\n]+\Z", re.IGNORECASE)
 _VALUE_TYPES = {bool: "boolean", int: "integer", str: "string"}
 _FINDING_ISSUES = frozenset({
@@ -364,6 +366,14 @@ def _report_payload(response, policy, *, completion_required=True):
         text = strip_think_blocks(response).strip()
     if text is None or len(text.encode()) > MAX_REPORT_BYTES:
         return None
+    if (policy or {}).get("allow_fenced_prose"):
+        text = text.replace("\r\n", "\n")
+        # Ignore commentary around one explicit report. Do not select from possible drafts.
+        fences = _REPORT_FENCE.findall(text)
+        if len(fences) > 2:
+            return None
+        if len(fences) == 2 and (envelope := _JSON_REPORT_ENVELOPE.search(text)):
+            return envelope[1]
     allow_prose = (policy or {}).get("allow_surrounding_prose")
     if allow_prose:
         text = text.replace("\r\n", "\n")

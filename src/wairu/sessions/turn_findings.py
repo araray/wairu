@@ -125,8 +125,10 @@ def _verdict(turn, manifest, source_ranges, payload, through, *, join_fragments=
     return findings_verdict(turn.id, manifest, available, payload, through)
 
 
-def findings_verdict(turn_id, manifest, available, payload, through):
+def findings_verdict(turn_id, manifest, available, payload, through, *, allow_fenced_prose=False):
     policy, ranges = finding_contract(manifest)
+    if allow_fenced_prose:
+        policy["allow_fenced_prose"] = True
     answer = _answer(payload)
     locations = {(ranges[index - 1]["path"], ranges[index - 1]["revision"], line) for index, line in available}
     report = check_findings_from_rows(policy, ranges, available, answer, completion_required=False)

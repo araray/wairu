@@ -531,6 +531,11 @@ async def start_recorded_darwin(
                                  "--require-nested-reads grant before running a Swarm review.")
             if nested:
                 darwin_findings = {**darwin_findings, "from_nested_swarm": True}
+                allow_prose = session._wairu_config_section("protocol").get("repl_nested_findings_allow_fenced_prose", True)
+                if type(allow_prose) is not bool:
+                    raise ValueError("repl_nested_findings_allow_fenced_prose must be a boolean.")
+                if allow_prose:
+                    darwin_findings["allow_fenced_prose"] = True
                 if not direct:
                     darwin_findings.pop("target_missing", None)
         if swarm_only_review:

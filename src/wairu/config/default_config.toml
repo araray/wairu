@@ -406,6 +406,7 @@ tool_loop = "coding"
 # repl_findings_repairs = 1
 # repl_findings_repair_excerpt_bytes = 4096
 # repl_findings_synthesis_excerpt_bytes = 2048
+# repl_nested_findings_allow_fenced_prose = true  # Accept a single JSON report fence with surrounding prose.
 # python_verifier_sites = true  # retain workspace locations from failed Python verifiers
 # pytest_verifier_cases = true  # retain complete pytest failure identities when available
 # repair_regression_feedback = true  # compare completed pytest summaries during turn repair

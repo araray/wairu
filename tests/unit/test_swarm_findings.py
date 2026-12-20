@@ -273,6 +273,18 @@ def test_findings_use_the_final_json_fence_after_an_earlier_source_example(compl
                    completion_required=completion_required) is None
 
 
+def test_single_fenced_report_with_trailing_prose_requires_a_pinned_policy():
+    finding = {"id": "limit", "claim": "Verified limit.", "value": "100",
+               "citation": {"range": 2, "line": 40, "quote": "limit = 100"}}
+    report = json.dumps({"findings": [finding]})
+    block = f"```json\r\n{report}\r\n```"
+    answer = f"Reviewed the assignment.\r\n\r\n{block}\r\n\r\nEnd of review."
+    policy = {**_POLICY, "allow_fenced_prose": True}
+    assert _report(answer, _POLICY, completion_required=False) is None
+    assert _report(answer, policy, completion_required=False) == {"limit": finding}
+    assert _report(f"{answer}\r\n\r\n{block}", policy, completion_required=False) is None
+
+
 def test_finding_row_can_be_rebuilt_from_overlapping_confirmed_fragments():
     pieces = [(8, "100)", True, "later"), (0, "limit = 1", False, "first")]
     assert _complete_row(pieces) == (["first", "later"], "limit = 100)")

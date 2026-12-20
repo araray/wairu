@@ -37,7 +37,7 @@ def nested_swarm_findings_enabled(scope):
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
     optional = {"from_swarm", "from_nested_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches",
-                "target_missing"}
+                "target_missing", "allow_fenced_prose"}
     if (not isinstance(contract, dict) or contract.keys() - optional != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
@@ -46,6 +46,7 @@ def check_darwin_findings_contract(contract):
             or ("from_nested_swarm" in contract and (
                 contract["from_nested_swarm"] is not True or contract.get("from_swarm") is not True
             ))
+            or ("allow_fenced_prose" in contract and contract["allow_fenced_prose"] is not True)
             or ("swarm_only" in contract and (contract["swarm_only"] is not True or contract.get("from_swarm") is not True))
             or ("include_partial_batches" in contract and (
                 contract["include_partial_batches"] is not True or contract.get("from_swarm") is not True
@@ -115,6 +116,9 @@ class DarwinFindings:
         policy, self.ranges = check_darwin_findings_contract(contract)
         self.manifest = contract["manifest"]
         self.policy = {**policy, "correction_excerpt_bytes": contract["excerpt_bytes"]}
+        self.allow_fenced_prose = contract.get("allow_fenced_prose", False)
+        if self.allow_fenced_prose:
+            self.policy["allow_fenced_prose"] = True
         self.repair_limit = contract["repairs"]
         self.synthesis_bytes = contract["synthesis_bytes"]
         self.from_swarm = contract.get("from_swarm", False)
@@ -353,7 +357,8 @@ class DarwinFindings:
                 if (joined := joined_finding_line(rows)) is not None}
 
     def verdict(self, payload, through):
-        return findings_verdict(self.recording.writer.id, self.manifest, self.available_rows(), payload, through)
+        return findings_verdict(self.recording.writer.id, self.manifest, self.available_rows(), payload, through,
+                                allow_fenced_prose=self.allow_fenced_prose)
 
     def synthesis_excerpts(self, budget):
         if not budget:

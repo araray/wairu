@@ -153,7 +153,10 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         if followup:
             findings.append({"id": "status", "claim": "The line assigns a status.", "value": "ready",
                              "citation": {"range": 1, "line": 2, "quote": "status = 'ready'"}})
-        return "Final Answer: " + json.dumps({"findings": findings})
+        report = json.dumps({"findings": findings})
+        if nested:
+            report = f"```json\n{report}\n```\n\nEnd of review."
+        return "Final Answer: " + report
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
