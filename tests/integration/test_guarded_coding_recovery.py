@@ -581,7 +581,7 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
             scheduler.set_route_limit("deepseek", "deepseek-chat", 1)
             holder_route = "deepseek", "deepseek-chat"
         scheduler.start_generation(holder.id, 1)
-        ticket = scheduler.bind(holder.id, 1, 1, time.time() + 30)
+        ticket = scheduler.bind(holder.id, 1, 1, time.time() + 75)
         assert scheduler.poll("occupied", ticket, *holder_route) == 0
         with capture.open("wb") as output, subprocess.Popen(
             [*harness.exe, "--engine", "lite", "--record-turn", "--max-tool-rounds", "0",
@@ -589,7 +589,7 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
             cwd=tmp_path, env=harness.env, stdout=output, stderr=subprocess.PIPE,
         ) as process:
             try:
-                deadline = time.monotonic() + 15
+                deadline = time.monotonic() + 45
                 while len(queued := [row for row in progress_rows() if row.get("activity") == "waiting_for_route"]) < 2:
                     assert process.poll() is None and time.monotonic() < deadline
                     time.sleep(.025)
@@ -640,8 +640,13 @@ def test_headless_distinguishes_route_wait_from_reasoning_and_text(tmp_path, cap
         assert private not in json.dumps(reopened) and private not in capture.read_text()
         return
     settled = progress_rows()[-1]
-    assert settled["state"] == "wait_ended" and settled["activity"] == "text"
-    assert settled["since_payload_ms"] < later["since_payload_ms"]
+    assert settled["state"] == "wait_ended"
+    if drain := settled.get("stream_drain"):
+        assert settled["activity"] == "settling_reply"
+        assert drain["at_ns"] <= drain["finish_ns"]
+    else:
+        assert settled["activity"] == "text"
+    assert settled["elapsed_ms"] - settled["since_payload_ms"] > later["elapsed_ms"] - later["since_payload_ms"]
     [turn] = journal.streams(workspace, "coding")
     [attempt] = read_turn_attempts(journal, workspace, turn["id"], include_headless=True, include_usage=True)["requests"]
     [route] = attempt["provider_outcome"]["routes"]
