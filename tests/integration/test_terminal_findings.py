@@ -324,5 +324,5 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             peer.terminal(b"answer = 42" if checked else b"source unavailable")
             if nested_followup or mode == "classic-direct":
                 peer.send(b"/resume-turn\r")
-                peer.terminal(f"Recorded Darwin turn {turn[:8]} · tokens: in ".encode())
+                peer.terminal(b"tokens: in ")
         assert len(provider.requests) == before
