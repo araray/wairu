@@ -96,7 +96,8 @@ while (message := receive()) is not None:
         opened = params["textDocument"]
         assert opened["version"] > version
         version = opened["version"]
-        if mode.startswith("related") and opened["uri"] == (Path.cwd() / "target.py").as_uri():
+        related_names = ("target.py", "definition.py") if mode == "related-redirect" else ("target.py",)
+        if mode.startswith("related") and opened["uri"] in {(Path.cwd() / name).as_uri() for name in related_names}:
             assert opened["uri"] not in related
             related[opened["uri"]] = opened["text"]
             continue
@@ -137,9 +138,11 @@ while (message := receive()) is not None:
             wait_for_gate("finish-query")
         if mode.startswith("related"):
             assert method in {"textDocument/definition", "textDocument/implementation", "textDocument/references"}
-            target = Path.cwd() / "target.py"
+            intermediate = Path.cwd() / "target.py"
+            redirected = mode == "related-redirect" and intermediate.as_uri() in related
+            target = Path.cwd() / "definition.py" if redirected else intermediate
             target_uri = target.as_uri()
-            contents = related.get(target_uri) if mode == "related" else None
+            contents = related.get(target_uri) if mode in {"related", "related-redirect"} else None
             contents = contents or target.read_text()
             row, = [i for i, text in enumerate(contents.splitlines()) if text.startswith("def answer")]
             bounds = {"start": {"line": row, "character": 4}, "end": {"line": row, "character": 10}}

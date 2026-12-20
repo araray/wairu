@@ -5410,6 +5410,7 @@ from the project directory with this profile:
 [wairu.plugins.lsp]
 timeout = 12
 max_results = 40
+max_editor_targets = 8
 
 [wairu.plugins.lsp.servers.clangd]
 command = ["clangd"]
@@ -5445,12 +5446,19 @@ of the connection. Closing the session, timing out a query, or losing the
 host shuts down the owned server processes.
 
 For definitions, references and implementations queried from an ACP buffer,
-Wairu can open up to eight returned cross-file targets from the same server's
-workspace and repeat the query with their editor text. Each location carries
-`observed_source` and `observed_revision`. Changed target buffers are omitted.
-If a server repeats saved coordinates that select different text in the editor,
-Wairu marks the saved location with `editor_range_conflict`. This helps identify
-which revision to reopen before acting on a location.
+Wairu repeats the query with the editor text of each newly discovered target
+that the same server handles. `max_editor_targets` limits how many related
+buffers Wairu attempts to open during the query. It defaults to 8 and accepts
+0 through 32. Use 0 to skip related buffer reads. If the final answer names
+another eligible target after this limit, the report sets `editor_target_limit_reached`.
+
+Each location carries `observed_source` and `observed_revision`. Wairu omits
+targets whose editor text changed during the query. If an earlier buffer
+that led to a new target changed, Wairu returns `stale_document` for the query.
+A saved location from an editor query carries `editor_target_status = "unavailable"` if the client could
+not supply that buffer, or `"not_synchronized"` if Wairu did not request it.
+If a server repeats saved coordinates that select different text in a
+synchronized buffer, Wairu marks the saved location with `editor_range_conflict`.
 
 For locations with `next_read`, use `read_editor_lines` for `observed_source`
 of `editor` and `read_file_lines` for `disk`. `read_editor_lines`

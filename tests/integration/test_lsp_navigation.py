@@ -310,9 +310,74 @@ async def test_cross_file_navigation_checks_the_editor_targets(tmp_path, operati
     assert connection.process.returncode == 0
 
 
-@pytest.mark.parametrize("language_server", ["pyright", "clangd"])
-async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, language_server):
+@pytest.mark.parametrize("mode", ["editor", "changed", "changed_bridge", "bounded", "unavailable"])
+async def test_navigation_synchronizes_redirected_editor_target(tmp_path, mode):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    caller, intermediate, definition = (workspace / name for name in ("caller.py", "target.py", "definition.py"))
+    caller.write_text("value = answer()\n")
+    saved = "def answer():\n    return 42\n"
+    intermediate.write_text(saved)
+    definition.write_text(saved)
+    shifted = "# In the editor only\n\n" + saved
+    requested = []
+
+    async def read(path):
+        requested.append(path)
+        if path == intermediate and mode == "changed_bridge" and requested.count(intermediate) == 2:
+            return "# Changed after redirect\n" + saved
+        if path == definition:
+            if mode == "unavailable":
+                return None
+            if mode == "changed" and requested.count(definition) == 2:
+                return "\n" + shifted
+            return shifted
+        return await asyncio.to_thread(path.read_text)
+
+    options = {"max_editor_targets": 1} if mode == "bounded" else {}
+    navigator = WorkspaceNavigator(workspace, settings("related-redirect", **options))
+    try:
+        if mode == "changed_bridge":
+            with pytest.raises(LspError, match="related editor buffer changed") as error:
+                await navigator.query("definition", "caller.py", 1, 9, read_buffer=read)
+            assert error.value.code == "stale_document"
+            result = None
+        else:
+            result = await navigator.query("definition", "caller.py", 1, 9, read_buffer=read)
+        assert requested.count(intermediate) == 2
+        if mode in {"bounded", "unavailable"}:
+            assert requested.count(definition) == (0 if mode == "bounded" else 1)
+            assert result.get("editor_target_limit_reached", False) == (mode == "bounded")
+            [location] = result["locations"]
+            status = "not_synchronized" if mode == "bounded" else "unavailable"
+            assert location["path"] == "definition.py" and location["editor_target_status"] == status
+            assert location["observed_source"] == "disk"
+            assert location["next_read"] == {
+                "path": "definition.py", "offset": 1, "limit": 1, "expected_revision": byte_revision(saved.encode()),
+            }
+        elif mode == "changed":
+            assert requested.count(definition) == 2
+            assert result["locations"] == [] and result["omitted"] == 2
+            assert result["changed_editor_targets"] == 1
+        elif mode == "editor":
+            assert requested.count(definition) == 2
+            [location] = result["locations"]
+            assert location["observed_source"] == "editor" and location["path"] == "definition.py"
+            assert location["next_read"] == {
+                "path": "definition.py", "offset": 3, "limit": 1, "expected_revision": byte_revision(shifted.encode()),
+            }
+        assert definition.read_text() == saved
+        disk = await navigator.query("definition", "caller.py", 1, 9, source="disk")
+        [location] = disk["locations"]
+        assert location["path"] == "target.py" and location["observed_source"] == "disk"
+    finally:
+        await navigator.close()
+
+
+@pytest.mark.parametrize("server_case", ["pyright", "clangd", "pyright-redirect"])
+async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, server_case):
     workspace, connect, model, transport, command, _ = plan_host
+    language_server, _, scenario = server_case.partition("-")
     executable = os.environ.get(f"WAIRU_TEST_{language_server.upper()}_SERVER")
     if not executable:
         pytest.skip(f"Set WAIRU_TEST_{language_server.upper()}_SERVER to an installed server entry point")
@@ -329,9 +394,16 @@ async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, 
         code, column = '#include "target.h"\nint value = locate();\n', 13
         saved = "inline int locate() { return 42; }\n"
         shifted = "inline int decoys() { return 0; }\n\n" + saved
+    if scenario == "redirect":
+        target = "implementation.py"
+        code = "from bridge import locate\nvalue = locate()\n"
     buffer = code + ("#" if language == "python" else "//") + " Unsaved caller note.\n"
     await asyncio.to_thread((workspace / source).write_text, code)
     await asyncio.to_thread((workspace / target).write_text, saved)
+    buffers = {str(workspace / source): buffer, str(workspace / target): shifted}
+    if scenario == "redirect":
+        await asyncio.to_thread((workspace / "bridge.py").write_text, saved)
+        buffers[str(workspace / "bridge.py")] = "from implementation import locate\n"
     profile = Path(command[-1])
     configured = await asyncio.to_thread(profile.read_text)
     await asyncio.to_thread(profile.write_text, configured + (
@@ -360,8 +432,7 @@ async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, 
     class UnsavedEditor(EditorClient):
         async def read_text_file(self, session_id, path, **kwargs):
             self.buffer_reads.append(path)
-            assert path in {str(workspace / source), str(workspace / target)}
-            return {"content": buffer if path == str(workspace / source) else shifted}
+            return {"content": buffers[path]}
 
     model.answer = answer
     editor = UnsavedEditor(workspace)
@@ -385,6 +456,9 @@ async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, 
     assert editor.buffer_reads.count(str(workspace / source)) == 2
     assert editor.buffer_reads.count(str(workspace / target)) == (3 if location["observed_source"] == "editor" else 2)
     assert not editor.permissions and (workspace / target).read_bytes() == saved.encode()
+    if scenario == "redirect":
+        assert editor.buffer_reads.count(str(workspace / "bridge.py")) == 2
+        assert (workspace / "bridge.py").read_bytes() == saved.encode()
 
 
 def test_cli_shares_workspace_policy_and_configuration(tmp_path):

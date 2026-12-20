@@ -40,7 +40,8 @@ OPERATIONS = {
 }
 _POSITIONAL = frozenset({"definition", "references", "implementation", "hover"})
 _LOCATION_QUERIES = _POSITIONAL - {"hover"}
-_EDITOR_TARGETS = 8
+_DEFAULT_EDITOR_TARGETS = 8
+_MAX_EDITOR_TARGETS = 32
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _SUFFIX = re.compile(r"\.[a-z0-9][a-z0-9_+-]{0,31}")
 _ENCODINGS = ("utf-16", "utf-8", "utf-32")
@@ -229,9 +230,12 @@ class WorkspaceNavigator:
         self.profiles = server_profiles(settings.get("servers", {}))
         self.timeout = settings.get("timeout", 12)
         self.limit = settings.get("max_results", 40)
+        self.editor_target_limit = settings.get("max_editor_targets", _DEFAULT_EDITOR_TARGETS)
         if (type(self.timeout) not in (int, float) or not math.isfinite(self.timeout) or not 0 < self.timeout <= 120
             or type(self.limit) is not int or not 1 <= self.limit <= 100):
             raise ValueError("Set a positive language server timeout up to 120 seconds and 1 to 100 results")
+        if type(self.editor_target_limit) is not int or not 0 <= self.editor_target_limit <= _MAX_EDITOR_TARGETS:
+            raise ValueError(f"Set max_editor_targets to a whole number from 0 to {_MAX_EDITOR_TARGETS}")
         self.active = {}
         self.lock = asyncio.Lock()
         self.version = 0
@@ -489,7 +493,7 @@ class WorkspaceNavigator:
         finally:
             self.lock.release()
 
-    def _editor_target_paths(self, raw, profile, source_path):
+    def _editor_target_paths(self, raw, profile, source_path, attempted, limit):
         if isinstance(raw, dict):
             raw = [raw]
         if not isinstance(raw, list):
@@ -501,17 +505,17 @@ class WorkspaceNavigator:
             with suppress(ValueError, OSError):
                 uri, _ = _location_parts(row)
                 path = self._uri(uri, canonical=True)
-                if (path != source_path and uri == path.as_uri()
+                if (path != source_path and path not in attempted and uri == path.as_uri()
                         and self.profiles.get(path.suffix.lower()) == profile):
                     targets[path] = None
-                    if len(targets) == _EDITOR_TARGETS:
+                    if len(targets) == limit:
                         break
         return list(targets)
 
     def _initial_locations(self, raw, targets):
         rows = [raw] if isinstance(raw, dict) else raw or []
         uris = {path.as_uri(): path for path in targets}
-        snapshot = lru_cache(maxsize=_EDITOR_TARGETS)(_disk_document)
+        snapshot = lru_cache(maxsize=len(targets))(_disk_document)
         initial = {}
         for row in rows[:self.limit * 4]:
             if isinstance(row, dict) and (key := _location_key(*_location_parts(row))) and key[0] in uris:
@@ -561,28 +565,47 @@ class WorkspaceNavigator:
             notice = asyncio.get_running_loop().create_future()
             server.diagnostics = uri, self.version + 1, notice
         opened = []
-        targets = {}
+        targets, attempted = {}, set()
+        limit_reached = False
         initial = {}
         try:
             version = await self._open_document(server, path, document.text, profile, opened)
             raw = await notice if notice is not None else await server.request(method, params)
             if document.source == "editor" and operation in _LOCATION_QUERIES:
-                paths = await asyncio.to_thread(self._editor_target_paths, raw, profile, path)
-                snapshots = await self._editor_snapshots(paths, read_buffer)
-                for target_path, target in snapshots.items():
-                    if target is not None:
+                redirect_sources = set()
+                while True:
+                    remaining = self.editor_target_limit - len(attempted)
+                    paths = await asyncio.to_thread(
+                        self._editor_target_paths, raw, profile, path, attempted, max(1, remaining),
+                    )
+                    if not paths:
+                        break
+                    redirect_sources.update(targets)
+                    if not remaining:
+                        limit_reached = True
+                        break
+                    attempted.update(paths)
+                    original = await asyncio.to_thread(self._initial_locations, raw, paths)
+                    snapshots = await self._editor_snapshots(paths, read_buffer)
+                    ready = {target_path: target for target_path, target in snapshots.items() if target is not None}
+                    if not ready:
+                        break
+                    initial.update(original)
+                    for target_path, target in ready.items():
                         await self._open_document(server, target_path, target.text, profile, opened)
                         targets[target_path] = target
-                if targets:
-                    initial = await asyncio.to_thread(self._initial_locations, raw, targets)
-                    # Reparse the source with the related documents already open.
+                    # A reparse can resolve through a different open buffer.
+                    # Discover any new target from that answer before publishing it.
                     await server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
                     opened.remove(uri)
                     version = await self._open_document(server, path, document.text, profile, opened)
                     raw = await server.request(method, params)
+                if targets:
                     current = await self._editor_snapshots(list(targets), read_buffer)
                     targets = {p: target if current[p] and current[p].revision == target.revision else None
                                for p, target in targets.items()}
+                    if any(targets[p] is None for p in redirect_sources):
+                        raise LspError("stale_document", "A related editor buffer changed during navigation. Retry with the current text.")
         finally:
             server.diagnostics = None
             if notice is not None and not notice.done():
@@ -593,15 +616,20 @@ class WorkspaceNavigator:
                 with suppress(LspError):
                     async with asyncio.timeout(0.2):
                         await server.notify("textDocument/didClose", {"textDocument": {"uri": opened_uri}})
-        report = await asyncio.to_thread(self._result, operation, raw, path, document, encoding, symbol_lookup, targets, initial)
+        report = await asyncio.to_thread(
+            self._result, operation, raw, path, document, encoding, symbol_lookup, targets, initial, attempted - targets.keys(),
+        )
         if changed := sum(snapshot is None for snapshot in targets.values()):
             report["changed_editor_targets"] = changed
+        if limit_reached:
+            report["editor_target_limit_reached"] = True
         return {"operation": operation, "server": profile.name, "position_encoding": encoding, "document": {
             "path": path.relative_to(self.root).as_posix(), "revision": document.revision,
             "source": document.source, "version": version,
         }, **report}
 
-    def _result(self, operation, raw, source_path, document, encoding, symbol_lookup=None, targets=None, initial=None):
+    def _result(self, operation, raw, source_path, document, encoding, symbol_lookup=None, targets=None, initial=None,
+                unavailable_editor_targets=frozenset()):
         if operation == "hover":
             if raw is None:
                 return {"hover": None}
@@ -639,7 +667,7 @@ class WorkspaceNavigator:
             else:
                 current = document if path == source_path else target_snapshot(path)
             conflict = False
-            if (saved := initial.get(_location_key(uri, raw_range))) and saved.revision != current.revision:
+            if path in targets and (saved := initial.get(_location_key(uri, raw_range))) and saved.revision != current.revision:
                 # Some servers still return the disk range for a synchronized
                 # dependency. Check the selected text before attributing it to the editor.
                 saved_bounds = None
@@ -660,6 +688,8 @@ class WorkspaceNavigator:
             relative = path.relative_to(self.root).as_posix()
             result = {"path": relative, "range": bounds, "observed_revision": current.revision, "observed_source": current.source,
                       **({"editor_range_conflict": True} if conflict else {})}
+            if operation in _LOCATION_QUERIES and document.source == "editor" and path != source_path and path not in targets:
+                result["editor_target_status"] = "unavailable" if path in unavailable_editor_targets else "not_synchronized"
             if current.source == "editor" or not _EXTRA_SEARCH_NEWLINE.search(current.text):
                 start = bounds["start"]["line"]
                 result["next_read"] = {"path": relative, "offset": start,
