@@ -100,7 +100,7 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.swarm_lineage import inspect_swarm_lineage
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline, read_timeline_inbox
 from wairu.sessions.swarm_tree import inspect_swarm_tree
-from wairu.sessions.swarm_usage import read_swarm_usage
+from wairu.sessions.swarm_usage import SWARM_TREE_USAGE_CAPABILITY, read_swarm_usage
 from wairu.sessions.swarm_view import (
     SWARM_RESULT_READ,
     WorkerResultRef,
@@ -155,7 +155,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.list", "swarm.tree", "swarm.timeline", "swarm.timeline.page", "swarm.timeline.inbox", "swarm.receipt",
          "swarm.lineage", "swarm.lineage.page", "swarm.recovery", "swarm.recovery.page",
          "swarm.read", SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_DIFF_PAGE,
-         "swarm.retry.status", "swarm.usage", "swarm.usage.page",
+         "swarm.retry.status", "swarm.usage", "swarm.usage.page", SWARM_TREE_USAGE_CAPABILITY,
          "swarm.address", "swarm.steer.status", WORKER_MESSAGE_HISTORY,
          "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
          "swarm.peer_authority.candidates", "swarm.peer_authority.receipt",
@@ -1058,19 +1058,20 @@ class HostService:
             case "swarm.usage":
                 require_fields(params, ("batch_id",), (
                     "member", "generation", "details", "include_phases", "include_client_timing", "include_stream_drain",
-                    "include_budget_admission",
+                    "include_budget_admission", "tree",
                 ))
                 batch = _stream_id(params["batch_id"], "batch_id")
                 self._scope("swarm", batch)
                 member = _number(params["member"], "member", 1, 128) if "member" in params else None
                 generation = _number(params["generation"], "generation", 1) if "generation" in params else None
                 details = _boolean(params.get("details", False), "details")
+                tree = _boolean(params.get("tree", False), "tree")
                 include_phases = _boolean(params.get("include_phases", False), "include_phases")
                 include_client_timing = _boolean(params.get("include_client_timing", False), "include_client_timing")
                 include_stream_drain = _boolean(params.get("include_stream_drain", False), "include_stream_drain")
                 include_budget_admission = _boolean(params.get("include_budget_admission", False), "include_budget_admission")
                 report = read_swarm_usage(
-                    self.journal, self.workspace, batch, member=member, generation=generation, details=details,
+                    self.journal, self.workspace, batch, member=member, generation=generation, details=details, tree=tree,
                 )
                 for request in report.get("provider_requests", ()):
                     for route in request["routes"]:

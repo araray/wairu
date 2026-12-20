@@ -1206,13 +1206,14 @@ def usage(
     member: int | None = typer.Option(None, "--member", min=1, max=128),
     generation: int | None = typer.Option(None, "--generation", min=1),
     details: bool = typer.Option(False, "--attempts", help="Show individual ledger or worker usage receipts."),
+    tree: bool = typer.Option(False, "--tree", help="Include the entire review tree and its peer wakes."),
     text: bool = typer.Option(False, "--text", help="Print a terminal report."),
 ) -> None:
     """Inspect recorded tokens, settled charges and open holds for one swarm."""
     from wairu.sessions.swarm_usage import format_swarm_usage, local_swarm_usage
 
     try:
-        report = local_swarm_usage(batch_id, member=member, generation=generation, details=details)
+        report = local_swarm_usage(batch_id, member=member, generation=generation, details=details, tree=tree)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(format_swarm_usage(report) if text else json.dumps(report, indent=2))

@@ -203,6 +203,8 @@ def provider_latency_rows(profile, *, stages=_STAGES):
             selector = f"request #{longest['request_sequence']} route {longest['route_position']}"
             if "member" in longest:
                 selector = f"member {longest['member']} g{longest['generation']} turn {longest['turn_id']} · {selector}"
+                if "batch_id" in longest:
+                    selector = f"batch {longest['batch_id'][:8]} · {selector}"
             elif "round" in longest:
                 selector = f"round {longest['round']} {longest['participant']} · {selector}"
             if "exchange" in longest:

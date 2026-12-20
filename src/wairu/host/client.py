@@ -57,7 +57,12 @@ from wairu.sessions.swarm_tool_activity import (
     valid_swarm_proposal_rejections,
     valid_swarm_tool_results,
 )
-from wairu.sessions.swarm_usage import SWARM_USAGE, valid_swarm_provider_requests
+from wairu.sessions.swarm_usage import (
+    SWARM_TREE_USAGE_CAPABILITY,
+    SWARM_USAGE,
+    valid_swarm_provider_requests,
+    valid_swarm_tree_usage,
+)
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT, artifact_search_needle
 
 _HANDLE = re.compile(r"[0-9a-f]{32}")
@@ -1592,8 +1597,8 @@ class HostClient:
         report = await self._read_view(SWARM_DIFF_READ, SWARM_DIFF_PAGE, **ref.coordinates(), page=page, **fields)
         return decode_swarm_diff(report, ref, operation=operation, page=page)
 
-    async def read_swarm_usage(self, batch_id: str, *, member=None, generation=None, details=False) -> dict[str, Any]:
-        """Read one swarm's accounting report at a consistent journal snapshot."""
+    async def read_swarm_usage(self, batch_id: str, *, member=None, generation=None, details=False, tree=False) -> dict[str, Any]:
+        """Read one batch or its review tree at a consistent journal snapshot."""
         batch = UUID(batch_id).hex
         scope = {key: value for key, value in (("member", member), ("generation", generation)) if value is not None}
         if details and TURN_PROVIDER_PHASES in self.hello["capabilities"]:
@@ -1604,7 +1609,19 @@ class HostClient:
             scope["include_budget_admission"] = True
         if details and TURN_PROVIDER_STREAM_DRAIN in self.hello["capabilities"]:
             scope["include_stream_drain"] = True
+        if tree:
+            if SWARM_TREE_USAGE_CAPABILITY not in self.hello["capabilities"]:
+                raise HostConnectionError("Tree usage is unavailable on this host")
+            scope["tree"] = True
         report = await self._read_view("swarm.usage", "swarm.usage.page", batch_id=batch, details=details, **scope)
+        if tree:
+            if (not valid_swarm_tree_usage(report, batch, details=details)
+                    or not valid_swarm_tool_results(report.get("tool_results"))
+                    or ("tool_proposal_rejections" in report and not valid_swarm_proposal_rejections(
+                        report["tool_proposal_rejections"],
+                    ))):
+                raise HostConnectionError("The host returned a different swarm tree usage report")
+            return report
         if (
             report.get("schema") != SWARM_USAGE or report.get("batch_id") != batch
             or report.get("member") != member or report.get("generation") != generation

@@ -33,6 +33,7 @@ from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_wo
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
 from wairu.sessions.swarm_tool_activity import (
+    combine_swarm_tool_activity,
     swarm_proposal_rejection_lines,
     swarm_tool_activity_in,
     swarm_tool_result_lines,
@@ -44,6 +45,8 @@ from wairu.sessions.usage import UsageRoute, format_estimated_cost, format_repor
 from wairu.sessions.usage import format_token_sources as format_swarm_token_sources
 
 SWARM_USAGE = "wairu.swarm.usage.v1"
+SWARM_TREE_USAGE = "wairu.swarm.tree_usage.v1"
+SWARM_TREE_USAGE_CAPABILITY = "swarm.usage.tree"
 _OWNER = re.compile(r"generation/([1-9][0-9]*)/member/([1-9][0-9]*)")
 _HELD = {"reserved", "started", "unknown"}
 _UNCONFIRMED = {"started", "unknown"}
@@ -546,36 +549,79 @@ def swarm_attempts_in(db, journal, workspace, batch):
     return _batch_usage_in(db, swarm_reader(journal, db, workspace, batch))
 
 
-def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, generation=None, details=False) -> dict:
+def _tree_usage_in(db, journal, workspace, batch, provider_requests):
+    from wairu.sessions.swarm_tree import swarm_tree_in
+
+    tree = swarm_tree_in(db, journal, workspace, batch, all_wakes=True)
+    root_id = tree["root_batch"]
+    batches, identities, attempts = [], {}, []
+    assignments = Counter()
+    for node in tree["nodes"]:
+        child = node["batch_id"]
+        requests = []
+        receipt = swarm_reader(journal, db, workspace, child)
+        identity, rows = _batch_usage_in(
+            db, receipt, provider_requests=requests, compare_input=True,
+            include_unobserved=True, include_tool_results=True,
+        )
+        identities[child] = identity
+        if identity["budget_id"] != identities[root_id]["budget_id"]:
+            raise ValueError("A recorded branch has a different spending budget from its root")
+        assignments.update(identity["assignments"])
+        attempts.extend({**row, "batch_id": child} for row in rows)
+        provider_requests.extend({**row, "batch_id": child} for row in requests)
+        parent, wake = node["parent"], node.get("wake")
+        batches.append({
+            "batch_id": child, "depth": node["depth"], "state": node["state"],
+            "through_seq": identity["through_seq"], "current_generation": identity["current_generation"],
+            "member_count": node["member_count"], "assignments": identity["assignments"],
+            **({"parent_batch": parent.get("parent_batch", root_id)} if parent else {}),
+            **({"wake_source_batch": wake["parked"].split("/", 1)[0]} if wake else {}),
+            **_totals(rows, identity["budget_id"] is not None),
+        })
+    return {
+        **identities[batch], **combine_swarm_tool_activity(identities.values()),
+        "assignments": dict(assignments), "tree": {"root_batch": root_id, "batches": batches},
+    }, attempts
+
+
+def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, generation=None, details=False, tree=False) -> dict:
+    if tree and (member is not None or generation is not None):
+        raise ValueError("Tree usage includes all branches. Use member and generation filters on an individual batch.")
     batch = UUID(batch).hex
     provider_requests = []
     with journal.transaction() as db:
         db.execute("BEGIN")
-        receipt = swarm_reader(journal, db, workspace, batch)
-        identity, rows = _batch_usage_in(
-            db, receipt, member, generation, provider_requests=provider_requests, compare_input=True,
-            include_unobserved=True, include_tool_results=True,
-        )
+        if tree:
+            identity, rows = _tree_usage_in(db, journal, workspace, batch, provider_requests)
+        else:
+            receipt = swarm_reader(journal, db, workspace, batch)
+            identity, rows = _batch_usage_in(
+                db, receipt, member, generation, provider_requests=provider_requests, compare_input=True,
+                include_unobserved=True, include_tool_results=True,
+            )
     provider_requests = [row for row in provider_requests if generation is None or row["generation"] == generation]
     timing = coordination_provider_latency((
         {"request_sequence": row["attempt_sequence"], **{key: row[key] for key in (
             "turn_id", "step", "member", "generation", "batch_start_sequence",
-        )}}, row,
+        )}, **({"batch_id": row["batch_id"]} if tree else {})}, row,
     ) for row in provider_requests)
     metered = identity["budget_id"] is not None
     groups = defaultdict(list)
     selected = []
     for row in rows:
         if (member is None or row["member"] == member) and (generation is None or row["generation"] == generation):
-            groups[row["member"], row["generation"]].append(row)
+            groups[row.get("batch_id", batch), row["member"], row["generation"]].append(row)
             selected.append(row)
     return {
-        "schema": SWARM_USAGE, "batch_id": batch, **identity, "member": member, "generation": generation,
+        "schema": SWARM_TREE_USAGE if tree else SWARM_USAGE, "batch_id": batch, **identity,
+        "member": member, "generation": generation,
         "metered": metered, "unit": "nanoUSD" if metered else None,
         **_totals(selected, metered),
         "members": [
-            {"member": ordinal, "generation": version, **_totals(entries, metered)}
-            for (ordinal, version), entries in sorted(groups.items())
+            {"member": ordinal, "generation": version, **({"batch_id": child} if tree else {}),
+             **_totals(entries, metered)}
+            for (child, ordinal, version), entries in sorted(groups.items())
         ],
         "routes": sorted((
             {"provider": route.provider if route else None, "instance": route.instance if route else None,
@@ -609,6 +655,47 @@ def valid_swarm_provider_requests(rows, member, generation, through_seq):
             )
             for row in rows
         )
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def valid_swarm_tree_usage(report, batch, *, details):
+    """Validate tree coordinates before consuming a paged companion report."""
+    try:
+        tree = report["tree"]
+        nodes = tree["batches"]
+        if (report["schema"] != SWARM_TREE_USAGE or report["batch_id"] != batch
+                or report["member"] is not None or report["generation"] is not None
+                or not isinstance(nodes, list) or not nodes or nodes[0]["batch_id"] != tree["root_batch"]):
+            return False
+        by_batch = {}
+        for node in nodes:
+            child = node["batch_id"]
+            if (UUID(child).hex != child or child in by_batch
+                    or any(type(node[key]) is not int or node[key] < 1
+                           for key in ("through_seq", "current_generation", "member_count"))):
+                return False
+            by_batch[child] = node
+        if (by_batch[batch]["through_seq"] != report["through_seq"]
+                or by_batch[batch]["current_generation"] != report["current_generation"]):
+            return False
+        sections = ("attempts", "provider_requests")
+        if any((name in report) != details for name in sections):
+            return False
+        for name in ("members", *(sections if details else ())):
+            entries = report[name]
+            if not isinstance(entries, list):
+                return False
+            for row in entries:
+                node = by_batch[row["batch_id"]]
+                if (type(row["member"]) is not int or not 1 <= row["member"] <= node["member_count"]
+                        or type(row["generation"]) is not int or not 1 <= row["generation"] <= node["current_generation"]):
+                    return False
+                if (name == "provider_requests" and not valid_swarm_provider_requests(
+                    [{key: value for key, value in row.items() if key != "batch_id"}], None, None, node["through_seq"],
+                )):
+                    return False
+        return True
     except (KeyError, ValueError, TypeError, AttributeError):
         return False
 
@@ -777,7 +864,7 @@ def local_swarm_usage(batch: str, **options) -> dict:
 
 
 def parse_swarm_usage_args(args: str) -> tuple[str, dict]:
-    usage = "Usage: /swarm usage BATCH [--member N] [--generation G] [--attempts]"
+    usage = "Usage: /swarm usage BATCH [--tree | [--member N] [--generation G]] [--attempts]"
     parts = shlex.split(args)
     if not parts:
         raise ValueError(usage)
@@ -790,6 +877,8 @@ def parse_swarm_usage_args(args: str) -> tuple[str, dict]:
     for option in values:
         if option == "--attempts" and "details" not in options:
             options["details"] = True
+        elif option == "--tree" and "tree" not in options:
+            options["tree"] = True
         elif option in ("--member", "--generation") and option[2:] not in options:
             value = next(values, "")
             if not value.isascii() or not value.isdecimal() or len(value) > 16 or int(value) < 1:
@@ -797,6 +886,8 @@ def parse_swarm_usage_args(args: str) -> tuple[str, dict]:
             options[option[2:]] = int(value)
         else:
             raise ValueError(usage)
+    if options.get("tree") and options.keys() & {"member", "generation"}:
+        raise ValueError(usage)
     return batch, options
 
 
@@ -845,10 +936,17 @@ def _swarm_route_label(row: dict) -> str:
 
 
 def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
-    lines = [
-        f"Swarm usage · {report['batch_id']}",
-        f"Generation {report['current_generation']} · batch journal #{report['through_seq']}",
-    ]
+    tree = report.get("tree")
+    batches = tree["batches"] if tree else []
+    if tree:
+        lines = [f"Swarm tree usage · {tree['root_batch']} · {len(batches):,} batches"]
+        if tree["root_batch"] != report["batch_id"]:
+            lines.append(f"Selected batch · {report['batch_id']}")
+    else:
+        lines = [
+            f"Swarm usage · {report['batch_id']}",
+            f"Generation {report['current_generation']} · batch journal #{report['through_seq']}",
+        ]
     if report["generation"] or report["member"]:
         lines.append(f"Selection · generation {report['generation'] or 'all'} · member {report['member'] or 'all'}")
     lines.append(f"Workspace budget {report['budget_id']}" if report["metered"] else "No local spending budget")
@@ -877,9 +975,11 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     attempts = report.get("attempts", ())
     requests = report.get("provider_requests", ())
     lines.extend(f"Route · {_swarm_route_label(row)} · {_summary(row)}" for row in routes[:row_limit])
-    lines.extend(f"Member {row['member']} · g{row['generation']} · {_summary(row)}" for row in members[:row_limit])
+    lines.extend(f"Batch {row['batch_id']} · g{row['current_generation']} · #{row['through_seq']} · {_summary(row)}"
+                 for row in batches[:row_limit])
+    lines.extend(f"{_usage_member(row)} · {_summary(row)}" for row in members[:row_limit])
     for row in attempts[:row_limit]:
-        label = f"  Member {row['member']} · g{row['generation']} · {row['state'].replace('_', ' ')}"
+        label = f"  {_usage_member(row)} · {row['state'].replace('_', ' ')}"
         if phase := row.get("darwin_phase"):
             label += f" · Darwin {phase.removeprefix('cognitive.')}"
             if row.get("phase_state") in {"not_sent", "unconfirmed"} and row["phase_state"] != row["state"]:
@@ -914,12 +1014,21 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     if requests:
         lines.append("Observed provider requests")
         for row in requests[:row_limit]:
-            lines.append(f"  Member {row['member']} · g{row['generation']} · turn {row['turn_id']} "
+            lines.append(f"  {_usage_member(row)} · turn {row['turn_id']} "
                          f"· step {row['step'] + 1} · request #{row['attempt_sequence']}")
             lines.extend(f"    {line}" for line in provider_diagnostic_lines(provider_summary(row)))
     tool_rows = len(tools["by_tool"]) if tools is not None else 0
     rejection_rows = len(rejected["by_tool"]) if rejected else 0
-    section_sizes = (len(members), len(routes), len(attempts), len(requests), len(upstreams), tool_rows, rejection_rows)
+    section_sizes = (len(batches), len(members), len(routes), len(attempts), len(requests), len(upstreams), tool_rows,
+                     rejection_rows)
     if row_limit is not None and max(section_sizes) > row_limit:
-        lines.append(f"Showing up to {row_limit:,} rows per section. Filter by member or generation for more.")
+        more = "Open a batch's usage for more." if tree else "Filter by member or generation for more."
+        lines.append(f"Showing up to {row_limit:,} rows per section. {more}")
     return "\n".join(lines)
+
+
+def _usage_member(row):
+    position = f"Member {row['member']} · g{row['generation']}"
+    if "batch_id" in row:
+        return f"{row['batch_id'][:8]} · {position}"
+    return position

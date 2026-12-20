@@ -144,6 +144,34 @@ def swarm_tool_activity_in(db, batch, starts, turns, *, member=None, generation=
     return report
 
 
+def combine_swarm_tool_activity(batches) -> dict:
+    """Combine receipt counts from disjoint batches without exposing call inputs."""
+    coverage, outcomes, reasons = Counter(), Counter(), Counter()
+    tools, rejected_tools = defaultdict(Counter), defaultdict(Counter)
+    repairs = 0
+    for batch in batches:
+        results = batch["tool_results"]
+        coverage.update(results["coverage"])
+        outcomes.update(results["outcomes"])
+        for row in results["by_tool"]:
+            tools[row["tool"]].update(row["outcomes"])
+        if rejected := batch.get("tool_proposal_rejections"):
+            reasons.update(rejected["by_reason"])
+            repairs += rejected["inline_repair_admissions"]
+            for row in rejected["by_tool"]:
+                rejected_tools[row["tool"]].update(row["reasons"])
+    report = {"tool_results": {
+        "coverage": dict(coverage), "outcomes": dict(outcomes),
+        "by_tool": [{"tool": tool, "outcomes": dict(counts)} for tool, counts in sorted(tools.items())],
+    }}
+    if reasons:
+        report["tool_proposal_rejections"] = {
+            "count": reasons.total(), "inline_repair_admissions": repairs, "by_reason": dict(reasons),
+            "by_tool": [{"tool": tool, "reasons": dict(counts)} for tool, counts in sorted(rejected_tools.items())],
+        }
+    return report
+
+
 def valid_swarm_proposal_rejections(report) -> bool:
     def valid_counts(counts):
         return isinstance(counts, dict) and bool(counts) and all(

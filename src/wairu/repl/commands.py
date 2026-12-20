@@ -2664,7 +2664,7 @@ class REPLCommandHandler:
             "/swarm list [--before BATCH]    List saved batches in this workspace\n"
             "/swarm watch [BATCH|history]    Open the active roster, a saved roster or workspace history in AVUI.\n"
             "F2 opens the active roster. Press m to message, c to stop, or r to retry in an owned saved roster.\n"
-            "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
+            "/swarm usage BATCH [--tree | [--member N] [--generation G]] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "

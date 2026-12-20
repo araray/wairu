@@ -1686,7 +1686,7 @@ class WairuAcp:
                 inspect_session_swarm_usage, self.journal, self.workspace, bridge.session_id, batch, **options,
             )
         except (ValueError, OSError, sqlite3.Error) as exc:
-            raise _invalid("Could not read swarm usage for this editor session. Use /swarm usage BATCH [--attempts].") from exc
+            raise _invalid("Could not read swarm usage for this editor session. Use /swarm usage BATCH [--tree] [--attempts].") from exc
         await bridge.send_text(format_swarm_usage(report))
         return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/swarmUsage": report})
 

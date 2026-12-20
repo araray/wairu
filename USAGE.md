@@ -2148,6 +2148,7 @@ without launching any work or contacting a model.
 ```bash
 wairu swarm usage BATCH_ID --member 2 --generation 1 --attempts
 wairu swarm usage BATCH_ID --text
+wairu swarm usage BATCH_ID --tree --attempts --text
 ```
 
 Use `/swarm usage BATCH_ID` in AVUI, the classic REPL, or the ACP editor
@@ -2169,6 +2170,12 @@ worker journals. Older batches without worker journals show unavailable
 coverage. Tool arguments and result contents stay in their private receipts.
 The report shows cache reads, reasoning tokens and fees where the provider
 reports them. The fee subtotal includes the number of requests with a fee.
+Use `--tree` with the root or any verified child ID to include the
+leads, nested reviewers, and activated peer wakes in one report. Total
+tokens, spending, tool outcomes, and timing use one saved snapshot, with
+batch IDs on member and request rows. Use member and generation filters
+with an individual batch. In an attached roster, use `/usage --tree`.
+
 In `wairu swarm attach BATCH_ID`, Tab to the composer and use `/usage`
 with the same optional filters. `/usage --member 2 --attempts` shows that
 member's receipts and serving routes in a full-screen report. Use Page Up and

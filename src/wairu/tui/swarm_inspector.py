@@ -421,7 +421,7 @@ class SwarmInspector(AgentTaskActionService):
             try:
                 _, scope = parse_swarm_usage_args(self.batch + draft.strip()[len("/usage"):])
             except ValueError:
-                self._reject(done, "Enter /usage [--member N] [--generation G] [--attempts]")
+                self._reject(done, "Enter /usage [--tree | [--member N] [--generation G]] [--attempts]")
                 return
             self.pending[_USAGE] = asyncio.create_task(self._open_usage(scope, done))
             return

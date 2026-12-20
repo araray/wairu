@@ -933,6 +933,17 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                           + ["started"] * (int(cut == "sent") + additional_send))
         assert (status["held"] > 0) == (cut == "sent")
         assert len(journal.streams(str(workspace), "swarm")) == len(chain)
+        if cut in {"undispatched", "sent"} and retry_cut is None:
+            report = cli("swarm", "usage", child["batch_id"], "--tree", "--attempts")
+            assert report["tree"]["root_batch"] == root["id"]
+            assert report["batch_id"] == child["batch_id"]
+            assert len(report["tree"]["batches"]) == len(chain)
+            ledger = [row["id"] for row in report["attempts"] if row["source"] == "ledger"]
+            assert sorted(ledger) == sorted(row["id"] for row in status["attempts"])
+            assert report["held"] == status["held"]
+            assert report["unconfirmed_hold"] == status["held"]
+            positions = {row["batch_id"] for row in report["members"]}
+            assert positions == {row["batch_id"] for row in report["tree"]["batches"]}
 
 
 class CrossBranchScript:
@@ -1402,6 +1413,8 @@ class ColdPeerScript:
 
 async def _inspect_attached_wake_tree(command, env, workspace, destination, expected):
     from tests.unit.test_avui_app import run_terminal_case
+    from wairu.host.client import HostConnectionError
+    from wairu.sessions.swarm_usage import SWARM_TREE_USAGE_CAPABILITY, read_swarm_usage
 
     script = """
 from wairu.cli.main import main
@@ -1422,6 +1435,19 @@ main()
                 assert report == {**expected, "nodes": [*originals, last], "wake_page": {"before": None, "next_before": before}}
                 page = await client.call("swarm.tree", batch_id=expected["root_batch"], before=before)
                 assert page["nodes"] == [*originals, first]
+                usage = await client.read_swarm_usage(destination, tree=True, details=True)
+                local = read_swarm_usage(
+                    SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal"), str(workspace),
+                    destination, tree=True, details=True,
+                )
+                assert usage == local
+                assert [row["batch_id"] for row in usage["tree"]["batches"]] == [
+                    node["batch_id"] for node in expected["nodes"]
+                ]
+                client.hello["capabilities"].remove(SWARM_TREE_USAGE_CAPABILITY)
+                with pytest.raises(HostConnectionError, match="Tree usage is unavailable"):
+                    await client.read_swarm_usage(destination, tree=True)
+                assert (await client.read_swarm_usage(destination))["batch_id"] == destination
             observer = Path(directory) / "observer"
             observer.mkdir()
             await asyncio.to_thread(
@@ -1432,6 +1458,8 @@ main()
                     (b"Parked at", b"\x1b[B\r"),
                     (b"Latest peer wakes", b"\x1b[B" * len(originals) + b"\r"),
                     (f"Parked at {first['wake']['parked']}".encode(), b"\x1b"),
+                    (b"/lineage WORKER", b"/usage --tree\r"),
+                    (b"5 batches", b"\x1b"),
                     (b"/lineage WORKER", b"\x11"),
                 ],
                 cwd=workspace, dimensions=(30, 105), line_input=False,
