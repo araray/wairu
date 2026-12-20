@@ -40,6 +40,7 @@ from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VER
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest, drain_write
 from wairu.sessions.pool_input import (
     FOCUSED_EDIT_WORKER_TURN_VERSION,
+    MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
     VERIFIED_DRAFT_WORKER_TURN_VERSION,
     coding_opening_profile_version,
     coding_schema_profile_version,
@@ -73,6 +74,7 @@ from wairu.sessions.swarm_findings import (
     correction_has_complete_sources,
     finding_completion,
     findings_pass,
+    markerless_finding_report,
     member_finding_policy,
     merge_accepted_findings,
     valid_accepted_findings,
@@ -599,6 +601,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 not answer_only or not self._allows_finding_answer_only()
             ):
                 raise ValueError("An answer-only correction requires a recorded Lite findings continuation")
+            if body.get("version") == MARKERLESS_FINDINGS_WORKER_TURN_VERSION:
+                if not answer_only or type(body.get("markerless_findings_profile_version")) is not int:
+                    raise ValueError("Markerless findings require an answer-only correction and its worker profile")
+            elif "markerless_findings_profile_version" in body:
+                raise ValueError("Unsupported markerless findings protocol")
             if body.get("version") == FOCUSED_EDIT_WORKER_TURN_VERSION:
                 if (type(body.get("focused_edit_profile_version")) is not int or self.worker.engine is not None
                         or self.worker.checkout is None or body["rounds"] < 2
@@ -1180,18 +1187,39 @@ class RecordedWorkerTurn(CodingReceipts):
             response, carry["accepted"], policy["checks"], policy=policy, completion_required=True,
         )
 
+    def normalize_finding_answer(self, response):
+        latest = self.steps.get(max(self.steps, default=-1), {})
+        return self.finding_answer_from_step(latest) if latest.get("text") == response else response
+
+    def finding_answer_from_step(self, step):
+        response = step.get("text", "")
+        finish = step.get("stream_finish_reason") or step.get("buffered_finish_reason")
+        if (self.opened.get("version") != MARKERLESS_FINDINGS_WORKER_TURN_VERSION
+                or finish != "stop" or step.get("calls") or step.get("tool_round_rejected")
+                or step.get("tool_rejection") or step.get("unexpected_response_tool_call")
+                or finding_completion(response, self.worker.finding_policy) is not None):
+            return response
+        return markerless_finding_report(response, self.worker.finding_policy) or response
+
     def _validate_finding_close(self, body):
         policy = self.worker.finding_policy
-        checking = (policy is not None and not body.get("tool_stop") and not body.get("output_truncated")
-                    and body.get("read_evidence", {}).get("verified")
-                    and finding_completion(body["response"], policy) is not None)
+        terminal_answer = not (body.get("tool_stop") or body.get("output_truncated"))
+        has_evidence = policy is not None and terminal_answer and body.get("read_evidence", {}).get("verified")
+        checking = has_evidence and finding_completion(body["response"], policy) is not None
+        latest = self.steps.get(max(self.steps, default=-1), {}).get("text", "")
+        expected = self.normalize_finding_answer(latest) if terminal_answer else latest
+        from_stop = expected != latest
+        if ("finding_report_from_stop" in body) != from_stop or (
+            from_stop and body["finding_report_from_stop"] is not True
+        ):
+            raise ValueError("The findings report does not match its recorded provider stop")
+        if from_stop or (checking and self.worker.engine is None and self.opened.get("finding_carry")):
+            answer = self.assemble_finding_answer(expected) if checking else expected
+            if body["response"] != answer:
+                raise ValueError("The worker closure differs from its corrected findings answer")
         if ((checking and not valid_finding_report(body.get("finding_evidence"), policy, body["response"]))
                 or (not checking and "finding_evidence" in body)):
             raise ValueError("Invalid required finding evidence in the worker turn")
-        if checking and self.worker.engine is None and self.opened.get("finding_carry"):
-            latest = self.steps.get(max(self.steps, default=-1), {})
-            if body["response"] != self.assemble_finding_answer(latest.get("text", "")):
-                raise ValueError("The worker closure differs from its corrected findings answer")
 
     def checked_findings(self, response):
         with self.journal.transaction() as db:
@@ -1630,7 +1658,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
                    required_read_tool_repair=False, required_read_tool_opening=False,
                    required_read_tool_opening_batch=False, required_read_page_defaults=False, finding_carry=None,
-                   finding_correction_answer_only=False,
+                   finding_correction_answer_only=False, markerless_findings=False,
                    focused_edit_reminder=True) -> None:
         from wairu.sessions.stored_response import stored_response_worker, worker_stored_response_opening
 
@@ -1745,6 +1773,9 @@ class RecordedWorkerTurn(CodingReceipts):
         if focused_edit_reminder and focused_edits and rounds > 1:
             context["focused_edit_profile_version"] = version
             version = FOCUSED_EDIT_WORKER_TURN_VERSION
+        if markerless_findings:
+            context["markerless_findings_profile_version"] = version
+            version = MARKERLESS_FINDINGS_WORKER_TURN_VERSION
         if register_capture is not None:
             admit_context = context.get("before_insert")
 

@@ -237,6 +237,7 @@ from wairu.sessions.pool_input import (
     CAPPED_CODING_POOL_TURN_VERSION,
     DIRECT_INPUT_WINDOW_TURN_VERSION,
     FOCUSED_EDIT_WORKER_TURN_VERSION,
+    MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
     MODEL_WINDOW_INPUT_LIMIT,
     VERIFIED_DRAFT_WORKER_TURN_VERSION,
     coding_opening_profile_version,
@@ -904,6 +905,8 @@ class CodingReceipts(JournalWriter):
         if kind == "turn.opened":
             if self.stream_category != "swarm-turn" and body.get("version") == FOCUSED_EDIT_WORKER_TURN_VERSION:
                 raise ValueError("Focused edit reminders require a recorded Swarm writer")
+            if self.stream_category != "swarm-turn" and body.get("version") == MARKERLESS_FINDINGS_WORKER_TURN_VERSION:
+                raise ValueError("Markerless findings require a recorded Swarm correction")
             if (self.stream_category != "swarm-turn"
                     and coding_wire_profile_version(body) == VERIFIED_DRAFT_WORKER_TURN_VERSION):
                 raise ValueError("Verified draft completion is a Swarm worker profile")

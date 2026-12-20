@@ -1457,6 +1457,9 @@ class SubagentRunner:
 
                 guarded_context = (dispatcher.worker_guarded_context_policy(protocol)
                                    if self._recorded_worker.guarded and self._recorded_worker.engine is None else {})
+                markerless = (protocol or {}).get("worker_findings_accept_unmarked_correction", True) if answer_only else False
+                if type(markerless) is not bool:
+                    raise ValueError("wairu.protocol.worker_findings_accept_unmarked_correction must be a boolean")
                 register_capture = None
                 if isinstance(capture, WorkerCapture):
                     recorder, register_capture = await opening_capture.enter_async_context(capture.opening(receipts))
@@ -1477,6 +1480,7 @@ class SubagentRunner:
                     required_read_page_defaults=page_defaults,
                     finding_carry=finding_carry,
                     finding_correction_answer_only=answer_only,
+                    markerless_findings=markerless,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)
                                               if self._recorded_worker.engine is None else None),
@@ -1530,6 +1534,11 @@ class SubagentRunner:
                         await publish_recovered_handoff(self._llmcore, receipts)
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 evidence = None
+                report_from_stop = False
+                if not result.output_truncated and not result.tool_stop:
+                    normalized = receipts.normalize_finding_answer(result.response_text)
+                    report_from_stop = normalized != result.response_text
+                    result.response_text = normalized
                 complete = (not result.output_truncated and not result.tool_stop
                             and finding_completion(result.response_text, self._recorded_worker.finding_policy) is not None)
                 if self._recorded_worker.required_reads and (complete or result.output_truncated):
@@ -1582,6 +1591,7 @@ class SubagentRunner:
                                    **({"output_truncated": True} if result.output_truncated else {}),
                                    **({"read_evidence": evidence} if evidence is not None else {}),
                                    **({"finding_evidence": result.finding_evidence} if result.finding_evidence else {}),
+                                   **({"finding_report_from_stop": True} if report_from_stop else {}),
                                    **({"darwin_host_handoff": True} if result.darwin_host_handoff else {}),
                                    **({"darwin_limit_reason": result.darwin_limit_reason}
                                       if result.darwin_limit_reason else {}),

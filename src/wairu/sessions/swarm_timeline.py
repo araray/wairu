@@ -547,6 +547,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                     **finding_counts(report),
                     "issues": [{"id": item["id"], "issue": item["issue"]}
                                for item in report["findings"] if "issue" in item],
+                    **({"finding_report_from_stop": True} if row["body"].get("finding_report_from_stop") is True else {}),
                 }
             if row["kind"] == "turn.closed" and row["body"].get("required_edit_reverted") is True:
                 reverted_edits.append(row["seq"])
@@ -1308,6 +1309,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + (
             f"  Required findings {report['verified']}/{report['required']} verified · {report['cited']} cited"
         )
+        if report.get("finding_report_from_stop"):
+            details += "\n  Structured report recovered from the provider stop"
     if "generation" in entry:
         details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
     if "nested_batch" in entry:

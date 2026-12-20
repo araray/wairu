@@ -4577,6 +4577,11 @@ runs with zero tool rounds. Computed checks qualify when they declare
 `evidence_ranges` and every required line fits in the saved excerpts.
 Set `worker_findings_answer_only = false` under `[wairu.protocol]` if
 new corrections should keep their normal reader catalog.
+When an answer-only correction stops normally with one complete findings
+object, Wairu runs the ordinary source and value checks even if the model
+omits `GOAL_COMPLETE`. The raw reply stays in the turn receipt. Set
+`worker_findings_accept_unmarked_correction = false` under
+`[wairu.protocol]` to require the marker on new corrections.
 For an owned background batch in AVUI, open `/swarm watch BATCH`, select
 the reviewer, and press **r**.
 

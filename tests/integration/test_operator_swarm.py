@@ -3302,6 +3302,7 @@ main()
     "reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope",
     "reject-expected-value", "recover-expected-value", "resume-settled-expected-value",
     "resume-settled-cut-expected-value", "resume-settled-budget-expected-value", "resume-settled-cut-literal",
+    "resume-settled-guarded-stop-expected-value",
 ])
 def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, monkeypatch):
     from benchmarks import replacement
@@ -3311,12 +3312,14 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
     pytest.importorskip("semantiscan.indexing.passages")
     recover = not mode.startswith("reject-")
     settled = mode.startswith("resume-settled-")
-    repair_cut = mode.startswith("resume-settled-cut-")
+    offline_stop = mode == "resume-settled-guarded-stop-expected-value"
+    repair_cut = mode.startswith("resume-settled-cut-") or offline_stop
     initial_cut = recover and not settled
-    guarded = mode in {"budget-exhausted", "resume-settled-budget-expected-value"}
+    exhausted = mode in {"budget-exhausted", "resume-settled-budget-expected-value"}
+    guarded = exhausted or offline_stop
     prose = mode == "prose-envelope"
     computed = mode.endswith("expected-value")
-    cross_source = mode == "resume-settled-cut-expected-value"
+    cross_source = mode == "resume-settled-cut-expected-value" or offline_stop
     question = ("What is the default limit plus the configured adjustment?" if cross_source else
                 "What is the default limit plus eight?" if computed else "What is the default limit?")
     value_contract = ({"expected_value": 108, "evidence_ranges": [1, 3]} if cross_source else
@@ -3394,6 +3397,8 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                           finding("digest", "verify_digests=False", 2, 2, "verify_digests=False")]
             report = json.dumps({"findings": result})
             if step == 3:
+                if cross_source:
+                    return report
                 if prose:
                     return "The stale note says 50.\n\n" + report + "\n\nGOAL_COMPLETE: Rechecked the saved lines."
                 return "The stale note says 50.\n```json\n" + report + "\n```\nGOAL_COMPLETE"
@@ -3411,6 +3416,9 @@ async def stop_after_check(self, kind, *args, **body):
             assert body["rounds"] == 0
             os._exit(75)
         return
+    if (os.environ.get("CUT_SETTLED_CORRECTION_REPLY") == "1" and kind == "attempt.settled"
+            and self.opened.get("finding_correction_answer_only")):
+        os._exit(76)
     if kind == "turn.closed" and "finding_evidence" in body:
         os._exit(74)
 RecordedWorkerTurn.add = stop_after_check
@@ -3462,7 +3470,7 @@ main()
                 assert choice["members"] == [1] and not choice["retry_unknown"]
             elif not guarded:
                 assert member["dispatch_state"] == SAVED_FINDING_CHECK
-            if guarded:
+            if exhausted:
                 available = ledger.status(budget_id)["available"]
                 ledger.reserve(budget_id, "fixture/hold", "fixture/hold",
                                SpendQuote("fixture", "fixture", "fixture", available, 1, 1, 0))
@@ -3481,7 +3489,7 @@ main()
             contract.unlink()
             resume = [*common, "resume", batch_id, "--generation", "1", "--member", "1"]
             if repair_cut:
-                if cross_source:
+                if cross_source and not offline_stop:
                     code, expired, output, error = replacement.invoke(
                         sys.executable, ["-B", "-c", crash, *resume],
                         {**env, "CUT_SCOPED_CORRECTION_OPENING": "1"}, workspace, 45,
@@ -3492,23 +3500,43 @@ main()
                     resume[-3] = str(opened["generation"])
                     with Path(flags[1]).open() as profile:
                         config = profile.read().replace(
-                            "[wairu.protocol]\n", "[wairu.protocol]\nworker_findings_answer_only=false\n",
+                            "[wairu.protocol]\n", "[wairu.protocol]\nworker_findings_answer_only=false\n"
+                            "worker_findings_accept_unmarked_correction=false\n",
                         )
                     Path(flags[1]).write_text(config)
                 code, expired, output, error = replacement.invoke(
-                    sys.executable, ["-B", "-c", crash, *resume], env, workspace, 45,
+                    sys.executable, ["-B", "-c", crash, *resume],
+                    {**env, "CUT_SETTLED_CORRECTION_REPLY": "1"} if offline_stop else env, workspace, 45,
                 )
-                assert code == 74 and not expired and len(script.requests) == 3, (output, error, script.failures)
-                resume[-3] = str(read_swarm(journal, str(workspace), batch_id)["generation"])
+                assert code == (76 if offline_stop else 74) and not expired and len(script.requests) == 3, (
+                    output, error, script.failures,
+                )
+                generation = str(read_swarm(journal, str(workspace), batch_id)["generation"])
+                if offline_stop:
+                    resume = [*common, "resume", batch_id, "--generation", generation, "--settle"]
+                else:
+                    resume[-3] = generation
             code, expired, output, error = replacement.invoke(
                 cli, resume, env, workspace, 45,
             )
-            assert code == (1 if guarded else 0) and not expired, (output, error, script.failures)
-            assert len(script.requests) == (2 if guarded else 3)
+            assert code == (1 if exhausted else 0) and not expired, (output, error, script.failures)
+            assert len(script.requests) == (2 if exhausted else 3)
         [member] = json.loads(output)["members"]
         result = member["result"]
+        if cross_source:
+            timeline_code, expired, timeline_output, error = replacement.invoke(
+                cli, [*common, "timeline", batch_id, "--member", "1"], env, workspace, 35,
+            )
+            assert timeline_code == 0 and not expired, error
+            [adoption] = [row for row in json.loads(timeline_output)["worker_events"]
+                          if row.get("required_findings", {}).get("finding_report_from_stop")]
+            events = journal.events(str(workspace), "swarm-turn", adoption["turn_id"])
+            [reply] = [row["body"] for row in events if row["kind"] == "attempt.settled"]
+            assert (reply.get("stream_finish_reason") or reply.get("buffered_finish_reason")) == "stop"
+            assert "GOAL_COMPLETE" not in reply["text"]
+            assert json.loads(reply["text"])["findings"][0]["value"] == correct_value
         assert result["read_evidence"]["verified"]
-        if guarded:
+        if exhausted:
             assert member["state"] == "failed" and "budget_denied" in result["error"]
             assert "finding_evidence" not in result
             return

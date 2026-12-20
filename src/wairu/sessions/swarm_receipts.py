@@ -1235,7 +1235,7 @@ def _mark_saved_worker_requests(
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
-                    SAVED_FOCUSED_EDIT_REMINDER,
+                    SAVED_FOCUSED_EDIT_REMINDER, SAVED_FINDING_CHECK,
                 } and "pool_input_preflight" not in projection:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {

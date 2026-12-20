@@ -154,8 +154,11 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
             result.read_evidence = turn._read_evidence_in(db)
             if not result.read_evidence["verified"]:
                 raise _UnfinishedReply("The saved reply did not complete the required reads")
+        report_from_stop = False
         if worker.finding_policy is not None:
-            answer = turn.assemble_finding_answer(answer)
+            normalized = turn.normalize_finding_answer(answer)
+            report_from_stop = normalized != answer
+            answer = turn.assemble_finding_answer(normalized)
             result.finding_evidence = turn._finding_evidence_in(db, answer)
             if not findings_pass(result.finding_evidence):
                 raise _UnfinishedReply("The saved reply did not complete the required findings")
@@ -176,6 +179,8 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
             else:
                 _retain_checked_edit(db, receipt, manifest, worker, checkout, result)
         close = {"response": answer, "output_pin": pin}
+        if report_from_stop:
+            close["finding_report_from_stop"] = True
         if (reached := turn.tool_round_limit_reached) is not None:
             close["tool_round_limit_reached"] = reached
         for key in ("read_evidence", "finding_evidence"):
@@ -244,7 +249,11 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
     def completed_answer(saved_reply):
         terminal = saved_terminal_answer(turn, saved_reply)
         if terminal is not None:
-            summary = finding_completion(terminal[0], worker.finding_policy)
+            answer = turn.finding_answer_from_step({
+                "text": terminal[0],
+                "stream_finish_reason": saved_reply.stream_finish_reason or saved_reply.usage.finish_reason,
+            })
+            summary = finding_completion(answer, worker.finding_policy)
             if summary is not None:
                 return terminal[0], summary
         return None
@@ -277,7 +286,7 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
         "step": attempt["step"], "text": answer, "calls": [], "runtime": binding["runtime"],
         "attempt_sequence": attempt["sequence"], "assistant_id": reply.assistant.id,
         "history": history_receipt(session.messages)["digest"], "spend": spend, "model_usage": usage,
-        "stream_finish_reason": reply.stream_finish_reason,
+        "stream_finish_reason": reply.stream_finish_reason or reply.usage.finish_reason,
         "worker_output_session": {"session": asdict(reply.output_pin), "store": binding["store"]},
         "worker_estimated_cost_usd": estimate_usage_cost(client, route, fields) if route else None,
     }

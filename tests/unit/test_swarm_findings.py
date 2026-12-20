@@ -25,6 +25,7 @@ from wairu.sessions.swarm_findings import (
     finding_summary,
     findings_pass,
     literal_repair_guidance,
+    markerless_finding_report,
     merge_accepted_findings,
     valid_accepted_findings,
     valid_finding_report,
@@ -169,6 +170,45 @@ def test_finding_prompt_announces_required_citation_and_character_limit():
     assert 'Use only "id", "claim", "citation"' in prompt
     assert '- limit: What is the limit? Allowed citation ranges are 2. Include "value".' in prompt
     assert '"requires_literal"' not in prompt and '"question"' not in prompt
+
+
+def test_markerless_report_requires_one_unambiguous_findings_document():
+    report = '{"findings":[{"id":"limit","claim":"Limit","value":"100","citation":{}}]}'
+    assert markerless_finding_report(report, _POLICY).endswith("\nGOAL_COMPLETE")
+    assert markerless_finding_report(f"```json\n{report}\n```", _POLICY) == markerless_finding_report(report, _POLICY)
+    for text in (
+        f"{report}\nThe corrected result is:\n\n{report}",
+        f"{report}\nNEEDS_ESCALATION: incomplete",
+        f"Here is the draft.\n\n{report}",
+        '{"findings":[]}',
+        report.replace('"limit"', '"other"'),
+        report.replace('"id":"limit"', '"id":"limit","id":"limit"'),
+    ):
+        assert markerless_finding_report(text, _POLICY) is None
+
+
+@pytest.mark.parametrize(("finish", "extra", "accepted"), [
+    ("stop", {}, True),
+    ("length", {}, False),
+    ("content_filter", {}, False),
+    (None, {}, False),
+    ("stop", {"calls": [{"id": "read", "name": "read_file_lines"}]}, False),
+    ("stop", {"unexpected_response_tool_call": True}, False),
+])
+def test_markerless_finding_requires_a_settled_normal_stop(finish, extra, accepted):
+    from wairu.sessions.pool_input import MARKERLESS_FINDINGS_WORKER_TURN_VERSION
+    from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+    report = '{"findings":[{"id":"limit","claim":"Limit","value":"100","citation":{}}]}'
+    turn = SimpleNamespace(
+        opened={"version": MARKERLESS_FINDINGS_WORKER_TURN_VERSION},
+        steps={0: {"text": report, "buffered_finish_reason": finish, **extra}},
+        worker=SimpleNamespace(finding_policy=_POLICY),
+    )
+    turn.finding_answer_from_step = lambda step: RecordedWorkerTurn.finding_answer_from_step(turn, step)
+    result = RecordedWorkerTurn.normalize_finding_answer(turn, report)
+    assert (result != report) is accepted
+    assert RecordedWorkerTurn.normalize_finding_answer(turn, "Another reply.") == "Another reply."
 
 
 def test_admitted_finding_prompt_shows_value_beside_citation():

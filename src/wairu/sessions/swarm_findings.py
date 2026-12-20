@@ -427,11 +427,15 @@ def _report_payload(response, policy, *, completion_required=True):
 
 
 def _report(response, policy=None, *, completion_required=True):
-    from wairu.sessions.response_schema import _json
-
     text = _report_payload(response, policy, completion_required=completion_required)
     if text is None:
         return None
+    return _parse_report(text)
+
+
+def _parse_report(text):
+    from wairu.sessions.response_schema import _json
+
     try:
         value = _json(text)
     except (ValueError, RecursionError):
@@ -445,6 +449,19 @@ def _report(response, policy=None, *, completion_required=True):
             return None
         by_id[key] = row
     return by_id
+
+
+def markerless_finding_report(response, policy):
+    """Recognize one bare findings document or one enclosing JSON fence."""
+    text = (response or "").strip()
+    if len(text.encode()) > MAX_REPORT_BYTES:
+        return None
+    if fence := _FENCED_REPORT.fullmatch(text):
+        text = fence[1]
+    findings = _parse_report(text)
+    if not findings or findings.keys() - {check["id"] for check in policy["checks"]}:
+        return None
+    return _dump({"findings": list(findings.values())}) + f"\n{GOAL_COMPLETE}"
 
 
 def _read_parts(db, ranges, proofs):
