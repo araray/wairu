@@ -2371,6 +2371,29 @@ is one. Nested reviewers inherit the delegating worker's reader grants, review
 system, route or pool, and workspace budget. Each admitted child uses one slot
 from the same 1–16 reviewer allowance across the whole tree.
 
+For an evidence-checked review, add `--require-nested-reads` to
+`/swarm on`. Ask the lead to give each child a workspace-relative
+file and inclusive line range. The lead supplies the ranges in the
+`delegate_review` request, in the same order as its assignments.
+
+```json
+{
+  "description": "Verify the documented release limit",
+  "prompt_template": "Review {{item}} and cite its numbered source.",
+  "items": ["the release limit in src/limits.py"],
+  "member_required_reads": [[{"path": "src/limits.py", "start": 12, "end": 24}]]
+}
+```
+
+Wairu pins the admitted revisions and checks that the child's model
+received the complete numbered ranges. A missing range produces a
+failed child result with an evidence diagnostic. Verified siblings
+remain available. Use `wairu swarm status CHILD_BATCH` to see required
+ranges and coverage for each child. Without the flag, new grants
+allow the field by default. Set `nested_read_policy = "off"` under
+`[wairu.subagents]` to remove it from new grants, or set it to
+`"required"` to enforce ranges by default.
+
 If `[wairu.swarm_compaction]` is enabled when the parent turn is recorded,
 the approved tree inherits that exact compaction policy. In model mode every
 descendant uses the same pinned summary destination and summary budget. A
