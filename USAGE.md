@@ -4553,6 +4553,13 @@ inside the verified quote and records its UTF-8 byte range as
 require the worker to submit the exact value, or `expected_value` when
 the worker must compute an answer. Choose one mode per check.
 
+For a computed answer that depends on more than its citation, set
+`evidence_ranges` to the indices of all input ranges. Include the
+allowed citation ranges in that list. For example, `"ranges": [2],
+"evidence_ranges": [1, 2]` cites the tariff in range 2 and also requires
+the order in range 1. Wairu carries both verified inputs into the
+correction within the configured excerpt budget.
+
 From the REPL, use `/swarm launch --task "Check the default limit" --require-workspace-read config.py:18-24 --findings checks.json`.
 Replace `--task` with `--draft` to write assignments in AVUI, then use
 **F2** and **F8** to inspect the selected worker's required ranges and
