@@ -44,6 +44,9 @@ def prepare_findings_request(session, args):
     if type(swarm_only) is not bool:
         raise ValueError("repl_findings_swarm_only must be a boolean.")
     from_swarm = from_swarm or swarm_only
+    synthesize_when_covered = protocol.get("repl_findings_synthesize_when_covered", True)
+    if type(synthesize_when_covered) is not bool:
+        raise ValueError("repl_findings_synthesize_when_covered must be a boolean.")
     repairs = protocol.get("repl_findings_repairs", 1)
     seen = set()
     flags = iter(flags)
@@ -70,6 +73,7 @@ def prepare_findings_request(session, args):
         "synthesis_bytes": protocol.get("repl_findings_synthesis_excerpt_bytes", DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES),
         **({"from_swarm": True} if from_swarm else {}),
         **({"swarm_only": True} if swarm_only else {}),
+        **({"synthesize_when_covered": True} if swarm_only and synthesize_when_covered else {}),
     }
     check_darwin_findings_contract(contract)
     return prompt, contract

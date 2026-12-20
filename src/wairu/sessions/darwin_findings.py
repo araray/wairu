@@ -3,7 +3,7 @@
 import json
 import re
 from ast import literal_eval
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
@@ -26,12 +26,16 @@ DEFAULT_FINDINGS_READ_BYTES = 16_384
 
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
-    if (not isinstance(contract, dict) or contract.keys() - {"from_swarm", "swarm_only"} != required
+    optional = {"from_swarm", "swarm_only", "synthesize_when_covered"}
+    if (not isinstance(contract, dict) or contract.keys() - optional != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
             or not valid_findings_excerpt_bytes(contract["synthesis_bytes"])
             or ("from_swarm" in contract and (contract["from_swarm"] is not True or not contract["synthesis_bytes"]))
-            or ("swarm_only" in contract and (contract["swarm_only"] is not True or contract.get("from_swarm") is not True))):
+            or ("swarm_only" in contract and (contract["swarm_only"] is not True or contract.get("from_swarm") is not True))
+            or ("synthesize_when_covered" in contract and (
+                contract["synthesize_when_covered"] is not True or contract.get("swarm_only") is not True
+            ))):
         raise ValueError("Invalid recorded Darwin findings policy.")
     return finding_contract(contract["manifest"])
 
@@ -73,6 +77,7 @@ class DarwinFindings:
         self.synthesis_bytes = contract["synthesis_bytes"]
         self.from_swarm = contract.get("from_swarm", False)
         self.swarm_only = contract.get("swarm_only", False)
+        self.synthesize_when_covered = contract.get("synthesize_when_covered", False)
         self.relevant_ranges = {index for check in self.policy["checks"] for index in check["ranges"]}
         self.deferrals = set()
         self.join_fragments = self.manifest.get("join_numbered_fragments", True)
@@ -138,6 +143,21 @@ class DarwinFindings:
         if excerpts := self.synthesis_excerpts(budget):
             fields[FINDINGS_SOURCE_EXCERPTS] = excerpts
         return fields
+
+    def can_synthesize_from_swarm(self):
+        """Require complete projection coverage before retiring the parent tool."""
+        if not self._swarm_effects:
+            return False
+        projection = self.prepare_history(True)
+        locations = {
+            (row["range"], row["line"])
+            for view in projection.values()
+            for row in view["rows"]
+            if row.get("complete_line", True)
+        }
+        counts = Counter(index for index, _ in locations)
+        return all(counts[index] == self.ranges[index - 1]["end"] - self.ranges[index - 1]["start"] + 1
+                   for index in self.relevant_ranges)
 
     def source_read(self, sequence, observation):
         action = observation.get("act", {}).get("action", {})

@@ -14,9 +14,11 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.darwin_findings import FINDINGS_SWARM_EXCERPTS, darwin_history_rows
 
 
-@pytest.mark.parametrize("checked", [True, False], ids=["avui-swarm", "classic-unsupported"])
-def test_terminal_darwin_findings(tmp_path, monkeypatch, checked):
-    if checked:
+@pytest.mark.parametrize("mode", ["avui-swarm", "classic-direct", "classic-unsupported"])
+def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
+    swarm = mode == "avui-swarm"
+    checked = mode != "classic-unsupported"
+    if swarm:
         pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -45,13 +47,15 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, checked):
                 return "Read verified. GOAL_COMPLETE"
             assert "Read the assignment answer." in text
             return "read", "read_file_lines", {"path": "source.py", "offset": 1, "limit": 1}
-        if checked:
+        if swarm:
             assert all(tool["function"]["name"] == "agent_swarm" for tool in body.get("tools", []))
         if "strategic planning agent" in text:
             return "1. Check the source. 2. Report the typed finding."
         if "You are a reflective AI agent" in text:
             return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
-        if checked and "Read verified." not in text:
+        if mode == "classic-direct" and "1|answer = 42" not in text:
+            return "read", "read_file_lines", {"path": "source.py", "offset": 1, "limit": 1}
+        if swarm and "Read verified." not in text:
             return "review", "agent_swarm", {
                 "description": "Check the assignment", "items": ["answer"],
                 "prompt_template": "Read the assignment {{item}}.",
@@ -59,7 +63,9 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, checked):
             }
         excerpts = [item[FINDINGS_SWARM_EXCERPTS]["rows"] for item in darwin_history_rows(messages)
                     if FINDINGS_SWARM_EXCERPTS in item]
-        assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if checked else [])
+        assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if swarm else [])
+        if swarm:
+            assert not body.get("tools")
         return "Final Answer: " + json.dumps({
             "findings": [{"id": "answer", "claim": "The line assigns an integer.", "value": 42,
                           "citation": {"range": 1, "line": 1, "quote": "answer = 42"}}],
@@ -75,24 +81,24 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, checked):
             file.write('repl_record_turns=true\n\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n')
         launcher = [str(Path(sys.executable).with_name("wairu")), "--config", str(profile), "run",
                     "--engine", "darwin", "--session", "findings-review",
-                    *(["--tui-backend", "avui"] if checked else ["--no-tui"])]
-        initial = b"Enter sends" if checked else b">"
+                    *(["--tui-backend", "avui"] if swarm else ["--no-tui"])]
+        initial = b"Enter sends" if swarm else b">"
         command = f'/findings run "{manifest.name}" --repairs 0'
-        command += " --swarm-only" if checked else ""
+        command += " --swarm-only" if swarm else ""
         command = f"{command} -- {prompt}\r".encode()
         with Peer(launcher, env, workspace, 90, tmp_path / "review.log") as peer:
             peer.terminal(initial)
-            if checked:
+            if swarm:
                 peer.send(command)
                 peer.terminal(b"Enable checked Swarm reads")
                 assert not provider.requests
                 peer.send(b"/swarm on --require-reads\r")
                 peer.terminal(b"Local swarm on.")
             peer.send(command)
-            if checked:
+            if swarm:
                 peer.terminal(b"/deny 1")
                 peer.send(b"/allow 1\r")
-            peer.terminal("Findings · Verified · 1/1".encode() if checked else b"source unavailable")
+            peer.terminal(b"tokens:" if checked else b"source unavailable")
         assert not provider.failures, provider.failures
         before = len(provider.requests)
         saved = invoke(workspace, env, profile, "turn", "list")

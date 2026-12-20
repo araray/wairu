@@ -1382,7 +1382,7 @@ async def stream_cognitive_updates(
     before_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     synthesis_on_progress_stall: bool | None = None,
     tool_allow: Iterable[str] | None = None,
-    iteration_tool_scope: Callable[[], Iterable[str] | None] | None = None,
+    iteration_tool_scope: Callable[[], Iterable[str] | None | Awaitable[Iterable[str] | None]] | None = None,
     iteration_tool_definition: Callable[[Any], Any] | None = None,
     optional_phase_gate: Callable[[str, Any, Any], str | None] | None = None,
     final_answer_gate: Callable[[Any, Any], str | None] | None = None,
@@ -1540,6 +1540,8 @@ async def stream_cognitive_updates(
             with usage.track(agent_state) if usage is not None else nullcontext():
                 try:
                     scope = iteration_tool_scope() if iteration_tool_scope is not None else None
+                    if isawaitable(scope):
+                        scope = await scope
                     projection = (project_definitions(iteration_tool_definition)
                                   if scope is not None and iteration_tool_definition is not None else nullcontext())
                     with darwin_tool_catalog_scope(manager, admitted_tools), darwin_tool_catalog_scope(manager, scope), projection:

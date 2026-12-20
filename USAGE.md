@@ -389,7 +389,9 @@ the expected value for a check.
 
 `--swarm-only` gives the parent only `agent_swarm`. Use `--from-swarm` to
 permit checked worker reads alongside the parent's normal tools. The approval
-prompt still governs the actual worker assignments. With the default profile,
+prompt still governs the actual worker assignments. When a Swarm-only review's
+excerpts cover the manifest, Darwin prepares the findings without offering
+another batch. With the default profile,
 omitting both flags uses the parent's numbered reads. `--repairs 0` grades
 the first answer. `/findings show [TURN_ID]` reopens the original quotes and
 receipts from the saved contract, including after a restart.

@@ -401,6 +401,7 @@ tool_loop = "coding"
 # headless_findings_from_swarm = false  # allow checked worker source in headless Darwin findings
 # repl_findings_from_swarm = false  # use checked worker source for /findings run
 # repl_findings_swarm_only = false  # give the parent only agent_swarm on these reviews
+# repl_findings_synthesize_when_covered = true  # finish a Swarm-only review once all required lines fit
 # repl_findings_repairs = 1
 # repl_findings_repair_excerpt_bytes = 4096
 # repl_findings_synthesis_excerpt_bytes = 2048

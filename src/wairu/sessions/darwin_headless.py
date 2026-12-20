@@ -352,6 +352,8 @@ async def run_headless_darwin_turn(
                 "in member_required_reads. Cite exact lines from required_findings_swarm_source_excerpts by range "
                 "and line, as you would cite a numbered read. Once those lines cover the checks, report the findings."
             )
+        if findings.synthesize_when_covered:
+            initial_context += "\nOnce all required lines fit in context, the next decision is a tool-free synthesis."
     saved_verifier_guard = earlier.get(VERIFIER_PRE_HOOK)
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
@@ -722,6 +724,16 @@ async def run_headless_darwin_turn(
         if finding_excerpts and summary["iteration_number"] == finding_excerpt_iteration:
             summary = {**summary, **finding_excerpts}
         return swarm_reports.project(summary, bound) if swarm_reports is not None else summary
+
+    async def iteration_tool_scope():
+        if focused_candidate is not None and repair_tools:
+            return repair_tools
+        if findings is not None and findings.synthesize_when_covered:
+            pending = recording.extra
+            if not (pending.get("pending_approval") or pending.get("pending_native_decision")):
+                if await asyncio.to_thread(findings.can_synthesize_from_swarm):
+                    return ()
+        return None
 
     def admit_focused_correction(name):
         nonlocal pending_correction
@@ -1243,7 +1255,10 @@ async def run_headless_darwin_turn(
                 before_publish=verify_before_publish if required_check is not None or recording is not None else None,
                 synthesis_on_progress_stall=synthesis_on_progress_stall,
                 tool_allow=persona_tool_allow,
-                iteration_tool_scope=(lambda: repair_tools if focused_candidate is not None else None) if repair_tools else None,
+                iteration_tool_scope=(
+                    iteration_tool_scope
+                    if repair_tools or (findings is not None and findings.synthesize_when_covered) else None
+                ),
                 iteration_tool_definition=(
                     (lambda tool: focused_patch_definition(tool, focused_candidate)) if focus_schema and repair_tools else None
                 ),
