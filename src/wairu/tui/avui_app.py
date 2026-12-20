@@ -172,7 +172,7 @@ def _statistics_transcript_rows(rows: Rows, token: str, activity: TerminalActivi
         summary_labels.update({
             "Current recorded turn", "Last recorded turn", "Recorded turn", "Recorded headless turn",
             "Model requests", "Saved model steps", "Recorded input / output", "Model-card estimate",
-            "Provider-reported fees", "Saved reply awaiting recovery", "Turn spending · USD",
+            "Provider-reported fees", "Saved reply awaiting recovery", "Turn spending · USD", "First streamed text",
         })
 
     def priority(row: tuple[str, str]) -> int:

@@ -434,6 +434,7 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
     from replacement_interactive import Peer
 
     release = tmp_path / "release"
+    awaiting_inspection = Event()
     settle = Event()
     script = tmp_path / "check.py"
     private = "fixture-secret-in-check-output"
@@ -461,6 +462,7 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
             return "The approved check completed."
 
         def answer_after_inspection(self):
+            awaiting_inspection.set()
             assert settle.wait(20), "The operator did not inspect the shell feedback"
             return "The approved check completed."
 
@@ -500,6 +502,7 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
             if offload:
                 try:
                     peer.visible("Decision closed")
+                    assert awaiting_inspection.wait(10), "The offloaded feedback did not reach the model request"
                     peer.send(b"/usage last\r")
                     peer.visible("Esc hides", "Usage", "Shell feedback offload")
                 finally:
@@ -723,11 +726,9 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"First streamed text")
             peer.terminal(b"returns measured from dispatch")
             peer.send(b"/usage last\r")
-            peer.terminal("First streamed text · p50".encode())
-            peer.terminal(b"1/1 requests measured")
+            peer.visible("First streamed text · p50", "1/1 requests measured", "Last recorded turn")
             peer.send(b"/usage last --attempts\r")
-            peer.terminal(b"First streamed text")
-            peer.terminal(b"from dispatch")
+            peer.visible("First streamed text", "from dispatch")
             peer.send(b"/model deepseek:deepseek-v4-pro --effort high\r")
             peer.terminal("oute selected · deepseek:deepseek-v4-pro".encode())
             peer.send(b"Repeat the fixture answer on the new route.\r")
