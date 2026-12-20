@@ -1,10 +1,10 @@
 """Use the normal terminal command, native Swarm and saved findings view."""
 
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import sys
+from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
