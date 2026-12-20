@@ -5714,6 +5714,17 @@ class ToolDispatcher:
                                     if receipts.opened.get("native_argument_nested_repair_hint"):
                                         if nested := format_nested_tool_argument_contract(tool.parameters, issue["violations"]):
                                             request_text += "\n" + nested
+                                    if (receipts.opened.get("native_patch_group_repair_hint")
+                                            and tool.name == PATCH_FILES
+                                            and {"path": ["files"], "rule": "type", "expected": "array"} in issue["violations"]
+                                            and any(option.name == "patch_file" for option in llmcore_tools)):
+                                        request_text += (
+                                            "\nFor independent replacements, start with one `patch_file` call on the next file. "
+                                            "Pass `path`, `old_string`, and `new_string` as separate JSON strings. "
+                                            "Wait for the edit result before proposing another edit. "
+                                            "If the changes need one atomic group, use `patch_files` with an actual "
+                                            "JSON array for `files` and use the exact read revision for each file."
+                                        )
                                     if (foreground_hints and tool.name == SAVED_TEXT_READ_TOOL
                                             and any(item["path"] == ["ref"] and item["rule"] in TOOL_SCHEMA_STRING_RULES
                                                     for item in issue["violations"])):

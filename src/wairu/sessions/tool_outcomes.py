@@ -354,9 +354,10 @@ def foreground_argument_repair_options(section, client=None):
     section = section if isinstance(section, dict) else {}
     hints = section.get("native_argument_repair_hint", True)
     nested = section.get("native_argument_nested_repair_hint", True)
+    single_file = section.get("native_patch_group_repair_hint", True)
     enum = section.get("native_argument_enum_repair_hint", True)
     boundary = section.get("retry_argument_at_boundary", True)
-    if any(type(setting) is not bool for setting in (hints, nested, enum, boundary)):
+    if any(type(setting) is not bool for setting in (hints, nested, single_file, enum, boundary)):
         raise ValueError("Native argument repair settings must be booleans")
     if client is None:
         from llmcore.api import LLMCore
@@ -366,6 +367,7 @@ def foreground_argument_repair_options(section, client=None):
         return {}
     return {"native_argument_repair_hint": hints,
             **({"native_argument_nested_repair_hint": True} if hints and nested else {}),
+            **({"native_patch_group_repair_hint": True} if hints and single_file else {}),
             **({"native_argument_enum_repair_hint": BRIEF_ENUM_ARGUMENT_REPAIR} if hints and enum
                and getattr(client, "supports_tool_proposal_enum_constraints", False) is True else {}),
             **({"retry_argument_at_boundary": True} if boundary

@@ -935,6 +935,25 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 "id": "next-range" if feedback else "range", "type": "function",
                 "function": {"name": "read_file_ranges", "arguments": json.dumps(args)},
             }]}}
+        if reject_case in {"patch-group-hint", "patch-group-no-hint"}:
+            if feedback:
+                assert [row.tool_call_id for row in feedback] == ["fixed"]
+                return {"message": {"role": "assistant", "content": "Applied the corrected edit."}}
+            request = context[-1].content
+            repair = request.startswith("Your last native tool proposal was rejected")
+            if repair:
+                append_line("group-repair-prompt", request)
+                assert "private-input-marker" not in request
+                assert "`files` must have JSON type `array`" in request
+                assert ("start with one `patch_file` call" in request) is (reject_case == "patch-group-hint")
+                name, args = "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+            else:
+                name, args = "patch_files", {"files": '[{"path":"private-input-marker"}]'}
+            assert name in {tool.name for tool in tools}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "fixed" if repair else "invalid", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }]}}
         if reject_case and reject_case.startswith("fields-"):
             if feedback:
                 assert [row.tool_call_id for row in feedback] == ["fixed"]
@@ -1910,6 +1929,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
     source_advice = workspace / "source-read-advice"
     proposal_repair = workspace / "proposal-repair"
     repair_case = proposal_repair.read_text() if proposal_repair.exists() else ""
+    if repair_case.startswith("patch-group-"):
+        allowed += ",patch_files"
     if repair_case.startswith("fields-"):
         allowed += ",edit_file"
     if ((workspace / "batch-read").exists() or (source_advice.exists() and source_advice.read_text().startswith("cat-"))
@@ -3009,6 +3030,31 @@ def test_named_schema_constraints_survive_edit_proposal_recovery(workspace, case
     latest = service.call("turn.tools", {**scope, "include_schema_fields": True})
     assert older["issue"] == base
     assert json.loads(b64decode(latest["data"]))["tool_execution"]["issue"] == expected
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_invalid_patch_group_can_suggest_single_file_edit_after_restart(workspace, enabled):
+    from llmcore import LLMCore
+
+    if not getattr(LLMCore, "supports_tool_proposal_schema_fields", False):
+        pytest.skip("requires saved schema-field diagnoses")
+    (workspace / "proposal-repair").write_text("patch-group-hint" if enabled else "patch-group-no-hint")
+    profile = workspace / "fixture.toml"
+    base = profile.read_text() + "\n[wairu.protocol]\n"
+    profile.write_text(base + f"native_patch_group_repair_hint = {str(enabled).lower()}\n")
+    turn = interrupted(workspace, "response-saved/0")
+    assert turn.opened.get("native_patch_group_repair_hint", False) is enabled
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    profile.write_text(base + f"native_patch_group_repair_hint = {str(not enabled).lower()}\n")
+    code, result, error = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Applied the corrected edit.", (result, error)
+    turn.load()
+    assert turn.steps[0]["calls"] == []
+    assert turn.steps[0]["tool_rejection"]["issue"]["violations"] == [
+        {"path": ["files"], "rule": "type", "expected": "array"},
+    ]
+    assert (workspace / "handlers").read_text().splitlines() == ["patch_file"]
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
 
 
 @pytest.mark.parametrize(("case", "cut"), [
@@ -4281,6 +4327,34 @@ def test_terminal_tool_rejection_uses_only_the_reserved_check(workspace, case, c
         assert (workspace / "checks").read_text() == "file checked\n"
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert (workspace / "handlers").read_text().splitlines() == handlers
+
+
+@pytest.mark.parametrize("defer", [True, False])
+def test_terminal_rejection_defers_verifier_until_required_edits_settle(workspace, defer):
+    from llmcore import LLMCore
+
+    if not getattr(LLMCore, "supports_tool_proposal_validation", False):
+        pytest.skip("requires saved tool rejection feedback")
+    (workspace / "check-after-rejection").write_text("passed")
+    (workspace / "other.py").write_text("other = 1\n")
+    profile = workspace / "fixture.toml"
+    base = profile.read_text() + "\n[wairu.protocol]\nretry_argument_at_boundary = false\n"
+    profile.write_text(base + f"defer_rejection_check_until_edits = {str(defer).lower()}\n")
+    options = ["--require-edit", "answer.py", "--require-edit", "other.py", "--require-check",
+               shlex.join([sys.executable, "verify.py"]), "--max-tool-rounds", "6"]
+    turn = interrupted(workspace, "response-saved/2", launch_options=options)
+    assert turn.opened.get("defer_rejection_check_until_edits", False) is defer
+    assert not (workspace / "checks").exists()
+    profile.write_text(base + f"defer_rejection_check_until_edits = {str(not defer).lower()}\n")
+    resume = ["--resume-turn", turn.id]
+    code, result, diagnostics = run_host(workspace, resume)
+    assert code != 0 and result["tool_stop"] == "invalid_tool_proposal", (result, diagnostics)
+    assert result["required_edits"]["missing"] == ["other.py"]
+    assert result["required_check"]["status"] == ("missing" if defer else "passed")
+    turn.load()
+    assert turn.check_reminder_step == (None if defer else 3)
+    assert (workspace / "checks").exists() is not defer
+    assert run_host(workspace, resume)[:2] == (code, result)
 
 
 @pytest.mark.parametrize("reserve, opt_out", [(False, False), (True, False), (False, True)])

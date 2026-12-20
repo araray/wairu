@@ -1031,6 +1031,13 @@ class CodingReceipts(JournalWriter):
                             body["native_argument_nested_repair_hint"] is not True or body["native_argument_repair_hint"] is not True
                         ))):
                     raise ValueError("Invalid foreground argument repair policy")
+            if "native_patch_group_repair_hint" in body and (
+                self.stream_category != "coding" or "plan_policy" in body
+                or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
+                or body.get("native_argument_repair_hint") is not True
+                or body["native_patch_group_repair_hint"] is not True
+            ):
+                raise ValueError("Invalid foreground patch group repair policy")
             if "native_argument_enum_repair_hint" in body and (
                 self.stream_category != "coding" or "plan_policy" in body
                 or body.get("host_tool_validation") not in TOOL_SCHEMA_FIELD_POLICIES
@@ -1126,6 +1133,11 @@ class CodingReceipts(JournalWriter):
                 version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
             ):
                 raise ValueError("Invalid recorded reserved-check guidance")
+            if "defer_rejection_check_until_edits" in body and (
+                version not in RESERVED_CHECK_TURN_VERSIONS or body["defer_rejection_check_until_edits"] is not True
+                or not body.get("required_edit_paths") or not valid_check_command(body.get("required_check"))
+            ):
+                raise ValueError("A deferred rejection check requires named edits and a reserved verifier")
             if {"required_check_evidence", "required_check_tail_lines", "required_check_timeout"} & body.keys() and (
                 version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
                 or not valid_required_check_evidence(body)

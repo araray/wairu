@@ -182,7 +182,8 @@ RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "chec
                          "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached",
                          "observe_required_check_edits", "local_verifier_fallback", "python_verifier_sites",
                          "pytest_verifier_cases", "repair_verify_after_edit", "repair_edit_check_limit",
-                         "repair_reserve_correction", "repair_correction_source_bytes", "repair_retry_correction_proposal")
+                         "repair_reserve_correction", "repair_correction_source_bytes", "repair_retry_correction_proposal",
+                         "defer_rejection_check_until_edits")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
@@ -468,6 +469,11 @@ def reserved_check_fields(
         raise ValueError("[wairu.protocol] finish_after_check must be true or false.")
     if finish:
         fields["finish_after_check"] = True
+    defer_rejection_check = protocol.get("defer_rejection_check_until_edits", True)
+    if type(defer_rejection_check) is not bool:
+        raise ValueError("[wairu.protocol] defer_rejection_check_until_edits must be true or false.")
+    if defer_rejection_check and required_edit_paths and required_command:
+        fields["defer_rejection_check_until_edits"] = True
     scoped = protocol.get("verifier_only_run_command", False)
     if type(scoped) is not bool:
         raise ValueError("[wairu.protocol] verifier_only_run_command must be true or false.")
@@ -933,7 +939,13 @@ def check_follows_rejected_proposal(turn, step: int | None) -> bool:
             or step - 1 in turn.checkpoints):
         return False
     previous = turn.steps.get(step - 1, {}).get("tool_rejection")
-    return previous is not None and previous["repair"] is False
+    if previous is None or previous["repair"] is not False:
+        return False
+    if turn.opened.get("defer_rejection_check_until_edits"):
+        from wairu.sessions.required_edits import required_edits_report
+
+        return not required_edits_report(turn)["missing"]
+    return True
 
 
 def check_follows_tool_stall(turn, step: int | None) -> bool:
