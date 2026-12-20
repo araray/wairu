@@ -12,6 +12,14 @@ REQUIRED_EDIT_CHECK_INPUTS_VERSION = 2
 REQUIRED_EDIT_CHECK_GUIDANCE_VERSION = 3
 REQUIRED_EDIT_VERIFIER_VERSIONS = (REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_EDIT_CHECK_GUIDANCE_VERSION)
 NATIVE_EDIT_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
+READ_EDIT_RECOVERY = "edit.read_recovery"
+
+
+def read_edit_recovery_fields(protocol):
+    enabled = protocol.get("focus_required_edit_after_repeated_reads", False) if isinstance(protocol, dict) else False
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.protocol] focus_required_edit_after_repeated_reads must be true or false.")
+    return {"focus_required_edit_after_repeated_reads": True} if enabled else {}
 
 
 def _valid_edit_path(path):
@@ -105,12 +113,48 @@ def _report(paths, net_edits, observations=()):
             **({"unconfirmed": unconfirmed} if unconfirmed else {})}
 
 
-def required_edits_report(turn):
-    if turn.closed is not None:
+def required_edits_report(turn, *, through_step=None):
+    if through_step is None and turn.closed is not None:
         return turn.closed.get("required_edits")
     if paths := turn.opened.get("required_edit_paths"):
-        return _report(paths, _net_edits(turn, paths))
+        edits = net_native_edits(turn.workspace, paths, native_edit_images(turn, through_step=through_step))
+        return _report(paths, edits)
     return None
+
+
+def read_edit_recovery_target(turn, previous_step):
+    """Pin a missing path to the exact revision in the settled local read."""
+    report = required_edits_report(turn, through_step=previous_step)
+    missing = {str(Path(turn.workspace) / path): path for path in report["missing"]} if report else {}
+    candidates = {}
+    for call in turn.steps[previous_step]["calls"]:
+        if call["name"] not in {"read_file_lines", "read_file_ranges"}:
+            continue
+        key = turn.call_key(previous_step, call["id"])
+        result = turn.results[key]["result"]["result"]
+        if not isinstance(result, dict):
+            continue
+        rows = result.get("results") if call["name"] == "read_file_ranges" else [result]
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+                continue
+            revision = row.get("revision")
+            if (path := missing.get(row.get("path"))) and row.get("lines") and isinstance(revision, str):
+                if re.fullmatch(r"sha256:[a-f0-9]{64}", revision):
+                    candidates[path, revision] = turn.result_sequences[key]
+    if len(candidates) == 1:
+        [(path, revision)] = candidates
+        return {"path": path, "revision": revision, "result_sequence": candidates[path, revision]}
+    return None
+
+
+def matches_read_edit_recovery_call(call, target):
+    args = call["arguments"]
+    return (call["name"] == "patch_file" and args.get("path") == target["path"]
+            and args.get("expected_revision") == target["revision"]
+            and isinstance(args.get("old_string"), str) and bool(args["old_string"]))
 
 
 def required_edit_completion(turn):

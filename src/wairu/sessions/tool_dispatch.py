@@ -1802,6 +1802,21 @@ def _invalid_patch_group_array(issue: dict) -> bool:
     return issue.get("tool") == PATCH_FILES and violation in issue.get("violations", ())
 
 
+def _read_recovery_editor(tool, target):
+    schema = tool.parameters
+    properties = schema["properties"]
+    return tool.model_copy(update={"parameters": {
+        **schema,
+        "properties": {
+            **properties,
+            "path": {**properties["path"], "enum": [target["path"]]},
+            "expected_revision": {**properties["expected_revision"], "enum": [target["revision"]]},
+            "old_string": {**properties["old_string"], "minLength": 1},
+        },
+        "required": list(dict.fromkeys([*schema.get("required", ()), "expected_revision"])),
+    }})
+
+
 def argument_schema_issue(error: ValueError, tool: str, *, call: int = 1) -> dict:
     """Project declared schema constraints without retaining proposed arguments."""
     issue = {"code": "argument_schema", "call": call}
@@ -3903,10 +3918,12 @@ class ToolDispatcher:
         from wairu.plugins.builtin.files import symbol_suggestion_scope
         from wairu.sessions.required_edits import (
             NATIVE_EDIT_TOOLS,
+            READ_EDIT_RECOVERY,
             REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
             edit_reminder,
             edit_reminder_paths,
             edit_requirement,
+            matches_read_edit_recovery_call,
             observe_final_check_edits,
             required_edits_report,
         )
@@ -4902,6 +4919,10 @@ class ToolDispatcher:
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         check_after_rejection = reserves_check and check_follows_rejected_proposal(receipts, check_step)
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
+        recover_edit_after_reads = bool(receipts and receipts.opened.get("focus_required_edit_after_repeated_reads"))
+        if recover_edit_after_reads:
+            read_editor, editor_source = self._resolve_tool("patch_file", tool_entries)
+            recover_edit_after_reads = editor_source is None and local_edit(read_editor)
         check_summary_inputs = None
         saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
         extra_repair = bool(receipts and receipts.allows_boundary_argument_extension
@@ -5008,7 +5029,19 @@ class ToolDispatcher:
             if llmcore_tools and receipts and (editor := focused_correction_editor(receipts, _round)):
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name == editor] or None
             repair_catalog = None
-            if (select_argument_repair_tool or single_file_group_repair) and llmcore_tools and not verifier_round:
+            read_edit = receipts.read_edit_recovery if receipts else None
+            if read_edit and read_edit["step"] == _round:
+                selected = next((tool for tool in llmcore_tools or () if tool.name == "patch_file"), None)
+                if selected is None or not recover_edit_after_reads:
+                    raise UnsettledTurn("contract_changed", "Restore the admitted local patch tool for read recovery")
+                repair_catalog, llmcore_tools = llmcore_tools, [_read_recovery_editor(selected, read_edit)]
+                round_exclusive = {*round_exclusive, "patch_file"}
+                request_text += (
+                    "\n\nThe two preceding local reads returned the same source. The named edit is still missing. "
+                    "Use the existing source results to propose one exact literal replacement with `patch_file`. "
+                    "Copy the fixed `path` and `expected_revision` from the tool schema and use a nonempty `old_string`."
+                )
+            elif (select_argument_repair_tool or single_file_group_repair) and llmcore_tools and not verifier_round:
                 # Rebuild the one-request catalog from the settled rejection on replay.
                 rejection = proposal_rejections.get(_round - 1, {})
                 issue = rejection.get("issue", {})
@@ -5382,6 +5415,13 @@ class ToolDispatcher:
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response, session=saved_session)
                     _validate_exclusive_group(tool_calls, round_exclusive)
+                    if read_edit and read_edit["step"] == _round:
+                        for position, call in enumerate(tool_calls, 1):
+                            if not matches_read_edit_recovery_call(call, read_edit):
+                                raise _ToolProposalError(
+                                    "use the local patch and exact source revision bound for read recovery",
+                                    "argument_schema", position,
+                                )
                     if repair_focus:
                         for position, call in enumerate(tool_calls, 1):
                             if not matches_repair_focus(call, repair_focus, _round):
@@ -5977,6 +6017,15 @@ class ToolDispatcher:
                     check_step = next_step
                     linkage = {"tool_stall_at": receipts.tool_stall["sequence"]} if after_stall else {}
                     await receipts.add("check.reminder", str(check_step), step=check_step, **linkage)
+
+            if (recover_edit_after_reads and not review_pending and tool_stall is None
+                    and any(tool.name == "patch_file" for tool in ordinary_tools or ())
+                    and (target := receipts.read_edit_recovery_candidate(next_step))
+                    and (not steering_enabled or not await asyncio.to_thread(queued_steering, receipts))
+                    and not await participant_pending()):
+                await receipts.add(READ_EDIT_RECOVERY, str(next_step), **target)
+                if self._recorder:
+                    self._recorder.receipt(READ_EDIT_RECOVERY, receipts.tail)
 
             if repair_catalog is not None:
                 llmcore_tools = repair_catalog

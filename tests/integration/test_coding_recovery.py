@@ -743,6 +743,35 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "name": "read_file", "arguments": '{"path":"private.txt"}',
                 },
             }]}}
+        if repeat_read_case == "focus-required-edit":
+            from wairu.plugins.text_edits import byte_revision
+
+            if not tools:
+                response = "Verified the edit." if feedback[-1].tool_call_id == "verify-focus" else "The edit did not run."
+                return {"message": {"role": "assistant", "content": response}}
+            ids = {row.tool_call_id for row in feedback}
+            pinned = byte_revision(b"value = 1\n")
+            if [tool.name for tool in tools] == ["patch_file"]:
+                [editor] = tools
+                props = editor.parameters["properties"]
+                assert ids == {"read-focus-0", "read-focus-1"}
+                assert props["path"]["enum"] == ["answer.py"] and props["expected_revision"]["enum"] == [pinned]
+                assert "expected_revision" in editor.parameters["required"]
+                assert "two preceding local reads returned the same source" in context[-1].content
+                name, call_id = "patch_file", "apply-focus"
+                args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2", "expected_revision": pinned}
+            elif "apply-focus" in ids:
+                if (workspace / "changed-focus").exists():
+                    assert any("stale" in row.content.lower() for row in feedback if row.tool_call_id == "apply-focus")
+                    return {"message": {"role": "assistant", "content": "The recorded source revision changed."}}
+                name, call_id = "run_command", "verify-focus"
+                args = {"command": shlex.join([sys.executable, "verify.py"])}
+            else:
+                name, call_id = "read_file_lines", f"read-focus-{len(feedback)}"
+                args = {"path": "answer.py", "limit": 1}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+            }]}}
         if repeat_read_case is not None:
             assert [row.tool_call_id for row in feedback] == [f"read-{index}" for index in range(len(feedback))]
             if repeat_read_case == "reordered":
@@ -1787,7 +1816,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     if historic_shell or load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested", "attempt.settled", "tool.result", "prompt.headless_admitted",
-        "tools.stalled", "turn.closed", "approval.decided",
+        "tools.stalled", "edit.read_recovery", "turn.closed", "approval.decided",
         "foreground-before-effect", "foreground-after-effect",
         "before-tool-stall", "before-read-stall", "before-read-cycle", "before-mixed-stop",
     } or saved_step is not None:
@@ -2746,6 +2775,76 @@ def test_stalled_turn_recovers_only_its_reserved_verifier(workspace, monkeypatch
             assert traced["verification"]["result"] == result["required_check"]
             assert traced["model_attempts"][0]["phase"] == "verification"
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+
+
+@pytest.mark.parametrize("defer", [True, False])
+def test_stalled_turn_defers_automatic_verifier_with_missing_required_edit(workspace, defer):
+    (workspace / "repeat-failure").write_text("verify-stop")
+    (workspace / "verify.py").write_text('from pathlib import Path\nPath("checks").write_text("once\\n")\n')
+    profile = workspace / "fixture.toml"
+    base = profile.read_text() + "\n[wairu.protocol]\n"
+    profile.write_text(base + f"defer_stall_check_until_edits = {str(defer).lower()}\n")
+    options = ("--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+               "--reserve-check-round", "--max-tool-rounds", "5")
+    turn = interrupted(workspace, "tools.stalled", launch_options=options)
+    assert turn.opened.get("defer_stall_check_until_edits", False) is defer
+    assert not (workspace / "checks").exists()
+    profile.write_text(base + f"defer_stall_check_until_edits = {str(not defer).lower()}\n")
+    resume = ["--resume-turn", turn.id]
+    code, result, error = run_host(workspace, resume)
+    assert result["tool_stop"] == "repeated_tool_failure", (result, error)
+    assert result["required_edits"]["missing"] == ["answer.py"]
+    assert result["required_check"]["status"] == ("missing" if defer else "passed")
+    turn.load()
+    assert turn.check_reminder_step == (None if defer else 2)
+    assert (workspace / "checks").exists() is not defer
+    assert run_host(workspace, resume)[:2] == (code, result)
+
+
+@pytest.mark.parametrize(("enabled", "cut", "changed"), [
+    (True, "edit.read_recovery", False), (True, "response-saved/2", False),
+    (False, "response-saved/2", False), (True, "edit.read_recovery", True),
+])
+def test_repeated_reads_pin_one_exact_edit_on_a_recorded_turn(workspace, enabled, cut, changed):
+    from wairu.plugins.text_edits import byte_revision
+
+    (workspace / "repeat-read").write_text("focus-required-edit")
+    profile = workspace / "fixture.toml"
+    base = profile.read_text() + "\n[wairu.protocol]\n"
+    profile.write_text(base + f"focus_required_edit_after_repeated_reads = {str(enabled).lower()}\n")
+    options = ("--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+               "--max-tool-rounds", "6")
+    turn = interrupted(workspace, cut, launch_options=options)
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    assert (turn.read_edit_recovery is not None) is enabled
+    if enabled:
+        assert turn.read_edit_recovery["revision"] == byte_revision(b"value = 1\n")
+        assert turn.read_edit_recovery["step"] == 2
+    if changed:
+        (workspace / "changed-focus").touch()
+        (workspace / "answer.py").write_text("value = 1\n# operator edit\n")
+    profile.write_text(base + f"focus_required_edit_after_repeated_reads = {str(not enabled).lower()}\n")
+    resume = ["--resume-turn", turn.id]
+    code, result, error = run_host(workspace, resume)
+    turn.load()
+    handlers = (workspace / "handlers").read_text().splitlines()
+    if changed:
+        assert code != 0 and result["required_edits"]["missing"] == ["answer.py"], (result, error)
+        assert (workspace / "answer.py").read_text() == "value = 1\n# operator edit\n"
+        assert "run_command" not in handlers and not (workspace / "checks").exists()
+    elif enabled:
+        assert code == 0 and result["required_check"]["status"] == "passed", (result, error)
+        assert turn.status()["read_edit_recovery"] == turn.read_edit_recovery
+        assert (workspace / "answer.py").read_text() == "value = 2\n"
+        assert handlers == ["read_file_lines"] * 2 + ["patch_file", "run_command"]
+        assert (workspace / "checks").read_text() == "file checked\n"
+    else:
+        assert result["tool_stop"] == "repeated_unchanged_reads", (result, error)
+        assert result["required_check"]["status"] == "missing" and handlers == ["read_file_lines"] * 3
+        assert not (workspace / "checks").exists()
+    requests = (workspace / "requests").read_bytes()
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "requests").read_bytes() == requests
 
 
 def test_committed_stall_delivers_a_correction_queued_before_closure(workspace):

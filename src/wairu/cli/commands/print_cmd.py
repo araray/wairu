@@ -127,6 +127,7 @@ from wairu.sessions.required_edits import (
     NATIVE_EDIT_TOOLS,
     REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
     REQUIRED_EDIT_VERSION,
+    read_edit_recovery_fields,
     required_edit_completion,
 )
 from wairu.sessions.required_check import (
@@ -1506,7 +1507,8 @@ def print_command(
                         **({"findings_repair_excerpt_bytes": findings_repair_excerpt_bytes}
                            if findings_repair_excerpt_bytes is not None else {}),
                         **({"required_edit_paths": required_edit_paths,
-                            "required_edit_version": REQUIRED_EDIT_CHECK_GUIDANCE_VERSION if require_check else REQUIRED_EDIT_VERSION}
+                            "required_edit_version": REQUIRED_EDIT_CHECK_GUIDANCE_VERSION if require_check else REQUIRED_EDIT_VERSION,
+                            **read_edit_recovery_fields(protocol_section)}
                            if required_edit_paths else {}),
                         **({"reserve_check_round": True} if reserve_check_round else {}),
                         **check_fields,

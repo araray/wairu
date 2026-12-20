@@ -183,7 +183,7 @@ RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "chec
                          "observe_required_check_edits", "local_verifier_fallback", "python_verifier_sites",
                          "pytest_verifier_cases", "repair_verify_after_edit", "repair_edit_check_limit",
                          "repair_reserve_correction", "repair_correction_source_bytes", "repair_retry_correction_proposal",
-                         "defer_rejection_check_until_edits")
+                         "defer_rejection_check_until_edits", "defer_stall_check_until_edits")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
@@ -469,11 +469,12 @@ def reserved_check_fields(
         raise ValueError("[wairu.protocol] finish_after_check must be true or false.")
     if finish:
         fields["finish_after_check"] = True
-    defer_rejection_check = protocol.get("defer_rejection_check_until_edits", True)
-    if type(defer_rejection_check) is not bool:
-        raise ValueError("[wairu.protocol] defer_rejection_check_until_edits must be true or false.")
-    if defer_rejection_check and required_edit_paths and required_command:
-        fields["defer_rejection_check_until_edits"] = True
+    for field in ("defer_rejection_check_until_edits", "defer_stall_check_until_edits"):
+        defer = protocol.get(field, True)
+        if type(defer) is not bool:
+            raise ValueError(f"[wairu.protocol] {field} must be true or false.")
+        if defer and required_edit_paths and required_command:
+            fields[field] = True
     scoped = protocol.get("verifier_only_run_command", False)
     if type(scoped) is not bool:
         raise ValueError("[wairu.protocol] verifier_only_run_command must be true or false.")
@@ -941,11 +942,7 @@ def check_follows_rejected_proposal(turn, step: int | None) -> bool:
     previous = turn.steps.get(step - 1, {}).get("tool_rejection")
     if previous is None or previous["repair"] is not False:
         return False
-    if turn.opened.get("defer_rejection_check_until_edits"):
-        from wairu.sessions.required_edits import required_edits_report
-
-        return not required_edits_report(turn)["missing"]
-    return True
+    return _named_edits_ready_for_check(turn, "defer_rejection_check_until_edits", step - 1)
 
 
 def check_follows_tool_stall(turn, step: int | None) -> bool:
@@ -955,7 +952,17 @@ def check_follows_tool_stall(turn, step: int | None) -> bool:
         base_check_evidence_policy(turn.opened) in POST_STALL_CHECK_EVIDENCE_VERSIONS
         and stall and step == stall["step"] + 1 <= turn.ordinary_tool_round_limit
         and stall["step"] not in turn.checkpoints
+        and _named_edits_ready_for_check(turn, "defer_stall_check_until_edits", stall["step"])
     )
+
+
+def _named_edits_ready_for_check(turn, policy: str, through_step: int) -> bool:
+    if not turn.opened.get(policy):
+        return True
+    from wairu.sessions.required_edits import required_edits_report
+
+    report = required_edits_report(turn, through_step=through_step)
+    return bool(report and not report["missing"])
 
 
 def focused_correction_editor(turn, step: int) -> str | None:

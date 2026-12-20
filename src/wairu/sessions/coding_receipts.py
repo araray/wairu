@@ -182,12 +182,15 @@ from wairu.sessions.session_plans import (
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.required_edits import (
+    READ_EDIT_RECOVERY,
     REQUIRED_EDIT_VERIFIER_VERSIONS,
     REQUIRED_EDIT_VERSION,
     checkpoint_edit_readiness,
     edit_reminder_paths,
+    matches_read_edit_recovery_call,
     observe_verifier_edits,
     observes_verifier_edits,
+    read_edit_recovery_target,
     required_edits_report,
     valid_edit_paths,
     valid_required_edit_completion,
@@ -749,6 +752,7 @@ class CodingReceipts(JournalWriter):
         self.check_reminder_step: int | None = None
         self.local_verifier_fallbacks: dict[int, dict[str, Any]] = {}
         self.edit_reminder_step: int | None = None
+        self.read_edit_recovery: dict[str, Any] | None = None
         self.checkpoints: dict[int, int] = {}
         self.before_completion: int | None = None
         self.checkpoint_allocations: dict[int, dict[str, int]] = {}
@@ -956,6 +960,11 @@ class CodingReceipts(JournalWriter):
                 or not body.get("required_check")
             ):
                 raise ValueError("Native verifier observations require a recorded required check")
+            if "focus_required_edit_after_repeated_reads" in body and (
+                body["focus_required_edit_after_repeated_reads"] is not True or self.stream_category != "coding"
+                or not body.get("required_edit_paths") or "plan_policy" in body
+            ):
+                raise ValueError("Read recovery requires a recorded coding turn with named edits")
             if "required_edit_version" in body and ("required_edit_paths" not in body
                     or type(body["required_edit_version"]) is not int
                     or body["required_edit_version"] not in (REQUIRED_EDIT_VERSION, *REQUIRED_EDIT_VERIFIER_VERSIONS)
@@ -1140,11 +1149,10 @@ class CodingReceipts(JournalWriter):
                 version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
             ):
                 raise ValueError("Invalid recorded reserved-check guidance")
-            if "defer_rejection_check_until_edits" in body and (
-                version not in RESERVED_CHECK_TURN_VERSIONS or body["defer_rejection_check_until_edits"] is not True
-                or not body.get("required_edit_paths") or not valid_check_command(body.get("required_check"))
-            ):
-                raise ValueError("A deferred rejection check requires named edits and a reserved verifier")
+            for policy in {"defer_rejection_check_until_edits", "defer_stall_check_until_edits"} & body.keys():
+                if (version not in RESERVED_CHECK_TURN_VERSIONS or body[policy] is not True
+                        or not body.get("required_edit_paths") or not valid_check_command(body.get("required_check"))):
+                    raise ValueError(f"{policy} requires named edits and a reserved verifier")
             if {"required_check_evidence", "required_check_tail_lines", "required_check_timeout"} & body.keys() and (
                 version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
                 or not valid_required_check_evidence(body)
@@ -2066,6 +2074,11 @@ class CodingReceipts(JournalWriter):
                     or body != {"step": step, "paths": missing}):
                 raise ValueError("Invalid recorded required-edit reminder")
             self.edit_reminder_step = step
+        elif kind == READ_EDIT_RECOVERY:
+            target = self.read_edit_recovery_candidate(body.get("step"))
+            if target is None or body != target:
+                raise ValueError("Read recovery requires two settled matching reads of the named edit revision")
+            self.read_edit_recovery = {**body, "sequence": sequence}
         elif kind == "check.checkpoint":
             step = body.get("step")
             candidate = self.check_checkpoint_candidate(step, recorded=body)
@@ -2791,6 +2804,10 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Tool schema recovery requires a matching local context refusal")
             self.tool_schema_recovery = {**body, "kind": kind, "sequence": sequence}
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if self.read_edit_recovery and body["step"] == self.read_edit_recovery["step"] and body["calls"]:
+                [call, *rest] = body["calls"]
+                if rest or not matches_read_edit_recovery_call(call, self.read_edit_recovery):
+                    raise ValueError("The read recovery round only admits the bound local patch")
             if focus := self.opened.get("headless_repair_focus"):
                 from wairu.sessions.repair_focus import matches_repair_focus
 
@@ -3947,6 +3964,25 @@ class CodingReceipts(JournalWriter):
                 return None
             results.append(saved["result"])
         return local_read_round(calls, results, order_independent=order_independent)
+
+    def read_edit_recovery_candidate(self, step: object) -> dict | None:
+        if (self.opened.get("focus_required_edit_after_repeated_reads") is not True
+                or self.read_edit_recovery is not None or self.tool_stall or self.inflight is not None
+                or self.closed is not None or self.cancelled or self.paused or self.archived
+                or type(step) is not int or not 2 <= step < self.ordinary_tool_round_limit
+                or step != max(self.steps, default=-1) + 1 or step in self.checkpoints
+                or self.check_reminder_step is not None or self.check_finish is not None
+                or self.has_step_input(step - 1) or self.has_step_input(step - 2)):
+            return None
+        context = self._read_cycle_context.get(step - 1)
+        if context is None or context != self._read_cycle_context.get(step - 2):
+            return None
+        fingerprint = self._unchanged_read_round(step - 1, order_independent=True)
+        if not fingerprint or fingerprint != self._unchanged_read_round(step - 2, order_independent=True):
+            return None
+        if target := read_edit_recovery_target(self, step - 1):
+            return {"step": step, "read_sha256": fingerprint, **target}
+        return None
 
     def tool_stall_evidence(self, step: int) -> dict | None:
         """Prove a stop from settled results, preserving each turn's admitted policy."""
@@ -6547,6 +6583,7 @@ class CodingReceipts(JournalWriter):
                if "headless_repair_source" in self.opened else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"required_edits": edits} if (edits := required_edits_report(self)) else {}),
+            **({"read_edit_recovery": self.read_edit_recovery} if self.read_edit_recovery else {}),
             **({"spec_verification": self.closed["spec_verification"]}
                if self.closed and "spec_verification" in self.closed else {}),
             **self.checkpoint_status_fields(),

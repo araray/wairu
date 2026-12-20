@@ -116,7 +116,12 @@ from wairu.sessions.tool_outcomes import (
     recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
-from wairu.sessions.required_edits import REQUIRED_EDIT_CHECK_GUIDANCE_VERSION, REQUIRED_EDIT_VERSION, required_edit_completion
+from wairu.sessions.required_edits import (
+    REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
+    REQUIRED_EDIT_VERSION,
+    read_edit_recovery_fields,
+    required_edit_completion,
+)
 from wairu.spec_verification import observe_spec_completion, spec_completion_failed
 from wairu.tui.components import (
     StreamRenderer,
@@ -1795,7 +1800,7 @@ class REPLSession:
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
                            "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "compact_numbered_feedback", "interactive_native_response_repair",
-                           "required_read_page_defaults",
+                           "required_read_page_defaults", "focus_required_edit_after_repeated_reads",
                            "tool_schema_eager",
                            "tool_search_exact_names",
                            *RESERVED_CHECK_FIELDS}
@@ -2342,6 +2347,7 @@ class REPLSession:
                     raise UnsettledTurn("required_edit_unavailable", "Required edits need an editing turn with file tools.")
                 response_fields["required_edit_paths"] = self._required_edit_paths
                 response_fields["required_edit_version"] = REQUIRED_EDIT_VERSION
+                response_fields.update(read_edit_recovery_fields(protocol))
             if spec_check := (spec_workflow_scope or {}).get("required_check"):
                 if planning or max_tool_rounds < 2:
                     raise UnsettledTurn("invalid_spec_verifier", "A verified spec implementation needs editing mode and at least two tool rounds.")
