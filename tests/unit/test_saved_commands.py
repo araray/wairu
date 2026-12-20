@@ -20,6 +20,7 @@ from wairu.sessions.required_check import (
     VERIFIER_ARGUMENTS_NOTE,
     base_check_evidence_policy,
     check_reminder_needed,
+    focused_correction_editor,
     matches_turn_verifier_call,
     matches_verifier_call,
     required_check_annotation,
@@ -500,6 +501,21 @@ def test_timeout_recheck_uses_the_admitted_policy_and_a_later_effect():
     turn.opened["required_check_evidence"] = 631
     assert valid_required_check_evidence(turn.opened)
     assert not check_reminder_needed(turn)
+
+
+def test_scheduled_verifier_takes_precedence_over_a_focused_correction():
+    turn = preview_turn({
+        "version": HEADLESS_CHECKPOINT_TURN_VERSION,
+        "repair_reserve_correction": True,
+        "headless_repair_focus": {"editor": "patch_file"},
+    })
+    turn.ordinary_tool_round_limit = 5
+    turn.checkpoints = {0}
+    turn.results[0, "repeat"]["result"]["result"]["returncode"] = 1
+
+    assert focused_correction_editor(turn, 4) == "patch_file"
+    turn.check_reminder_step = 4
+    assert focused_correction_editor(turn, 4) is None
 
 
 def test_verifier_shell_defaults_match_only_unpinned_ordinary_steps():

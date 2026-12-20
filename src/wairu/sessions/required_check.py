@@ -948,7 +948,7 @@ def check_follows_tool_stall(turn, step: int | None) -> bool:
 
 def focused_correction_editor(turn, step: int) -> str | None:
     if (turn.opened.get("repair_reserve_correction") is not True
-            or step != turn.ordinary_tool_round_limit - 1):
+            or step != turn.ordinary_tool_round_limit - 1 or turn.check_reminder_step is not None):
         return None
     report = required_check_report(turn, pending=True)
     if report is None or report.get("step") not in turn.checkpoints:
