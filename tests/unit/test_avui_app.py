@@ -21,6 +21,9 @@ class ReviewSession:
     def get_transcript(self):
         return [{"role": "user", "content": "Earlier message"}]
 
+    def _wairu_config_section(self, _name):
+        return {}
+
     def attach_ui(self, ui):
         self.ui = ui
 
@@ -1443,6 +1446,7 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
 async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_error(
     tmp_path, monkeypatch, worker_choices, templated,
 ):
+    import importlib
     import shlex
 
     from avui.runtime import Event
@@ -1475,6 +1479,9 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
     session._swarm = SimpleNamespace(enabled=True, budget_id="inherited-budget")
     from wairu.sessions.swarm_roles import REVIEW
 
+    # Import the plugin before replacing the role lookup. It keeps its own
+    # reference to the lookup, which must survive this fixture's teardown.
+    importlib.import_module("wairu.plugins.swarm")
     monkeypatch.setattr("wairu.sessions.swarm_roles.bind_worker",
                         lambda _, role: SimpleNamespace(
                             descriptor=SimpleNamespace(id=role.partition("@")[0], output=REVIEW), sha256="1" * 64,
@@ -3100,6 +3107,7 @@ async def test_prompt_browser_reads_selected_exchanges_and_clears_expired_text(t
     from wairu.sessions.trace import TraceRecorder
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     path = tmp_path / "captured.jsonl"
     recorder = TraceRecorder(path, provider_attempts=True, trace_http_bodies=1)
     scope = {"attempt": 1, "provider_request": "a" * 32, "provider_attempt": "b" * 32}
