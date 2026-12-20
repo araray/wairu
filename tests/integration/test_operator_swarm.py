@@ -2048,6 +2048,8 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
     from benchmarks import replacement
 
     from wairu.sessions.swarm_timeline import format_swarm_worker_entry
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_http import format_http, inspect_http
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -2093,6 +2095,8 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
 
         try:
             launch = ["run", "--task", "Read evidence.txt", "--model", f"deepseek:{replacement.MODEL}"]
+            if failure == "disconnect" and not automatic:
+                launch.extend(("--trace-dir", str(tmp_path / "traces")))
             if failure == "restart":
                 host = tmp_path / "cut-after-buffered-retry"
                 host.write_text(f"#!{sys.executable}\n" + """
@@ -2210,6 +2214,19 @@ main()
                     detail = "Provider connection failed"
                 assert detail in member["result"]["error"] and detail in format_swarm_worker_entry(blocked)
                 assert "Archived evidence" not in json.dumps(blocked)
+            if failure == "disconnect":
+                [capture] = (tmp_path / "traces").glob("*.jsonl")
+                trace = inspect_trace(capture)
+                initial = inspect_http(trace, "1")
+                [returned] = initial["exchanges"]
+                assert returned["response"]["status_code"] == 200 and returned["response"]["state"] == "eof"
+                observed = inspect_http(trace, "2")
+                [lost] = observed["exchanges"]
+                assert lost["request"]["byte_count"] > 0
+                assert lost["response"]["state"] == "failed"
+                assert lost["response"]["byte_count"] == 0 and "status_code" not in lost["response"]
+                assert "Response · failed · 0 bytes · no response headers observed" in format_http(observed)
+                assert len(script.requests) == 2
             recovery = run("recovery", batch)
             [worker] = recovery["workers"]
             assert worker["action"] == "resume" and "saved reply" in worker["reason"]

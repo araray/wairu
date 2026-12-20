@@ -264,7 +264,11 @@ def format_http(report):
         for direction in ("request", "response"):
             part = row[direction]
             size = f" · {part['byte_count']} bytes" if "byte_count" in part else ""
-            lines.append(f"  {direction.capitalize()} · {part['state']}{size}")
+            boundary = ""
+            if (direction == "response" and "status_code" not in part
+                    and part["state"] in ("failed", "cancelled", "unavailable")):
+                boundary = " · no response headers observed"
+            lines.append(f"  {direction.capitalize()} · {part['state']}{size}{boundary}")
         if catalog := row["request"].get(WIRE_TOOL_CATALOG):
             lines.extend(format_tool_catalog(catalog))
         if native := format_native_input(row.get("native_input")):
