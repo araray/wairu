@@ -120,15 +120,13 @@ def _settled_requests(db, turn_id):
         start, sequence = None, None
 
 
-def _original_caller_readers(db, turn_id):
-    from wairu.sessions.repair_callers import CALLER_READERS
-
+def _original_repair_readers(db, turn_id, readers):
     try:
         for request in _settled_requests(db, turn_id):
             inventory = request.get("tool_inventory") or {}
             local = {row["name"] for row in inventory.get("catalog", ()) if row["source"] in {"wairu", "plugins"}}
             requested = {row["name"] for row in inventory.get("requested", ())}
-            if CALLER_READERS <= local & requested:
+            if readers <= local & requested:
                 return True
     except ValueError:
         return False
@@ -231,7 +229,8 @@ def require_repair_source_in(db, receipt, opening, *, files=None):
         raise ValueError("The repair launch differs from its recorded verifier or route.")
     policy = opening.get("headless_repair_progress")
     focus = opening.get("headless_repair_focus")
-    if policy or focus:
+    compiler_sources = opening.get("headless_repair_compiler_sources")
+    if policy or focus or compiler_sources:
         task_turn, _, comparison, best = _task_ancestry(
             db, previous.workspace, source, previous.opened, envelope,
             progress_version=policy["version"] if policy else REPAIR_PROGRESS_VERSION,
@@ -243,14 +242,30 @@ def require_repair_source_in(db, receipt, opening, *, files=None):
             if candidate != {key: value for key, value in focus.items() if key != "caller_revisions"}:
                 raise ValueError("The focused repair file or its verifier evidence changed. Preview the repair again.")
             if callers := focus.get("caller_revisions"):
-                from wairu.sessions.repair_callers import caller_discovery_admitted, caller_sources_current
+                from wairu.sessions.repair_callers import CALLER_READERS, caller_sources_current, repair_reads_admitted
 
                 settings = files or {}
-                if (not caller_discovery_admitted(authority[2], previous.opened, settings)
-                        or not _original_caller_readers(db, task_turn)):
+                if (not repair_reads_admitted(authority[2], previous.opened, settings)
+                        or not _original_repair_readers(db, task_turn, CALLER_READERS)):
                     raise ValueError("The focused repair caller discovery is outside the current read scope.")
                 if not caller_sources_current(previous.workspace, callers, settings.get("allowed_dirs", ())):
                     raise ValueError("The focused repair caller evidence changed. Preview the repair again.")
+        if compiler_sources:
+            from wairu.sessions.compiler_feedback import valid_compiler_locations
+            from wairu.sessions.repair_callers import caller_sources_current, repair_reads_admitted
+            from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS
+
+            locations = envelope["result"].get("compiler_locations")
+            if not valid_compiler_locations(locations) or not {row["path"] for row in compiler_sources} <= {
+                row["path"] for row in locations
+            }:
+                raise ValueError("The compiler repair excerpts must come from the recorded diagnostic locations.")
+            settings = files or {}
+            if (not repair_reads_admitted(authority[2], previous.opened, settings, COMPILER_REPAIR_READERS)
+                    or not _original_repair_readers(db, task_turn, COMPILER_REPAIR_READERS)):
+                raise ValueError("The compiler repair excerpts are outside the current read scope.")
+            if not caller_sources_current(previous.workspace, compiler_sources, settings.get("allowed_dirs", ())):
+                raise ValueError("The compiler repair source changed. Preview the repair again.")
 
 
 def repair_source_in(db, turn):
@@ -367,12 +382,13 @@ def _excerpt(turn, stream, payload, artifact, limit):
 
 def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
                          instruction="", regression_feedback=True, focus_unchanged_failure=False, max_tool_rounds=None,
-                         caller_seconds=0, files=None):
+                         caller_seconds=0, files=None, compiler_context=(0, 0), compiler_files=None):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.compiler_feedback import valid_compiler_locations
     from wairu.sessions.python_failure_sites import valid_python_failure_sites
     from wairu.sessions.pytest_output import valid_pytest_target_failure
-    from wairu.sessions.repair_callers import caller_discovery_admitted, repair_caller_context
+    from wairu.sessions.repair_callers import CALLER_READERS, repair_caller_context, repair_reads_admitted
+    from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS, compiler_repair_context
     from wairu.sessions.required_check import verifier_arguments
 
     if type(diagnostic_bytes) is not int or not (diagnostic_bytes == 0 or 256 <= diagnostic_bytes <= RANGE_LIMIT):
@@ -391,8 +407,15 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         focus = (repair_focus(previous, source, envelope, comparison[1], scope)
                  if focus_unchanged_failure and comparison and rounds >= 3 else None)
         settings = files or {}
-        discover_callers = (focus and caller_seconds and caller_discovery_admitted(scope, previous.opened, settings)
-                            and _original_caller_readers(db, task_turn_id))
+        discover_callers = (focus and caller_seconds and repair_reads_admitted(scope, previous.opened, settings)
+                            and _original_repair_readers(db, task_turn_id, CALLER_READERS))
+        locations = envelope["result"].get("compiler_locations")
+        compiler_settings = compiler_files or {}
+        discover_compiler_sources = (
+            compiler_context[0] and valid_compiler_locations(locations)
+            and repair_reads_admitted(scope, previous.opened, compiler_settings, COMPILER_REPAIR_READERS)
+            and _original_repair_readers(db, task_turn_id, COMPILER_REPAIR_READERS)
+        )
 
     command = previous.opened["required_check"]
     if not _verifier_text_allowed(command):
@@ -403,6 +426,14 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
     diagnostics = {"source": source, "exit_code": check["exit_code"]}
     approval = previous.opened["headless_approval_policy"]
     generator_argument = False
+    compiler_pins = []
+    if discover_compiler_sources:
+        excerpts = compiler_repair_context(workspace, locations, compiler_settings.get("allowed_dirs", ()),
+                                           *compiler_context, clean=_clean)
+        if excerpts:
+            diagnostics["current_compiler_source"] = excerpts
+            revisions = {row["path"]: row["revision"] for row in excerpts}
+            compiler_pins = [{"path": path, "revision": revision} for path, revision in revisions.items()]
     if discover_callers:
         callers = repair_caller_context(workspace, focus["path"], settings.get("allowed_dirs", ()), caller_seconds,
                                         clean=_clean)
@@ -436,7 +467,7 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
             "failures": [{**row, "test": _clean(row["test"])} for row in details["failures"]],
             "missing_imports": [_clean(name) for name in details["missing_imports"]],
         }
-    if valid_compiler_locations(locations := payload.get("compiler_locations")):
+    if valid_compiler_locations(locations):
         diagnostics["compiler_locations"] = [{**row, "path": _clean(row["path"])} for row in locations]
     if valid_python_failure_sites(sites := payload.get("python_failure_sites")):
         diagnostics["python_failure_sites"] = [
@@ -459,6 +490,9 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
            if timed_out else "")
         + (" In the opening investigation, read the reported Python locations in the current source."
            if "python_failure_sites" in diagnostics else "")
+        + (" The compiler source excerpts show the file revisions observed at repair planning. "
+           "Use each excerpt's numbered read for surrounding context when needed."
+           if compiler_pins else "")
         + (" Compare the reported results before and after the last repair. Look for a shared cause if failures increased."
            if "previous_verifier" in diagnostics else "")
         + (f" The edit to {focus['path']} in the preceding turn left its verifier diagnostics unchanged{elapsed_note}. "
@@ -477,6 +511,7 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
     return {
         "source": source, "task_turn_id": task_turn_id, "prompt": prompt, "route": route,
         **({"headless_repair_destination": destination} if destination is not None else {}),
+        **({"headless_repair_compiler_sources": compiler_pins} if compiler_pins else {}),
         **({"headless_repair_focus": focus} if focus else {}),
         **({"headless_repair_progress": {"version": REPAIR_PROGRESS_VERSION, "reference": best}}
            if regression_feedback else {}),

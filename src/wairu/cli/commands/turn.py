@@ -352,6 +352,7 @@ def repair_turn(
     from wairu.sessions.headless_repair import read_headless_repair, repair_edit_checkpoint_fields
     from wairu.sessions.hooks import build_hook_runner
     from wairu.sessions.repair_callers import effective_caller_files, repair_caller_seconds
+    from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS, compiler_repair_settings
     from wairu.sessions.repair_focus import focus_tools, repair_focus_enabled
     from wairu.sessions.repair_progress import repair_progress_enabled
 
@@ -363,17 +364,22 @@ def repair_turn(
         protocol = wairu.get("protocol")
         focused = repair_focus_enabled(protocol) if focus is None else focus
         caller_seconds = repair_caller_seconds(protocol) if focused else 0
-        files = None
-        if caller_seconds:
-            files = effective_caller_files(
-                workspace_plugin_config(wairu.get("plugins")).get("files"),
-                _resolve_persona_tool_allow(settings.get("early_config")), build_hook_runner(wairu.get("hooks")),
-            )
+        compiler_context = compiler_repair_settings(protocol)
+        files = compiler_files = None
+        if caller_seconds or compiler_context[0]:
+            file_settings = workspace_plugin_config(wairu.get("plugins")).get("files")
+            persona_allow = _resolve_persona_tool_allow(settings.get("early_config"))
+            hooks = build_hook_runner(wairu.get("hooks"))
+            if caller_seconds:
+                files = effective_caller_files(file_settings, persona_allow, hooks)
+            if compiler_context[0]:
+                compiler_files = effective_caller_files(file_settings, persona_allow, hooks, COMPILER_REPAIR_READERS)
         repair = read_headless_repair(default_journal(), str(Path.cwd().resolve()), turn_id,
                                      diagnostic_bytes=diagnostic_bytes, instruction=instruction,
                                      regression_feedback=repair_progress_enabled(protocol),
                                      focus_unchanged_failure=focused, max_tool_rounds=max_tool_rounds,
-                                     caller_seconds=caller_seconds, files=files)
+                                     caller_seconds=caller_seconds, files=files,
+                                     compiler_context=compiler_context, compiler_files=compiler_files)
         rounds = repair["max_tool_rounds"]
         repair.update(repair_edit_checkpoint_fields(protocol, rounds, focus=repair.get("headless_repair_focus")))
         read_settings = protocol or {}

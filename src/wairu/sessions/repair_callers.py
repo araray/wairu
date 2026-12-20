@@ -26,7 +26,7 @@ def repair_caller_seconds(protocol):
     return seconds
 
 
-def _read_source(workspace, path, allowed_dirs, budget):
+def read_repair_source(workspace, path, allowed_dirs, budget):
     budget.check()
     original = workspace / path
     if resolve_workspace_path(str(original), allowed_dirs) != original:
@@ -34,16 +34,16 @@ def _read_source(workspace, path, allowed_dirs, budget):
     return snapshot_text(original, _MAX_FILE_BYTES, budget.stop)
 
 
-def caller_discovery_admitted(scope, opening, files):
+def repair_reads_admitted(scope, opening, files, readers=CALLER_READERS):
     approval = opening["headless_approval_policy"]
-    return (files.get("enabled", True) is not False and CALLER_READERS <= set(scope)
-            and CALLER_READERS <= set(approval["allowed_tools"])
+    return (files.get("enabled", True) is not False and readers <= set(scope)
+            and readers <= set(approval["allowed_tools"])
             and approval.get("permission_mode") != "deny-all"
-            and CALLER_READERS.isdisjoint(opening.get("headless_review_only", ())))
+            and readers.isdisjoint(opening.get("headless_review_only", ())))
 
 
-def effective_caller_files(files, persona_allow, hooks):
-    if persona_allow is not None and not CALLER_READERS <= set(persona_allow):
+def effective_caller_files(files, persona_allow, hooks, readers=CALLER_READERS):
+    if persona_allow is not None and not readers <= set(persona_allow):
         return {"enabled": False}
     if hooks and (hooks.has_pre_tool or hooks.has_post_tool):
         return {"enabled": False}
@@ -60,7 +60,7 @@ def valid_caller_revisions(rows):
 def caller_sources_current(workspace, rows, allowed_dirs):
     budget = SearchBudget(1.5)
     try:
-        return all(byte_revision(_read_source(Path(workspace), row["path"], allowed_dirs, budget)) == row["revision"]
+        return all(byte_revision(read_repair_source(Path(workspace), row["path"], allowed_dirs, budget)) == row["revision"]
                    for row in rows)
     except (OSError, RuntimeError, SearchSkip, SearchPageError):
         return False
@@ -142,7 +142,7 @@ def repair_caller_context(workspace, target, allowed_dirs, seconds, *, clean):
     evidence = []
     for (path, revision), import_lines in candidates.items():
         try:
-            data = _read_source(root, path, allowed_dirs, budget)
+            data = read_repair_source(root, path, allowed_dirs, budget)
             if byte_revision(data) != revision:
                 continue
             calls = _call_rows(data, import_lines, target, clean)

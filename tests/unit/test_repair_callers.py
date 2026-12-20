@@ -3,10 +3,10 @@
 from types import SimpleNamespace
 
 from wairu.sessions.repair_callers import (
-    caller_discovery_admitted,
     caller_sources_current,
     effective_caller_files,
     repair_caller_context,
+    repair_reads_admitted,
     valid_caller_revisions,
 )
 
@@ -44,13 +44,13 @@ def test_repair_context_uses_the_actual_importers_and_pins_their_bytes(tmp_path)
 def test_repair_caller_context_requires_the_preexisting_scope_and_roots(tmp_path):
     readers = {"grep", "read_file_lines"}
     opening = {"headless_approval_policy": {"allowed_tools": list(readers), "permission_mode": "default"}}
-    assert caller_discovery_admitted(readers, opening, {})
-    assert not caller_discovery_admitted({"read_file_lines"}, opening, {})
-    assert not caller_discovery_admitted(readers, {**opening, "headless_review_only": ["grep"]}, {})
-    assert not caller_discovery_admitted(readers, {"headless_approval_policy": {"allowed_tools": ["read_file_lines"]}}, {})
-    assert not caller_discovery_admitted(readers, opening, {"enabled": False})
-    assert not caller_discovery_admitted(readers, opening, effective_caller_files({}, ["read_file_lines"], None))
-    assert not caller_discovery_admitted(readers, opening, effective_caller_files(
+    assert repair_reads_admitted(readers, opening, {})
+    assert not repair_reads_admitted({"read_file_lines"}, opening, {})
+    assert not repair_reads_admitted(readers, {**opening, "headless_review_only": ["grep"]}, {})
+    assert not repair_reads_admitted(readers, {"headless_approval_policy": {"allowed_tools": ["read_file_lines"]}}, {})
+    assert not repair_reads_admitted(readers, opening, {"enabled": False})
+    assert not repair_reads_admitted(readers, opening, effective_caller_files({}, ["read_file_lines"], None))
+    assert not repair_reads_admitted(readers, opening, effective_caller_files(
         {}, None, SimpleNamespace(has_pre_tool=True, has_post_tool=False),
     ))
     subdir = tmp_path / "subdir"

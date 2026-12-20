@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import shutil
 import signal
 import sys
 from pathlib import Path
@@ -11,6 +12,109 @@ from threading import Lock
 import pytest
 
 from wairu.sessions.journal import SessionJournal
+
+
+def test_compiler_repair_pins_authorized_excerpts_through_opening_recovery(tmp_path):
+    from benchmarks import replacement as fixture
+
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("requires g++ for the local compiler diagnostic")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    path = workspace / "main.cpp"
+    previous = "// Exact local context for the compiler location.\nint result() { return missing_value; }\n"
+    path.write_text(previous)
+    command = f"{shlex.quote(compiler)} -std=c++17 -fsyntax-only main.cpp"
+    tools = "read_file_lines,patch_file,run_command"
+    marker = "Exact local context for the compiler location."
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            if request in (1, 4):
+                return f"check-{request}", "run_command", {"command": command}
+            if request == 3:
+                parts = json.dumps(body["messages"])
+                assert "current_compiler_source" in parts and marker in parts
+                return "patch", "patch_file", {"path": "main.cpp", "old_string": "missing_value", "new_string": "42"}
+            assert request in (2, 5)
+            return "The compiler rejected the old source." if request == 2 else "The compiler accepted the repair."
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
+                           .replace('thinking="disabled"\n', ""))
+        entry = Path(sys.executable).with_name("wairu")
+
+        def run(*args, expected=0, host=entry):
+            code, expired, output, error = fixture.invoke(host, [*flags[:2], *args], env, workspace, 55)
+            assert code == expected and not expired and not script.failures, (output, error, script.failures)
+            return output, error
+
+        output, _ = run("-p", "Restore the return value of result to 42.", "--model", f"deepseek:{fixture.MODEL}",
+                        "--record-turn", "--output-format", "json", "--tool-scope", tools, "--allowed-tools", tools,
+                        "--require-check", command, "--reserve-check-round", "--max-tool-rounds", "3", expected=9)
+        original = json.loads(output)["turn_id"]
+        args = ["turn", "repair", original, "--diagnostic-bytes", "0", "--output-format", "json"]
+        output, _ = run(*args, "--plan")
+        plan = json.loads(output)
+        diagnostics = json.loads(plan["prompt"].partition("Recorded verifier diagnostics (JSON data)\n")[2])
+        [excerpt] = diagnostics["current_compiler_source"]
+        assert excerpt["path"] == "main.cpp" and excerpt["lines"][0] == "// " + marker
+        assert plan["headless_repair_compiler_sources"] == [{"path": "main.cpp", "revision": excerpt["revision"]}]
+        text = profile.read_text()
+        # Disabled enrichment retains compiler coordinates and leaves the target alone.
+        profile.write_text(text + "\nrepair_compiler_source_bytes=0\n")
+        output, _ = run(*args, "--plan")
+        disabled = json.loads(output)
+        assert "headless_repair_compiler_sources" not in disabled
+        assert "compiler_locations" in disabled["prompt"] and marker not in disabled["prompt"]
+        profile.write_text(text)
+
+        cut = """
+import os, signal
+from pathlib import Path
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import main
+
+original = print_cmd._open_headless_turn
+
+async def open_turn(receipts, opening, **options):
+    if os.environ.get('CPP_REPAIR_STALE'):
+        file = Path('main.cpp')
+        file.write_text('// edited after planning\\n' + file.read_text())
+    await original(receipts, opening, **options)
+    if opening.get('headless_repair_compiler_sources'):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+print_cmd._open_headless_turn = open_turn
+main()
+"""
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", cut, *flags[:2], *args], {**env, "CPP_REPAIR_STALE": "1"}, workspace, 55,
+        )
+        assert code != 0 and not expired and b"compiler repair source changed" in stdout + stderr
+        assert len(script.requests) == 2
+        path.write_text(previous)
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", cut, *flags[:2], *args], env, workspace, 55,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 2, (stdout, stderr)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [pending] = [row for row in journal.streams(str(workspace), "coding") if row["id"] != original]
+        profile.write_text(text + "\nrepair_compiler_source_bytes=0\n")
+        output, _ = run("--resume-turn", pending["id"], "--output-format", "json")
+        result = json.loads(output)
+        assert result["required_check"]["status"] == "passed" and len(script.requests) == 5
+        assert path.read_text() == previous.replace("missing_value", "42")
 
 
 @pytest.mark.parametrize("supervised", [False, True], ids=["inline", "supervised"])

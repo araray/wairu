@@ -1355,6 +1355,9 @@ def print_command(
                 repair_destination = (repair_plan if repair_plan is not None
                                       else receipts.opened).get("headless_repair_destination")
                 repair_focus = (repair_plan if repair_plan is not None else receipts.opened).get("headless_repair_focus")
+                repair_compiler_sources = (repair_plan if repair_plan is not None else receipts.opened).get(
+                    "headless_repair_compiler_sources",
+                )
                 repair_revisioned_reads = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "repair_revisioned_reads", False,
                 )
@@ -1382,6 +1385,7 @@ def print_command(
                     **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                     **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                     **({"headless_repair_focus": repair_focus} if repair_focus else {}),
+                    **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
                     **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                     **revisioned_reads,
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
@@ -1536,6 +1540,7 @@ def print_command(
                         **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                         **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                         **({"headless_repair_focus": repair_focus} if repair_focus else {}),
+                        **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
                         **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                         **revisioned_reads,
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
@@ -2156,10 +2161,13 @@ async def _run_headless(
         if opening_to_record is not None:
             if input_limit := opening_to_record.get("pool_input_limit"):
                 opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore, input_limit=input_limit)
-            if (opening_to_record.get("headless_repair_focus") or {}).get("caller_revisions"):
-                from wairu.sessions.repair_callers import effective_caller_files
+            caller_revisions = (opening_to_record.get("headless_repair_focus") or {}).get("caller_revisions")
+            if caller_revisions or opening_to_record.get("headless_repair_compiler_sources"):
+                from wairu.sessions.repair_callers import CALLER_READERS, effective_caller_files
+                from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS
 
-                files = effective_caller_files((plugin_config or {}).get("files"), persona_tool_allow, hooks)
+                readers = CALLER_READERS if caller_revisions else COMPILER_REPAIR_READERS
+                files = effective_caller_files((plugin_config or {}).get("files"), persona_tool_allow, hooks, readers)
                 await _open_headless_turn(receipts, opening_to_record, files=files)
             else:
                 await _open_headless_turn(receipts, opening_to_record)
