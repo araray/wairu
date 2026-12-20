@@ -123,17 +123,18 @@ main()
         assert json.loads(verified.stdout) == payload["required_findings"]
 
 
-@pytest.mark.parametrize("mode", ["direct", "disabled", "nested"])
+@pytest.mark.parametrize("mode", ["direct", "disabled", "nested", "nested-no-child"])
 def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
     from benchmarks import replacement as fixture
     from tests.integration.test_recorded_darwin import invoke, profile_for
     from tests.integration.test_repl_route_picker import Script
     from wairu.sessions.darwin_findings import FINDINGS_SWARM_EXCERPTS, darwin_history_rows
     from wairu.sessions.journal import SessionJournal
-    from wairu.sessions.swarm_reads import inspect_read_evidence
+    from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
 
-    nested = mode == "nested"
+    nested = mode.startswith("nested")
     borrow_reads = mode != "disabled"
+    checked = mode in {"direct", "nested"}
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     content = b"answer = 42\nWORKER_SCOPE_ONLY\n"
@@ -154,6 +155,11 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
         history = "\n".join(str(message["content"]) for message in messages)
         if nested and prompt not in history:
             if "Review lead lead." in history:
+                if mode == "nested-no-child":
+                    if fixture.native_feedback(messages, "lead-read"):
+                        assert "1|answer = 42" in history
+                        return "The source was checked. GOAL_COMPLETE"
+                    return "lead-read", "read_file_lines", {"path": "source.py"}
                 if fixture.native_feedback(messages, "delegate"):
                     assert "WORKER_SCOPE_ONLY" not in history
                     return "The source was checked. GOAL_COMPLETE"
@@ -195,8 +201,8 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
             }
         excerpts = [row[FINDINGS_SWARM_EXCERPTS]["rows"] for row in darwin_history_rows(messages)
                     if FINDINGS_SWARM_EXCERPTS in row]
-        assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if borrow_reads else [])
-        if nested:
+        assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if checked else [])
+        if nested and checked:
             assert not body.get("tools")
         observed.extend(excerpts)
         report = json.dumps({
@@ -249,12 +255,12 @@ main()
         assert not provider.requests
         code, expired, out, err = fixture.invoke(
             sys.executable, ["-B", "-c", host, "--config", str(profile), *args],
-            {**env, "CUT_SWARM_FINDINGS": str(int(borrow_reads))}, workspace, 90,
+            {**env, "CUT_SWARM_FINDINGS": str(int(checked))}, workspace, 90,
         )
-        assert code == (74 if borrow_reads else 12) and not expired and not provider.failures, (
+        assert code == (74 if checked else 12) and not expired and not provider.failures, (
             out, err, provider.failures,
         )
-        assert bool(observed) == borrow_reads
+        assert bool(observed) == checked
         turn = next(row["turn_id"] for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         events = journal.events(str(workspace), "darwin-headless", turn)
@@ -265,8 +271,8 @@ main()
             assert events[0]["body"]["darwin_findings"]["from_nested_swarm"]
             assert events[0]["body"]["darwin_findings"]["synthesize_when_covered"]
         receipts = [event for event in events if "findings_feedback" in event["body"]]
-        assert len(receipts) == int(borrow_reads)
-        if borrow_reads:
+        assert len(receipts) == int(checked)
+        if checked:
             feedback = receipts[0]["body"]["findings_feedback"]
             assert not feedback["reads"]
             [row] = feedback["swarm_reads"]
@@ -281,15 +287,21 @@ main()
                                                                'nested_findings=false\nnested_read_policy="off"\n'))
         before = len(provider.requests)
         reopened = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=90)
-        assert reopened.returncode == (0 if borrow_reads else 12) and not provider.failures, (
+        assert reopened.returncode == (0 if checked else 12) and not provider.failures, (
             reopened.stdout, reopened.stderr, provider.failures,
         )
         assert len(provider.requests) == before
         verdict = json.loads(reopened.stdout)["required_findings"]
-        assert verdict["status"] == ("verified" if borrow_reads else "incomplete")
-        assert verdict["observed_lines"] == int(borrow_reads)
+        assert verdict["status"] == ("verified" if checked else "incomplete")
+        assert verdict["observed_lines"] == int(checked)
+        if mode == "nested-no-child":
+            assert verdict["issue_counts"] == {"source_unavailable": 1}
+            [root] = journal.streams(str(workspace), "swarm")
+            [read] = read_receipts(journal, str(workspace), root["id"])
+            archived = inspect_read_evidence(journal, str(workspace), root["id"], read["id"], member=read["member"])
+            assert archived["status"] == "verified" and "1|answer = 42" in archived["lines"]
         verified = invoke(workspace, env, profile, "turn", "verify-findings", turn, str(manifest), "--json")
-        assert verified.returncode == int(not borrow_reads) and json.loads(verified.stdout) == verdict
+        assert verified.returncode == int(not checked) and json.loads(verified.stdout) == verdict
         assert len(provider.requests) == before
 
 
