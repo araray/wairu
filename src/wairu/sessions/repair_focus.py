@@ -3,7 +3,9 @@
 from dataclasses import replace
 from pathlib import Path
 
-from wairu.sessions.required_edits import native_edit_images, observe_edit_images, valid_edit_paths
+from wairu.plugins.line_reader import complete_numbered_rows
+from wairu.plugins.text_edits import apply_text_edits, byte_revision
+from wairu.sessions.required_edits import approved_native_images, native_edit_images, observe_edit_images, valid_edit_paths
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_outcomes import shell_exit_details
 
@@ -37,6 +39,42 @@ def focused_correction_source(turn, step):
         if Path(image["path"]) == target and image["before"] != image["after"]:
             source = {"path": path, "revision": image["after"], "edit_result_sequence": sequence}
     return source
+
+
+def focused_correction_text(turn, page, source):
+    """Rebuild text from a complete native read and the exact settled replacement."""
+    limit = turn.opened.get("repair_correction_source_bytes", 0)
+    if not limit or page.get("truncated") is not False or not (rows := complete_numbered_rows(page)):
+        return None
+    first, numbered = rows
+    if first != 1 or len(numbered) != page["total_lines"]:
+        return None
+    key = next((key for key, seq in turn.result_sequences.items() if seq == source["edit_result_sequence"]), None)
+    if key is None:
+        return None
+    row = turn.results[key]
+    proof, _ = next(approved_native_images(row, turn.approvals.get(key), turn.effects.get(key)), (None, None))
+    if (not proof or proof["path"] != page["path"] or proof["before"] != page["revision"]
+            or proof["after"] != source["revision"]):
+        return None
+    call = next((call for call in turn.steps[row["step"]]["calls"] if call["id"] == row["result"]["call_id"]), None)
+    if call is None or call["name"] not in _EDITORS:
+        return None
+    args = call["arguments"]
+    edits = args["edits"] if call["name"] == "edit_file" else [{"old": args.get("old_string"), "new": args.get("new_string")}]
+    lines = [line.partition("|")[2] for line in numbered]
+    # Numbered pages omit line endings. A byte-for-byte revision match is
+    # needed before using a reconstructed candidate as source evidence.
+    candidates = (ending.join(lines) + final for ending in ("\n", "\r\n", "\r") for final in ("", ending))
+    before = next((text for text in candidates if byte_revision(text.encode()) == proof["before"]), None)
+    if before is None:
+        return None
+    after, applied, errors = apply_text_edits(before, edits)
+    data = after.encode()
+    if (applied and not errors and len(data) <= limit and b"\0" not in data
+            and byte_revision(data) == proof["after"] and redact_known_secrets(after) == after):
+        return after
+    return None
 
 
 def valid_repair_focus(focus):

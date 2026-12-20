@@ -518,6 +518,39 @@ def test_scheduled_verifier_takes_precedence_over_a_focused_correction():
     assert focused_correction_editor(turn, 4) is None
 
 
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+def test_focused_correction_reconstructs_only_revision_verified_source(ending):
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.repair_focus import focused_correction_text
+
+    path = "/recorded/checkout/answer.py"
+    lines = ["first", "value = 'old'", "last"]
+    before = ending.join(lines) + ending
+    after = before.replace("'old'", "'new'")
+    page = {"path": path, "revision": byte_revision(before.encode()), "offset": 1, "total_lines": len(lines),
+            "lines": [f"{number}|{line}" for number, line in enumerate(lines, 1)], "truncated": False}
+    revision = byte_revision(after.encode())
+    source = {"path": "answer.py", "revision": revision, "edit_result_sequence": 20}
+    proof = {"path": path, "before": page["revision"], "after": revision}
+    call = {"id": "patch", "name": "patch_file", "arguments": {"old_string": "'old'", "new_string": "'new'"}}
+    key = (2, "patch")
+    turn = SimpleNamespace(
+        opened={"repair_correction_source_bytes": 4096}, result_sequences={key: 20},
+        results={key: {"step": 2, "executed": True, "result": {
+            "call_id": "patch", "tool_name": "patch_file", "success": True, "result": {"revision": revision},
+        }}}, approvals={key: {"approved": True}}, effects={key: {"proof": proof}}, steps={2: {"calls": [call]}},
+    )
+
+    assert focused_correction_text(turn, page, source) == after
+    assert focused_correction_text(turn, {**page, "truncated": True}, source) is None
+    assert focused_correction_text(turn, {**page, "lines": [*page["lines"][:-1], "3|other"]}, source) is None
+    turn.opened["repair_correction_source_bytes"] = len(after.encode()) - 1
+    assert focused_correction_text(turn, page, source) is None
+    turn.opened["repair_correction_source_bytes"] = 4096
+    call["arguments"]["new_string"] = "'unsettled'"
+    assert focused_correction_text(turn, page, source) is None
+
+
 def test_verifier_shell_defaults_match_only_unpinned_ordinary_steps():
     turn = preview_turn({})
     args = {"command": "make check", "timeout": 0, "output_tail_lines": 0}

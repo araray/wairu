@@ -383,6 +383,8 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_ste
             assert "read_current" not in marker
             assert marker["superseded_by_applied_edit"]["path"] == "answer.py"
             assert marker["superseded_by_applied_edit"]["revision"] == applied["revision"]
+            assert marker["current_source"]["text"] == failed_source
+            assert 0 < marker["current_source"]["read_result_sequence"] < marker["superseded_by_applied_edit"]["edit_result_sequence"]
             if declines_correction:
                 return "The check failed. The evidence is insufficient for a correction."
             return "corrected", "edit_file", {"path": "answer.py", "edits": [{"old": '"still broken"', "new": '"new"'}]}
@@ -413,6 +415,7 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_ste
         plan = run([*base, "--focus", *rounds, "--plan"], 0)
         assert plan["repair_verify_after_edit"] is True and plan["check_after_rounds"] == 3
         assert plan["repair_reserve_correction"] is True
+        assert plan["repair_correction_source_bytes"] == 4096
         focused = plan["headless_repair_focus"]
         assert focused["path"] == "answer.py" and focused["editor"] == "edit_file" and focused["read_first"] is True
         assert sorted(row["path"] for row in focused["caller_revisions"]) == ["caller.py", "verify.py"]
@@ -487,7 +490,8 @@ next_main()
             assert len(script.requests) == 6 + cut_step
             assert target.read_text() == (failed_source if cut_step else ineffective_source)
             if cut_step == 3:
-                profile.write_text(config + "\nrepair_verify_after_edit=false\nrepair_reserve_correction=false\n")
+                profile.write_text(config + "\nrepair_verify_after_edit=false\nrepair_reserve_correction=false\n"
+                                   "repair_correction_source_bytes=0\n")
             result = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
             assert result["turn_id"] == opened["turn_id"]
         else:
@@ -500,6 +504,7 @@ next_main()
         assert saved[0]["body"]["headless_repair_focus"] == focused
         assert saved[0]["body"]["headless_tool_scope"] == plan["tool_scope"]
         assert saved[0]["body"]["repair_reserve_correction"] is True
+        assert saved[0]["body"]["repair_correction_source_bytes"] == plan["repair_correction_source_bytes"]
         edits = [row["body"]["proof"]["path"] for row in saved
                  if row["kind"] == "effect.started" and row["body"].get("proof", {}).get("after")]
         assert edits == [str(target)] * (1 if declines_correction else 2)

@@ -57,6 +57,7 @@ class LiveNativeSources:
         self.current_opening = turn.opened if current_opening is None else current_opening
         self.replay_revisions = replay_revisions
         self.correction_source = correction_source
+        self.correction_text_projected = False
         self.retired = {}
         self.retired_edges = {}
 
@@ -87,7 +88,14 @@ class LiveNativeSources:
             return None
         target = Path(path)
         if target.is_relative_to(self.root):
-            return self._replace(tool, target.relative_to(self.root).as_posix(), page.get("revision"), sequence)
+            marker = self._replace(tool, target.relative_to(self.root).as_posix(), page.get("revision"), sequence)
+            if marker and not self.correction_text_projected and (source := marker.get("superseded_by_applied_edit")):
+                from wairu.sessions.repair_focus import focused_correction_text
+
+                if (text := focused_correction_text(self.turn, page, source)) is not None:
+                    self.correction_text_projected = True
+                    marker["current_source"] = {"text": text, "read_result_sequence": sequence}
+            return marker
         return None
 
     def _grep_updates(self, messages, selected, literal_quotes):

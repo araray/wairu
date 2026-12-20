@@ -15978,7 +15978,11 @@ edit while there is still time to correct it. Focused repair enables
 this by default with at least five tool rounds, including its opening
 read. When an early check fails and no later effect changes the candidate, the
 last ordinary round offers only the editor for the admitted file. Wairu
-uses the final reserved round to verify the correction. Set
+uses complete saved reads and approved edits to reconstruct current
+source when both revisions can be verified. The source projection
+defaults to 4 KiB. Set `[wairu.protocol].repair_correction_source_bytes = 0`
+to supply revision evidence alone. Wairu verifies any correction in the
+final reserved round. Set
 `[wairu.protocol].repair_reserve_correction = false` to keep the full
 focused tool set in the last ordinary round. Set
 `[wairu.protocol].repair_verify_after_edit = false`

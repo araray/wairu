@@ -182,7 +182,7 @@ RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "chec
                          "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached",
                          "observe_required_check_edits", "local_verifier_fallback", "python_verifier_sites",
                          "pytest_verifier_cases", "repair_verify_after_edit", "repair_edit_check_limit",
-                         "repair_reserve_correction")
+                         "repair_reserve_correction", "repair_correction_source_bytes")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
@@ -996,11 +996,16 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
         failure = (f"The required check {outcome} on the current candidate. "
                    "Use the saved output and native tools to make a repair before running it again. ")
     if editor := focused_correction_editor(turn, step):
+        source_guidance = (
+            "Use current_source when available, or the successful edit's replacement text, as the exact matching source. "
+            if turn.opened.get("repair_correction_source_bytes") else
+            "Use the successful edit's replacement text as the matching source for your correction. "
+        )
         return (
             f"{failure}One ordinary tool round remains, reserved for {editor} on the admitted file. "
             "The opening reads are complete and the checkpoint observed the previous edit on disk. "
             "When an earlier source page says superseded_by_applied_edit, the live revision matches your successful edit. "
-            "Use the successful edit's replacement text as the matching source for your correction. "
+            f"{source_guidance}"
             "Apply a change that addresses the new verifier result and preserves the original requirements. "
             "The next tool round can only run the exact verifier. If the evidence is insufficient, report the failed check."
         )

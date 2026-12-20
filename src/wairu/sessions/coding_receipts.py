@@ -1189,6 +1189,12 @@ class CodingReceipts(JournalWriter):
                 or body.get("repair_verify_after_edit") is not True
             ):
                 raise ValueError("A reserved correction requires focused post-edit verification")
+            if "repair_correction_source_bytes" in body:
+                from wairu.sessions.headless_repair import repair_correction_source_bytes
+
+                repair_correction_source_bytes(body)
+                if body.get("repair_reserve_correction") is not True:
+                    raise ValueError("Correction source requires a reserved focused repair round")
             if "local_verifier_fallback" in body and (
                 self.stream_category != "coding" or version not in RESERVED_CHECK_TURN_VERSIONS
                 or body["local_verifier_fallback"] is not True

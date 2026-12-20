@@ -45,7 +45,8 @@ def repair_edit_checkpoint_fields(protocol, rounds, *, focus=None):
     return ({
         "repair_verify_after_edit": True, "check_after_rounds": rounds - 3,
         "repair_edit_check_limit": repair_edit_check_limit(settings),
-        **({"repair_reserve_correction": True} if focus and reserve_correction else {}),
+        **({"repair_reserve_correction": True, "repair_correction_source_bytes": repair_correction_source_bytes(settings)}
+           if focus and reserve_correction else {}),
     } if enabled and rounds >= minimum_rounds else {})
 
 
@@ -53,6 +54,13 @@ def repair_edit_check_limit(settings):
     limit = settings.get("repair_edit_check_limit", 2)
     if type(limit) is not int or not 1 <= limit <= 8:
         raise ValueError("[wairu.protocol].repair_edit_check_limit must be a whole number from 1 to 8.")
+    return limit
+
+
+def repair_correction_source_bytes(settings):
+    limit = settings.get("repair_correction_source_bytes", 4096)
+    if type(limit) is not int or limit < 0:
+        raise ValueError("[wairu.protocol].repair_correction_source_bytes must be a nonnegative integer.")
     return limit
 
 
