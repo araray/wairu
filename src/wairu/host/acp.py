@@ -166,6 +166,8 @@ def _provider_recovery_hint(snapshot, *, blocked=False):
                 "Enter `resume` to use the original reply.")
     if recovery["state"] == "capacity_queued" or recovery.get("source") == "capacity_queue":
         return f"Model step {step}, request #{attempt}, waited for capacity before sending. Enter `resume` to continue."
+    if recovery["state"] == "openai_response_accepted":
+        return f"OpenAI accepted model step {step}, request #{attempt}. Enter `resume` to look up the original reply."
     if recovery["state"] == "unadmitted" or recovery.get("source") == "spend_ledger":
         return f"Model step {step}, request #{attempt}, has no spending admission. Enter `resume` to continue."
     if recovery.get("source") == "buffered_unsent":

@@ -4081,6 +4081,14 @@ class ToolDispatcher:
                                   or (receipts.opened.get("compaction") and receipts.context_pressure is None)):
             raise SavedAnswerNeedsReview
         recovered = await self._lookup_saved_completion(receipts) if receipts else None
+        # Remote recovery observes the same input moderation as a fresh model
+        # call. A saved-answer-only view is a local read.
+        checked_recovery = bool(receipts and recovered is None and not saved_answer_only and receipts.has_stored_response())
+        if checked_recovery:
+            blocked = await self._moderate_input(message)
+            if blocked is not None:
+                raise UnsettledTurn("policy_blocked", "Current moderation blocks the accepted OpenAI response")
+            recovered = await self._lookup_saved_completion(receipts, allow_remote=True)
         if receipts:
             if recovered is None and receipts.inflight is not None:
                 if saved_answer_only:
@@ -4091,7 +4099,7 @@ class ToolDispatcher:
         # SF-1: pre-flight moderation on the turn input, BEFORE any LLM call.
         # A BLOCK stops the turn here with a typed, user-visible result and
         # zero cost — no chat(), no tools.  Disabled (the default) is a no-op.
-        blocked = await self._moderate_input(message)
+        blocked = None if checked_recovery else await self._moderate_input(message)
         if blocked is not None:
             if receipts and (receipts.steps or recovered):
                 raise UnsettledTurn("policy_blocked", "Current moderation blocks the saved turn")
@@ -6857,6 +6865,14 @@ class ToolDispatcher:
                 buffered_route = self._buffered_retry_destination(prepared_options)
                 if owner_retry and (buffered_route.record() if buffered_route else None) != previous["buffered_retry_route"]:
                     raise UnsettledTurn("provider_retry_changed", "The saved buffered destination has changed")
+            from wairu.sessions.stored_response import record_stored_response, stored_response_route
+
+            stored_route = stored_response_route(
+                self._llmcore, receipts, completion if replay_pin else None, prepared_options,
+                provider=self._provider, model=self._model,
+            )
+            if owner_retry and (stored_route.record() if stored_route else None) != previous.get("stored_response_route"):
+                raise UnsettledTurn("provider_retry_changed", "The saved OpenAI response destination has changed")
             read_timeout = (owner_retry or {}).get("http_read_timeout")
             timeout_route = None
             if read_timeout is not None:
@@ -6875,7 +6891,7 @@ class ToolDispatcher:
             )
             throttle = None
             if (
-                receipts.category == "coding" and completion and replay_pin
+                receipts.category == "coding" and completion and replay_pin and not stored_route
                 and self._retry_policy.max_attempts > 1 and owner_retry is None
                 and not receipts.throttle_retry_used(step) and self._supports_chat_field("attempt_context")
             ):
@@ -7004,6 +7020,7 @@ class ToolDispatcher:
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
                     **({"buffered_retry_route": buffered_route.record()} if buffered_route else {}),
+                    **({"stored_response_route": stored_route.record()} if stored_route else {}),
                     **({"capacity_queue": True} if capacity is not None or worker_capacity is not None else {}),
                     **({"tool_inventory": inventory_receipt} if inventory_receipt is not None else {}),
                     **({"mcp_catalog_sha256": mcp_catalog_sha256} if mcp_catalog_sha256 is not None else {}),
@@ -7116,6 +7133,12 @@ class ToolDispatcher:
                                 dispatch_options = {**dispatch_options, "route_options": {
                                     **(dispatch_options.get("route_options") or {}), "target": buffered_route.target,
                                     "expected_destinations": buffered_route.destination_bindings(),
+                                }}
+                            if stored_route:
+                                dispatch_options = {**dispatch_options, "route_options": {
+                                    **(dispatch_options.get("route_options") or {}), "target": stored_route.target,
+                                    "expected_destinations": stored_route.destination_bindings(),
+                                    "record_openai_response": partial(record_stored_response, receipts, receipts.provider_attempt),
                                 }}
                             if pool_walk:
                                 from wairu.sessions.pool_input import pool_input_recovery
@@ -7471,7 +7494,7 @@ class ToolDispatcher:
             ), sample=saved.get("model_usage"), trace_usage=False, source="ledger",
                 estimated_cost=saved.get("worker_estimated_cost_usd", "current-card"))
 
-    async def _lookup_saved_completion(self, receipts, *, initial_pending=None, session_id=None):
+    async def _lookup_saved_completion(self, receipts, *, initial_pending=None, session_id=None, allow_remote=False):
         from wairu.sessions.coding_archive import read_bound_saved_completion, recover_bound_card_completion
 
         attempt = receipts.recoverable_provider_attempt
@@ -7480,6 +7503,10 @@ class ToolDispatcher:
         receipts.check_pending(allow_saved_completion=True)
         binding = attempt["completion"]
         saved = await read_bound_saved_completion(self._llmcore, binding, session_id or self._session_id)
+        if saved is None and allow_remote and attempt.get("stored_response_route"):
+            from wairu.sessions.stored_response import recover_stored_response
+
+            saved = await recover_stored_response(self._llmcore, receipts, attempt, self._tool_proposal_validator)
         if saved is None and binding.get("spend"):
             if receipts.managed_budget_route is not None:
                 saved = await self._recover_openrouter_native_reply(receipts, attempt, initial_pending=initial_pending)

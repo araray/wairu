@@ -2308,6 +2308,7 @@ class REPLSession:
         from wairu.sessions.memory_recall import bind_recall
         from wairu.sessions.numbered_read_guidance import numbered_read_guidance_options
         from wairu.sessions.provider_replay import buffered_retry_opening
+        from wairu.sessions.stored_response import stored_response_opening
 
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
@@ -2597,6 +2598,7 @@ class REPLSession:
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                 **(numbered_read_guidance_options(protocol) if not planning else {}),
                 **(buffered_retry_opening(protocol) if not budget_fields else {}),
+                **(stored_response_opening(protocol) if not budget_fields else {}),
                 **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
                 **({"tool_schema_eager": sorted(self._tool_dispatcher.tool_schema_eager)}

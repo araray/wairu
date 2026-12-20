@@ -451,6 +451,8 @@ interactive_native_response_repair = false
 # Retry one recorded buffered Lite request after the direct adapter proves
 # it never sent. Applies in the REPL and headless CLI on supported routes.
 # coding_retry_unsent_once = true
+# Set true to store supported direct Lite streaming replies with OpenAI and recover the original reply after a stop.
+# recover_openai_stored_responses = false
 
 # Cap tool-capable steps per new Lite turn. Defaults to eight for recorded
 # turns and five otherwise. Set 0 for replies without tools.

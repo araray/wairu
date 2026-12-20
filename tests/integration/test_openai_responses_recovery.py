@@ -159,6 +159,123 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
     return env, profile
 
 
+STORED_RESPONSE_ENTRY = """
+import importlib
+import importlib.util
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+
+from wairu.sessions import stored_response
+
+root = Path(os.environ['FIXTURE_ROOT'])
+http = importlib.import_module('httpx2' if importlib.util.find_spec('httpx2') else 'httpx')
+
+async def transport(_self, request):
+    assert request.url.host == 'api.openai.com'
+    if request.url.path == '/v1/models':
+        return http.Response(200, json={'object': 'list', 'data': []})
+    body = json.loads(request.content) if request.content else None
+    with (root / 'requests.jsonl').open('a') as file:
+        file.write(json.dumps([request.method, request.url.path, dict(request.url.params), body]) + '\\n')
+    if request.method == 'GET':
+        assert request.url.path == ('/v1/responses/resp_final' if os.environ['FIXTURE_STEP'] == '1' else '/v1/responses/resp_fixture')
+        assert dict(request.url.params) == {'stream': 'true', 'starting_after': '0'}
+        if os.getenv('FIXTURE_EXPIRED'):
+            return http.Response(404, json={'error': {'message': 'Fixture operation unavailable'}})
+        fixture = 'resumed-final.sse' if os.environ['FIXTURE_STEP'] == '1' else 'resumed.sse'
+    else:
+        assert request.url.path == '/v1/responses'
+        assert body['stream'] is body['background'] is body['store'] is True
+        feedback = [item for item in body['input'] if item.get('type') == 'function_call_output']
+        if feedback:
+            assert len(feedback) == 1 and feedback[0]['call_id'] == 'verify'
+            fixture = 'final.sse'
+        else:
+            fixture = 'initial.sse' if os.environ['FIXTURE_STEP'] == '1' else 'created.sse'
+    return http.Response(200, headers={'Content-Type': 'text/event-stream'}, text=(root / fixture).read_text())
+
+http.AsyncHTTPTransport.handle_async_request = transport
+if os.getenv('FIXTURE_CUT'):
+    write = stored_response._write_checkpoint
+    def cut(turn, attempt, checkpoint):
+        write(turn, attempt, checkpoint)
+        if attempt['step'] == int(os.environ['FIXTURE_STEP']):
+            os._exit(76)
+    stored_response._write_checkpoint = cut
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+
+
+@pytest.mark.parametrize("step", [0, 1])
+def test_resume_accepted_responses_without_a_second_generation(tmp_path, step):
+    """Kill the CLI after checkpointing a proposal or its native feedback reply."""
+    import llmcore
+    import wairu
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    env, profile = configure_responses(tmp_path, "https://api.openai.com", stream=True)
+    profile.write_text(profile.read_text().replace('responses_api="auto"', 'responses_api="always"').replace(
+        "[wairu.protocol]", "[wairu.protocol]\nrecover_openai_stored_responses=true",
+    ))
+    env["PYTHONPATH"] = os.pathsep.join(str(Path(package.__file__).resolve().parents[1]) for package in (wairu, llmcore))
+    env["FIXTURE_ROOT"] = str(tmp_path)
+    env["FIXTURE_STEP"] = str(step)
+    command = "printf 'verified\\n' >> checked.txt"
+    body = {"stream": True, "model": MODEL}
+    _, original = responses_completion(body, ("verify", "run_command", {"command": command}))
+    header, remains = original.split("\n\n", 1)
+    (tmp_path / "initial.sse").write_text(original)
+    (tmp_path / "created.sse").write_text(header + "\n\n")
+    (tmp_path / "resumed.sse").write_text(remains)
+    _, final = responses_completion(body, "The verification finished.")
+    final = final.replace("resp_fixture", "resp_final")
+    (tmp_path / "final.sse").write_text(final)
+    (tmp_path / "resumed-final.sse").write_text(final.split("\n\n", 1)[1])
+    entry = Path(sys.executable).with_name("wairu")
+    base = ["-B", "-c", STORED_RESPONSE_ENTRY, str(entry), "--config", str(profile)]
+
+    def cli(args, expected=0, **stage):
+        code, timed_out, output, error = replacement.invoke(sys.executable, [*base, *args], {**env, **stage}, workspace, 45)
+        assert not timed_out and code == expected, (code, output.decode(), error.decode())
+        return output
+
+    cli(["--record-turn", "--engine", "lite", "--provider", "openai", "--model", MODEL,
+         "--output-format", "jsonl", "--allowed-tools", "run_command", "-p", "Verify this workspace."],
+        76, FIXTURE_CUT="1")
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    [turn] = journal.streams(str(workspace), "coding")
+    turn_id = turn["id"]
+    from wairu.sessions.turn_recovery import read_turn_recovery
+
+    snapshot = read_turn_recovery(journal, str(workspace), turn_id)
+    assert snapshot["recovery"]["state"] == "openai_response_accepted"
+    assert snapshot["recovery"]["retry_eligible"] is False
+    assert "resp_fixture" not in json.dumps(snapshot)
+    assert (workspace / "checked.txt").exists() == bool(step)
+
+    resume = ["--resume-turn", turn_id, "--output-format", "jsonl"]
+    if step == 0:
+        assert b"OpenAI accepted" in cli(resume, 1, FIXTURE_EXPIRED="1")
+        snapshot = read_turn_recovery(journal, str(workspace), turn_id)
+        cli([*resume, "--retry-provider-at", str(snapshot["through_seq"])], 1)
+        assert not (workspace / "checked.txt").exists()
+
+    # Resume also honors the original opt-in after the config default changes.
+    profile.write_text(profile.read_text().replace("recover_openai_stored_responses=true", "recover_openai_stored_responses=false"))
+    result = cli(resume)
+    assert "The verification finished." in result.decode()
+    assert (workspace / "checked.txt").read_text().splitlines() == ["verified"]
+    assert "The verification finished." in cli(resume).decode()
+    calls = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    assert [call[0] for call in calls] == (["POST", "GET", "GET", "POST"] if step == 0 else ["POST", "POST", "GET"])
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM coding_openai_response_checkpoints WHERE stream=?", (turn_id,)).fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("transport", ["sdk", "httpx"])
 def test_recorded_darwin_distinguishes_partial_usage_from_measured_zero(tmp_path, transport):
     from tests.integration.test_recorded_darwin import invoke

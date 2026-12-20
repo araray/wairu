@@ -986,6 +986,11 @@ class CodingReceipts(JournalWriter):
                 or body.get("version") == 1 or "budget_id" in body or "pool_name" in body
             ):
                 raise ValueError("Invalid coding transport retry policy")
+            if "recover_openai_stored_responses" in body and (
+                body["recover_openai_stored_responses"] is not True or self.category != "coding"
+                or body.get("version") == 1 or "budget_id" in body or "pool_name" in body
+            ):
+                raise ValueError("Invalid stored OpenAI response policy")
             if "tool_limit_synthesis" in body:
                 policy = body["tool_limit_synthesis"]
                 supported = WORKER_SYNTHESIS_POLICIES if self.stream_category == "swarm-turn" else (
@@ -2233,6 +2238,15 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid saved buffered retry destination")
             if (retry and body.get("buffered_retry_route") != (self.provider_attempt or {}).get("buffered_retry_route")):
                 raise ValueError("The retry changed its saved buffered destination")
+            if "stored_response_route" in body:
+                from wairu.sessions.stored_response import validate_stored_response_route
+
+                if (self.category != "coding" or not self.opened.get("recover_openai_stored_responses")
+                        or not body.get("replay_pin") or not body.get("completion", {}).get("stream") or self.budget_id):
+                    raise ValueError("Stored OpenAI responses require an admitted direct recorded stream")
+                validate_stored_response_route(body["stored_response_route"])
+            if retry and body.get("stored_response_route") != (self.provider_attempt or {}).get("stored_response_route"):
+                raise ValueError("The retry changed its saved OpenAI response destination")
             if "replay_parts" in body:
                 from wairu.sessions.provider_replay import valid_replay_parts
 
@@ -6006,6 +6020,10 @@ class CodingReceipts(JournalWriter):
             assert attempt is not None
 
             def check_pending_reply(db):
+                from wairu.sessions.stored_response import stored_response_in
+
+                if stored_response_in(db, self.id, attempt):
+                    raise ValueError("OpenAI accepted this request. Resume to look up the original reply.")
                 if self.pending_openrouter_reply_in(db):
                     raise ValueError("The OpenRouter reply is saved. Resume to verify its original charge.")
                 if self.pending_card_reply_in(db):
@@ -6049,6 +6067,7 @@ class CodingReceipts(JournalWriter):
             and (self.opened or {}).get("headless_retry_idle_once") is True
             and not self.budget_id and not self.pool_name and not (self.opened or {}).get("swarm_scope")
             and self.provider_retry_eligible
+            and not attempt.get("stored_response_route")
             and bool(attempt.get("replay_pin")) and replay_pin == attempt.get("replay_pin")
             and attempt.get("sequence") == attempt_sequence
             and attempt.get("step") == step
@@ -6170,12 +6189,13 @@ class CodingReceipts(JournalWriter):
                             **({"held_attempt": retry["held_attempt"]} if "held_attempt" in retry else {}),
                             **({"retry_at_ms": retry["retry_at_ms"]} if retry.get("source") == "rate_limit" else {})}
             elif self.inflight is not None and self.provider_attempt is not None:
+                stored = self.has_stored_response(db)
                 source = self.provider_no_send_source(db) if self.provider_retry_eligible else None
                 state = {"capacity_queue": "capacity_queued", "spend_ledger": "unadmitted",
-                         "buffered_unsent": "not_sent"}.get(source, "unsettled")
+                         "buffered_unsent": "not_sent"}.get(source, "openai_response_accepted" if stored else "unsettled")
                 recovery = {"state": state, "step": self.inflight,
                             "attempt_sequence": self.provider_attempt["sequence"],
-                            "retry_eligible": self.provider_retry_eligible and source is None,
+                            "retry_eligible": self.provider_retry_eligible and source is None and not stored,
                             **({"source": source} if source == "buffered_unsent" else {}),
                             **({"http_read_timeout": self.provider_attempt["http_read_timeout"]}
                                if "http_read_timeout" in self.provider_attempt else {})}
@@ -6185,6 +6205,17 @@ class CodingReceipts(JournalWriter):
             refusal = next(reversed(self.lite_pool_input_refusals.values()))
             recovery["pool_input_preflight"] = input_refusal_status(refusal)
         return {"turn_id": self.id, "through_seq": self.tail, "recovery": recovery}
+
+    def has_stored_response(self, db=None):
+        from wairu.sessions.stored_response import stored_response_in
+
+        attempt = self.provider_attempt
+        if not attempt or not attempt.get("stored_response_route"):
+            return False
+        if db is not None:
+            return stored_response_in(db, self.id, attempt) is not None
+        with self.journal.transaction() as reader:
+            return stored_response_in(reader, self.id, attempt) is not None
 
     def attempt_key(self, step: int) -> str:
         generation = (
@@ -6433,7 +6464,7 @@ class CodingReceipts(JournalWriter):
             } if self.budget_id else {}),
             **self.pool_cooldown_status(),
             **({"reconciled_model_steps": list(self.reconciled_attempts.values())} if self.reconciled_attempts else {}),
-            **({"provider_retry_eligible": self.provider_retry_eligible and no_send is None}
+            **({"provider_retry_eligible": self.provider_retry_eligible and no_send is None and not self.has_stored_response()}
                if self.inflight is not None else {}),
             **({"provider_wait": "capacity"} if no_send == "capacity_queue" else {}),
             **({"provider_admission": "not_recorded"} if no_send == "spend_ledger" else {}),

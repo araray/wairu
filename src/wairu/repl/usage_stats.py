@@ -411,6 +411,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             "capacity_queued": "Request never sent · /resume-turn rejoins the queue",
             "unadmitted": "No spending admission · /resume-turn",
             "not_sent": "Request never sent · /resume-turn",
+            "openai_response_accepted": "OpenAI accepted the request · /resume-turn checks the original reply",
             "unsettled": "Reply unconfirmed · /recovery",
             "authorized": "Resend authorized · /resume-turn",
             "reply_saved": "Reply saved · /resume-turn",

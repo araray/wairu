@@ -293,6 +293,8 @@ def describe_recovery_phase(snapshot):
         return "Turn closed · verification incomplete"
     if snapshot.get("saved_reply"):
         return "Saved reply awaiting recovery"
+    if (snapshot.get("recovery") or {}).get("state") == "openai_response_accepted":
+        return "OpenAI accepted the request · resume checks the original reply"
     if snapshot.get("card_native_reply"):
         return "Verified model reply retained for settlement"
     if accounting := snapshot.get("openrouter_native_reply"):
@@ -584,6 +586,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
             lines.append("A saved reply matches the pending request.")
         elif snapshot.get("card_native_reply"):
             lines.append("Resume to recover the saved model reply and settle its original charge.")
+        elif state == "openai_response_accepted" and not live:
+            lines.append("Resume to look up the original OpenAI reply.")
         elif snapshot.get("openrouter_native_reply") in {"unknown", "settled"}:
             lines.append("Resuming uses the original reply and charge.")
         elif snapshot.get("openrouter_native_reply") == "overrun":
