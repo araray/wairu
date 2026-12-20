@@ -15995,6 +15995,15 @@ exact verifier. Individual approvals belong to their own turn. The
 opening identifies the source turn and verifier receipt. A normal
 `--resume-turn` reopens the new repair if it is interrupted.
 
+Add `--require-edit PATH` to require a settled native edit in the repair
+alongside any outstanding paths from the original turn. Repeat the option
+for multiple paths. The inherited editor and approval rules still apply.
+Set `[wairu.protocol].last_required_edit_source_bytes = 4096` to reserve
+the last ordinary action when exactly one named edit is missing and the
+turn already read complete numbered lines from that file. Wairu offers
+one revision-bound `patch_file` and keeps the reserved verifier. Zero
+keeps normal tool selection. `--plan` shows the admitted setting.
+
 Use `--focus` after a repeated failure to narrow the repair to one
 previously edited file. For complete pytest reports with the same
 recorded failed cases, a change confined to the elapsed time in the
