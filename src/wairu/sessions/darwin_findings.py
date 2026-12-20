@@ -34,6 +34,18 @@ def nested_swarm_findings_enabled(scope):
                 and scope.get("nested_findings_policy"))
 
 
+def bind_nested_swarm_findings(contract, scope, protocol, *, fenced_prose_setting):
+    if not contract.get("from_swarm") or not nested_swarm_findings_enabled(scope):
+        return contract
+    allow_prose = protocol.get(fenced_prose_setting, True)
+    if type(allow_prose) is not bool:
+        raise ValueError(f"{fenced_prose_setting} must be a boolean.")
+    bound = {**contract, "from_nested_swarm": True, **({"allow_fenced_prose": True} if allow_prose else {})}
+    if not scope.get("require_reads"):
+        bound.pop("target_missing", None)
+    return bound
+
+
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
     optional = {"from_swarm", "from_nested_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches",

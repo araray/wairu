@@ -64,6 +64,15 @@ def nested_findings_from_config(settings, read_policy, protocol):
     }, read_policy)
 
 
+def nested_worker_system_from_config(settings, runtime):
+    from wairu.subagents import subagent_system_prompt
+
+    guidance = settings.get("nested_worker_guidance", True)
+    if type(guidance) is not bool:
+        raise ValueError("wairu.subagents.nested_worker_guidance must be a boolean")
+    return subagent_system_prompt(nested_reviews=True, runtime=runtime) if guidance else None
+
+
 def nested_review_feedback(result, checks):
     """Expose verified child findings and check statuses to the delegating model."""
     if not checks or "members" not in result:
@@ -197,6 +206,21 @@ def has_nested_worker_guidance(receipt, root):
     with receipt.journal.transaction() as db:
         opening = _batch_manifest(db, receipt, root)
     return opening is not None and opening.get("nested_worker_guidance") == NESTED_WORKER_GUIDANCE_VERSION
+
+
+def nested_reader_grant(worker, root):
+    """Look up the independent reader grant on the root's original parent turn."""
+    with worker.journal.transaction() as db:
+        db.execute("BEGIN")
+        opened = _batch_manifest(db, worker, root)
+        effect = (opened or {}).get("parent_effect") or {}
+        turn = db.execute(
+            """SELECT e.body FROM events e JOIN streams s ON s.id=e.stream
+               WHERE e.stream=? AND e.seq=1 AND s.workspace=?""", (effect.get("turn"), worker.workspace),
+        ).fetchone()
+    if turn is None:
+        raise ValueError("The nested review has no original parent reader grant")
+    return json.loads(turn["body"])["swarm_scope"].get("review_readers")
 
 
 def require_live_wake_root(db, journal, workspace, parent, root):

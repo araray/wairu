@@ -328,6 +328,15 @@ def main_callback(
     swarm_require_reads: bool = typer.Option(
         False, "--swarm-require-reads", help="Require an observed numbered source read for each fresh Swarm assignment.",
     ),
+    swarm_nested_reviewers: int | None = typer.Option(
+        None, "--swarm-nested-reviewers", metavar="N", help="Grant this many nested read-only reviewers per approved Swarm tree.",
+    ),
+    swarm_nested_depth: int | None = typer.Option(
+        None, "--swarm-nested-depth", metavar="N", help="Set the maximum number of delegation levels below a root reviewer.",
+    ),
+    swarm_require_nested_reads: bool = typer.Option(
+        False, "--swarm-require-nested-reads", help="Require pinned numbered source ranges for each nested reviewer.",
+    ),
     swarm_max_batches: int | None = typer.Option(
         None, "--swarm-max-batches", min=0, help="Cap new batches in this recorded turn. Zero means unlimited.",
     ),
@@ -626,6 +635,10 @@ def main_callback(
         raise typer.BadParameter("--swarm-readers requires --swarm on a new --print prompt or --resume-turn.")
     if swarm_require_reads and (print_prompt is None or not swarm or resume_turn is not None):
         raise typer.BadParameter("--swarm-require-reads requires --swarm on a new --print prompt.")
+    if (swarm_nested_depth is not None or swarm_require_nested_reads) and swarm_nested_reviewers is None:
+        raise typer.BadParameter("--swarm-nested-depth and --swarm-require-nested-reads require --swarm-nested-reviewers.")
+    if swarm_nested_reviewers is not None and (print_prompt is None or not swarm or resume_turn is not None):
+        raise typer.BadParameter("--swarm-nested-reviewers requires --swarm on a new --print prompt.")
     if swarm_max_batches is not None and (print_prompt is None or not swarm or resume_turn is not None):
         raise typer.BadParameter("--swarm-max-batches requires --swarm on a new --print prompt.")
     if allow_questions and (print_prompt is None or resume_turn is not None):
@@ -688,6 +701,9 @@ def main_callback(
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_readers": swarm_readers} if swarm_readers is not None else {}),
                 **({"swarm_require_reads": True} if swarm_require_reads else {}),
+                **({"swarm_nested_reviewers": swarm_nested_reviewers} if swarm_nested_reviewers is not None else {}),
+                **({"swarm_nested_depth": swarm_nested_depth} if swarm_nested_depth is not None else {}),
+                **({"swarm_require_nested_reads": True} if swarm_require_nested_reads else {}),
                 **({"swarm_max_batches": swarm_max_batches} if swarm_max_batches is not None else {}),
                 **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),
                 **({"swarm_worker_engine": swarm_worker_engine} if swarm_worker_engine is not None else {}),

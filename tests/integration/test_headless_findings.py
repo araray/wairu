@@ -123,8 +123,8 @@ main()
         assert json.loads(verified.stdout) == payload["required_findings"]
 
 
-@pytest.mark.parametrize("borrow_reads", [True, False])
-def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, borrow_reads):
+@pytest.mark.parametrize("mode", ["direct", "disabled", "nested"])
+def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
     from benchmarks import replacement as fixture
     from tests.integration.test_recorded_darwin import invoke, profile_for
     from tests.integration.test_repl_route_picker import Script
@@ -132,6 +132,8 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, borrow_read
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_reads import inspect_read_evidence
 
+    nested = mode == "nested"
+    borrow_reads = mode != "disabled"
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     content = b"answer = 42\nWORKER_SCOPE_ONLY\n"
@@ -145,10 +147,30 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, borrow_read
     prompt = "Audit one assignment with a checked reviewer."
     observed = []
     provider = Script()
+    source_range = {"path": "source.py", "start": 1, "end": 2}
 
     def respond(body):
         messages = body["messages"]
         history = "\n".join(str(message["content"]) for message in messages)
+        if nested and prompt not in history:
+            if "Review lead lead." in history:
+                if fixture.native_feedback(messages, "delegate"):
+                    assert "WORKER_SCOPE_ONLY" not in history
+                    return "The source was checked. GOAL_COMPLETE"
+                return "delegate", "delegate_review", {
+                    "description": "Check the assignment", "items": ["answer"],
+                    "prompt_template": "Check child {{item}}.", "member_required_reads": [[source_range]],
+                    "member_required_findings": [[{"id": "line", "question": "Quote the assignment.",
+                                                    "ranges": [1], "citation_literal": "42"}]],
+                }
+            if "Review lead observer." in history:
+                return "Recorded the review scope. GOAL_COMPLETE"
+            assert "Check child answer." in history
+            if fixture.native_feedback(messages, "child-read"):
+                assert "WORKER_SCOPE_ONLY" in history
+                return json.dumps({"findings": [{"id": "line", "claim": "The line assigns an integer.",
+                                                 "citation": {"range": 1, "line": 1, "quote": "answer = 42"}}]}) + "\nGOAL_COMPLETE"
+            return "child-read", "read_file_lines", {"path": "source.py"}
         if "Review assignment answer." in history and prompt not in history:
             if any(message["role"] == "tool" for message in messages):
                 assert "WORKER_SCOPE_ONLY" in history
@@ -162,19 +184,24 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, borrow_read
         if "You are a reflective AI agent" in history:
             return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
         if "The source was checked." not in history:
+            if nested:
+                assert "For nested findings, give leads" in history
+                return "review", "agent_swarm", {"description": "Review one exact assignment",
+                                                 "items": ["lead", "observer"], "prompt_template": "Review lead {{item}}."}
             return "review", "agent_swarm", {
                 "description": "Read the numbered assignment", "items": ["answer"],
                 "prompt_template": "Review assignment {{item}}.",
-                "member_required_reads": [[{"path": "source.py", "start": 1, "end": 2}]],
+                "member_required_reads": [[source_range]],
             }
         excerpts = [row[FINDINGS_SWARM_EXCERPTS]["rows"] for row in darwin_history_rows(messages)
                     if FINDINGS_SWARM_EXCERPTS in row]
         assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if borrow_reads else [])
         observed.extend(excerpts)
-        return "Final Answer: " + json.dumps({
+        report = json.dumps({
             "findings": [{"id": "value", "claim": "The source assigns an integer.", "value": 42,
                           "citation": {"range": 1, "line": 1, "quote": "answer = 42"}}],
         })
+        return "Final Answer: " + (f"```json\n{report}\n```\n\nEnd of review." if nested else report)
 
     provider.answer = respond
     host = """
@@ -200,15 +227,24 @@ main()
         with profile.open("a") as file:
             file.write('\n[wairu.subagents]\nmax_iterations_per_child=2\nallow_tools=["read_file_lines"]\n'
                        f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(workspace))}]\n')
-        args = ["--engine", "darwin", "--swarm", "--swarm-require-reads", "--swarm-max-batches", "1",
+        args = ["--engine", "darwin", "--swarm", "--swarm-max-batches", "1",
                 "--tool-scope", "agent_swarm", "--allowed-tools", "agent_swarm", "--require-findings", str(manifest),
                 "--findings-repairs", "0", "--findings-from-swarm" if borrow_reads else "--no-findings-from-swarm",
                 "-p", prompt, "--output-format", "jsonl"]
-        if borrow_reads:
-            unchecked = [arg for arg in args if arg != "--swarm-require-reads"]
-            refused = invoke(workspace, env, profile, *unchecked)
+        if nested:
+            args.extend(["--swarm-nested-reviewers", "1", "--swarm-nested-depth", "1", "--swarm-require-nested-reads",
+                         "--swarm-route", f"deepseek:{fixture.MODEL}"])
+            refused = invoke(workspace, env, profile, *args)
+            assert refused.returncode and "Nested Swarm reviewers require --swarm-budget" in refused.stderr
+            created = invoke(workspace, env, profile, "budget", "create", "--usd", "1", "--max-output-tokens", "420")
+            assert created.returncode == 0, created.stderr
+            args.extend(["--swarm-budget", json.loads(created.stdout)["budget_id"]])
+        elif borrow_reads:
+            refused = invoke(workspace, env, profile, *args)
             assert refused.returncode and "require --swarm and --swarm-require-reads" in refused.stdout + refused.stderr
-            assert not provider.requests
+        if not nested:
+            args.append("--swarm-require-reads")
+        assert not provider.requests
         code, expired, out, err = fixture.invoke(
             sys.executable, ["-B", "-c", host, "--config", str(profile), *args],
             {**env, "CUT_SWARM_FINDINGS": str(int(borrow_reads))}, workspace, 90,
@@ -220,6 +256,11 @@ main()
         turn = next(row["turn_id"] for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         events = journal.events(str(workspace), "darwin-headless", turn)
+        if nested:
+            scope = events[0]["body"]["swarm_scope"]
+            assert scope["nested_read_policy"] == "required" and scope["nested_reviewers"] == 1
+            assert scope["nested_findings_policy"]["require_opening_read"] and scope["nested_worker_system"]
+            assert events[0]["body"]["darwin_findings"]["from_nested_swarm"]
         receipts = [event for event in events if "findings_feedback" in event["body"]]
         assert len(receipts) == int(borrow_reads)
         if borrow_reads:
@@ -228,9 +269,13 @@ main()
             [row] = feedback["swarm_reads"]
             assert (row["range"], row["line"], row["text"]) == (1, 1, "answer = 42")
             [worker_read_id] = row["read_receipts"]
-            archive = inspect_read_evidence(journal, str(workspace), row["batch_id"], worker_read_id, member=row["member"])
+            source_batch = row["source_batch_id"] if nested else row["batch_id"]
+            archive = inspect_read_evidence(journal, str(workspace), source_batch, worker_read_id, member=row["member"])
             assert archive["status"] == "verified" and archive["lines"] == ["1|answer = 42", "2|WORKER_SCOPE_ONLY"]
             (workspace / "source.py").write_text("answer = 43\n")
+            if nested:
+                profile.write_text(profile.read_text().replace('[wairu.subagents]\n', '[wairu.subagents]\n'
+                                                               'nested_findings=false\nnested_read_policy="off"\n'))
         before = len(provider.requests)
         reopened = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=90)
         assert reopened.returncode == (0 if borrow_reads else 12) and not provider.failures, (
@@ -243,6 +288,63 @@ main()
         verified = invoke(workspace, env, profile, "turn", "verify-findings", turn, str(manifest), "--json")
         assert verified.returncode == int(not borrow_reads) and json.loads(verified.stdout) == verdict
         assert len(provider.requests) == before
+
+
+def test_guarded_lite_headless_swarm_launches_nested_reviewers(tmp_path):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_recorded_darwin import invoke, profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "source.py").write_text("answer = 42\n")
+    provider = Script()
+
+    def respond(body):
+        messages = body["messages"]
+        history = "\n".join(str(message["content"]) for message in messages)
+        if "Review child answer." in history:
+            if fixture.native_feedback(messages, "source"):
+                assert "1|answer = 42" in history
+                return "Verified the source. GOAL_COMPLETE"
+            return "source", "read_file_lines", {"path": "source.py"}
+        if "Review leader." in history:
+            if fixture.native_feedback(messages, "delegate"):
+                assert "Verified the source." in history
+                return "Verified the child review. GOAL_COMPLETE"
+            return "delegate", "delegate_review", {
+                "description": "Review the assignment", "items": ["answer"], "prompt_template": "Review child {{item}}.",
+                "member_required_reads": [[{"path": "source.py", "start": 1, "end": 1}]],
+            }
+        if "Review observer." in history:
+            return "Recorded the review scope. GOAL_COMPLETE"
+        if fixture.native_feedback(messages, "root"):
+            assert "Verified the child review." in history
+            return "The two reviews completed."
+        return "root", "agent_swarm", {"description": "Delegate the assignment", "items": ["leader", "observer"],
+                                       "prompt_template": "Review {{item}}."}
+
+    provider.answer = respond
+    with fixture.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        created = invoke(workspace, env, profile, "budget", "create", "--usd", "1", "--max-output-tokens", "420")
+        assert created.returncode == 0, created.stderr
+        budget = json.loads(created.stdout)["budget_id"]
+        completed = invoke(workspace, env, profile, "--engine", "lite", "--budget", budget,
+                           "--provider", "deepseek", "--model", fixture.MODEL, "--swarm", "--swarm-nested-reviewers", "1",
+                           "--swarm-require-nested-reads", "--tool-scope", "agent_swarm", "--allowed-tools", "agent_swarm",
+                           "-p", "Delegate this source inspection.", "--output-format", "json", timeout=85)
+        assert completed.returncode == 0 and not provider.failures, (completed.stdout, completed.stderr, provider.failures)
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    [child, root] = journal.streams(str(workspace), "swarm")
+    result = read_swarm(journal, str(workspace), child["id"])
+    assert result["members"][0]["result"]["read_evidence"]["verified"]
+    assert result["members"][0]["result"]["summary"] == "Verified the source."
+    assert read_swarm(journal, str(workspace), root["id"])["state"] == "completed"
 
 
 @pytest.mark.parametrize(("output_format", "expected", "repairs", "blank", "structured", "exit_code"), [

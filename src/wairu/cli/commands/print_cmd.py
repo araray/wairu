@@ -285,6 +285,9 @@ def print_command(
     swarm: bool = False,
     swarm_readers: str | None = None,
     swarm_require_reads: bool = False,
+    swarm_nested_reviewers: int | None = None,
+    swarm_nested_depth: int | None = None,
+    swarm_require_nested_reads: bool = False,
     swarm_max_batches: int | None = None,
     swarm_route: str | None = None,
     swarm_budget: str | None = None,
@@ -564,6 +567,7 @@ def print_command(
                           if swarm_retry is not None else None)
         swarm_scope = None
         swarm_darwin_config = None
+        nested_scope = {}
         reader_grant = None
         if swarm_readers is not None:
             from wairu.sessions.swarm_parent import validate_review_readers
@@ -577,6 +581,29 @@ def print_command(
                     or (headless_tool_scope is not None and "agent_swarm" not in headless_tool_scope)):
                 raise ValueError("Use --swarm-require-reads on a new recorded prompt with agent_swarm allowed.")
             reader_grant = sorted(set(reader_grant or ()) | {"read_file_lines"})
+        if swarm_nested_reviewers is not None:
+            from wairu.sessions.swarm_nested import (
+                nested_findings_from_config, validate_nested_depth, validate_nested_limit, validate_nested_read_policy,
+            )
+
+            if (not swarm or not record_turn or resume_turn is not None or preview_context
+                    or (headless_tool_scope is not None and "agent_swarm" not in headless_tool_scope)):
+                raise ValueError("Use --swarm-nested-reviewers on a new recorded prompt with agent_swarm allowed.")
+            if swarm_require_reads or swarm_worktrees or swarm_required_edits:
+                raise ValueError("Nested Swarm grants require read-only workers. Use --swarm-require-nested-reads for children.")
+            settings = wairu_config.get("subagents", {})
+            read_policy = validate_nested_read_policy(
+                "required" if swarm_require_nested_reads else settings.get("nested_read_policy", "optional"),
+            )
+            nested_scope = {"nested_reviewers": validate_nested_limit(swarm_nested_reviewers), "nested_read_policy": read_policy}
+            if swarm_nested_depth is not None:
+                nested_scope["nested_depth"] = validate_nested_depth(swarm_nested_depth)
+            if read_policy == "required" or (read_policy == "optional" and reader_grant is None):
+                reader_grant = sorted(set(reader_grant or ()) | {"read_file_lines"})
+            if "read_file_lines" in (reader_grant or ()):
+                policy = nested_findings_from_config(settings, read_policy, wairu_config.get("protocol", {}))
+                if policy:
+                    nested_scope["nested_findings_policy"] = policy
         if swarm_worktrees or swarm_required_edits or swarm_worker_engine is not None or swarm_roles:
             if not swarm or resume_turn is not None:
                 raise ValueError("Use Swarm grants with --swarm on a new --print prompt.")
@@ -612,6 +639,7 @@ def print_command(
         if findings_from_swarm is not None and (required_findings is None or engine != "darwin" or resume_turn is not None):
             raise ValueError("--findings-from-swarm requires a new recorded Darwin --require-findings turn.")
         use_swarm_findings = False
+        darwin_findings = None
         findings_repair_limit = None
         findings_repair_excerpt_bytes = None
         findings_synthesis_excerpt_bytes = None
@@ -623,12 +651,14 @@ def print_command(
 
             configured = protocol_section if isinstance(protocol_section, dict) else {}
             if engine == "darwin":
+                from wairu.sessions.darwin_findings import nested_swarm_findings_enabled
+
                 use_swarm_findings = (configured.get("headless_findings_from_swarm", False)
                                       if findings_from_swarm is None else findings_from_swarm)
                 if type(use_swarm_findings) is not bool:
                     raise ValueError("headless_findings_from_swarm must be a boolean.")
-                if use_swarm_findings and not (swarm and swarm_require_reads):
-                    raise ValueError("Worker findings require --swarm and --swarm-require-reads.")
+                if use_swarm_findings and not (swarm and (swarm_require_reads or nested_swarm_findings_enabled(nested_scope))):
+                    raise ValueError("Worker findings require --swarm and --swarm-require-reads or a checked nested Swarm grant.")
             findings_repair_limit = (configured.get("headless_findings_repairs", 1)
                                      if findings_repairs is None else findings_repairs)
             if type(findings_repair_limit) is not int or not 0 <= findings_repair_limit < 2**63:
@@ -834,6 +864,10 @@ def print_command(
     if (swarm_route is not None or swarm_budget is not None) and (not recorded_darwin or not swarm or resume_turn is not None):
         print("Error: Use --swarm-route and --swarm-budget on a new recorded Darwin prompt with --swarm.", file=sys.stderr)
         return EXIT_FATAL
+    if nested_scope and ((recorded_darwin and swarm_budget is None) or (not recorded_darwin and budget is None)):
+        flag = "--swarm-budget" if recorded_darwin else "--budget"
+        print(f"Error: Nested Swarm reviewers require {flag} for guarded worker requests.", file=sys.stderr)
+        return EXIT_FATAL
     if swarm:
         from wairu.sessions.deferred_tools import worker_tool_schema_from_config
         from wairu.sessions.swarm_compaction import worker_compaction_policy
@@ -862,7 +896,8 @@ def print_command(
                                                worker_tool_schema=worker_tool_schema, worktrees=swarm_worktrees,
                                                required_edits=swarm_required_edits, review_readers=reader_grant,
                                                require_reads=swarm_require_reads,
-                                               max_batches_per_turn=max_batches_per_turn)
+                                               max_batches_per_turn=max_batches_per_turn,
+                                               nested=None if recorded_darwin else nested_scope)
             validate_headless_swarm_scope(swarm_scope, worker_budget, worker_pool)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -994,6 +1029,15 @@ def print_command(
         }
         policy_tools = sorted(parse_allowed_tools(allowed_tools)) if allowed_tools is not None else None
         try:
+            if required_findings is not None and resume_turn is None:
+                from wairu.sessions.darwin_findings import bind_nested_swarm_findings
+
+                darwin_findings = bind_nested_swarm_findings({
+                    "manifest": required_findings, "repairs": findings_repair_limit,
+                    "excerpt_bytes": findings_repair_excerpt_bytes,
+                    "synthesis_bytes": findings_synthesis_excerpt_bytes or 0,
+                    **({"from_swarm": True, "include_partial_batches": True} if use_swarm_findings else {}),
+                }, nested_scope, protocol_section, fenced_prose_setting="headless_nested_findings_allow_fenced_prose")
             pause_policy = headless_pause_policy(darwin_section) if resume_turn is None else None
             question_policy = validate_question_policy({
                 "version": 1, "shared": darwin_section.get("headless_share_questions", True),
@@ -1031,16 +1075,13 @@ def print_command(
                 "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
                 "response_schema": response_schema, "native_response_repair": native_response_repair,
                 "darwin_swarm_scope": swarm_scope, "swarm_retry": swarm_recovery,
+                "darwin_nested_swarm_scope": nested_scope,
                 "swarm_darwin_config": swarm_darwin_config,
                 "swarm_roles": swarm_roles,
                 "darwin_swarm_route": swarm_route, "darwin_swarm_budget": swarm_budget,
                 "darwin_parent_budget": budget,
                 "darwin_parent_pool": pool,
-                **({"darwin_findings": {"manifest": required_findings, "repairs": findings_repair_limit,
-                                       "excerpt_bytes": findings_repair_excerpt_bytes,
-                                       "synthesis_bytes": findings_synthesis_excerpt_bytes or 0,
-                                       **({"from_swarm": True, "include_partial_batches": True} if use_swarm_findings else {})}}
-                   if required_findings is not None and resume_turn is None else {}),
+                **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
                 "council_preset": council_preset, "council_budget": council_budget,
                 "council_settings": wairu_config.get("council", {}),
                 "coordination_settings": wairu_config.get("coordination", {}),
@@ -1820,6 +1861,7 @@ async def _run_headless(
     darwin_recording: Any = None,
     darwin_opening: dict | None = None,
     darwin_swarm_scope: dict | None = None,
+    darwin_nested_swarm_scope: dict | None = None,
     swarm_darwin_config: dict | None = None,
     swarm_roles: list[str] | None = None,
     darwin_swarm_route: str | None = None,
@@ -1946,7 +1988,7 @@ async def _run_headless(
         draft = direct_opening or deferred_opening
         preview_or_opening = draft[0] if draft else opening_preview
         scope = (preview_or_opening or {}).get("swarm_scope")
-        if scope and (scope.get("worktree_grants") or swarm_roles):
+        if scope and (scope.get("worktree_grants") or swarm_roles or scope.get("nested_reviewers")):
             journal = receipts.journal if receipts else default_journal()
             scope = await asyncio.to_thread(
                 prepare_headless_swarm_scope, llmcore, runtime, journal, str(Path.cwd().resolve()),
@@ -2284,10 +2326,11 @@ async def _run_headless(
                     from wairu.sessions.darwin_swarm import prepare_headless_darwin_swarm
 
                     darwin_swarm_scope = await prepare_headless_darwin_swarm(
-                        llmcore, darwin_recording.writer, route, darwin_swarm_scope,
+                        llmcore, darwin_recording.writer, route, {**darwin_swarm_scope, **(darwin_nested_swarm_scope or {})},
                         selector=darwin_swarm_route, budget=darwin_swarm_budget,
                     )
-                if darwin_swarm_scope and (darwin_swarm_scope.get("worktree_grants") or swarm_roles):
+                if darwin_swarm_scope and (darwin_swarm_scope.get("worktree_grants") or swarm_roles
+                                          or darwin_swarm_scope.get("nested_reviewers")):
                     darwin_swarm_scope = await asyncio.to_thread(
                         prepare_headless_swarm_scope, llmcore, runtime, darwin_recording.writer.journal,
                         darwin_recording.writer.workspace, darwin_swarm_scope, swarm_darwin_config, swarm_roles,

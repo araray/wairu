@@ -77,6 +77,7 @@ from wairu.sessions.swarm_nested import (
     has_nested_worker_guidance,
     nested_binding,
     nested_findings_from_config,
+    nested_worker_system_from_config,
     validate_nested_depth,
     validate_nested_findings_policy,
     validate_nested_limit,
@@ -529,12 +530,7 @@ class LocalSwarm:
             elif nested_findings_policy is not None:
                 validate_nested_findings_policy(nested_findings_policy, nested_read_policy)
             if nested_worker_system is _OMITTED:
-                from wairu.subagents import subagent_system_prompt
-
-                guidance = settings.get("nested_worker_guidance", True)
-                if type(guidance) is not bool:
-                    raise ValueError("wairu.subagents.nested_worker_guidance must be a boolean")
-                nested_worker_system = subagent_system_prompt(nested_reviews=True, runtime=self.runtime) if guidance else None
+                nested_worker_system = nested_worker_system_from_config(settings, self.runtime)
         if enabled and nested_depth is not None:
             validate_nested_depth(nested_depth)
             if nested_reviewers is None:
@@ -4358,7 +4354,7 @@ class NestedReviewSource:
 
     async def run_recorded(self, turn, step, call):
         from wairu.sessions.coding_receipts import UnsettledTurn
-        from wairu.sessions.swarm_nested import nested_effect, nested_review_feedback
+        from wairu.sessions.swarm_nested import nested_effect, nested_reader_grant, nested_review_feedback
 
         worker = self.worker
         if turn.worker is not worker or not worker.can_delegate or not worker.guarded or worker.checkout:
@@ -4385,11 +4381,13 @@ class NestedReviewSource:
         admitted, sealed = await observe()
         if sealed is not None:
             return nested_review_feedback(sealed, checks)
+        readers = await asyncio.to_thread(nested_reader_grant, worker, effect["root_batch"])
         swarm = LocalSwarm(self.plugin._parent_dispatcher, self.plugin, journal=worker.journal, worker_capture=worker.capture)
         swarm.set_enabled(
             True, budget_id=worker.budget, routes=[worker.route.grant], guarded_streams=True,
             allow_peers=worker.nested_peers is not None,
             peer_group=worker.nested_peer_group,
+            review_readers=readers,
         )
         swarm.nested_peer_wakes = worker.nested_peer_wakes
         if admitted:

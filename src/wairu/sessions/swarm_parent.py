@@ -19,6 +19,7 @@ from wairu.sessions.swarm_nested import (
     NESTED_WAKE_VERSION,
     NESTED_WORKER_GUIDANCE_VERSION,
     nested_parent_start,
+    nested_worker_system_from_config,
     validate_nested_depth,
     validate_nested_findings_policy,
     validate_nested_limit,
@@ -46,6 +47,10 @@ SWARM_BATCH_LIMIT_MESSAGE = (
     "This turn used its Swarm batch allowance. Use the saved results. "
     "A new batch requires a new turn."
 )
+_HEADLESS_NESTED_FIELDS = (
+    "nested_reviewers", "nested_depth", "nested_read_policy", "nested_findings_policy", "nested_worker_system",
+    "nested_compaction",
+)
 
 
 def swarm_batch_limit(value):
@@ -60,7 +65,8 @@ def validate_review_readers(names):
 
 
 def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None, worktrees=None,
-                         required_edits=None, review_readers=None, require_reads=False, max_batches_per_turn=0):
+                         required_edits=None, review_readers=None, require_reads=False, max_batches_per_turn=0,
+                         nested=None):
     return {
         "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
         "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
@@ -71,6 +77,7 @@ def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_sch
         **({"review_readers": review_readers} if review_readers is not None else {}),
         **({"require_reads": True} if require_reads else {}),
         **({SWARM_BATCH_LIMIT: max_batches_per_turn} if max_batches_per_turn else {}),
+        **(nested or {}),
     }
 
 
@@ -85,6 +92,7 @@ def _headless_base_scope(scope, route):
             required_edits=scope.get("required_edit_worktrees"), review_readers=scope.get("review_readers"),
             require_reads=scope.get("require_reads", False),
             max_batches_per_turn=scope.get(SWARM_BATCH_LIMIT, 0),
+            nested={key: scope[key] for key in _HEADLESS_NESTED_FIELDS if key in scope},
         ),
         **roles,
         **({"darwin_worker_policy": scope["darwin_worker_policy"]} if "darwin_worker_policy" in scope else {}),
@@ -122,6 +130,11 @@ def prepare_headless_swarm_scope(client, runtime, journal, workspace, scope, dar
     from wairu.sessions.worktrees import Worktrees
 
     saved = dict(scope)
+    if "nested_reviewers" in scope:
+        settings = (getattr(client, "config", None) or {}).get("wairu", {}).get("subagents", {})
+        saved["nested_worker_system"] = nested_worker_system_from_config(settings, runtime)
+        if scope.get("worker_compaction"):
+            saved["nested_compaction"] = NESTED_COMPACTION_VERSION
     if grants := scope.get("worktree_grants"):
         assignments = Worktrees(journal, Path(workspace))
         for assignment in grants:

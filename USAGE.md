@@ -2433,6 +2433,23 @@ New nested Darwin reviews accept one fenced JSON report with surrounding
 prose. Set `[wairu.protocol].repl_nested_findings_allow_fenced_prose`
 to `false` for a strict report envelope on new reviews.
 
+For a recorded headless Darwin review, grant a separate worker budget
+and enable nested source checks on the new prompt.
+
+```sh
+wairu --engine darwin --swarm --swarm-budget BUDGET \
+  --swarm-route INSTANCE:MODEL --swarm-nested-reviewers 4 \
+  --swarm-require-nested-reads --swarm-max-batches 1 \
+  --tool-scope agent_swarm --allowed-tools agent_swarm \
+  --require-findings findings.json --findings-from-swarm -p 'Review the pinned findings.'
+```
+
+`--swarm-nested-depth` sets the number of delegation levels below a
+lead. Its default is one. Use `--budget` with recorded Lite to share
+the headless turn's budget with its nested reviewers. On resume, pass
+the turn ID with `--resume-turn` to recover its original grants and
+checked source receipts.
+
 For checked workspace reviews, the numbered reader fills a missing
 `limit` from the assigned range that covers the requested offset. If
 the worker also omits `offset`, it starts at the earliest assigned
