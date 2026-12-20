@@ -686,24 +686,61 @@ def darwin_council_result(recording, receipt):
     )
 
 
+def darwin_council_admissions_in(db, recording):
+    """Read this Darwin turn's admitted consultations, including unfinished children."""
+    writer = recording.writer
+    scope = recording.opening.get("private_council_scope")
+    for invocation in recording.native_effects.values():
+        if not (child := invocation.get("council_id")):
+            continue
+        row = db.execute(
+            """SELECT json_extract(body,'$.darwin_effect') AS effect
+               FROM events WHERE stream=? AND kind='darwin.checkpoint'
+                 AND json_extract(body,'$.darwin_effect.id')=?
+                 AND json_extract(body,'$.darwin_effect.state')='started'
+               ORDER BY seq LIMIT 1""", (writer.id, invocation["id"]),
+        ).fetchone()
+        receipt = json.loads(row["effect"]) if row else {}
+        arguments, effect = receipt.get("council_arguments"), receipt.get("private_council")
+        if (not isinstance(arguments, dict) or not isinstance(effect, dict) or effect.get("child") != child
+                or effect != darwin_council_effect(recording, invocation["id"], arguments)):
+            raise ValueError("The saved private Council invocation changed")
+        opened = _private_council_opening_in(db, writer.workspace, effect)
+        if opened is None:
+            if invocation["state"] == "succeeded":
+                raise ValueError("The completed private Council has no child admission")
+            continue
+        admission, _ = _check_opening(scope, arguments, effect, opened)
+        yield child, admission.budget_id
+
+
+def _private_council_opening_in(db, workspace, effect):
+    stream = db.execute("SELECT workspace, category, parent FROM streams WHERE id=?", (effect["child"],)).fetchone()
+    if stream is None:
+        return None
+    if tuple(stream) != (workspace, "council", f"session/{effect['parent']}"):
+        raise ValueError("The private Council stream belongs to a different workspace or session")
+    first = db.execute("SELECT kind, body FROM events WHERE stream=? AND seq=1", (effect["child"],)).fetchone()
+    if first is None or first["kind"] != "council.opened":
+        raise ValueError("The private Council has no opening")
+    opened = json.loads(first["body"])
+    if not isinstance(opened, dict):
+        raise ValueError("Invalid private Council opening")
+    return opened
+
+
 def _recorded_council_result(journal, workspace, scope, arguments, effect):
     with journal.transaction() as db:
         db.execute("BEGIN")
         require_parent_effect(db, workspace, effect)
-        stream = db.execute("SELECT workspace, category, parent FROM streams WHERE id=?", (effect["child"],)).fetchone()
-        if stream is None:
+        opened = _private_council_opening_in(db, workspace, effect)
+        if opened is None:
             return "unopened", None
-        if tuple(stream) != (workspace, "council", f"session/{effect['parent']}"):
-            raise ValueError("The private Council stream belongs to a different workspace or session")
-        first = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq LIMIT 1", (effect["child"],)).fetchone()
         last = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq DESC LIMIT 1", (effect["child"],)).fetchone()
         if last is not None and last["kind"] == "council.closed" and scope.get("source_projection"):
             events = list(journal.replay_in(db, workspace, "council", effect["child"]))
         else:
             events = None
-    if first is None or first["kind"] != "council.opened":
-        raise ValueError("The private Council has no opening")
-    opened = json.loads(first["body"])
     admission, options = _check_opening(scope, arguments, effect, opened)
     if last["kind"] != "council.closed":
         return "open", None

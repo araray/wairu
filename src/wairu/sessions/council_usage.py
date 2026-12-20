@@ -239,17 +239,22 @@ def _totals_by_route(rows, *, metered):
     return {route: {"usage_entries": len(group), **_total(group, metered)} for route, group in groups.items()}
 
 
-def _route_breakdown(rows, *, metered):
-    result = []
-    for route, total in _totals_by_route(rows, metered=metered).items():
-        source = ("ledger_quote" if metered else "recorded_reply") if route else "unavailable"
-        result.append({
+def _route_records(routes):
+    return [
+        {
             "provider": route.provider if route else None,
             "instance": route.instance if route else None,
             "model": route.model if route else None,
-            "route_source": source, **total,
-        })
-    return result
+            **total,
+        }
+        for route, total in routes.items()
+    ]
+
+
+def _route_breakdown(rows, *, metered):
+    source = "ledger_quote" if metered else "recorded_reply"
+    return [{**row, "route_source": source if row["provider"] else "unavailable"}
+            for row in _route_records(_totals_by_route(rows, metered=metered))]
 
 
 def _summarize(rows, budget, *, number=None, details=False) -> dict:
@@ -402,6 +407,21 @@ def read_conversation_council_usage(journal, workspace: str, parent: str) -> dic
     if not councils:
         return None
     return {"councils": len(councils), **summarize_council_attempts(rows)}
+
+
+def darwin_council_usage_in(db, recording):
+    from wairu.sessions.private_council import darwin_council_admissions_in
+
+    admissions = dict(darwin_council_admissions_in(db, recording))
+    if not admissions:
+        return None
+    writer = recording.writer
+    rows = [row for child, budget in admissions.items()
+            for row in council_attempts_in(db, writer.journal, writer.workspace, child, budget)]
+    report = summarize_council_attempts(rows)
+    return {**report, "councils": len(admissions), "council_ids": list(admissions),
+            "routes": _route_records(report["routes"]),
+            **({"spending_unit": "nanoUSD"} if report["spending"] is not None else {})}
 
 
 def council_attempts_in(db, journal, workspace, council_id, budget):

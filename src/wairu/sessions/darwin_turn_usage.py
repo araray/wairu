@@ -151,17 +151,28 @@ def _read_usage(db, recording, *, attempts, limit, before):
     else:
         spending, _ = parent_usage_in(db, recording, ())
         report.update(_summary(recording))
-        if any("swarm_id" in row for row in recording.native_effects.values()):
-            from wairu.sessions.swarm_usage import darwin_swarm_usage_in
-
-            try:
-                if swarm := darwin_swarm_usage_in(db, recording):
-                    report["swarm"] = swarm
-            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
-                report["swarm_unavailable"] = True
+        fields = {key for row in recording.native_effects.values() for key in row}
+        if fields & {"swarm_id", "council_id"}:
+            report.update(_coordination_usage_in(db, recording, fields))
     if spending is not None:
         report["spending"] = spending
     return report
+
+
+def _coordination_usage_in(db, recording, fields):
+    from wairu.sessions.council_usage import darwin_council_usage_in
+    from wairu.sessions.swarm_usage import darwin_swarm_usage_in
+
+    sections = {}
+    for tool, read in (("swarm", darwin_swarm_usage_in), ("council", darwin_council_usage_in)):
+        if f"{tool}_id" not in fields:
+            continue
+        try:
+            if usage := read(db, recording):
+                sections[tool] = usage
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            sections[f"{tool}_unavailable"] = True
+    return sections
 
 
 def _request(recording, number, spending_state):

@@ -1016,6 +1016,11 @@ main()
                 peer.kill()
             elif cut == "live":
                 peer.terminal(final.encode())
+                [recorded] = journal.streams(str(workspace), "darwin-interactive")
+                calls = len(provider.requests)
+                peer.send(f"/usage turn {recorded['id']}\r".encode())
+                peer.terminal(b"Turn council")
+                assert len(provider.requests) == calls
                 peer.send(b"/council tool off\r")
                 peer.terminal(b"Private Council tool disabled")
                 peer.send(close_prompt.encode() + b"\r")
@@ -1143,6 +1148,13 @@ main()
     assert parent.extra.get("pending_coordination_post_hook") is None
     assert parent.native_effects[effect["invocation"]]["state"] == "succeeded"
     assert parent.native_effects[effect["invocation"]]["council_id"] == council["id"]
+    if cut == "live":
+        calls = len(provider.requests)
+        usage = json.loads(invoke(workspace, env, profile, "turn", "usage", parent.writer.id, "--json").stdout)
+        assert usage["council"]["council_ids"] == [council["id"]] and usage["council"]["usage_samples"] == 2
+        [other] = [row["id"] for row in journal.streams(str(workspace), "darwin-interactive") if row["id"] != parent.writer.id]
+        unrelated = json.loads(invoke(workspace, env, profile, "turn", "usage", other, "--json").stdout)
+        assert "council" not in unrelated and len(provider.requests) == calls
     if automatic:
         assert parent.opening["private_council_scope"]["automatic"] is True
         assert not any(row["body"].get("pending_approval") for row in journal.events(

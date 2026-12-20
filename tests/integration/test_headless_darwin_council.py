@@ -185,6 +185,7 @@ allow_tools=["read_file_lines"]
             result = json.loads(output.stdout)
             assert result["response"] == denied_final and not result["native_effects"] and not ballots
             assert not ledger.status(budget, attempts=True)["attempts"]
+            assert "council" not in json.loads(run("turn", "usage", result["turn_id"], "--json").stdout)
             return
 
         args.extend(("--output-format", "jsonl", "--allowed-tools", "agent_swarm,agent_council" if mixed else "agent_council"))
@@ -220,6 +221,13 @@ allow_tools=["read_file_lines"]
             command = status["recovery"]["command"]
             assert command[-5:] == ["council", "resume", child, "--parent-turn", turn]
             calls = len(provider.requests)
+            partial = json.loads(run("turn", "usage", turn, "--json").stdout)
+            assert "council_unavailable" not in partial
+            if boundary == "parent":
+                assert "council" not in partial
+            else:
+                assert partial["council"]["council_ids"] == [child]
+                assert partial["council"]["states"] == {"settled": 1}
             refused = run(*command[-5:-1], uuid.uuid4().hex)
             assert refused.returncode != 0 and len(provider.requests) == calls
             resumed = run(*command[-5:])
@@ -269,4 +277,16 @@ allow_tools=["read_file_lines"]
         if boundary == "seal" or mixed:
             assert list(trace.with_name("trace.jsonl.councils").rglob("*.jsonl"))
         calls = len(provider.requests)
+        usage = json.loads(run("turn", "usage", turn, "--json").stdout)
+        child = effect["council_id"]
+        council_usage = json.loads(run("council", "usage", child).stdout)
+        assert usage["council"]["council_ids"] == [child]
+        assert usage["council"]["usage_entries"] == 2
+        assert question not in json.dumps(usage["council"]) and rationale not in json.dumps(usage["council"])
+        for field in ("input_tokens", "output_tokens", "usage_samples"):
+            assert usage["council"][field] == council_usage[field]
+        assert usage["council"]["spending"]["settled"] == council_usage["settled"]
+        assert usage["usage"]["model_attempts"] == result["usage"]["model_attempts"]
+        if mixed:
+            assert usage["swarm"]["usage_entries"] == 4
         assert json.loads(run(*resume).stdout) == result and len(provider.requests) == calls

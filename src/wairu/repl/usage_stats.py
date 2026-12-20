@@ -1701,6 +1701,11 @@ def darwin_turn_usage_rows(report) -> Rows:
         rows.extend(_turn_swarm_report_rows(swarm))
     elif report.get("swarm_unavailable"):
         rows.append(("Turn swarm", "Recorded worker usage could not be verified"))
+    if council := report.get("council"):
+        rows.extend(_council_usage_rows("Turn council", council))
+        rows.extend(("Turn council details", f"/council usage {child}") for child in council["council_ids"])
+    elif report.get("council_unavailable"):
+        rows.append(("Turn council", "Recorded participant usage could not be verified"))
     for effect in report["native_effects"]:
         rows.append(("Native effect", f"{_display(effect['tool'])} · {effect['state']} · {effect['count']:,}"))
     return rows
@@ -2379,8 +2384,12 @@ def _saved_council_rows(workspace: str, parent: str | None) -> Rows:
         return [("Saved councils", "Recorded council usage could not be verified")]
     if report is None:
         return []
+    return _council_usage_rows("Saved councils", report)
+
+
+def _council_usage_rows(label, report) -> Rows:
     councils = report["councils"]
-    return _saved_coordination_rows("Saved councils", f"{councils:,} {'council' if councils == 1 else 'councils'}", report)
+    return _saved_coordination_rows(label, f"{councils:,} {'council' if councils == 1 else 'councils'}", report)
 
 
 def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: bool = True) -> Rows:
