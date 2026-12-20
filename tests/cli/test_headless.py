@@ -735,6 +735,8 @@ class TestHeadlessEngine:
     def test_interrupted_darwin_never_replays_tool(
         self, monkeypatch, make_mock_llmcore, output_format, crash, returncode, timed_out,
     ):
+        from llmcore.config.agents_config import AgentsConfig
+
         tool, calls = make_tool(returncode=returncode, timed_out=timed_out)
         handlers = {}
 
@@ -753,7 +755,7 @@ class TestHeadlessEngine:
         manager = SimpleNamespace(
             _tool_manager=SimpleNamespace(register_runtime_tool=register_tool),
             single_agent=SimpleNamespace(
-                cognitive_cycle=SimpleNamespace(run_streaming=run_streaming)
+                cognitive_cycle=SimpleNamespace(run_streaming=run_streaming, agents_config=AgentsConfig())
             ),
         )
         llm = make_mock_llmcore(final_text="lite answered.")
