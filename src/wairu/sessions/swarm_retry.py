@@ -46,6 +46,7 @@ WORKER_REPLY_PENDING = "worker_reply_pending"
 WORKER_BUDGET_WAIT = "worker_budget_wait"
 WORKER_OPENING_OVER_BUDGET = "context_opening_over_budget"
 MIXED_CHECKPOINT_RESUME = 2
+SCOPED_OWNER_RECOVERY = 2
 
 
 def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_restart_members: bool = False,
@@ -118,9 +119,12 @@ def validate_unknown_retry_members(body, opening):
     if "retry_unknown_members" not in body:
         return ()
     operator = opening.get("operator_submission")
-    if (not operator or operator.get("tower") or opening.get("parent_effect")
-            or body.get("retry_unknown") is not False or "retry_read_timeout" in body):
-        raise ValueError("Per-member resend authority requires an ordinary operator swarm generation")
+    owner = body.get("owner_recovery")
+    standalone = operator and not operator.get("tower") and not opening.get("parent_effect")
+    scoped_owner = isinstance(owner, dict) and owner.get("version") == SCOPED_OWNER_RECOVERY
+    if ((not standalone and not scoped_owner) or body.get("retry_unknown") is not False
+            or "retry_read_timeout" in body):
+        raise ValueError("Per-member resend authority requires an operator-reviewed swarm generation")
     selected = unknown_retry_selection(body.get("ordinals"), False, body["retry_unknown_members"])
     if sorted(selected) != body["retry_unknown_members"]:
         raise ValueError("Invalid per-member retry authority in the saved swarm generation")
@@ -508,13 +512,18 @@ def validate_owner_recovery(body, opening):
     effect = opening.get("parent_effect") or {}
     marker = body.get("owner_recovery")
     if (not isinstance(marker, dict) or marker.keys() != {"version", "effect_sha256"}
-            or type(marker["version"]) is not int or marker["version"] != 1
+            or type(marker["version"]) is not int or marker["version"] not in (1, SCOPED_OWNER_RECOVERY)
             or not effect.get("turn") or any(key in effect for key in ("goal", "workflow", "root_batch"))
             or marker["effect_sha256"] != contract_digest(effect)
-            or "retry_request" in body or "restart_members" not in body
+            or "retry_request" in body
             or type(body.get("retry_unknown")) is not bool
             or type(deadline := body.get("generation_deadline")) not in (int, float)
             or not 0 < deadline or not math.isfinite(deadline)):
+        raise JournalConflict("Invalid recorded owner swarm recovery")
+    if marker["version"] == SCOPED_OWNER_RECOVERY:
+        if not validate_unknown_retry_members(body, opening):
+            raise JournalConflict("The recorded owner recovery has no scoped resend grant")
+    elif "restart_members" not in body or "retry_unknown_members" in body:
         raise JournalConflict("Invalid recorded owner swarm recovery")
     resumed_fresh_members(body, (opening.get("worker_checkpoint") or {}).get("version"))
     return effect

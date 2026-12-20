@@ -1564,7 +1564,7 @@ def _headless_swarm_retry(selection, turn_id, *, allow_unopened=False):
     if not turn_id or not parts:
         raise ValueError("Use --swarm-retry 'BATCH --generation G' with --resume-turn.")
     batch = uuid.UUID(parts[0]).hex
-    options = parse_retry_options(parts[1:], allow_cursor=True, allow_restart_members=True)
+    options = parse_retry_options(parts[1:], allow_cursor=True, allow_restart_members=True, allow_unknown_members=True)
     if "generation" not in options and (options or not allow_unopened):
         raise ValueError("Include the reviewed --generation in --swarm-retry.")
     return batch, options
@@ -1815,9 +1815,14 @@ async def _run_headless(
 
     try:
         bootstrap = receipts.opened.get("llmcore_bootstrap") if receipts is not None else None
+        darwin_launch_defaults = {"provider": provider or None, "model": model or None}
+        darwin_bootstrap = (
+            darwin_recording.opening.get("llmcore_bootstrap") if darwin_recording is not None else None
+        )
         llmcore = await _create_llmcore(
             config, provider, bootstrap["model"] if bootstrap is not None else model, **runtime.llmcore_options(),
             **({"pin_default_model": True} if bootstrap is not None else {}),
+            **({"bootstrap_defaults": darwin_bootstrap} if darwin_bootstrap is not None else {}),
             **({"require_default_provider": False} if pooled_lite else {}),
             **({"key_from_dotenv": key_from_dotenv, "saved_scope": saved_route.scope if saved_route else None}
                if key_from_dotenv is not None else {}),
@@ -2234,7 +2239,8 @@ async def _run_headless(
                     **({PARENT_SPEND: parent_scope} if parent_scope is not None else {}),
                     **({"local_hook_recovery": True} if recover_hooks else {}),
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
-                    **({"swarm_scope": darwin_swarm_scope, "swarm_session_id": session_id}
+                    **({"swarm_scope": darwin_swarm_scope, "swarm_session_id": session_id,
+                        "llmcore_bootstrap": darwin_launch_defaults}
                        if darwin_swarm_scope is not None else {}),
                     **({"private_council_scope": council_scope, "private_council_deadline": council_expires}
                        if council_scope is not None else {}),
@@ -3350,6 +3356,7 @@ async def _create_llmcore(
     startup_providers: tuple[str, ...] | None = None,
     require_default_provider: bool = True,
     pin_default_model: bool = False,
+    bootstrap_defaults: dict[str, str | None] | None = None,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
@@ -3374,10 +3381,14 @@ async def _create_llmcore(
     )
 
     config_overrides: dict[str, Any] = {}
-    if provider:
-        config_overrides["llmcore.default_provider"] = provider
-    if model or pin_default_model:
-        config_overrides["llmcore.default_model"] = model
+    # A recorded route identifies the adapter for the call and credential
+    # lookup. Only the original CLI selection overrides bootstrap defaults.
+    default_provider = bootstrap_defaults["provider"] if bootstrap_defaults is not None else provider
+    default_model = bootstrap_defaults["model"] if bootstrap_defaults is not None else model
+    if default_provider:
+        config_overrides["llmcore.default_provider"] = default_provider
+    if default_model or pin_default_model:
+        config_overrides["llmcore.default_model"] = default_model
     if disable_warm_up:
         config_overrides.update({"llmcore.provider_warm_up_enabled": False, "llmcore.embedding_warm_up_enabled": False})
 

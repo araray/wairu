@@ -489,7 +489,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
 
         def command_for(ordinals, fresh, unknown, *, retry_unknown_members=()):
             if headless_parent and not resume_after_parent_result:
-                selection = swarm_recovery_command("", batch, generation, cursor, ordinals, fresh, unknown).strip()
+                selection = swarm_recovery_command("", batch, generation, cursor, ordinals, fresh, unknown,
+                                                   retry_unknown_members=retry_unknown_members).strip()
                 return f"{operation} {shlex.quote(selection)}"
             return swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown,
                                           retry_unknown_members=retry_unknown_members)
@@ -508,7 +509,9 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 fresh = ordinals if action == "restart" else []
                 choices.append({"action": action, "members": ordinals, "retry_unknown": unknown,
                                 "command": command_for(ordinals, fresh, unknown)})
-        if operation in {"wairu swarm resume", "/swarm retry"} and submission == "operator" and not parent_turn:
+        scoped_retry = bool((parent_turn and not resume_after_parent_result)
+                            or (operation in {"wairu swarm resume", "/swarm retry"} and submission == "operator"))
+        if scoped_retry:
             ready = [w["ordinal"] for w in workers if w["action"] == "resume" and not w["retry_unknown"]]
             uncertain = [w["ordinal"] for w in workers if w["action"] == "resume" and w["retry_unknown"]]
             if ready and uncertain:
@@ -542,13 +545,19 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             command = command_for(ordinals, fresh, unknown)
             choices.insert(0, {"action": "mixed", "members": ordinals, "restart_members": fresh,
                                "retry_unknown": unknown, "command": command})
-        if (parent_turn and darwin is None and not selected and not resume_after_parent_result
+        if (parent_turn and not selected and not resume_after_parent_result
                 and roster.get("owner_recovery")):
             admitted = [worker["ordinal"] for worker in workers if worker["generation"] == generation
                         and worker["state"] in {"queued", "started"} and worker["action"]]
             if admitted:
+                if darwin is None:
+                    command = f"{'wairu-next' if headless_parent else 'wairu run'} --resume-turn {parent_turn}"
+                elif headless_parent:
+                    command = f"wairu-next --resume-turn {parent_turn} --swarm-retry {batch}"
+                else:
+                    command = f"/swarm recover {batch}"
                 choices.insert(0, {"action": "resume_admission", "members": admitted,
-                                   "command": f"{'wairu-next' if headless_parent else 'wairu run'} --resume-turn {parent_turn}"})
+                                   "command": command})
     if any(member.get("retained_completion") for member in roster["members"]):
         choices = [choice for choice in choices if choice["action"] not in {"resume", "restart", "mixed", "resume_admission"}]
     return {

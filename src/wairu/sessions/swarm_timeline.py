@@ -110,11 +110,11 @@ def _batch_timeline(rows, opening, batch):
 
                 checkpoint = opening.get("worker_checkpoint", {})
                 entry["restart_members"] = sorted(resumed_fresh_members(body, checkpoint.get("version")))
-                if "owner_recovery" in body:
-                    from wairu.sessions.swarm_retry import validate_owner_recovery
+            if "owner_recovery" in body:
+                from wairu.sessions.swarm_retry import validate_owner_recovery
 
-                    validate_owner_recovery(body, opening)
-                    entry["owner_recovery"] = True
+                validate_owner_recovery(body, opening)
+                entry["owner_recovery"] = True
             for ordinal in ordinals:
                 admitted[ordinal] = generation
                 results.pop(ordinal, None)

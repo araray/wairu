@@ -209,7 +209,8 @@ class SwarmInspector(AgentTaskActionService):
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
                  verifier_follow=None, hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None,
-                 stage_read=None, review_checked_result=None, peer_receipt_retries=None, brief_read_bytes=0):
+                 stage_read=None, review_checked_result=None, peer_receipt_retries=None, brief_read_bytes=0,
+                 scoped_owner_recovery=False):
         if socket_path is not None:
             if peer_receipt_retries is None:
                 from wairu.config import load_default_config
@@ -227,6 +228,7 @@ class SwarmInspector(AgentTaskActionService):
         self.hold_background_dispatch = hold_background_dispatch
         self.background_tasks = background_tasks
         self.stage_retry = stage_retry
+        self.scoped_owner_recovery = scoped_owner_recovery
         self.retry_job = None
         self.stage_comparison = stage_comparison
         self.review_comparison = review_comparison
@@ -1577,7 +1579,11 @@ class SwarmInspector(AgentTaskActionService):
         members = [ordinal for ordinal, _ in targets]
         unconfirmed = [ordinal for ordinal, unknown in targets if unknown]
         if self.stage_retry is not None:
-            asyncio.get_running_loop().call_soon(self.stage_retry, self, generation, cursor, members, bool(unconfirmed), fresh)
+            stage = self.stage_retry
+            if self.scoped_owner_recovery and 0 < len(unconfirmed) < len(members):
+                stage = partial(stage, retry_unknown_members=unconfirmed)
+                unconfirmed = []
+            asyncio.get_running_loop().call_soon(stage, self, generation, cursor, members, bool(unconfirmed), fresh)
         elif unconfirmed:
             numbers = " ".join(map(str, members))
             options = "--retry-unknown"

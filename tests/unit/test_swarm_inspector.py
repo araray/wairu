@@ -485,6 +485,29 @@ async def test_owner_roster_combines_resumes_with_fresh_restarts_for_stale_reade
     restart.assert_called_once_with(inspector, 2, 9, [1], False, [1])
 
 
+async def test_recorded_owner_roster_scopes_resend_to_unconfirmed_workers(tmp_path):
+    stage = Mock()
+    inspector = SwarmInspector(
+        SessionJournal(tmp_path), "workspace", "batch", close=lambda view: None,
+        stage_retry=stage, scoped_owner_recovery=True,
+    )
+    inspector.show({
+        "description": "Review", "state": "open", "generation": 1, "through_seq": 8,
+        "retry_available": True, "worker_checkpoint": 1, "members": [
+            {"id": "batch/1", "ordinal": 1, "item": "saved", "state": "failed",
+             "result": {"recovery_state": "worker_reply_pending"}},
+            {"id": "batch/2", "ordinal": 2, "item": "unconfirmed", "state": "started", "pending_buffered_reply": True},
+        ],
+    })
+    assert inspector.graph.tree_view.move_cursor(1)
+    node = inspector.graph.selected_node
+    inspector.graph.tree_view.replace_selection(("batch/1", "batch/2"))
+    assert inspector.can_retry(node, None)
+    inspector.retry(node, None)
+    await asyncio.sleep(0)
+    stage.assert_called_once_with(inspector, 1, 8, [1, 2], False, [], retry_unknown_members=[2])
+
+
 async def test_guarded_pending_reply_keeps_avui_retry_in_lookup_mode(tmp_path):
     stage_retry = Mock()
     inspector = SwarmInspector(SessionJournal(tmp_path), "workspace", "batch", close=lambda _: None,

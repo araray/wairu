@@ -2913,12 +2913,14 @@ class REPLCommandHandler:
             if len(tokens) < 2:
                 generation = "--generation G" if recovering else "[--generation G]"
                 console.print(f"Usage: /swarm {tokens[0]} BATCH_ID {generation} [--member N] "
-                              "[--at CURSOR] [--retry-unknown] [--restart | --restart-member N ...]", markup=False)
+                              "[--at CURSOR] [--retry-unknown | --retry-unknown-member N] "
+                              "[--restart | --restart-member N ...]", markup=False)
             elif self.session.active_engine != "lite" and not (recovering and self.session._recorded_darwin_swarm()):
                 console.print("Local review workers require /engine lite.")
             else:
                 try:
-                    options = parse_retry_options(tokens[2:], allow_cursor=True, allow_restart_members=True)
+                    options = parse_retry_options(tokens[2:], allow_cursor=True, allow_restart_members=True,
+                                                  allow_unknown_members=recovering)
                     if recovering and self.session.active_engine == "darwin":
                         from wairu.repl.darwin_recovery import recover_recorded_darwin_swarm
 

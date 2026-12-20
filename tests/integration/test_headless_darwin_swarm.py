@@ -18,6 +18,117 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_receipts import read_swarm
 
 
+@pytest.mark.parametrize("engine", ["lite", "darwin"])
+def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path, engine):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    prompt = "Ask the two workers for their saved findings and report both."
+    parent_answer = "Both findings reached the original parent."
+    worker_calls = []
+    provider = Script()
+
+    def respond(body):
+        messages = body["messages"]
+        wire = json.dumps(messages)
+        if any(message["role"] == "user" and prompt in message["content"] for message in messages):
+            if "strategic planning agent" in wire:
+                return "1. Run the two reviewers.\n2. Report their findings."
+            if "Saved worker evidence" in wire and "Recovered worker evidence" in wire:
+                if "You are a reflective AI agent" in wire:
+                    return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+                return "Final Answer: " + parent_answer if engine == "darwin" else parent_answer
+            return "scoped-swarm", "agent_swarm", {
+                "description": "Recover both workers", "items": ["originally-saved", "unknown-at-cut"],
+                "prompt_template": "Review the assignment {{item}}.",
+            }
+        if "Review the assignment originally-saved." in wire:
+            worker_calls.append(1)
+            return "Saved worker evidence. GOAL_COMPLETE"
+        assert "Review the assignment unknown-at-cut." in wire
+        worker_calls.append(2)
+        return "Recovered worker evidence. GOAL_COMPLETE"
+
+    provider.answer = respond
+    host = """
+import asyncio
+import os
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+write = RecordedWorkerTurn.add
+admit = SwarmReceipts.record
+
+async def checkpoint(self, kind, key, **body):
+    await write(self, kind, key, **body)
+    if os.environ.get('CUT_SWARM') == 'before-recovery':
+        if kind == 'turn.closed' and self.worker.member == 1:
+            Path('saved-worker').touch()
+            await asyncio.Event().wait()
+        if kind == 'attempt.started' and self.worker.member == 2:
+            while not Path('saved-worker').is_file():
+                await asyncio.sleep(.05)
+            os._exit(74)
+
+async def record(self, command, kind, body, **options):
+    value = await admit(self, command, kind, body, **options)
+    if kind == 'batch.resumed' and os.environ.get('CUT_SWARM') == 'after-admission':
+        os._exit(76)
+    return value
+
+RecordedWorkerTurn.add = checkpoint
+SwarmReceipts.record = record
+main()
+"""
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        profile.write_text(profile.read_text() + '\n[wairu.subagents]\nmax_parallel=2\n')
+
+        def crash(boundary, *args):
+            status, expired, out, err = replacement.invoke(
+                sys.executable, ["-B", "-c", host, "--config", str(profile), *args],
+                {**env, "CUT_SWARM": boundary}, workspace, 90,
+            )
+            assert not expired, (out, err, provider.failures)
+            return status, out, err
+
+        code, out, err = crash("before-recovery", "--engine", engine, "--record-turn", "--swarm", "-p", prompt,
+                               "--allowed-tools", "agent_swarm", "--output-format", "jsonl")
+        assert code == 74 and worker_calls == [1], (out, err, provider.failures)
+        opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        turn = opened["turn_id"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        batch = batch["id"]
+        replay = ["--resume-turn", turn, "--output-format", "json"]
+        cmd = f"{batch} --generation 1 --member 1 --member 2"
+        sent = len(provider.requests)
+        refused = invoke(workspace, env, profile, *replay, "--swarm-retry", cmd + " --retry-unknown-member 1")
+        assert refused.returncode != 0 and len(provider.requests) == sent, (refused.stdout, refused.stderr)
+        before = read_swarm(journal, str(workspace), batch)
+        assert before["generation"] == 1
+        code, out, err = crash("after-admission", *replay, "--swarm-retry", cmd + " --retry-unknown-member 2")
+        assert code == 76 and len(provider.requests) == sent, (out, err, provider.failures)
+        armed = read_swarm(journal, str(workspace), batch)
+        assert armed["generation"] == 2 and armed["owner_recovery"]
+        [admission] = [e["body"] for e in journal.replay(str(workspace), "swarm", batch) if e["kind"] == "batch.resumed"]
+        assert admission["retry_unknown"] is False and admission["retry_unknown_members"] == [2]
+
+        if engine == "darwin":
+            replay.extend(("--swarm-retry", batch))
+        finished = invoke(workspace, env, profile, *replay, timeout=90)
+        assert finished.returncode == 0 and not provider.failures, (finished.stdout, finished.stderr, provider.failures)
+        final = json.loads(finished.stdout)
+        assert final["response"] == parent_answer
+        roster = read_swarm(journal, str(workspace), batch)
+        assert roster["state"] == "completed" and roster["generation"] == 2
+        assert worker_calls == [1, 2]
+        assert [row["agent_id"] for row in roster["members"]] == [row["agent_id"] for row in before["members"]]
+
+
 @pytest.mark.parametrize("boundary", ["parent", "parent-tools", "partial", "retained", "seal", "stream-seal", "denied"])
 def test_headless_darwin_recovers_its_original_swarm(tmp_path, boundary):
     workspace = tmp_path / "checkout"

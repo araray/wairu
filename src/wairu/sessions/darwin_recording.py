@@ -452,6 +452,11 @@ class DarwinRecording:
                 version == DARWIN_HEADLESS_COUNCIL_VERSION and streamed
             ):
                 headless_stream_retry_limit(body["darwin_config"])
+            if "llmcore_bootstrap" in body:
+                from wairu.sessions.coding_receipts import valid_llmcore_bootstrap
+
+                if interactive or "swarm_scope" not in body or not valid_llmcore_bootstrap(body["llmcore_bootstrap"]):
+                    raise ValueError("Invalid llmcore startup defaults for the recorded Darwin Swarm.")
             if not interactive:
                 if version in _HEADLESS_SWARM_VERSIONS or (version in (DARWIN_HEADLESS_COUNCIL_VERSION, *_GUARDED_HEADLESS_VERSIONS)
                                                           and {"swarm_scope", "swarm_session_id"} & body.keys()):

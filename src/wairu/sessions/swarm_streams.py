@@ -2177,13 +2177,17 @@ class RecordedWorkerTurn(CodingReceipts):
             worker.batch != root or worker.generation != admission["generation"] or worker.member not in admission["ordinals"]
         ):
             return False
+        if "retry_unknown_members" in admission:
+            earlier = attempt.get("worker_generation")
+            if type(earlier) is not int or earlier >= worker.generation:
+                return False
         original = db.execute(
             "SELECT rowid FROM events WHERE stream=? AND seq=? AND kind='attempt.started'",
             (self.id, attempt["sequence"]),
         ).fetchone()
         if original is None:
             raise JournalConflict("The worker attempt has no matching opening receipt")
-        return admission["retry_unknown"] and original["rowid"] < cutoff
+        return member_can_retry_unknown(admission, worker.member) and original["rowid"] < cutoff
 
     def _supports_retry_timeout(self, value) -> bool:
         return (

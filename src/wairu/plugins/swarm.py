@@ -82,6 +82,7 @@ from wairu.sessions.swarm_completed_members import RetainedSwarmResults
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm, swarm_parent_report
 from wairu.sessions.swarm_retry import (
     MIXED_CHECKPOINT_RESUME,
+    SCOPED_OWNER_RECOVERY,
     decline_retry,
     fresh_worker_selection,
     needs_replay_authority,
@@ -2833,11 +2834,14 @@ class LocalSwarm:
                 raise ValueError("Attach to the original parent session before resuming the batch")
             retry_members = unknown_retry_selection(members, retry_unknown, retry_unknown_members)
             operator = manifest.get("operator_submission")
-            if retry_members and (not operator or operator.get("tower") or manifest.get("parent_effect")
-                                  or generation is None or retry_request or retry_read_timeout is not None
-                                  or defer_changed_worktrees):
+            parent = manifest.get("parent_effect") or {}
+            standalone = operator and not operator.get("tower") and not parent
+            recorded_owner = (owner_recovery_effect == parent and parent.get("turn")
+                              and not {"goal", "workflow", "root_batch"} & parent.keys())
+            if retry_members and (not (standalone or recorded_owner) or generation is None or retry_request
+                                  or retry_read_timeout is not None or defer_changed_worktrees):
                 raise ValueError("Per-member resend authority requires an explicit operator recovery selection")
-            if "darwin_invocation" in (parent := manifest.get("parent_effect") or {}) and owner_recovery_effect != parent:
+            if "darwin_invocation" in parent and owner_recovery_effect != parent and recover_effect != parent:
                 raise ValueError("Recover this Swarm through its recorded Darwin conversation.")
             if owner_recovery_effect is not None and (
                 owner_recovery_effect != manifest.get("parent_effect") or retry_request or recover_effect
@@ -2858,6 +2862,7 @@ class LocalSwarm:
                         return {"ok": False}
                     generation = attached["generation"]
                     retry_unknown = attached["retry_unknown"]
+                    retry_members = set(attached.get("retry_unknown_members", ()))
                 if workflow_resend is not None:
                     if (attached is not None or not workflow_effect or retry_request or retry_unknown
                             or workflow_resend != roster.get("review_resend")
@@ -3155,6 +3160,8 @@ class LocalSwarm:
                                 owner_recovery = {"version": 1, "effect_sha256": contract_digest(owner_recovery_effect)}
                         else:
                             checkpoint_resume = {"worker_checkpoint": checkpoint["version"], "restart": bool(fresh_members)}
+                    if retry_members and recorded_owner:
+                        owner_recovery = {"version": SCOPED_OWNER_RECOVERY, "effect_sha256": contract_digest(owner_recovery_effect)}
                     await receipt.record(
                         "resume",
                         "batch.resumed",

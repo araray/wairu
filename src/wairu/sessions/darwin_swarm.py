@@ -89,6 +89,11 @@ async def recover_darwin_swarm(source, recording, batch, options):
     recovery = await asyncio.to_thread(source.copy_for_recorded_scope, recording.opening["swarm_scope"])
     effect = receipt["swarm"]
     if open_batch:
+        if not options:
+            result = await recovery.resume(batch, recover_effect=effect)
+            if "batch_id" in result:
+                return result
+            raise ValueError(result.get("error") or "Inspect the batch and supply its current --generation.")
         if "generation" not in options:
             raise ValueError("Inspect the batch and supply its current --generation.")
         if not (options.get("members") or options.get("restart") or options.get("restart_members")):

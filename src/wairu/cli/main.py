@@ -348,7 +348,8 @@ def main_callback(
     ),
     swarm_retry: str | None = typer.Option(
         None, "--swarm-retry", metavar="SELECTION",
-        help="Recover a recorded headless Swarm with BATCH --generation G and optional member flags. Use BATCH for an unopened Darwin batch.",
+        help="Recover a headless Swarm with BATCH --generation G and optional --member or --retry-unknown-member flags. "
+             "Use BATCH for an unopened Darwin batch or to reattach an admitted Darwin recovery.",
     ),
     budget: str | None = typer.Option(
         None, "--budget", help="Workspace spending limit for a new recorded headless coding turn.",

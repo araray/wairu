@@ -2079,11 +2079,37 @@ numbers. In the reopened AVUI, enter the following with your inspected values.
 
 Use `--retry-unknown` only to authorize retrying started work whose provider
 outcome could not be confirmed. Omit `--member` to select all eligible work.
+When the roster contains both saved work and an unconfirmed request, select
+both workers and name only the one allowed to resend.
+
+```text
+/swarm recover BATCH_ID --generation 1 --member 2 --member 3 --retry-unknown-member 3
+```
+
+In the original recorded Lite or Darwin AVUI conversation, `/swarm watch
+BATCH_ID` lets you mark the same workers and press `r` to stage that command.
+Enter grants resend permission to the named worker. Pending results that the
+roster marks for offline settlement can be published with the command shown
+by `/swarm recovery` before you select the remaining workers.
+
 Once the batch seals, the same AVUI delivers the full report, including the
 settled findings, to the original parent turn. Recovery uses that turn's saved
 roles, routes, worktrees, and tool catalog. You can use `/swarm on` to select a
 different grant before `/swarm recover`. The new grant applies to your next
 turn. Use F2 during recovery to inspect and control the batch being recovered.
+
+For a headless turn, keep the worker selection in one argument.
+
+```sh
+wairu --resume-turn TURN_ID --swarm-retry 'BATCH_ID --generation 1 --member 2 --member 3 --retry-unknown-member 3'
+```
+
+If the process exits after admitting that selection, inspect `wairu swarm
+recovery BATCH_ID`. Headless Lite reattaches with `wairu --resume-turn
+TURN_ID`. Headless Darwin also needs `--swarm-retry BATCH_ID`. In a recorded
+Darwin conversation, use `/swarm recover BATCH_ID`. These commands pick up
+the same generation and grant for prior attempts. A request interrupted
+after that grant was recorded may need a new inspected retry.
 
 `/resume-turn` and the recovery picker also keep an active Swarm grant when
 reopening the same recorded Lite conversation. Wairu revalidates the grant

@@ -3951,6 +3951,7 @@ class WairuAvui:
             hold_dispatch = None
             background_tasks = None
             stage_retry = None
+            scoped_owner_recovery = False
             if owner is None and getattr(self.session, "session_id", None):
                 store = ConversationTasks.for_session(self.session)
                 with suppress(OSError, ValueError, sqlite3.Error):
@@ -3964,10 +3965,12 @@ class WairuAvui:
                         background_tasks = store
             swarm = getattr(self.session, "_swarm", None)
             parent = getattr(self.session, "llmcore_session_id", None)
-            if (owner is None and background_tasks is None and swarm is not None
-                    and parent and self.session.active_engine == "lite"):
+            lite = getattr(self.session, "active_engine", None) == "lite"
+            if owner is None and background_tasks is None and swarm is not None and parent:
                 operation = await asyncio.to_thread(foreground_retry_mode, *scope, parent)
-                if operation == "recover" or (operation == "resume" and swarm.enabled):
+                recorded_darwin = getattr(self.session, "_recorded_darwin_swarm", None)
+                scoped_owner_recovery = operation == "recover" and (lite or bool(recorded_darwin and recorded_darwin()))
+                if scoped_owner_recovery or (operation == "resume" and lite and swarm.enabled):
                     stage_retry = partial(self._stage_owned_swarm_retry, operation)
             from wairu.config import load_default_config
             from wairu.sessions.swarm_brief import check_brief_read_bytes
@@ -3987,7 +3990,8 @@ class WairuAvui:
                                   follow_result=follow, hold_background_dispatch=hold_dispatch,
                                   verifier_follow=verifier_follow,
                                   reuse_roster=self._request_swarm_reuse, background_tasks=background_tasks,
-                                  stage_retry=stage_retry, stage_read=self._stage_roster_read, brief_read_bytes=read_bytes)
+                                  stage_retry=stage_retry, stage_read=self._stage_roster_read, brief_read_bytes=read_bytes,
+                                  scoped_owner_recovery=scoped_owner_recovery)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -4293,7 +4297,8 @@ class WairuAvui:
         if self.swarm_history is not None:
             self._finish_swarm_history(self.swarm_history)
 
-    def _stage_owned_swarm_retry(self, operation, roster, generation, cursor, members, unconfirmed, fresh):
+    def _stage_owned_swarm_retry(self, operation, roster, generation, cursor, members, unconfirmed, fresh, *,
+                                 retry_unknown_members=()):
         from wairu.sessions.swarm_retry import swarm_recovery_command
 
         if self._closing or self.swarm_roster is not roster:
@@ -4305,23 +4310,29 @@ class WairuAvui:
             roster.status.set_text("Save or clear the chat draft before staging a worker retry.")
             return
         if (roster.last_roster or {}).get("resume_after_parent_result"):
+            if retry_unknown_members:
+                roster.status.set_text("The parent result is sealed. Refresh the roster before retrying.")
+                return
             if not getattr(self.session._swarm, "enabled", False):
                 roster.status.set_text("Enable the original Swarm grant with /swarm on before retrying.")
                 return
             operation = "resume"
-        command = swarm_recovery_command(f"/swarm {operation}", roster.batch, generation, cursor, members, fresh, unconfirmed)
+        command = swarm_recovery_command(f"/swarm {operation}", roster.batch, generation, cursor, members, fresh, unconfirmed,
+                                         retry_unknown_members=retry_unknown_members)
         self._leave_roster_for_chat(roster)
         self.composer.set_text(command)
         if fresh and len(fresh) < len(members):
             status = "Mixed recovery staged · Enter resumes checkpoints and starts fresh readers"
-            if unconfirmed:
+            if unconfirmed or retry_unknown_members:
                 status += " · another charge is possible"
         elif fresh:
             status = "Fresh worker restart staged · Enter starts a new child session"
-            if unconfirmed:
+            if unconfirmed or retry_unknown_members:
                 status += " and may incur another charge"
         elif unconfirmed:
             status = "Worker outcome unconfirmed · Enter may incur another charge"
+        elif retry_unknown_members:
+            status = "Enter authorizes resend for workers " + ", ".join(map(str, retry_unknown_members))
         else:
             status = "Worker retry staged · Enter authorizes retry"
         self.status.set_text(status)
