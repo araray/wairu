@@ -1536,7 +1536,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
         assert "workspace_instructions" not in turn.opened and legacy_rule in turn.opened["system_prompt"]
         [original] = turn.status()["pending_approvals"]
         source.write_text("value = 1\n# owner's note\n")
-        with Peer([*command, "--continue"], env, tmp_path, 45, tmp_path / "after.log") as peer:
+        with Peer([*command, "--continue"], env, tmp_path, 45, tmp_path / "after.log", screen=True) as peer:
             peer.terminal("fresh approval required · answer.py".encode())
             peer.terminal(b"/allow 2")
             latest = _turn(tmp_path, home=home)
@@ -1547,13 +1547,13 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
                                             original["request_id"], original["sequence"], True)
             assert sibling.read_text() == "other = 1\n"
             peer.send(b"\x1br")
-            peer.terminal(b"Review approval 2")
-            peer.terminal(b"hunk 1/2")
-            peer.terminal(b"Tab details")
+            peer.visible("Review approval 2", "hunk 1/2", "answer.py", "Tab details")
+            peer.send(b"\x1b[C")
+            peer.visible("hunk 2/2", "sibling.py", "other = 2")
             peer.send(b"\t")
-            peer.terminal(b"Tab diff")
+            peer.visible("Tab diff", '"files":', '"path": "answer.py"', '"path": "sibling.py"')
             peer.send(b"\t")
-            peer.terminal(b"Tab details")
+            peer.visible("Tab details", "hunk 2/2", "sibling.py")
             peer.send(b"\x1ba")
             peer.terminal(b"python3 -B verify.py")
             assert not (tmp_path / "verified-runs").exists()

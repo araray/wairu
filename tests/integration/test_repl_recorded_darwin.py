@@ -2939,26 +2939,27 @@ main()
             with local_host(workspace, env["HOME"], readonly, "--read-only",
                             command=(str(entry), "host")) as listener:
                 asyncio.run(page(listener, readonly, turn_id))
-                with Peer([*attach, str(readonly)], companion_env, workspace, 40, tmp_path / "readonly.log") as viewer:
+                with Peer([*attach, str(readonly)], companion_env, workspace, 40, tmp_path / "readonly.log",
+                          screen=True) as viewer:
                     viewer.terminal(b"Approval waiting")
                     viewer.send(b"\x1br")
-                    viewer.terminal(b"+AFTER")
-                    viewer.terminal(b"Read-only")
+                    viewer.visible("candidate.txt", "AFTER", "Tab details", "Read-only")
+                    viewer.send(b"\t")
+                    viewer.visible('"path": "candidate.txt"', "Tab diff", "Read-only")
                     viewer.send(b"\x1ba")
                     assert source.read_text() == "BEFORE\n"
                     viewer.kill()
 
         attachment = tmp_path / "attachment.log"
-        with Peer([*attach, str(socket_path)], companion_env, workspace, 85, attachment, screen=mixed) as viewer:
+        with Peer([*attach, str(socket_path)], companion_env, workspace, 85, attachment, screen=True) as viewer:
             viewer.terminal(b"Approval waiting")
             if b"Apply the exact fixture edit" not in attachment.read_bytes():
                 viewer.terminal(b"Apply the exact fixture edit")
             viewer.send(b"\x1br")
-            viewer.terminal(b"+AFTER")
+            viewer.visible("candidate.txt", "AFTER", "Tab details", "Alt+A allow")
             if mixed:
-                viewer.send(b"\x1b[6~")  # Page Down reveals the rest of the grouped diff.
-                viewer.visible("+UPDATED", "Alt+A allow")
-            viewer.terminal(b"Alt+A allow")
+                viewer.send(b"\x1b[C")
+                viewer.visible("hunk 2/2", "notes.txt", "UPDATED", "Alt+A allow")
             viewer.send(b"\x1bd" if opposing and approved else b"\x1ba")
             if opposing:
                 deadline = time.monotonic() + 10

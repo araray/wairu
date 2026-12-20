@@ -61,7 +61,7 @@ class ApprovalView(Stack):
         self.diff_view = _diff_view(diff, workspace)
         self.showing_diff = self.diff_view is not None
         keys = "Alt+A allow · Alt+D deny" if decide else "Read-only"
-        self.hint = Label(f"{keys} · Alt+M allow for 1h" if remember else keys)
+        self.hint = Label(f"{keys} · Alt+M allow + remember (1h)" if remember else keys)
         self.navigation = Label("PgUp/PgDn scroll · Esc back")
         body = [self.diff_view, self.details] if self.diff_view else [self.details]
         super().__init__(Label(plain_output(title)), *body, self.hint, self.navigation, id="approval-review")
