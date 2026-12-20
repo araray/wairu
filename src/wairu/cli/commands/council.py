@@ -2336,13 +2336,17 @@ async def _continue_council(
             if review_unknown and (unconfirmed or saved.undispatched_retry):
                 return saved.inspect()
             if unconfirmed and retry_unknown_at is None:
-                detail = (
-                    "A council request has an unconfirmed outcome. Inspect it and use "
-                    "--retry-unknown-at to authorize another attempt."
-                )
-                if saved.profiled_worktree or saved.finding_owned:
-                    detail += f" Council ID {writer.id}."
-                raise ValueError(detail)
+                from wairu.sessions.council_openai_response import stored_council_requests
+
+                accepted = await asyncio.to_thread(stored_council_requests, saved)
+                if not any(item["started_seq"] in accepted for item in unconfirmed):
+                    detail = (
+                        "A council request has an unconfirmed outcome. Inspect it and use "
+                        "--retry-unknown-at to authorize another attempt."
+                    )
+                    if saved.profiled_worktree or saved.finding_owned:
+                        detail += f" Council ID {writer.id}."
+                    raise ValueError(detail)
             if saved.profiled_worktree:
                 from wairu.sessions.worktrees import Worktrees
 
@@ -3252,11 +3256,15 @@ def format_memo(report: dict) -> str:
                 if request["action"] == "redirect":
                     lines.extend((f"Revised question · {request['question']}", f"Reason · {request['reason']}"))
         saved_replies = {row["started_seq"] for row in report.get("unconfirmed", []) if row.get("completion_saved")}
+        accepted_openai = {row["started_seq"] for row in report.get("unconfirmed", []) if row.get("openai_response_accepted")}
+        retryable = [row for row in report.get("unconfirmed", []) if row["started_seq"] not in accepted_openai]
         held_reads = {row["started_seq"] for row in report.get("unconfirmed", []) if row.get("failure") == READ_TRANSPORT_TIMEOUT}
         for (_, number, _), (label, started_seq) in pending.items():
             status = "saved completion" if started_seq in saved_replies else "outcome unconfirmed"
             if started_seq in held_reads:
                 status = "provider read timed out"
+            if started_seq in accepted_openai:
+                status = "OpenAI accepted · resume checks the original reply"
             lines.append(f"Round {number} · {label} · {status} · request #{started_seq}")
         for row in report.get("unconfirmed", []):
             if phase := row.get("phase"):
@@ -3276,7 +3284,7 @@ def format_memo(report: dict) -> str:
         if paused := report.get("pause"):
             lines.append(f"Round {paused['round']} paused at #{paused['pause_seq']}")
             resume = f"/council resume {report['council_id']} --pause-seq {paused['pause_seq']}"
-            if report["unconfirmed"] and not saved_replies:
+            if retryable and not saved_replies:
                 resume += f" --retry-unknown-at {report['through_seq']}"
             lines.append(resume)
         elif active := report.get("active"):
@@ -3299,8 +3307,11 @@ def format_memo(report: dict) -> str:
                 if timeout := receipt.get("http_read_timeout"):
                     lines.append(f"Retry HTTP read timeout · {timeout}s")
                     command.extend(("--retry-read-timeout", str(timeout)))
-            elif report.get("unconfirmed") and not saved_replies:
-                pending = report["unconfirmed"]
+            elif accepted_openai and retryable:
+                lines.append("Resume retrieves accepted OpenAI replies. Select an unconfirmed request to retry by its number.")
+                command.extend(("--retry-unknown-at", str(report["through_seq"]), "--retry-request", "STARTED_SEQ"))
+            elif retryable and not saved_replies:
+                pending = retryable
                 phase = pending[0].get("phase") if len(pending) == 1 else None
                 if phase and (authorized := phase.get("retry_authorized_at")):
                     lines.append(f"Phase retry authorized at #{authorized} · dispatch pending")
@@ -3846,7 +3857,11 @@ async def council_command(
             review = on_retry_review is not None and tokens == ["resume", context.params["council_id"]]
             report = await resume_options(session=session, review_unknown=review, **context.params)
             if review and report["status"] == "incomplete" and (report.get("unconfirmed") or report.get("authorized_retry")):
-                return on_retry_review(report)
+                if report.get("authorized_retry") or not all(
+                    request.get("openai_response_accepted") for request in report["unconfirmed"]
+                ):
+                    return on_retry_review(report)
+                report = await resume_options(session=session, **context.params)
             return format_memo(report)
         if verb == "review":
             return format_memo(await review_options(session=session, **context.params))

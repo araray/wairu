@@ -500,6 +500,28 @@ def test_terminal_stages_the_saved_timeout_after_authorization():
     assert staged == [f"/council resume {'a' * 32} --retry-unknown-at 6 --retry-request 4 --retry-read-timeout 8"]
 
 
+@pytest.mark.asyncio
+async def test_terminal_recovers_an_accepted_council_response_without_offering_a_retry(monkeypatch):
+    from wairu.cli.commands import council
+
+    calls = []
+
+    async def resume_options(*, review_unknown=False, **options):
+        calls.append((options["council_id"], review_unknown))
+        if review_unknown:
+            return {"status": "incomplete", "unconfirmed": [{"openai_response_accepted": True}]}
+        return {"status": "closed"}
+
+    def retry_review(_report):
+        pytest.fail("An accepted provider reply was offered for replacement")
+
+    monkeypatch.setattr(council, "resume_options", resume_options)
+    monkeypatch.setattr(council, "format_memo", lambda report: report["status"])
+    identifier = "a" * 32
+    assert await council.council_command(SimpleNamespace(), f"resume {identifier}", on_retry_review=retry_review) == "closed"
+    assert calls == [(identifier, True), (identifier, False)]
+
+
 @pytest.mark.parametrize(("source", "drift"), [
     ("picker", "none"), ("picker", "before-preview"), ("picker", "after-preview"),
     ("tasks", "none"), ("tasks", "before-preview"), ("tasks", "sibling-after-preview"), ("tasks", "budget"),

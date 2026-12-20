@@ -37,6 +37,8 @@ class CouncilRetryView(Stack):
         rows = []
 
         def offer(request, through_seq, *, authorized=False, timeout=None):
+            if request.get("openai_response_accepted"):
+                return
             root_sequence = request["started_seq"]
             participant = plain_output(request["seat"] or "facilitator")
             route = plain_output(starts.get(root_sequence, {}).get("requested") or "")

@@ -272,6 +272,173 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
 
 
+COUNCIL_STORED_RESPONSE_ENTRY = """
+import asyncio
+import importlib
+import importlib.util
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+
+from wairu.sessions import council_openai_response
+from wairu.sessions.journal import JournalWriter
+
+root = Path(os.environ['FIXTURE_ROOT'])
+interrupted = os.environ['COUNCIL_INTERRUPTED']
+http = importlib.import_module('httpx2' if importlib.util.find_spec('httpx2') else 'httpx')
+sibling_done = asyncio.Event()
+
+async def transport(_self, request):
+    assert request.url.host == 'api.openai.com'
+    if request.url.path == '/v1/models':
+        return http.Response(200, json={'object': 'list', 'data': []})
+    if request.method == 'GET':
+        assert request.url.path == '/v1/responses/resp_' + interrupted
+        assert dict(request.url.params) == {'stream': 'true', 'starting_after': '0'}
+        model, fixture = interrupted, 'replay.sse'
+    else:
+        assert request.method == 'POST' and request.url.path == '/v1/responses'
+        body = json.loads(request.content)
+        model = body['model']
+        assert body['stream'] is body['background'] is body['store'] is True and not body.get('tools')
+        fixture = 'created.sse' if model == interrupted and os.getenv('FIXTURE_CUT') else model + '.sse'
+    with (root / 'requests.jsonl').open('a') as file:
+        file.write(json.dumps([request.method, model]) + '\\n')
+    if request.method == 'GET' and os.getenv('FIXTURE_UNAVAILABLE'):
+        return http.Response(404, json={'error': {'message': 'Fixture operation unavailable'}})
+    return http.Response(200, headers={'Content-Type': 'text/event-stream'}, text=(root / fixture).read_text())
+
+http.AsyncHTTPTransport.handle_async_request = transport
+if os.getenv('FIXTURE_CUT'):
+    record_checkpoint = council_openai_response.CouncilOpenAIResponse.record
+    async def cut(self, record, checkpoint):
+        await record_checkpoint(self, record, checkpoint)
+        if checkpoint['operation']['response_id'] == 'resp_' + interrupted:
+            try:
+                await asyncio.wait_for(sibling_done.wait(), timeout=20)
+            except TimeoutError:
+                os._exit(77)
+            os._exit(76)
+    council_openai_response.CouncilOpenAIResponse.record = cut
+
+    record_group = JournalWriter.record_group
+    async def settled(self, events, *args, **kwargs):
+        result = await record_group(self, events, *args, **kwargs)
+        if any(kind == 'seat.returned' and body['record']['seat'] == 'peer' for _, kind, body in events):
+            sibling_done.set()
+        return result
+    JournalWriter.record_group = settled
+    record = JournalWriter.record
+    async def settled_single(self, command, kind, body, *args, **kwargs):
+        result = await record(self, command, kind, body, *args, **kwargs)
+        if kind == 'seat.returned' and body['record']['seat'] == 'peer':
+            sibling_done.set()
+        return result
+    JournalWriter.record = settled_single
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+
+
+@pytest.mark.parametrize("scenario", ["voter", "facilitator", "paused-voter"])
+def test_council_resumes_an_accepted_openai_text_reply(tmp_path, scenario):
+    import llmcore
+    import wairu
+
+    from wairu.cli.commands.council import format_memo
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    moderated = scenario == "facilitator"
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    env, profile = configure_responses(tmp_path, "https://api.openai.com")
+    profile.write_text(profile.read_text().replace('responses_api="auto"', 'responses_api="always"').replace(
+        "[wairu.protocol]", "[wairu.protocol]\nrecover_openai_stored_responses=true",
+    ))
+    env["PYTHONPATH"] = os.pathsep.join(str(Path(package.__file__).resolve().parents[1]) for package in (wairu, llmcore))
+    lead, peer, moderator = MODEL, "gpt-6-sol", "gpt-5"
+    interrupted = moderator if moderated else lead
+    env.update(FIXTURE_ROOT=str(tmp_path), COUNCIL_INTERRUPTED=interrupted)
+    ballot = {"choice": "A", "rationale": "Original ballot", "strongest_objection": "Check the scope",
+              "verification": "Run the original check"}
+    for model, answer in ((lead, ballot), (peer, {**ballot, "choice": "B"}), (moderator, {"challenges": []})):
+        _, wire = responses_completion({"stream": True, "model": model}, json.dumps(answer))
+        wire = wire.replace("resp_fixture", f"resp_{model}")
+        (tmp_path / f"{model}.sse").write_text(wire)
+        if model == interrupted:
+            opening, remainder = wire.split("\n\n", 1)
+            (tmp_path / "created.sse").write_text(opening + "\n\n")
+            (tmp_path / "replay.sse").write_text(remainder)
+    entry = Path(sys.executable).with_name("wairu")
+    base = ["-B", "-c", COUNCIL_STORED_RESPONSE_ENTRY, str(entry), "--config", str(profile), "council"]
+
+    def cli(*args, expected=0, **stage):
+        code, timed_out, output, error = replacement.invoke(sys.executable, [*base, *args], {**env, **stage}, workspace, 45)
+        assert not timed_out and code in (expected if isinstance(expected, tuple) else (expected,)), (
+            code, output.decode(), error.decode(),
+        )
+        return output, error
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    if not moderated:
+        RouteScheduler(journal, str(workspace)).set_route_limit("openai", lead, 1)
+    options = ["--facilitator", f"openai:{moderator}", "--max-rounds", "2"] if moderated else ["--max-rounds", "1"]
+    cli("run", "--question", "Which change should ship?", "--option", "A", "--option", "B",
+        "--seat", f"lead=openai:{lead}", "--seat", f"peer=openai:{peer}", "--record", "--prompt-ballots",
+        *options, expected=76, FIXTURE_CUT="1")
+    [council] = journal.streams(str(workspace), "council")
+    council_id = council["id"]
+    report = json.loads(cli("show", council_id)[0])
+    [pending] = report["unconfirmed"]
+    assert pending["openai_response_accepted"] is True
+    assert pending["role"] == ("facilitator" if moderated else "seat")
+    assert f"resp_{interrupted}" not in json.dumps(report)
+    assert "OpenAI accepted" in format_memo(report) and "--retry-unknown-at" not in format_memo(report)
+    with journal.transaction() as db:
+        [saved] = db.execute("SELECT checkpoint FROM council_openai_response_checkpoints WHERE start_seq=?",
+                             (pending["started_seq"],))
+        checkpoint = json.loads(saved["checkpoint"])["response"]
+        assert checkpoint.keys() == {"version", "target", "operation", "scheduled"}
+        assert checkpoint["scheduled"] is not moderated
+        assert "Which change should ship?" not in saved["checkpoint"]
+
+    resume = ("resume", council_id)
+    _, error = cli(*resume, "--retry-unknown-at", str(report["through_seq"]), "--retry-request",
+                   str(pending["started_seq"]), expected=(1, 2))
+    assert b"Resume the accepted OpenAI Council response" in error
+    _, error = cli(*resume, expected=(1, 2), FIXTURE_UNAVAILABLE="1")
+    assert b"OpenAI accepted the Council request" in error
+    assert json.loads(cli("show", council_id)[0])["unconfirmed"] == [pending]
+
+    if scenario == "paused-voter":
+        active = report["active"]
+        cli("pause", council_id, "--round", str(active["round"]), "--revision", str(active["brief_revision"]),
+            "--seal", str(active["seal_seq"]))
+        paused = json.loads(cli("show", council_id)[0])
+        assert paused["status"] == "paused" and paused["unconfirmed"] == [pending]
+        assert "--retry-unknown-at" not in format_memo(paused)
+        resume += ("--pause-seq", str(paused["pause"]["pause_seq"]))
+
+    profile.write_text(profile.read_text().replace("recover_openai_stored_responses=true", "recover_openai_stored_responses=false"))
+    result = json.loads(cli(*resume)[0])
+    assert json.loads(cli("show", council_id)[0]) == result
+    recovered = result["rounds"][1]["facilitation"] if moderated else result["seats"][0]
+    assert recovered["completion_recovered"] is True and recovered["attempt"] == 1
+    assert recovered["usage"]["token_source"] == "provider" and recovered["usage"]["total_tokens"] == 25
+    assert recovered["status"] == ("published" if moderated else "voted")
+    if not moderated:
+        assert recovered["ballot"]["rationale"] == "Original ballot"
+    calls = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    assert [call for call in calls if call[0] == "GET"] == [["GET", interrupted]] * 2
+    assert sorted(call[1] for call in calls if call[0] == "POST") == sorted(
+        [lead, peer, moderator, lead, peer] if moderated else [lead, peer]
+    )
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM council_openai_response_checkpoints").fetchone()[0] == 0
+    assert not list((tmp_path / "sessions").rglob("*.json"))
+
+
 @pytest.mark.parametrize("step", [0, 1])
 def test_resume_accepted_responses_without_a_second_generation(tmp_path, step):
     """Kill the CLI after checkpointing a proposal or its native feedback reply."""

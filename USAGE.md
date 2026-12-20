@@ -8837,8 +8837,15 @@ exits with code 1. The round stays open. Restore the listed providers and
 resume the same ID to collect the outstanding ballots. AVUI shows the
 deferred seats in the incomplete memo.
 
-If `wairu council show ID` lists an unconfirmed request, use its
-`started_seq` and the report's `through_seq` to retry that one request.
+For a standalone recorded Lite Council on official OpenAI Responses SDK
+routes, set `recover_openai_stored_responses = true` under `[wairu.protocol]`
+before opening it. This opts eligible requests into provider-side storage.
+If `wairu council show ID` says OpenAI accepted a request, use plain
+`wairu council resume ID` to retrieve the original ballot or facilitator
+reply. A paused Council also requires its `--pause-seq`.
+
+For a request whose outcome remains unknown, use its `started_seq` and the
+report's `through_seq` to authorize a fresh attempt for that request.
 
 ```sh
 wairu council resume ID --retry-unknown-at THROUGH_SEQ --retry-request STARTED_SEQ

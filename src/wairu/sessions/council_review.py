@@ -865,6 +865,8 @@ class CouncilReview:
 
     async def resolve_pause(self, writer, request):
         """Consume an observed pause under the coordinator lease."""
+        from wairu.sessions.council_openai_response import stored_council_requests
+
         self.require_owner(writer.parent)
         if "private_council" in self.opened and request["action"] == "redirect":
             raise ValueError("A private Council uses its original question and evidence")
@@ -922,15 +924,22 @@ class CouncilReview:
         if retry is None and action == "continue":
             await self.recover_queued(writer)
             pending = self.unconfirmed()
-        if pending and retry is None:
+        accepted = (await asyncio.to_thread(stored_council_requests, self)).keys()
+        resumable = [item for item in pending if item["started_seq"] in accepted]
+        if resumable and action == "redirect":
+            raise ValueError("Continue the paused Council to recover its accepted OpenAI replies before changing the brief")
+        retryable = [item for item in pending if item["started_seq"] not in accepted]
+        if retryable and retry is None:
             raise ValueError("A council request is unconfirmed. Use --retry-unknown-at with the current journal cursor.")
-        if retry is not None and (retry != writer.tail or not pending):
+        if retry is not None and not retryable and resumable:
+            raise ValueError("Continue without --retry-unknown-at to recover the accepted OpenAI Council response")
+        if retry is not None and (retry != writer.tail or not retryable):
             raise ValueError("Stale retry cursor or no unconfirmed requests")
         if action == "redirect":
             if request["question"] == self.active_question():
                 raise ValueError("A redirect must change the question")
             boundary["brief_revision"] += 1
-        body = {**boundary, "request": request, "requests": pending}
+        body = {**boundary, "request": request, "requests": retryable}
         if request.get("reuse_late_ballots"):
             if action != "continue" or self.knowledge == "latest":
                 raise ValueError("Reuse requires the same brief and independent or previous-round voting")
@@ -1073,6 +1082,13 @@ class CouncilReview:
             "unconfirmed": self.unconfirmed(),
             "events": self.events,
         }
+        if report["unconfirmed"] and self.opened.get("recover_openai_stored_responses"):
+            from wairu.sessions.council_openai_response import stored_council_requests
+
+            accepted = stored_council_requests(self)
+            for item in report["unconfirmed"]:
+                if item["started_seq"] in accepted:
+                    item["openai_response_accepted"] = True
         if waiting := self.waiting_for_budget(report["unconfirmed"]):
             report["budget_waiting"] = waiting
             starts = {entry["started_seq"] for entry in waiting}
