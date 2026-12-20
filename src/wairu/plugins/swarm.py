@@ -2681,7 +2681,10 @@ class LocalSwarm:
                     if nested_limit:
                         nested["nested_reviewers"] = nested_limit
                         if nested_worker_system:
+                            from wairu.sessions.swarm_nested import NESTED_WORKER_GUIDANCE_VERSION
+
                             nested["nested_worker_system"] = nested_worker_system
+                            nested["nested_worker_guidance"] = NESTED_WORKER_GUIDANCE_VERSION
                     if nested_parent:
                         nested["nested_system"] = _delegated_system
                         if _delegating_worker.nested_depth is not None:

@@ -16,6 +16,7 @@ MAX_NESTED_DEPTH = 3
 NESTED_COMPACTION_VERSION = 1
 NESTED_PEER_VERSION = 1
 NESTED_WAKE_VERSION = 1
+NESTED_WORKER_GUIDANCE_VERSION = 1
 
 
 def validate_nested_limit(value):
@@ -59,6 +60,11 @@ def nested_binding(opened):
         if not grant or "root_batch" in effect or not isinstance(system, str) or not system.strip():
             raise ValueError("Nested worker guidance needs a root reviewer grant and rendered instructions")
         inherited["nested_worker_system"] = system
+    if "nested_worker_guidance" in opened:
+        version = opened["nested_worker_guidance"]
+        if type(version) is not int or version != NESTED_WORKER_GUIDANCE_VERSION or "nested_worker_system" not in inherited:
+            raise ValueError("Invalid nested worker guidance version")
+        inherited["nested_worker_guidance"] = version
     if "nested_compaction" in opened:
         version = opened["nested_compaction"]
         if (type(version) is not int or version != NESTED_COMPACTION_VERSION
@@ -106,7 +112,7 @@ def has_nested_worker_guidance(receipt, root):
     """Distinguish system prompts pinned by the root from legacy launch defaults."""
     with receipt.journal.transaction() as db:
         opening = _batch_manifest(db, receipt, root)
-    return opening is not None and "nested_worker_system" in opening
+    return opening is not None and opening.get("nested_worker_guidance") == NESTED_WORKER_GUIDANCE_VERSION
 
 
 def require_live_wake_root(db, journal, workspace, parent, root):
