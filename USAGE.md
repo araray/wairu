@@ -15973,6 +15973,12 @@ exact verifier. Individual approvals belong to their own turn. The
 opening identifies the source turn and verifier receipt. A normal
 `--resume-turn` reopens the new repair if it is interrupted.
 
+Use `--focus` after a repeated failure to narrow the repair to one
+previously edited file. For complete pytest reports with the same
+recorded failed cases, a change confined to the elapsed time in the
+terminal summary counts as the same failure. The plan reports that basis
+as `pytest_elapsed_only`. The saved verifier output remains available.
+
 Post-edit verification runs the exact required verifier after a settled
 edit while there is still time to correct it. Focused repair enables
 this by default with at least five tool rounds, including its opening

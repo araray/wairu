@@ -518,6 +518,33 @@ def test_scheduled_verifier_takes_precedence_over_a_focused_correction():
     assert focused_correction_editor(turn, 4) is None
 
 
+@pytest.mark.parametrize("colored", [False, True])
+def test_focused_repair_compares_complete_pytest_failures_without_elapsed_time(colored):
+    from wairu.sessions.repair_focus import repeated_failure_basis
+
+    node = "test_quote.py::test_discount"
+    header = "====== short test summary info ======\n"
+    def failure(elapsed, *, assertion="assert 34 == 30", stderr="", cases=True):
+        summary = f"1 failed, 1 passed in {elapsed}"
+        if colored:
+            summary = f"\x1b[31m{summary}\x1b[0m"
+        return {"tool_name": "run_command", "success": True, "result": {
+            "returncode": 1, "timed_out": False, "stderr": stderr,
+            "stdout": f"E    {assertion}\n{header}FAILED {node} - {assertion}\n{summary}\n",
+            **({"pytest_failed_cases": [node]} if cases else {}),
+        }}
+
+    prior = failure("0.03s")
+    assert repeated_failure_basis(prior, prior) == "exact"
+    assert repeated_failure_basis(failure("61.51s (0:01:01)"), prior) == "pytest_elapsed_only"
+    assert repeated_failure_basis(failure("0.21s", assertion="assert 35 == 30"), prior) is None
+    assert repeated_failure_basis(failure("0.21s", stderr="Different diagnostic\n"), prior) is None
+    assert repeated_failure_basis(failure("0.21s", cases=False), prior) is None
+    incomplete = failure("0.21s")
+    incomplete["result"]["output_artifacts"] = {"stdout": {"retained_bytes": 4}}
+    assert repeated_failure_basis(incomplete, prior) is None
+
+
 @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
 def test_focused_correction_reconstructs_only_revision_verified_source(ending):
     from wairu.plugins.text_edits import byte_revision

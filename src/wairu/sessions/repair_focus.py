@@ -81,9 +81,10 @@ def valid_repair_focus(focus):
     from wairu.sessions.repair_callers import valid_caller_revisions
 
     fields = {"path", "editor", "edit_result_at"}
-    return (isinstance(focus, dict) and fields <= focus.keys() <= fields | {"read_first", "caller_revisions"}
+    return (isinstance(focus, dict) and fields <= focus.keys() <= fields | {"read_first", "caller_revisions", "failure_comparison"}
             and ("read_first" not in focus or focus["read_first"] is True)
             and ("caller_revisions" not in focus or (focus.get("read_first") and valid_caller_revisions(focus["caller_revisions"])))
+            and ("failure_comparison" not in focus or focus["failure_comparison"] == "pytest_elapsed_only")
             and valid_edit_paths([focus["path"]]) and focus["editor"] in _EDITORS
             and type(focus["edit_result_at"]) is int and 0 < focus["edit_result_at"] < 2**63)
 
@@ -98,11 +99,36 @@ def _failed_output(envelope):
     return None
 
 
+def repeated_failure_basis(envelope, prior):
+    """Compare complete native failures without treating pytest timing as behavior."""
+    from wairu.sessions.pytest_output import stable_pytest_failure_output
+    from wairu.sessions.repair_progress import pytest_observation
+
+    current = _failed_output(envelope)
+    previous = _failed_output(prior) if prior is not None else None
+    if not current or not previous:
+        return None
+    if current == previous:
+        return "exact"
+    if current[0] != 1 or previous[0] != 1:
+        return None
+    observed = pytest_observation(envelope, include_cases=True)
+    if not observed or not observed.get("failed_cases") or observed != pytest_observation(prior, include_cases=True):
+        return None
+    for new, old in zip(current[1], previous[1], strict=True):
+        if new == old:
+            continue
+        stable = stable_pytest_failure_output(new)
+        if stable is None or stable != stable_pytest_failure_output(old):
+            return None
+    return "pytest_elapsed_only"
+
+
 def repair_focus(turn, source, envelope, prior, scope):
     """Use equal saved diagnostics and the latest proven postimage of one file."""
-    if (prior is None or not {_READ, _CHECK} <= set(scope)
+    if (not {_READ, _CHECK} <= set(scope)
             or turn.opened.get("required_check_tail_lines") is not None
-            or (failure := _failed_output(envelope)) is None or failure != _failed_output(prior)):
+            or not (basis := repeated_failure_basis(envelope, prior))):
         return None
     root = Path(turn.workspace)
     edits = {}
@@ -126,7 +152,8 @@ def repair_focus(turn, source, envelope, prior, scope):
     editor = next((name for name in _EDITORS if name in scope and name in allowed), None)
     if editor is None or observe_edit_images(edits)[0]["state"] != "after":
         return None
-    return {"path": path, "editor": editor, "edit_result_at": edits[path][1], "read_first": True}
+    return {"path": path, "editor": editor, "edit_result_at": edits[path][1], "read_first": True,
+            **({"failure_comparison": basis} if basis != "exact" else {})}
 
 
 def focused_definition(tool, focus):

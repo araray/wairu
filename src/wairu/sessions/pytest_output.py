@@ -17,14 +17,16 @@ _ARTIFACT_ID = re.compile(r"[a-f0-9]{32}\Z")
 _SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ITEM = r"[0-9]{1,7} (?:passed|failed|errors?|skipped|warnings?|deselected|xfailed|xpassed|reruns?)"
-_TOTAL = re.compile(rf"(?P<items>{_ITEM}(?:, {_ITEM})*) in [0-9]+(?:\.[0-9]+)?s(?: \([0-9:.]+\))?\Z")
+_DURATION = r"[0-9]+(?:\.[0-9]+)?s(?: \([0-9:.]+\))?"
+_TOTAL = re.compile(rf"(?P<items>{_ITEM}(?:, {_ITEM})*) in {_DURATION}\Z")
+_FAILURE_END = re.compile(rf"(?m)^[ =\t]*{_ITEM}(?:, {_ITEM})* in (?P<duration>{_DURATION})[ =\t\r\n]*\Z")
 _COLLECTION_END = re.compile(
     rf"(?m)^!+ Interrupted: [1-9][0-9]{{0,6}} errors? during collection !+[ \t]*\r?\n"
-    rf"[ =\t]*{_ITEM}(?:, {_ITEM})* in (?P<duration>[0-9]+(?:\.[0-9]+)?s(?: \([0-9:.]+\))?)"
+    rf"[ =\t]*{_ITEM}(?:, {_ITEM})* in (?P<duration>{_DURATION})"
     rf"[ =\t\r\n]*\Z",
 )
 _NO_TESTS_END = re.compile(
-    r"(?m)^[ =\t]*no tests ran in (?P<duration>[0-9]+(?:\.[0-9]+)?s(?: \([0-9:.]+\))?)"
+    rf"(?m)^[ =\t]*no tests ran in (?P<duration>{_DURATION})"
     r"[ =\t\r\n]*\Z",
 )
 _MISSING_TARGET = re.compile(r"(?m)^ERROR: file or directory not found: (?P<target>[^\r\n]{1,200})[ \t\r\n]*\Z")
@@ -157,6 +159,20 @@ def stable_pytest_collection_output(output: str) -> str | None:
     if match := _COLLECTION_END.search(output, offset):
         start, end = match.span("duration")
         return output[:start] + _ELAPSED + output[end:]
+    return None
+
+
+def stable_pytest_failure_output(output: str) -> str | None:
+    """Replace the terminal elapsed time and preserve the failure body verbatim."""
+    counts = pytest_summary_counts(output)
+    if not counts.get("failed") or not counts.keys() <= {"passed", "failed"}:
+        return None
+    terminal = output.rstrip(" \t\r\n")
+    line = terminal.rpartition("\n")[2]
+    if (match := _FAILURE_END.fullmatch(_ANSI.sub("", line))) and line.count(match["duration"]) == 1:
+        elapsed = match["duration"]
+        start = len(terminal) - len(line) + line.index(elapsed)
+        return output[:start] + _ELAPSED + output[start + len(elapsed):]
     return None
 
 
