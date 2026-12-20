@@ -5077,6 +5077,12 @@ class ToolDispatcher:
             if saved:
                 response_text = self._activate_saved_reply(recovered)
             elif cached is None:
+                if read_edit and read_edit["step"] == _round and not await asyncio.to_thread(
+                    matches_mutation_revision, Path(receipts.workspace) / read_edit["path"], read_edit["revision"],
+                ):
+                    raise UnsettledTurn(
+                        "read_recovery_source_changed", f"The source changed after the recorded read of {read_edit['path']}.",
+                    )
                 if worker_turn and not await worker_turn.verify_workflow_review_before_dispatch():
                     return ToolTurnResult(
                         response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=tools_executed,

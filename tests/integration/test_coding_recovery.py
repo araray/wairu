@@ -761,9 +761,6 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 name, call_id = "patch_file", "apply-focus"
                 args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2", "expected_revision": pinned}
             elif "apply-focus" in ids:
-                if (workspace / "changed-focus").exists():
-                    assert any("stale" in row.content.lower() for row in feedback if row.tool_call_id == "apply-focus")
-                    return {"message": {"role": "assistant", "content": "The recorded source revision changed."}}
                 name, call_id = "run_command", "verify-focus"
                 args = {"command": shlex.join([sys.executable, "verify.py"])}
             else:
@@ -2821,7 +2818,6 @@ def test_repeated_reads_pin_one_exact_edit_on_a_recorded_turn(workspace, enabled
         assert turn.read_edit_recovery["revision"] == byte_revision(b"value = 1\n")
         assert turn.read_edit_recovery["step"] == 2
     if changed:
-        (workspace / "changed-focus").touch()
         (workspace / "answer.py").write_text("value = 1\n# operator edit\n")
     profile.write_text(base + f"focus_required_edit_after_repeated_reads = {str(not enabled).lower()}\n")
     resume = ["--resume-turn", turn.id]
@@ -2829,9 +2825,13 @@ def test_repeated_reads_pin_one_exact_edit_on_a_recorded_turn(workspace, enabled
     turn.load()
     handlers = (workspace / "handlers").read_text().splitlines()
     if changed:
-        assert code != 0 and result["required_edits"]["missing"] == ["answer.py"], (result, error)
+        assert code != 0 and result["state"] == "read_recovery_source_changed", (result, error)
         assert (workspace / "answer.py").read_text() == "value = 1\n# operator edit\n"
-        assert "run_command" not in handlers and not (workspace / "checks").exists()
+        assert handlers == ["read_file_lines"] * 2 and not (workspace / "checks").exists()
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+        (workspace / "answer.py").write_text("value = 1\n")
+        code, result, error = run_host(workspace, resume)
+        assert code == 0 and result["required_check"]["status"] == "passed", (result, error)
     elif enabled:
         assert code == 0 and result["required_check"]["status"] == "passed", (result, error)
         assert turn.status()["read_edit_recovery"] == turn.read_edit_recovery
