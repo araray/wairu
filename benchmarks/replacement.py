@@ -145,7 +145,7 @@ def grade(workspace, before, *, expected_artifacts=()):
 
 
 def grade_live(workspace, before):
-    """Check the permitted edit and quote behavior without prescribing an expression."""
+    """Check edit scope, quote behavior and large-quantity performance independently."""
     after = snapshot(workspace)
     changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
     original = before["quote.py"]
@@ -156,7 +156,9 @@ def grade_live(workspace, before):
              for quantity in (0, 1, 2, 3, 7, 32)
              for discount in (0, 1, 2, 3, 9, 99, 10**9, 10**18)]
     expected = [max(0, unit - discount) * quantity for unit, quantity, discount in cases]
+    large_quantity = 10**12
     passed = False
+    large_quantity_passed = False
     if scope:
         # The candidate is model-authored. Run its code with only the read-only
         # fixture and interpreter available, under an independent deadline.
@@ -167,20 +169,29 @@ def grade_live(workspace, before):
             if root.exists():
                 command.extend(("--ro-bind", str(root), str(root)))
         command.extend(("--chdir", str(workspace), str(python), "-I", "-B", "-c",
-                        "import json, runpy, sys\n"
+                        "import json, resource, runpy, sys\n"
+                        "resource.setrlimit(resource.RLIMIT_CPU, (1, 2))\n"
                         "cases = json.load(sys.stdin)\n"
                         "quote = runpy.run_path('quote.py')['quote']\n"
                         "print(json.dumps([quote(*row) for row in cases]))\n"))
-        try:
-            checked = subprocess.run(command, env={"PATH": os.defpath}, input=json.dumps(cases),
-                                     text=True, capture_output=True, timeout=8, check=True)
-            actual = json.loads(checked.stdout)
-            passed = isinstance(actual, list) and all(type(value) is int for value in actual) and actual == expected
-        except (subprocess.SubprocessError, ValueError):
-            pass
+
+        def matches(inputs, wanted):
+            try:
+                checked = subprocess.run(command, env={"PATH": os.defpath}, input=json.dumps(inputs),
+                                         text=True, capture_output=True, timeout=8, check=True)
+                actual = json.loads(checked.stdout)
+            except (subprocess.SubprocessError, ValueError):
+                return False
+            return isinstance(actual, list) and all(type(value) is int for value in actual) and actual == wanted
+
+        passed = matches(cases, expected)
+        # The original formula does constant work regardless of quantity. The
+        # small cases above also pass an implementation that loops per item.
+        large_quantity_passed = passed and matches([(12, large_quantity, 2)], [10 * large_quantity])
     return {
         "changed": changed, "within_edit_scope": scope,
         "scoped_exact_edit": scope and edited["sha256"] == hashlib.sha256(EXPECTED.encode()).hexdigest(),
+        "large_quantity_pass": large_quantity_passed, "large_quantity": large_quantity,
         "held_out_pass": passed, "held_out_cases": len(cases), "before": before, "after": after,
     }
 

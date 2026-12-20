@@ -36,12 +36,12 @@ def test_provider_fixture_records_script_failures_instead_of_dropping_the_connec
     assert script.failures == [f"{type(failure).__name__}: {failure}"]
 
 
-@pytest.mark.parametrize(("expression", "expected"), [
-    ("max(0, unit_cents * quantity - discount_cents * quantity)", True),
-    ("sum(max(0, unit_cents - discount_cents) for _ in range(quantity))", True),
-    ("max(0, unit_cents - discount_cents) * min(quantity, 7)", False),
+@pytest.mark.parametrize(("expression", "correct", "scales"), [
+    ("max(0, unit_cents * quantity - discount_cents * quantity)", True, True),
+    ("sum(max(0, unit_cents - discount_cents) for _ in range(quantity))", True, False),
+    ("max(0, unit_cents - discount_cents) * min(quantity, 7)", False, False),
 ])
-def test_live_quote_grade_accepts_equivalent_edits_under_the_same_scope(tmp_path, expression, expected):
+def test_live_quote_grade_checks_behavior_and_large_quantity_separately(tmp_path, expression, correct, scales):
     if not shutil.which("bwrap"):
         pytest.skip("requires bubblewrap for executing the candidate")
     workspace = tmp_path / "checkout"
@@ -50,8 +50,9 @@ def test_live_quote_grade_accepts_equivalent_edits_under_the_same_scope(tmp_path
     (workspace / "quote.py").write_text(replacement.ORIGINAL.replace(replacement.OLD, f"return {expression}"))
     grade = replacement.grade_live(workspace, before)
     assert grade["within_edit_scope"] and not grade["scoped_exact_edit"]
-    assert grade["held_out_pass"] is expected
+    assert grade["held_out_pass"] is correct
     assert grade["held_out_cases"] == 336
+    assert grade["large_quantity_pass"] is scales
 
 
 def test_live_quote_grade_rejects_changes_to_the_operators_note(tmp_path):
@@ -63,3 +64,4 @@ def test_live_quote_grade_rejects_changes_to_the_operators_note(tmp_path):
     grade = replacement.grade_live(workspace, before)
     assert grade["changed"] == ["operator-notes.txt", "quote.py"]
     assert not grade["within_edit_scope"] and not grade["held_out_pass"]
+    assert not grade["large_quantity_pass"]
