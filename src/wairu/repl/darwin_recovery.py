@@ -203,6 +203,10 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
     if scope is None or source is None or source.recorded_scope() != scope:
         return None
     if definitions := source.get_tool_definitions():
+        if handler_options.get("swarm") is not None and getattr(session, "_rune_catalog", None) is not None:
+            # Workers can enumerate the same source during execution.
+            # Bind its catalog policy before the handler snapshots it.
+            definitions = session._rune_catalog.sync(source.name, definitions)
         [definition] = definitions
         return _register_repl_tool(session, manager, definition, **handler_options)
     return None
