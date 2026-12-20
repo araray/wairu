@@ -521,8 +521,18 @@ async def start_recorded_darwin(
             council_scope = await asyncio.to_thread(admit_private_council_scope, session, source)
         swarm = getattr(session, "_swarm", None)
         swarm_scope = await asyncio.to_thread(swarm.admit_recorded_scope) if swarm is not None else None
-        if darwin_findings and darwin_findings.get("from_swarm") and not (swarm_scope or {}).get("require_reads"):
-            raise ValueError("Enable checked Swarm reads with /swarm on --require-reads before running a Swarm review.")
+        if darwin_findings and darwin_findings.get("from_swarm"):
+            from wairu.sessions.darwin_findings import nested_swarm_findings_enabled
+
+            direct = (swarm_scope or {}).get("require_reads")
+            nested = nested_swarm_findings_enabled(swarm_scope or {})
+            if not (direct or nested):
+                raise ValueError("Enable checked Swarm reads with /swarm on --require-reads or a guarded "
+                                 "--require-nested-reads grant before running a Swarm review.")
+            if nested:
+                darwin_findings = {**darwin_findings, "from_nested_swarm": True}
+                if not direct:
+                    darwin_findings.pop("target_missing", None)
         if swarm_only_review:
             allowed = getattr(session._active_persona, "tool_allow", None)
             if allowed is not None and "agent_swarm" not in allowed:

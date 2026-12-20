@@ -758,29 +758,34 @@ def recorded_swarm_tail(journal, workspace, parent, effect, *, after=None):
 
 def recorded_swarm_result(journal, workspace, parent, effect):
     """Return an exact sealed result, an open batch, or an unused admission slot."""
-    batch = effect["batch"]
     with journal.transaction() as db:
         db.execute("BEGIN")
-        if _recorded_swarm_tail(db, workspace, parent, effect) is None:
-            return False, None
-        close = db.execute(
-            """SELECT body FROM events WHERE stream=? AND kind='batch.closed'
-               AND json_type(body,'$.coding_result') IS NOT NULL ORDER BY seq LIMIT 1""", (batch,),
-        ).fetchone()
-        if close is None:
-            return True, None
-        body = json.loads(close["body"])
-        result = body["coding_result"]
-        if (not isinstance(result, dict) or result.get("batch_id") != batch
-            or result.get("generation") != body["generation"] or type(result.get("ok")) is not bool):
-            raise ValueError("Invalid sealed recorded swarm result")
-        opened = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (batch,)).fetchone()
-        if json.loads(opened["body"]).get("member_memory"):
-            from wairu.sessions.swarm_memory import owner_swarm_feedback
+        return recorded_swarm_result_in(db, workspace, parent, effect)
 
-            if result != owner_swarm_feedback(result):
-                raise ValueError("The saved parent result exposes an owner-only Swarm.")
-        return True, result
+
+def recorded_swarm_result_in(db, workspace, parent, effect):
+    """Resolve the sealed result in an existing journal snapshot."""
+    batch = effect["batch"]
+    if _recorded_swarm_tail(db, workspace, parent, effect) is None:
+        return False, None
+    close = db.execute(
+        """SELECT body FROM events WHERE stream=? AND kind='batch.closed'
+           AND json_type(body,'$.coding_result') IS NOT NULL ORDER BY seq LIMIT 1""", (batch,),
+    ).fetchone()
+    if close is None:
+        return True, None
+    body = json.loads(close["body"])
+    result = body["coding_result"]
+    if (not isinstance(result, dict) or result.get("batch_id") != batch
+        or result.get("generation") != body["generation"] or type(result.get("ok")) is not bool):
+        raise ValueError("Invalid sealed recorded swarm result")
+    opened = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (batch,)).fetchone()
+    if json.loads(opened["body"]).get("member_memory"):
+        from wairu.sessions.swarm_memory import owner_swarm_feedback
+
+        if result != owner_swarm_feedback(result):
+            raise ValueError("The saved parent result exposes an owner-only Swarm.")
+    return True, result
 
 
 def darwin_swarm_result(recording, receipt):

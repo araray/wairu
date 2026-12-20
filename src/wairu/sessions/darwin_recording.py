@@ -751,7 +751,7 @@ class DarwinRecording:
                 if self.writer.category != INTERACTIVE_DARWIN_RECORDING:
                     raise ValueError("Dialogue lookup requires a recorded interactive Darwin turn.")
                 DialogueLookupPolicy.from_record(body["dialogue_lookup"])
-            from wairu.sessions.darwin_findings import DARWIN_FINDINGS, DarwinFindings
+            from wairu.sessions.darwin_findings import DARWIN_FINDINGS, DarwinFindings, nested_swarm_findings_enabled
 
             if (DARWIN_FINDINGS in body) != bool(body["version"] & _DARWIN_FINDINGS_OFFSET):
                 raise ValueError("Darwin findings require their recorded opening format.")
@@ -762,7 +762,11 @@ class DarwinRecording:
                 if interactive and (body.get("editor_buffer_guard") or "response_contract" in body):
                     raise ValueError("Interactive Darwin findings require a terminal text turn without a response schema.")
                 self.findings = DarwinFindings(self, body[DARWIN_FINDINGS], read_limit)
-                if self.findings.from_swarm and not (body.get("swarm_scope") or {}).get("require_reads"):
+                scope = body.get("swarm_scope") or {}
+                if self.findings.from_nested_swarm and not nested_swarm_findings_enabled(scope):
+                    raise ValueError("Nested worker findings require a recorded checked delegation grant.")
+                if (self.findings.from_swarm and not scope.get("require_reads")
+                        and (not self.findings.from_nested_swarm or self.findings.target_missing)):
                     raise ValueError("Worker findings require checked Swarm reads in the recorded opening.")
             self.opening = body
         elif self.opening and self.pending:

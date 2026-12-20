@@ -347,9 +347,18 @@ async def run_headless_darwin_turn(
 
         initial_context = "\n\n".join(filter(None, (initial_context, required_findings_prompt(findings.manifest))))
         if findings.from_swarm:
+            lead_instruction = ("\n\nWhen delegating these findings through agent_swarm, include the needed paths and "
+                                "line ranges in member_required_reads. ")
+            if not findings.from_nested_swarm or (recording.opening.get("swarm_scope") or {}).get("require_reads"):
+                initial_context += lead_instruction
+            if findings.from_nested_swarm:
+                initial_context += (
+                    "\n\nFor nested findings, give leads the needed paths and line ranges. Tell them to call delegate_review "
+                    "with member_required_reads and member_required_findings. A nested child must return a verified "
+                    "quotation for a source line to reach the final findings. "
+                )
             initial_context += (
-                "\n\nWhen delegating these findings through agent_swarm, include the needed paths and line ranges "
-                "in member_required_reads. Cite exact lines from required_findings_swarm_source_excerpts by range "
+                "Cite exact lines from required_findings_swarm_source_excerpts by range "
                 "and line, as you would cite a numbered read. Once those lines cover the checks, report the findings."
             )
         if findings.synthesize_when_covered:

@@ -29,14 +29,23 @@ FINDINGS_DECISION_PHASES = frozenset({"think", "think.activity", "think_activity
 DEFAULT_FINDINGS_READ_BYTES = 16_384
 
 
+def nested_swarm_findings_enabled(scope):
+    return bool(scope.get("nested_reviewers") and scope.get("nested_read_policy") == "required"
+                and scope.get("nested_findings_policy"))
+
+
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
-    optional = {"from_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches", "target_missing"}
+    optional = {"from_swarm", "from_nested_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches",
+                "target_missing"}
     if (not isinstance(contract, dict) or contract.keys() - optional != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
             or not valid_findings_excerpt_bytes(contract["synthesis_bytes"])
             or ("from_swarm" in contract and (contract["from_swarm"] is not True or not contract["synthesis_bytes"]))
+            or ("from_nested_swarm" in contract and (
+                contract["from_nested_swarm"] is not True or contract.get("from_swarm") is not True
+            ))
             or ("swarm_only" in contract and (contract["swarm_only"] is not True or contract.get("from_swarm") is not True))
             or ("include_partial_batches" in contract and (
                 contract["include_partial_batches"] is not True or contract.get("from_swarm") is not True
@@ -109,6 +118,7 @@ class DarwinFindings:
         self.repair_limit = contract["repairs"]
         self.synthesis_bytes = contract["synthesis_bytes"]
         self.from_swarm = contract.get("from_swarm", False)
+        self.from_nested_swarm = contract.get("from_nested_swarm", False)
         self.swarm_only = contract.get("swarm_only", False)
         self.synthesize_when_covered = contract.get("synthesize_when_covered", False)
         self.include_partial_batches = contract.get("include_partial_batches", False)
@@ -136,6 +146,7 @@ class DarwinFindings:
         if batch not in self._swarm_cache:
             self._swarm_cache[batch] = verified_swarm_finding_rows(
                 self.recording, self._swarm_effects[batch], self.ranges, join_fragments=self.join_fragments,
+                nested=self.from_nested_swarm,
             )
         return self._swarm_cache[batch]
 

@@ -2422,6 +2422,14 @@ Set `nested_findings_allow_prose = false` to require the report to
 start without introductory text. The lead only receives the checked
 report projection in either mode.
 
+In a recorded Darwin terminal, `/findings run MANIFEST --swarm-only -- PROMPT`
+can verify its final answer using checked child quotations from a
+guarded `--require-nested-reads` Swarm. Ask the lead to name the ranges
+and finding checks in `delegate_review`. Wairu checks the sealed child
+result and its original read receipts, then sends only cited lines
+within the final findings manifest into Darwin's decision context.
+The journal keeps the original child and source receipts for replay.
+
 For checked workspace reviews, the numbered reader fills a missing
 `limit` from the assigned range that covers the requested offset. If
 the worker also omits `offset`, it starts at the earliest assigned
