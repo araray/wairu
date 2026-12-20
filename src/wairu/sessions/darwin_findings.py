@@ -12,7 +12,7 @@ from wairu.sessions.darwin_read_observation import SOURCE_READERS, DarwinReadObs
 from wairu.sessions.findings_source_guidance import joined_finding_line
 from wairu.sessions.journal import contract_bytes
 from wairu.sessions.swarm_evidence import ranges_within, validate_foreground_reads, validate_nested_read_targets
-from wairu.sessions.swarm_findings import MAX_QUOTE, check_findings_from_rows, findings_pass
+from wairu.sessions.swarm_findings import MAX_QUOTE, check_findings_from_rows, finding_source_ranges, findings_pass
 from wairu.sessions.turn_findings import (
     finding_contract,
     findings_verdict,
@@ -147,7 +147,7 @@ class DarwinFindings:
         self.target_missing = contract.get("target_missing", False)
         self.target_nested_gaps = contract.get("target_nested_gaps", False)
         self.target_swarm_followups = self.target_missing or self.target_nested_gaps
-        self.relevant_ranges = {index for check in self.policy["checks"] for index in check["ranges"]}
+        self.relevant_ranges = finding_source_ranges(self.policy["checks"])
         self.deferrals = set()
         self.join_fragments = self.manifest.get("join_numbered_fragments", True)
         self._observation = DarwinReadObservation(recording, read_limit, {}, None)

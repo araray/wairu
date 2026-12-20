@@ -105,6 +105,52 @@ def test_focused_fallback_shares_excerpt_budget_across_ranges():
     assert "What is the value?" in prompt
 
 
+def test_computed_correction_keeps_inputs_separate_from_citation_scope():
+    ranges = [
+        {"path": path, "revision": "sha256:fixture", "start": 1, "end": end}
+        for path, end in (("order.toml", 2), ("tariff.toml", 1), ("other.toml", 1))
+    ]
+    charge = {"id": "charge", "question": "What is the calculated charge?", "ranges": [2],
+              "evidence_ranges": [1, 2], "expected_value": 75}
+    policy = {"prompt_version": FINDING_PROMPT_VERSION, "correction_excerpt_bytes": 700, "checks": [
+        {"id": "partial", "question": "Is a partial load needed?", "ranges": [1], "expected_value": True},
+        charge,
+    ]}
+    rows = {
+        (1, 1): (["order"], "units = 19"),
+        (1, 2): (["order"], "capacity = 8"),
+        (2, 1): (["tariff"], "rate = 25"),
+        (3, 1): (["other"], "unrelated = 77"),
+    }
+    partial = {"id": "partial", "claim": "Partial load", "value": True,
+               "citation": {"range": 1, "line": 1, "quote": "units = 19"}}
+    answer = {"id": "charge", "claim": "Computed charge", "value": 50,
+              "citation": {"range": 2, "line": 1, "quote": "rate = 25"}}
+
+    def check(entries, source=rows):
+        return check_findings_from_rows(policy, ranges, source, json.dumps({"findings": entries}) + "\nGOAL_COMPLETE")
+
+    reviewed = check([partial, answer])
+    assert [row.get("issue") for row in reviewed["findings"]] == [None, "expected_value_mismatch"]
+    correction = finding_prompt(policy, ranges, reviewed)
+    assert "Is a partial load needed?" not in correction
+    assert "Allowed citation ranges are 2." in correction
+    assert "Use every line in source ranges 1, 2" in correction
+    assert '"text":"units = 19"' in correction and '"text":"capacity = 8"' in correction
+    assert '"text":"rate = 25"' in correction and "unrelated" not in correction
+    assert "75" not in correction
+    correct = {**answer, "value": 75}
+    assert findings_pass(check([partial, correct]))
+    incomplete = check([partial, correct], {key: row for key, row in rows.items() if key != (1, 2)})
+    assert incomplete["findings"][1]["issue"] == "source_range_incomplete"
+    wrong_citation = check([partial, {**correct, "citation": partial["citation"]}])
+    assert wrong_citation["findings"][1]["issue"] == "invalid_finding_or_scope"
+    for indices in ([1], [1, 2, 2], [2, 4], [True, 2], None):
+        with pytest.raises(ValueError, match="evidence_ranges"):
+            validate_member_findings([{**policy, "checks": [{**charge, "evidence_ranges": indices}]}],
+                                     [ranges], admitted=True)
+
+
 def test_finding_prompt_announces_required_citation_and_character_limit():
     prompt = finding_prompt(_POLICY, _RANGES)
     assert "Every finding must include a citation and a short claim" in prompt

@@ -29,7 +29,7 @@ _VALUE_TYPES = {bool: "boolean", int: "integer", str: "string"}
 _FINDING_ISSUES = frozenset({
     "citation_literal_ambiguous", "citation_literal_missing", "expected_value_mismatch", "expected_value_type",
     "invalid_finding_or_scope", "invalid_report",
-    "literal_not_verified", "missing_finding", "quote_not_verified", "source_unavailable",
+    "literal_not_verified", "missing_finding", "quote_not_verified", "source_unavailable", "source_range_incomplete",
 })
 
 
@@ -47,6 +47,16 @@ def valid_expected_value(value):
 
 def _matches_expected(actual, expected):
     return type(actual) is type(expected) and actual == expected
+
+
+def _valid_range_indices(indices, count):
+    return (isinstance(indices, list) and bool(indices)
+            and all(type(index) is int and 1 <= index <= count for index in indices)
+            and len(set(indices)) == len(indices))
+
+
+def finding_source_ranges(checks):
+    return {index for check in checks for index in check.get("evidence_ranges", check["ranges"])}
 
 
 def validate_member_findings(value, reads, *, admitted=False):
@@ -76,12 +86,11 @@ def validate_member_findings(value, reads, *, admitted=False):
         seen = set()
         for check in checks:
             if (not isinstance(check, dict)
-                    or check.keys() - {"literal", "citation_literal", "expected_value"} != {"id", "question", "ranges"}
+                    or check.keys() - {"literal", "citation_literal", "expected_value", "evidence_ranges"}
+                    != {"id", "question", "ranges"}
                     or not isinstance(key := check["id"], str) or not _CHECK_ID.fullmatch(key) or key in seen
                     or not _text(check["question"], MAX_QUOTE)
-                    or not isinstance(indices := check["ranges"], list) or not indices
-                    or any(type(index) is not int or not 1 <= index <= len(ranges) for index in indices)
-                    or len(set(indices)) != len(indices)
+                    or not _valid_range_indices(check["ranges"], len(ranges))
                     or any(key in check and not _text(check[key], MAX_QUOTE)
                            for key in ("literal", "citation_literal"))):
                 raise ValueError("Use a unique finding id, a question, and distinct one-based required read ranges")
@@ -89,6 +98,12 @@ def validate_member_findings(value, reads, *, admitted=False):
                 raise ValueError("Choose one of literal, citation_literal, or an expected JSON value (expected_value)")
             if "expected_value" in check and not valid_expected_value(check["expected_value"]):
                 raise ValueError("An expected JSON value must be a boolean, safe integer, or short string")
+            if "evidence_ranges" in check and (
+                "expected_value" not in check
+                or not _valid_range_indices(check["evidence_ranges"], len(ranges))
+                or not set(check["ranges"]).issubset(check["evidence_ranges"])
+            ):
+                raise ValueError("evidence_ranges requires an expected_value and must include all of its citation ranges")
             seen.add(key)
     return value
 
@@ -189,7 +204,7 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
     focused = review is not None and policy.get("prompt_version") == COMPACT_FINDING_PROMPT_VERSION
     retained = (set(retained_ids) | {row["id"] for row in review["findings"] if "issue" not in row}) if focused else set()
     checks = [check for check in policy["checks"] if check["id"] not in retained]
-    active_ranges = {index for check in checks for index in check["ranges"]}
+    active_ranges = finding_source_ranges(checks)
     scope = [{"range": index, "path": row["path"], "revision": row["revision"], "lines": [row["start"], row["end"]],
               **({"side": row["committed_source"]["side"]} if "committed_source" in row else {})}
              for index, row in enumerate(ranges, 1) if not focused or index in active_ranges]
@@ -242,6 +257,9 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
                 statement += ' Omit leading and trailing whitespace in "value".'
         elif "expected_value" in check:
             statement += f' Include "value" as a JSON {_VALUE_TYPES[type(check["expected_value"])]}.'
+            if "evidence_ranges" in check:
+                evidence = ", ".join(map(str, check["evidence_ranges"]))
+                statement += f" Use every line in source ranges {evidence} to derive the value."
         elif "citation_literal" in check:
             statement += ' Citation-only check. Put the source text in "citation.quote" and omit "value".'
         lines.append(statement)
@@ -261,6 +279,8 @@ def finding_prompt(policy, ranges, review=None, *, completion_required=True, ret
         lines.append("Saved checks: " + _dump(saved))
         if typed_checks and any(row.get("issue") == "expected_value_mismatch" for row in saved):
             lines.append("Recompute each mismatched value from the assignment and its source evidence.")
+        if any(row.get("issue") == "source_range_incomplete" for row in saved):
+            lines.append("The referenced inputs need confirmed reads covering their full declared ranges.")
         if any(isinstance(row, dict) and "correction" in row for row in review["findings"]):
             lines.append("Each correction names a rejected field and its problem. allowed_ranges lists the range"
                          " numbers that finding may cite; lines are the absolute first and last line of a range.")
@@ -588,12 +608,15 @@ def _citation_literal_spans(source, quote, literal):
             if prefix <= first and last <= end]
 
 
-def _binding(source_type, finding, check, ranges, available, *, expand_literal_citations=False):
+def _binding(source_type, finding, check, ranges, available, *, expand_literal_citations=False,
+             incomplete_sources=frozenset()):
     base = {"id": check["id"]}
     if finding is None:
         return {**base, "issue": "missing_finding"}
     if notes := _corrections(finding, check, ranges):
         return {**base, "issue": "invalid_finding_or_scope", "correction": notes}
+    if incomplete_sources.intersection(check.get("evidence_ranges", ())):
+        return {**base, "issue": "source_range_incomplete"}
     cite = finding["citation"]
     index, line = cite["range"], cite["line"]
     row = ranges[index - 1]
@@ -681,13 +704,18 @@ def check_findings_from_rows(
     else:
         resolver = passage_type()
         expand = policy.get("expand_literal_citations", False)
+        dependencies = {index for check in checks for index in check.get("evidence_ranges", ())}
+        bounds = {index: (ranges[index - 1]["start"], ranges[index - 1]["end"]) for index in dependencies}
+        counts = Counter(index for index, line in available
+                         if index in bounds and bounds[index][0] <= line <= bounds[index][1]) if bounds else {}
+        incomplete = {index for index, (start, end) in bounds.items() if counts.get(index, 0) < end - start + 1}
         verified = [_binding(resolver, report.get(check["id"]), check, ranges, available,
-                             expand_literal_citations=expand) for check in checks]
+                             expand_literal_citations=expand, incomplete_sources=incomplete) for check in checks]
     focused = policy.get("prompt_version") == COMPACT_FINDING_PROMPT_VERSION
     retained = set(retained_ids) if focused else set()
     failed = [check for result, check in zip(verified, checks, strict=True)
               if "issue" in result and check["id"] not in retained]
-    failed_ranges = {index for check in failed for index in check["ranges"]}
+    failed_ranges = finding_source_ranges(failed)
     remaining, excerpts = policy["correction_excerpt_bytes"], []
     if not remaining or not failed_ranges:
         locations = ()

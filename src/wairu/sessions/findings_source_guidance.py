@@ -1,7 +1,7 @@
 """Render scoped source excerpts for foreground and Swarm findings requests."""
 
 from wairu.sessions.handoff_summary import json_line
-from wairu.sessions.swarm_findings import MAX_QUOTE, _complete_row
+from wairu.sessions.swarm_findings import MAX_QUOTE, _complete_row, finding_source_ranges
 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
 DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES = 2048
@@ -59,7 +59,7 @@ def _synthesis_quote(location, text, seam, budget):
 
 
 def with_joined_source_excerpts(options, prior, current, checks, byte_limit):
-    relevant = {index for check in checks for index in check["ranges"]}
+    relevant = finding_source_ranges(checks)
     available = {location: pieces for location, pieces in current.items() if location[0] in relevant}
     prior_guidance = options.get("request_guidance")
     heading = (

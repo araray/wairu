@@ -15,6 +15,7 @@ from wairu.sessions.swarm_findings import (
     check_findings_from_rows,
     finding_progress,
     finding_prompt,
+    finding_source_ranges,
     findings_pass,
     literal_repair_guidance,
     merge_accepted_findings,
@@ -185,7 +186,7 @@ def guide_findings_synthesis(turn, step, options):
 
     policy, ranges = finding_contract(turn.opened["required_findings"])
     current = _scoped_read_parts(turn, current_sources, ranges, join_fragments=True)
-    relevant = {index for check in policy["checks"] for index in check["ranges"]}
+    relevant = finding_source_ranges(policy["checks"])
     current = {location: pieces for location, pieces in current.items() if location[0] in relevant}
     if not any(column or not final for pieces in current.values() for column, _, final, _ in pieces):
         return options

@@ -3316,15 +3316,20 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
     guarded = mode in {"budget-exhausted", "resume-settled-budget-expected-value"}
     prose = mode == "prose-envelope"
     computed = mode.endswith("expected-value")
-    question = "What is the default limit plus eight?" if computed else "What is the default limit?"
-    value_contract = {"expected_value": 108} if computed else {"literal": "100"}
+    cross_source = mode == "resume-settled-cut-expected-value"
+    question = ("What is the default limit plus the configured adjustment?" if cross_source else
+                "What is the default limit plus eight?" if computed else "What is the default limit?")
+    value_contract = ({"expected_value": 108, "evidence_ranges": [1, 3]} if cross_source else
+                      {"expected_value": 108} if computed else {"literal": "100"})
     incorrect_value = 50 if computed else "50"
     correct_value = 108 if computed else "100"
     value_issue = "expected_value_mismatch" if computed else "literal_not_verified"
     workspace = tmp_path / "work"
     workspace.mkdir()
     source = workspace / "api.txt"
-    content = 'limit = min(500, int(request.get("limit", 100)))\nverify_digests=False\noutside the required ranges\n'
+    content = 'limit = min(500, int(request.get("limit", 100)))\nverify_digests=False\n'
+    content += 'configured_adjustment = 8\n' if cross_source else ''
+    content += 'outside the required ranges\n'
     source.write_text(content)
     contract = tmp_path / "findings.json"
     contract.write_text(json.dumps({
@@ -3365,7 +3370,9 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 if computed:
                     assert 'Include "value" as a JSON integer.' in query
                     assert "expected_value" not in json.dumps(messages) and not re.search(r"\b108\b", query)
-                return "read-source", "read_file_lines", {"path": "api.txt", "offset": 1, "limit": 3}
+                if cross_source:
+                    assert "Allowed citation ranges are 1." in query and "Use every line in source ranges 1, 3" in query
+                return "read-source", "read_file_lines", {"path": "api.txt", "offset": 1, "limit": 4}
             if step == 2:
                 assert replacement.native_feedback(messages, "read-source")
                 result = [finding("default", incorrect_value, 1, 1, ', 100)'), ceiling,
@@ -3377,6 +3384,9 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 assert "outside the required ranges" not in query and "replacement source" not in query
                 if computed:
                     assert "Recompute each mismatched value" in query and not re.search(r"\b108\b", query)
+                    if cross_source:
+                        line = next(line for line in query.splitlines() if line.startswith("Verified source excerpts"))
+                        assert '"range":3,"text":"configured_adjustment = 8"' in line
                 else:
                     assert 'Verified literal corrections: [{"id":"default","line":1,"range":1,"value":"100"}]' in query
                 result = [finding("default", correct_value, 1, 1, ', 100)'), ceiling,
@@ -3419,6 +3429,7 @@ main()
         launch = [*common, "run", "--task", "Check the viewer's reported defaults", "--model",
                   f"deepseek:{replacement.MODEL}", "--findings", str(contract),
                   "--require-workspace-read", "api.txt:1-1", "--require-workspace-read", "api.txt:2-2",
+                  *(["--require-workspace-read", "api.txt:3-3"] if cross_source else []),
                   "--evidence-retry-turns", "0", *budget]
         args = ["-B", "-c", crash, *launch] if initial_cut else launch
         code, expired, output, error = replacement.invoke(sys.executable if initial_cut else cli,
@@ -3452,7 +3463,7 @@ main()
                 code, expired, watched, error = replacement.invoke(cli, watch_args, env, workspace, 30)
                 assert code == 0 and not expired, error
                 [watched_member] = json.loads(watched)["members"]
-                assert watched_member["read_coverage"]["confirmed"] == 2
+                assert watched_member["read_coverage"]["confirmed"] == (3 if cross_source else 2)
                 assert watched_member["finding_progress"] == {
                     "state": "settled" if settled else "last_checked", "required": 3, "cited": 2, "verified": 1,
                     "issue_counts": {"expected_value_mismatch": 1, "invalid_finding_or_scope": 1},
