@@ -328,12 +328,14 @@ async def require_saved_worker_replies(client, receipt, members, *, guarded_budg
     from wairu.sessions.coding_receipts import UnsettledTurn
 
     missing = []
-    available = []
+    ready = []
     problems = []
     for member in members:
+        ordinal = member["ordinal"]
         guarded = member.get("pending_guarded_reply") if guarded_budget and not member.get("engine") else None
         pending = guarded or member.get("pending_buffered_reply")
         if not pending:
+            ready.append(ordinal)
             continue
         seq = pending["attempt_sequence"]
         stream = pending["turn_id"]
@@ -346,7 +348,6 @@ async def require_saved_worker_replies(client, receipt, members, *, guarded_budg
         binding = body.get("completion")
         if body.get("step") != pending["step"] or not binding:
             raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
-        ordinal = member["ordinal"]
         if guarded:
             openings = await asyncio.to_thread(
                 receipt.journal.events, receipt.workspace, "swarm-turn", stream, limit=1,
@@ -374,16 +375,17 @@ async def require_saved_worker_replies(client, receipt, members, *, guarded_budg
             staged = reply is None and guarded and await asyncio.to_thread(
                 _guarded_reply_state, receipt, member, guarded, guarded_budget,
             )
-            (available if reply is not None or staged else missing).append(ordinal)
+            (ready if reply is not None or staged else missing).append(ordinal)
     if missing:
         workers = ", ".join(map(str, missing))
         label = "worker" if len(missing) == 1 else "workers"
-        problems.append(f"No saved provider reply for {label} {workers}. The Swarm generation is unchanged. "
-                        "Select only those workers and use --retry-unknown to authorize a resend.")
+        flags = " ".join(f"--retry-unknown-member {ordinal}" for ordinal in missing)
+        problems.append(f"No saved provider reply for {label} {workers}. "
+                        f"Select the workers with --member and add {flags} to authorize a resend.")
     if problems:
-        if available:
-            flags = " ".join(f"--member {ordinal}" for ordinal in available)
-            problems.append(f"Saved replies can be recovered separately with {flags}.")
+        if ready:
+            flags = " ".join(f"--member {ordinal}" for ordinal in ready)
+            problems.append(f"Resume the ready workers with {flags}.")
         raise ValueError("\n".join(problems))
 
 

@@ -687,6 +687,7 @@ async def test_saved_reply_preflight_reports_each_selected_worker(monkeypatch):
     ]
     members[0]["result"]["recovery_state"] = "history_changed"
     members[3]["worktree"] = {"assignment": "existing-draft"}
+    members.append({"ordinal": 5, "state": "started"})
     receipt = SimpleNamespace(workspace="test", journal=SimpleNamespace(events=Mock(return_value=[
         {"seq": 6, "kind": "attempt.started", "body": {"step": 1, "completion": {"key": "saved"}}},
     ])))
@@ -705,7 +706,8 @@ async def test_saved_reply_preflight_reports_each_selected_worker(monkeypatch):
     assert "--member 1 --restart-member 1 --retry-unknown" in message
     assert "Worker 4 (history_changed)" in message and "--restart-member 4" not in message
     assert "No saved provider reply for worker 3" in message
-    assert "Saved replies can be recovered separately with --member 2" in message
+    assert "add --retry-unknown-member 3" in message
+    assert "Resume the ready workers with --member 2 --member 5" in message
 
     roster = {"worker_checkpoint": {"version": 1}, "submission": "operator"}
     proposal = _worker_action(roster, members[0])

@@ -2219,11 +2219,13 @@ main()
             assert lookup["retry_unknown"] is False and resend["retry_unknown"] is True
             resume = ("resume", batch, "--generation", "1", "--member", "1")
             refusal = run(*resume, status=2)
-            assert "No saved provider reply for worker 1" in refusal and "--retry-unknown" in refusal
+            plain_refusal = " ".join(refusal.replace("│", "").split())
+            assert "No saved provider reply for worker 1" in plain_refusal
+            assert "--retry-unknown-member 1" in plain_refusal
             assert run("status", batch)["generation"] == 1 and len(script.requests) == 2
             assert "--retry-unknown" in run(*resume, "--restart", status=2)
             assert run("status", batch)["generation"] == 1 and len(script.requests) == 2
-            recovered = run(*resume, "--retry-unknown")
+            recovered = run(*resume, "--retry-unknown-member", "1")
             assert len(script.requests) == 3 and script.requests[1] == script.requests[2]
             [settled] = recovered["members"]
             assert recovered["generation"] == 2
