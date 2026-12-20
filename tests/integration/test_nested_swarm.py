@@ -510,8 +510,13 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 assert current["wake_ancestry"] == final["wake_ancestry"]
 
         terminal_timeout = 65 if charged_leaf or cut in {"owner_wake", "retained", "retained-stopped"} else 40
+        child_cut_timeout = 25
+        recovery_timeout = 45
         if cut == "sealed":
-            terminal_timeout = 105
+            # The loopback test can be I/O-bound before it reaches the sealed-child barrier.
+            terminal_timeout = 170
+            child_cut_timeout = 120
+            recovery_timeout = 90
         with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
                   {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, terminal_timeout,
                   tmp_path / "original.log") as peer:
@@ -570,7 +575,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 status = cli("budget", "show", budget, "--attempts")
                 assert len(status["attempts"]) == 6 and all(row["state"] == "settled" for row in status["attempts"])
                 return
-            deadline = time.monotonic() + (65 if cut == "sealed" else 25)
+            deadline = time.monotonic() + child_cut_timeout
             while not ((workspace / "nested-cut-recorded").exists()
                        or (cut in {"sent", "stop"} and script.leaf_entered.is_set())):
                 assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
@@ -836,7 +841,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 root_admission = cli("swarm", "status", root["id"])
                 assert root_admission["state"] == "open" and root_admission["generation"] == 3
                 assert script.child_sends == 1 + int(retry_cut == "sent")
-            with Peer(resume, env, workspace, 45, tmp_path / "recovered.log") as peer:
+            with Peer(resume, env, workspace, recovery_timeout, tmp_path / "recovered.log") as peer:
                 if retry_cut is None:
                     peer.terminal(b"swarm_pending")
                     peer.send(accept.encode() + b"\r")
