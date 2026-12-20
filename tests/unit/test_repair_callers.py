@@ -1,8 +1,11 @@
 """Feed verified importer context into a repair without widening read grants."""
 
+from types import SimpleNamespace
+
 from wairu.sessions.repair_callers import (
     caller_discovery_admitted,
     caller_sources_current,
+    effective_caller_files,
     repair_caller_context,
     valid_caller_revisions,
 )
@@ -46,6 +49,10 @@ def test_repair_caller_context_requires_the_preexisting_scope_and_roots(tmp_path
     assert not caller_discovery_admitted(readers, {**opening, "headless_review_only": ["grep"]}, {})
     assert not caller_discovery_admitted(readers, {"headless_approval_policy": {"allowed_tools": ["read_file_lines"]}}, {})
     assert not caller_discovery_admitted(readers, opening, {"enabled": False})
+    assert not caller_discovery_admitted(readers, opening, effective_caller_files({}, ["read_file_lines"], None))
+    assert not caller_discovery_admitted(readers, opening, effective_caller_files(
+        {}, None, SimpleNamespace(has_pre_tool=True, has_post_tool=False),
+    ))
     subdir = tmp_path / "subdir"
     subdir.mkdir()
     (tmp_path / "revisions.py").write_text("def latest(rows):\n    return list(rows)\n")

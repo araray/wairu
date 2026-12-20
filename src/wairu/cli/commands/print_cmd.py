@@ -2138,9 +2138,9 @@ async def _run_headless(
             if input_limit := opening_to_record.get("pool_input_limit"):
                 opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore, input_limit=input_limit)
             if (opening_to_record.get("headless_repair_focus") or {}).get("caller_revisions"):
-                files = (plugin_config or {}).get("files")
-                if hooks and (hooks.has_pre_tool or hooks.has_post_tool):
-                    files = {"enabled": False}
+                from wairu.sessions.repair_callers import effective_caller_files
+
+                files = effective_caller_files((plugin_config or {}).get("files"), persona_tool_allow, hooks)
                 await _open_headless_turn(receipts, opening_to_record, files=files)
             else:
                 await _open_headless_turn(receipts, opening_to_record)

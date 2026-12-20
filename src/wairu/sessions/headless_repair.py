@@ -99,6 +99,21 @@ def _settled_requests(db, turn_id):
         start, sequence = None, None
 
 
+def _original_caller_readers(db, turn_id):
+    from wairu.sessions.repair_callers import CALLER_READERS
+
+    try:
+        for request in _settled_requests(db, turn_id):
+            inventory = request.get("tool_inventory") or {}
+            local = {row["name"] for row in inventory.get("catalog", ()) if row["source"] in {"wairu", "plugins"}}
+            requested = {row["name"] for row in inventory.get("requested", ())}
+            if CALLER_READERS <= local & requested:
+                return True
+    except ValueError:
+        return False
+    return False
+
+
 def read_repair_destination(body):
     from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
 
@@ -196,8 +211,10 @@ def require_repair_source_in(db, receipt, opening, *, files=None):
     policy = opening.get("headless_repair_progress")
     focus = opening.get("headless_repair_focus")
     if policy or focus:
-        _, _, comparison, best = _task_ancestry(db, previous.workspace, source, previous.opened, envelope,
-                                               progress_version=policy["version"] if policy else REPAIR_PROGRESS_VERSION)
+        task_turn, _, comparison, best = _task_ancestry(
+            db, previous.workspace, source, previous.opened, envelope,
+            progress_version=policy["version"] if policy else REPAIR_PROGRESS_VERSION,
+        )
         if policy and policy["reference"] != best:
             raise ValueError("The repair comparison differs from its recorded verifier results.")
         if focus:
@@ -208,7 +225,8 @@ def require_repair_source_in(db, receipt, opening, *, files=None):
                 from wairu.sessions.repair_callers import caller_discovery_admitted, caller_sources_current
 
                 settings = files or {}
-                if not caller_discovery_admitted(authority[2], previous.opened, settings):
+                if (not caller_discovery_admitted(authority[2], previous.opened, settings)
+                        or not _original_caller_readers(db, task_turn)):
                     raise ValueError("The focused repair caller discovery is outside the current read scope.")
                 if not caller_sources_current(previous.workspace, callers, settings.get("allowed_dirs", ())):
                     raise ValueError("The focused repair caller evidence changed. Preview the repair again.")
@@ -333,6 +351,7 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
     from wairu.sessions.compiler_feedback import valid_compiler_locations
     from wairu.sessions.python_failure_sites import valid_python_failure_sites
     from wairu.sessions.pytest_output import valid_pytest_target_failure
+    from wairu.sessions.repair_callers import caller_discovery_admitted, repair_caller_context
     from wairu.sessions.required_check import verifier_arguments
 
     if type(diagnostic_bytes) is not int or not (diagnostic_bytes == 0 or 256 <= diagnostic_bytes <= RANGE_LIMIT):
@@ -350,6 +369,9 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         rounds = max_tool_rounds if max_tool_rounds is not None else max(2, previous.admitted_tool_round_limit)
         focus = (repair_focus(previous, source, envelope, comparison[1], scope)
                  if focus_unchanged_failure and comparison and rounds >= 3 else None)
+        settings = files or {}
+        discover_callers = (focus and caller_seconds and caller_discovery_admitted(scope, previous.opened, settings)
+                            and _original_caller_readers(db, task_turn_id))
 
     command = previous.opened["required_check"]
     if not _verifier_text_allowed(command):
@@ -360,17 +382,13 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
     diagnostics = {"source": source, "exit_code": check["exit_code"]}
     approval = previous.opened["headless_approval_policy"]
     generator_argument = False
-    if focus and caller_seconds:
-        from wairu.sessions.repair_callers import caller_discovery_admitted, repair_caller_context
-
-        settings = files or {}
-        if caller_discovery_admitted(scope, previous.opened, settings):
-            callers = repair_caller_context(workspace, focus["path"], settings.get("allowed_dirs", ()), caller_seconds,
-                                            clean=_clean)
-            if callers:
-                diagnostics["python_caller_candidates"] = callers
-                focus["caller_revisions"] = [{"path": row["path"], "revision": row["revision"]} for row in callers]
-                generator_argument = any(call["generator_argument"] for row in callers for call in row["calls"])
+    if discover_callers:
+        callers = repair_caller_context(workspace, focus["path"], settings.get("allowed_dirs", ()), caller_seconds,
+                                        clean=_clean)
+        if callers:
+            diagnostics["python_caller_candidates"] = callers
+            focus["caller_revisions"] = [{"path": row["path"], "revision": row["revision"]} for row in callers]
+            generator_argument = any(call["generator_argument"] for row in callers for call in row["calls"])
     timed_out = check["status"] == "timed_out"
     if timed_out:
         diagnostics["timed_out"] = True

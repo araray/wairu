@@ -16,6 +16,7 @@ _MAX_CALLS_PER_FILE = 3
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_EXCERPT = 320
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
+CALLER_READERS = frozenset({"grep", "read_file_lines"})
 
 
 def repair_caller_seconds(protocol):
@@ -34,12 +35,19 @@ def _read_source(workspace, path, allowed_dirs, budget):
 
 
 def caller_discovery_admitted(scope, opening, files):
-    readers = {"grep", "read_file_lines"}
     approval = opening["headless_approval_policy"]
-    return (files.get("enabled", True) is not False and readers <= set(scope)
-            and readers <= set(approval["allowed_tools"])
+    return (files.get("enabled", True) is not False and CALLER_READERS <= set(scope)
+            and CALLER_READERS <= set(approval["allowed_tools"])
             and approval.get("permission_mode") != "deny-all"
-            and readers.isdisjoint(opening.get("headless_review_only", ())))
+            and CALLER_READERS.isdisjoint(opening.get("headless_review_only", ())))
+
+
+def effective_caller_files(files, persona_allow, hooks):
+    if persona_allow is not None and not CALLER_READERS <= set(persona_allow):
+        return {"enabled": False}
+    if hooks and (hooks.has_pre_tool or hooks.has_post_tool):
+        return {"enabled": False}
+    return files or {}
 
 
 def valid_caller_revisions(rows):
