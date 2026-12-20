@@ -66,7 +66,9 @@ def _eligible_attempt(turn, parent_effect):
             or turn.effects.keys() - turn.results.keys()
             or (turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated")))):
         return None
-    attempt = recorded_answer_attempt(turn, category="swarm-turn", allow_closed=True)
+    attempt = recorded_answer_attempt(
+        turn, category="swarm-turn", allow_closed=True, read_stall_step=turn.read_stall_finding_step,
+    )
     if not attempt or not attempt["completion"].get("tool_stream") or not attempt["completion"].get("spend"):
         return None
     if worker.checkout and not worker.draft_check and not _goal_checkpoint(attempt, parent_effect):
@@ -155,9 +157,16 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
             if not result.read_evidence["verified"]:
                 raise _UnfinishedReply("The saved reply did not complete the required reads")
         report_from_stop = False
+        finding_read_stall_at = None
         if worker.finding_policy is not None:
-            normalized = turn.normalize_finding_answer(answer)
-            report_from_stop = normalized != answer
+            if turn.tool_stall:
+                normalized = turn.read_stall_finding_answer(turn.steps[step])
+                if normalized is None:
+                    raise _UnfinishedReply("The read-stall synthesis did not supply a checked report")
+                finding_read_stall_at = turn.tool_stall["sequence"]
+            else:
+                normalized = turn.normalize_finding_answer(answer)
+                report_from_stop = normalized != answer
             answer = turn.assemble_finding_answer(normalized)
             result.finding_evidence = turn._finding_evidence_in(db, answer)
             if not findings_pass(result.finding_evidence):
@@ -181,6 +190,8 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
         close = {"response": answer, "output_pin": pin}
         if report_from_stop:
             close["finding_report_from_stop"] = True
+        if finding_read_stall_at is not None:
+            close["finding_report_after_read_stall"] = finding_read_stall_at
         if (reached := turn.tool_round_limit_reached) is not None:
             close["tool_round_limit_reached"] = reached
         for key in ("read_evidence", "finding_evidence"):
@@ -249,10 +260,12 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
     def completed_answer(saved_reply):
         terminal = saved_terminal_answer(turn, saved_reply)
         if terminal is not None:
-            answer = turn.finding_answer_from_step({
+            step = {
+                "step": attempt["step"],
                 "text": terminal[0],
                 "stream_finish_reason": saved_reply.stream_finish_reason or saved_reply.usage.finish_reason,
-            })
+            }
+            answer = (turn.read_stall_finding_answer(step) if turn.tool_stall else turn.finding_answer_from_step(step))
             summary = finding_completion(answer, worker.finding_policy)
             if summary is not None:
                 return terminal[0], summary

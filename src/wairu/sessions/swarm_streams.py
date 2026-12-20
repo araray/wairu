@@ -41,6 +41,7 @@ from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contenti
 from wairu.sessions.pool_input import (
     FOCUSED_EDIT_WORKER_TURN_VERSION,
     MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
+    READ_STALL_FINDINGS_WORKER_TURN_VERSION,
     VERIFIED_DRAFT_WORKER_TURN_VERSION,
     coding_opening_profile_version,
     coding_schema_profile_version,
@@ -77,6 +78,7 @@ from wairu.sessions.swarm_findings import (
     markerless_finding_report,
     member_finding_policy,
     merge_accepted_findings,
+    read_stall_finding_report,
     valid_accepted_findings,
     valid_finding_report,
 )
@@ -106,7 +108,8 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
-    TOOL_REJECTED, WORKER_FILE_PUBLICATION_BY_POLICY, WORKER_FILE_PUBLICATION_POLICIES,
+    TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED, TOOL_REJECTED,
+    WORKER_FILE_PUBLICATION_BY_POLICY, WORKER_FILE_PUBLICATION_POLICIES,
     output_limited_answer, tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES, SteeringAdvanced
@@ -606,6 +609,12 @@ class RecordedWorkerTurn(CodingReceipts):
                     raise ValueError("Markerless findings require an answer-only correction and its worker profile")
             elif "markerless_findings_profile_version" in body:
                 raise ValueError("Unsupported markerless findings protocol")
+            if body.get("version") == READ_STALL_FINDINGS_WORKER_TURN_VERSION:
+                if (answer_only or not self.allows_read_stall_findings()
+                        or type(body.get("read_stall_findings_profile_version")) is not int):
+                    raise ValueError("Read-stall findings require an admitted Lite reviewer and its worker profile")
+            elif "read_stall_findings_profile_version" in body:
+                raise ValueError("Unsupported read-stall findings protocol")
             if body.get("version") == FOCUSED_EDIT_WORKER_TURN_VERSION:
                 if (type(body.get("focused_edit_profile_version")) is not int or self.worker.engine is not None
                         or self.worker.checkout is None or body["rounds"] < 2
@@ -1128,6 +1137,29 @@ class RecordedWorkerTurn(CodingReceipts):
         return (self.iteration > 0 and worker.engine is None and worker.checkout is None
                 and worker.finding_policy is not None)
 
+    def allows_read_stall_findings(self):
+        worker = self.worker
+        return (worker.engine is None and worker.checkout is None
+                and bool(worker.required_reads) and worker.finding_policy is not None)
+
+    @property
+    def read_stall_finding_step(self):
+        stall = self.tool_stall
+        if (self.opened.get("version") == READ_STALL_FINDINGS_WORKER_TURN_VERSION and stall
+                and stall.get("reason") in (TOOL_READ_STALLED, TOOL_READ_CYCLE_STALLED)
+                and self.review_invalidation is None and not self.truncated_tool_stream):
+            return stall["step"] + 1
+        return None
+
+    def read_stall_finding_answer(self, step):
+        synthesis = self.read_stall_finding_step
+        if (synthesis is None or step.get("step") != synthesis or not isinstance(step.get("text"), str)
+                or step.get("calls") or step.get("tool_rejection") or step.get("tool_round_rejected")
+                or step.get("unexpected_response_tool_call")
+                or (step.get("stream_finish_reason") or step.get("buffered_finish_reason")) != "stop"):
+            return None
+        return read_stall_finding_report(step["text"], self.worker.finding_policy)
+
     def _valid_finding_carry(self, carry):
         return (self.worker.finding_policy is not None and self.iteration > 0
                 and isinstance(carry, dict) and carry.keys() == {"turn", "sequence", "accepted"}
@@ -1206,7 +1238,17 @@ class RecordedWorkerTurn(CodingReceipts):
         terminal_answer = not (body.get("tool_stop") or body.get("output_truncated"))
         has_evidence = policy is not None and terminal_answer and body.get("read_evidence", {}).get("verified")
         checking = has_evidence and finding_completion(body["response"], policy) is not None
-        latest = self.steps.get(max(self.steps, default=-1), {}).get("text", "")
+        final = self.steps.get(max(self.steps, default=-1), {})
+        latest = final.get("text", "")
+        if "finding_report_after_read_stall" in body:
+            cursor = body["finding_report_after_read_stall"]
+            if (not checking or type(cursor) is not int or "finding_report_from_stop" in body
+                    or (answer := self.read_stall_finding_answer(final)) is None
+                    or cursor != self.tool_stall["sequence"]
+                    or body["response"] != self.assemble_finding_answer(answer)
+                    or not valid_finding_report(body.get("finding_evidence"), policy, body["response"])):
+                raise ValueError("The findings report differs from its recorded read-stall synthesis")
+            return
         expected = self.normalize_finding_answer(latest) if terminal_answer else latest
         from_stop = expected != latest
         if ("finding_report_from_stop" in body) != from_stop or (
@@ -1658,7 +1700,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
                    required_read_tool_repair=False, required_read_tool_opening=False,
                    required_read_tool_opening_batch=False, required_read_page_defaults=False, finding_carry=None,
-                   finding_correction_answer_only=False, markerless_findings=False,
+                   finding_correction_answer_only=False, markerless_findings=False, read_stall_findings=False,
                    focused_edit_reminder=True) -> None:
         from wairu.sessions.stored_response import stored_response_worker, worker_stored_response_opening
 
@@ -1776,6 +1818,9 @@ class RecordedWorkerTurn(CodingReceipts):
         if markerless_findings:
             context["markerless_findings_profile_version"] = version
             version = MARKERLESS_FINDINGS_WORKER_TURN_VERSION
+        if read_stall_findings and rounds:
+            context["read_stall_findings_profile_version"] = version
+            version = READ_STALL_FINDINGS_WORKER_TURN_VERSION
         if register_capture is not None:
             admit_context = context.get("before_insert")
 

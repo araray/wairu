@@ -4591,6 +4591,15 @@ object, Wairu runs the ordinary source and value checks even if the model
 omits `GOAL_COMPLETE`. The raw reply stays in the turn receipt. Set
 `worker_findings_accept_unmarked_correction = false` under
 `[wairu.protocol]` to require the marker on new corrections.
+
+When repeated local reads stop the tool loop, a recorded Lite reviewer
+can still complete from the tools-disabled synthesis. Wairu checks one
+final report against the confirmed required ranges and keeps the stall
+in `swarm timeline`. A report with incorrect findings stays eligible
+for the ordinary correction path. Set
+`worker_findings_check_read_stall = false` under `[wairu.protocol]`
+to keep the previous stop behavior for new turns.
+
 For an owned background batch in AVUI, open `/swarm watch BATCH`, select
 the reviewer, and press **r**.
 

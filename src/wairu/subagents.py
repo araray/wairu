@@ -1460,6 +1460,10 @@ class SubagentRunner:
                 markerless = (protocol or {}).get("worker_findings_accept_unmarked_correction", True) if answer_only else False
                 if type(markerless) is not bool:
                     raise ValueError("wairu.protocol.worker_findings_accept_unmarked_correction must be a boolean")
+                read_stall_findings = ((protocol or {}).get("worker_findings_check_read_stall", True)
+                                       if turn_rounds and receipts.allows_read_stall_findings() else False)
+                if type(read_stall_findings) is not bool:
+                    raise ValueError("wairu.protocol.worker_findings_check_read_stall must be a boolean")
                 register_capture = None
                 if isinstance(capture, WorkerCapture):
                     recorder, register_capture = await opening_capture.enter_async_context(capture.opening(receipts))
@@ -1481,6 +1485,7 @@ class SubagentRunner:
                     finding_carry=finding_carry,
                     finding_correction_answer_only=answer_only,
                     markerless_findings=markerless,
+                    read_stall_findings=read_stall_findings,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)
                                               if self._recorded_worker.engine is None else None),
@@ -1535,6 +1540,17 @@ class SubagentRunner:
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 evidence = None
                 report_from_stop = False
+                finding_read_stall_at = None
+                if not result.output_truncated and result.tool_stop and receipts.read_stall_finding_step is not None:
+                    final = receipts.steps.get(max(receipts.steps, default=-1), {})
+                    if (result.tool_stop == receipts.tool_stall["reason"]
+                            and (stalled_answer := receipts.read_stall_finding_answer(final)) is not None):
+                        candidate = await asyncio.to_thread(receipts.read_evidence)
+                        if candidate["verified"]:
+                            evidence = candidate
+                            result.response_text = stalled_answer
+                            result.tool_stop = None
+                            finding_read_stall_at = receipts.tool_stall["sequence"]
                 if not result.output_truncated and not result.tool_stop:
                     normalized = receipts.normalize_finding_answer(result.response_text)
                     report_from_stop = normalized != result.response_text
@@ -1542,7 +1558,8 @@ class SubagentRunner:
                 complete = (not result.output_truncated and not result.tool_stop
                             and finding_completion(result.response_text, self._recorded_worker.finding_policy) is not None)
                 if self._recorded_worker.required_reads and (complete or result.output_truncated):
-                    evidence = await asyncio.to_thread(receipts.read_evidence)
+                    if evidence is None:
+                        evidence = await asyncio.to_thread(receipts.read_evidence)
                     result.read_evidence = evidence
                 if self._recorded_worker.finding_policy is not None and complete and evidence and evidence["verified"]:
                     result.response_text, result.finding_evidence = await asyncio.to_thread(
@@ -1592,6 +1609,8 @@ class SubagentRunner:
                                    **({"read_evidence": evidence} if evidence is not None else {}),
                                    **({"finding_evidence": result.finding_evidence} if result.finding_evidence else {}),
                                    **({"finding_report_from_stop": True} if report_from_stop else {}),
+                                   **({"finding_report_after_read_stall": finding_read_stall_at}
+                                      if finding_read_stall_at is not None else {}),
                                    **({"darwin_host_handoff": True} if result.darwin_host_handoff else {}),
                                    **({"darwin_limit_reason": result.darwin_limit_reason}
                                       if result.darwin_limit_reason else {}),

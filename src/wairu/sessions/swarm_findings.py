@@ -516,6 +516,23 @@ def markerless_finding_report(response, policy):
     return _dump({"findings": list(findings.values())}) + f"\n{GOAL_COMPLETE}"
 
 
+def read_stall_finding_report(response, policy):
+    """Extract one final report from the tools-disabled read-loop synthesis."""
+    if len(response.encode()) > MAX_REPORT_BYTES:
+        return None
+    visible = worker_completion(response)
+    if visible is None:
+        return markerless_finding_report(response, policy)
+    if report := markerless_finding_report(visible, policy):
+        return report
+    fence = _FENCED_REPORT.search(visible)
+    # Explanatory prose may precede the final fenced object. Another fenced
+    # block or an opening brace in the prefix could be a competing report.
+    if fence and len(_REPORT_FENCE.findall(visible)) == 2 and "{" not in visible[:fence.start()]:
+        return markerless_finding_report(fence[1], policy)
+    return None
+
+
 def _read_parts(db, ranges, proofs):
     from wairu.sessions.swarm_reads import _verify_feedback
 

@@ -8,6 +8,7 @@ DIRECT_INPUT_WINDOW_TURN_VERSION = 54
 VERIFIED_DRAFT_WORKER_TURN_VERSION = 60
 FOCUSED_EDIT_WORKER_TURN_VERSION = 61
 MARKERLESS_FINDINGS_WORKER_TURN_VERSION = 62
+READ_STALL_FINDINGS_WORKER_TURN_VERSION = 63
 MODEL_WINDOW_INPUT_LIMIT = "model-window"
 
 
@@ -15,6 +16,8 @@ def coding_schema_profile_version(opening):
     version = opening.get("version")
     if version == MARKERLESS_FINDINGS_WORKER_TURN_VERSION:
         return opening.get("markerless_findings_profile_version")
+    if version == READ_STALL_FINDINGS_WORKER_TURN_VERSION:
+        return opening.get("read_stall_findings_profile_version")
     return opening.get("focused_edit_profile_version") if version == FOCUSED_EDIT_WORKER_TURN_VERSION else version
 
 

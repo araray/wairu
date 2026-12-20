@@ -402,6 +402,7 @@ tool_loop = "coding"
 # headless_nested_findings_allow_fenced_prose = true  # Accept one fenced JSON report with surrounding prose.
 # headless_findings_synthesize_when_covered = true  # Finish a covered nested review without tools when scoped to agent_swarm.
 # headless_findings_target_missing = true  # Restrict checked nested follow-ups to uncovered lines in Swarm-only turns.
+# worker_findings_check_read_stall = true  # Check findings in the tools-disabled reply after repeated reads.
 # repl_findings_from_swarm = false  # use checked worker source for /findings run
 # repl_findings_swarm_only = false  # give the parent only agent_swarm on these reviews
 # repl_findings_synthesize_when_covered = true  # finish a Swarm-only review once all required lines fit

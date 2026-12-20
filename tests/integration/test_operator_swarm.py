@@ -3298,6 +3298,118 @@ main()
         assert companion_marker in json.loads(out)["output"]["text"]
 
 
+@pytest.mark.parametrize("mode", ["normal", "opening-cut", "guarded-settle", "incorrect", "missing-read", "disabled"])
+def test_operator_swarm_checks_tools_disabled_read_stall_answer(tmp_path, mode):
+    from benchmarks import replacement
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_retry import SAVED_FINDING_CHECK
+
+    pytest.importorskip("semantiscan.indexing.passages")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    source = workspace / "settings.txt"
+    source.write_text("limit = 100\nadjustment = 8\n")
+    contract = tmp_path / "findings.json"
+    contract.write_text(json.dumps({
+        "correction_excerpt_bytes": 1024,
+        "checks": [{"id": "limit", "question": "What is the adjusted limit?", "ranges": [1],
+                    "expected_value": 108, "evidence_ranges": [1, 2]}],
+    }))
+    result = {"findings": [{"id": "limit", "claim": "The default plus the adjustment.",
+                            "value": 107 if mode == "incorrect" else 108,
+                            "citation": {"range": 1, "line": 1, "quote": "limit = 100"}}]}
+    raw = f"I used both numbered rows.\n\n```json\n{json.dumps(result)}\n```\n\nGOAL_COMPLETE"
+
+    class RepeatedReader(DirectReviews):
+        def answer(self, body):
+            step = len(self.requests)
+            if step <= 3:
+                assert body.get("tools")
+                return f"read-{step}", "read_file_lines", {
+                    "path": "settings.txt", "offset": 1, "limit": 1 if mode == "missing-read" else 2,
+                }
+            assert step == 4 and not body.get("tools")
+            assert "Three consecutive tool rounds returned the same local evidence" in body["messages"][-1]["content"]
+            return raw
+
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+record = RecordedWorkerTurn.add
+async def cut_after_record(self, kind, *args, **body):
+    await record(self, kind, *args, **body)
+    if (os.environ["WAIRU_FIXTURE_READ_STALL_CUT"] == kind
+            and self.tool_stall is not None and self.read_stall_finding_step is not None):
+        os._exit(77)
+RecordedWorkerTurn.add = cut_after_record
+main()
+"""
+    cli = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script := RepeatedReader(False)) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile = Path(flags[1])
+        setting = "false" if mode == "disabled" else "true"
+        profile.write_text(
+            profile.read_text().replace('[wairu.protocol]\n', f'[wairu.protocol]\nworker_findings_check_read_stall={setting}\n')
+            + "\n[wairu.subagents]\nmax_iterations_per_child=1\nmax_tool_rounds_per_iteration=5\n"
+        )
+        common = [*flags[:2], "swarm"]
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        budget_args, cut = [], None
+        if mode == "guarded-settle":
+            budget_args = ["--budget", BudgetLedger(journal, str(workspace)).create(1_000_000_000, 320)]
+            cut = "attempt.settled"
+        elif mode == "opening-cut":
+            cut = "tools.stalled"
+        launch = [
+            *common, "run", "--task", "Review the adjusted limit", "--model", f"deepseek:{replacement.MODEL}",
+            "--findings", str(contract), "--require-workspace-read", "settings.txt:1-1",
+            "--require-workspace-read", "settings.txt:2-2", "--evidence-retry-turns", "0", *budget_args,
+        ]
+        command, args = (sys.executable, ["-B", "-c", crash, *launch]) if cut else (cli, launch)
+        code, expired, stdout, stderr = replacement.invoke(
+            command, args, {**env, **({"WAIRU_FIXTURE_READ_STALL_CUT": cut} if cut else {})}, workspace, 45,
+        )
+        assert not expired and code == (77 if cut else 0), (stdout, stderr, script.failures)
+        [batch] = journal.streams(str(workspace), "swarm")
+        batch_id = batch["id"]
+        if cut:
+            assert len(script.requests) == (3 if mode == "opening-cut" else 4)
+            assert read_swarm(journal, str(workspace), batch_id)["members"][0]["dispatch_state"] == SAVED_FINDING_CHECK
+            profile.write_text(profile.read_text().replace("worker_findings_check_read_stall=true",
+                                                           "worker_findings_check_read_stall=false"))
+            recovery_args = ["--settle"] if mode == "guarded-settle" else ["--member", "1"]
+            code, expired, stdout, stderr = replacement.invoke(
+                cli, [*common, "resume", batch_id, "--generation", "1", *recovery_args], env, workspace, 45,
+            )
+            assert not expired and code == 0, (stdout, stderr, script.failures)
+        assert len(script.requests) == 4 and not script.failures
+        [member] = read_swarm(journal, str(workspace), batch_id)["members"]
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        events = journal.events(str(workspace), "swarm-turn", turn["id"])
+        [stall] = [event for event in events if event["kind"] == "tools.stalled"]
+        [close] = [event["body"] for event in events if event["kind"] == "turn.closed"]
+        [synthesis] = [event["body"] for event in events
+                       if event["kind"] in {"attempt.settled", "attempt.reconciled"} and event["body"]["step"] == 3]
+        assert synthesis["text"] == raw
+        assert sum(event["kind"] == "tool.result" for event in events) == 3
+        if mode in {"missing-read", "disabled"}:
+            assert member["state"] == "failed" and member["result"]["error"] == "repeated_unchanged_reads"
+            assert "finding_report_after_read_stall" not in close
+        else:
+            assert close["finding_report_after_read_stall"] == stall["seq"]
+            assert close["read_evidence"]["verified"]
+            assert close["response"].startswith('{"findings":') and close["response"].endswith("GOAL_COMPLETE")
+            assert "tool_stop" not in close
+            [finding] = member["result"]["finding_evidence"]["findings"]
+            if mode == "incorrect":
+                assert member["state"] == "failed" and finding["issue"] == "expected_value_mismatch"
+            else:
+                assert member["state"] == "completed" and finding["checked_value"] == 108
+
+
 @pytest.mark.parametrize("mode", [
     "reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope",
     "reject-expected-value", "recover-expected-value", "resume-settled-expected-value",

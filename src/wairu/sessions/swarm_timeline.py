@@ -548,6 +548,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                     "issues": [{"id": item["id"], "issue": item["issue"]}
                                for item in report["findings"] if "issue" in item],
                     **({"finding_report_from_stop": True} if row["body"].get("finding_report_from_stop") is True else {}),
+                    **({"finding_report_after_read_stall": row["body"]["finding_report_after_read_stall"]}
+                       if "finding_report_after_read_stall" in row["body"] else {}),
                 }
             if row["kind"] == "turn.closed" and row["body"].get("required_edit_reverted") is True:
                 reverted_edits.append(row["seq"])

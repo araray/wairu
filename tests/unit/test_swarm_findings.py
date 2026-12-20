@@ -29,6 +29,7 @@ from wairu.sessions.swarm_findings import (
     literal_repair_guidance,
     markerless_finding_report,
     merge_accepted_findings,
+    read_stall_finding_report,
     valid_accepted_findings,
     valid_finding_report,
     validate_member_findings,
@@ -53,6 +54,19 @@ def _review(rows):
 def _saved_checks(prompt):
     [line] = [line for line in prompt.splitlines() if line.startswith("Saved checks: ")]
     return json.loads(line.removeprefix("Saved checks: "))
+
+
+def test_read_stall_synthesis_can_extract_one_final_fenced_findings_report():
+    raw = json.dumps({"findings": [{"id": "limit"}]})
+    fenced = f"```json\n{raw}\n```"
+    marked = f"The pinned limit is available.\n\n{fenced}\n\nGOAL_COMPLETE"
+    report = read_stall_finding_report(marked, _POLICY)
+    assert report == read_stall_finding_report(raw, _POLICY)
+    assert report == read_stall_finding_report(fenced, _POLICY)
+    assert read_stall_finding_report(f"{raw}\n\n{marked}", _POLICY) is None
+    assert read_stall_finding_report(f"{fenced}\n\n{marked}", _POLICY) is None
+    assert read_stall_finding_report(f"{fenced}\nNEEDS_ESCALATION: more data", _POLICY) is None
+    assert read_stall_finding_report(f"{fenced}\nSummary after closing the fence.\nGOAL_COMPLETE", _POLICY) is None
 
 
 def test_focused_correction_prioritizes_failed_citations_within_the_excerpt_budget():

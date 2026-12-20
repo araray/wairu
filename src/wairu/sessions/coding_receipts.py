@@ -239,6 +239,7 @@ from wairu.sessions.pool_input import (
     FOCUSED_EDIT_WORKER_TURN_VERSION,
     MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
     MODEL_WINDOW_INPUT_LIMIT,
+    READ_STALL_FINDINGS_WORKER_TURN_VERSION,
     VERIFIED_DRAFT_WORKER_TURN_VERSION,
     coding_opening_profile_version,
     coding_opening_version,
@@ -907,6 +908,8 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Focused edit reminders require a recorded Swarm writer")
             if self.stream_category != "swarm-turn" and body.get("version") == MARKERLESS_FINDINGS_WORKER_TURN_VERSION:
                 raise ValueError("Markerless findings require a recorded Swarm correction")
+            if self.stream_category != "swarm-turn" and body.get("version") == READ_STALL_FINDINGS_WORKER_TURN_VERSION:
+                raise ValueError("Read-stall findings require a recorded Swarm reviewer")
             if (self.stream_category != "swarm-turn"
                     and coding_wire_profile_version(body) == VERIFIED_DRAFT_WORKER_TURN_VERSION):
                 raise ValueError("Verified draft completion is a Swarm worker profile")
@@ -4011,6 +4014,13 @@ class CodingReceipts(JournalWriter):
             self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
             else TOOL_REJECTED if last or post_rejection_check else None
         )
+        checked_read_stall = "finding_report_after_read_stall" in body
+        if checked_read_stall:
+            if (self.stream_category != "swarm-turn"
+                    or self.opened.get("version") != READ_STALL_FINDINGS_WORKER_TURN_VERSION):
+                raise ValueError("Read-stall findings require an admitted reviewer")
+            # RecordedWorkerTurn has verified the canonical report against its saved synthesis.
+            expected_stop = None
         if self.workflow_review_source_changed():
             expected_stop = WORKFLOW_REVIEW_REVISION_CHANGED
             if body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE:
@@ -4054,7 +4064,7 @@ class CodingReceipts(JournalWriter):
             raise ValueError("A verified recovery marker requires a valid untruncated outcome")
         if saved_marker is not None and saved_marker != marker:
             raise ValueError("The verified recovery marker differs from its recomputed evidence")
-        if self.tool_stall and not self.response_schema:
+        if self.tool_stall and not (self.response_schema or checked_read_stall):
             expose = saved_marker is not None and marker is not None
             expected = stalled_tool_response(expected_stop, final_step.get("text", ""), expose_text=expose)
             if expose:

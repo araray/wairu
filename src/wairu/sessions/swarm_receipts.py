@@ -25,7 +25,7 @@ from wairu.sessions.journal import (
     drain_write,
 )
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, worker_saved_text_enabled
-from wairu.sessions.pool_input import FOCUSED_EDIT_WORKER_TURN_VERSION
+from wairu.sessions.pool_input import FOCUSED_EDIT_WORKER_TURN_VERSION, READ_STALL_FINDINGS_WORKER_TURN_VERSION
 from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, BudgetLedger, valid_budget_denial
 from wairu.sessions.swarm_completed_members import (
     close_member_completions_in,
@@ -1000,7 +1000,10 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             "attempt.settled", "attempt.reconciled", FOCUSED_EDIT_REMINDER,
         }
         finding_opening = bool(last["answer_only_findings"] and last["kind"] in {"turn.opened", "context.pressure"})
-        if preflight_only and not (read_feedback or focused_reply or finding_opening) and (
+        read_stall = last["opening_version"] == READ_STALL_FINDINGS_WORKER_TURN_VERSION and last["kind"] in {
+            "tools.stalled", "attempt.settled", "attempt.reconciled",
+        }
+        if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall) and (
             worker.engine is not None or last["kind"] != "context.retry.stopped"
         ):
             # Check the request boundary before replaying a guarded worker's journal.
@@ -1029,6 +1032,13 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                     and not db.execute("SELECT 1 FROM events WHERE stream=? AND kind='attempt.started' LIMIT 1",
                                        (turn.id,)).fetchone()
                     and turn.finding_correction_in(db, allow_answer_only=True)[1]):
+                return {"dispatch_state": SAVED_FINDING_CHECK}
+            if (read_stall and turn.inflight is None
+                    and not (turn.closed or turn.cancelled or turn.archive_request or turn.pending_provider_retry
+                             or turn.context_retry_stop or turn.effects.keys() - turn.results.keys())
+                    and (synthesis := turn.read_stall_finding_step) is not None
+                    and (turn.provider_attempt or {}).get("step") == max(turn.steps, default=-1)
+                    and max(turn.steps, default=-1) == (synthesis - 1 if last["kind"] == "tools.stalled" else synthesis)):
                 return {"dispatch_state": SAVED_FINDING_CHECK}
         except (KeyError, TypeError, ValueError):
             return None

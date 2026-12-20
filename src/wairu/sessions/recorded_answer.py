@@ -21,12 +21,13 @@ from wairu.sessions.turn_steering import queued_steering
 from wairu.sessions.turn_usage import capture_model_usage
 
 
-def recorded_answer_attempt(turn, *, category="coding", allow_closed=False):
+def recorded_answer_attempt(turn, *, category="coding", allow_closed=False, read_stall_step=None):
     """Return the pinned candidate only when the journal needs no further work."""
     if (turn is None or not turn.opened or turn.stream_category != category or not turn.step_scoped or turn.paused
             or turn.archived or turn.archive_request or turn.cancelled or (turn.closed and not allow_closed)
             or turn.context_retry_stop
-            or turn.tool_stall or turn.planning or turn.session_hook == "session_hook.started"):
+            or (turn.tool_stall and read_stall_step is None)
+            or turn.planning or turn.session_hook == "session_hook.started"):
         return None
     attempt = turn.recoverable_provider_attempt
     if attempt is None:
@@ -35,7 +36,7 @@ def recorded_answer_attempt(turn, *, category="coding", allow_closed=False):
                 or attempt["step"] != max(turn.steps, default=-1)):
             return None
     step = attempt["step"]
-    if (not attempt.get("completion")
+    if (not attempt.get("completion") or (read_stall_step is not None and step != read_stall_step)
             or step in turn.checkpoints or step == turn.check_reminder_step
             or (turn.response_repair and step < turn.response_repair["step"])
             or any(step < repair for repair in turn.findings_repairs)
