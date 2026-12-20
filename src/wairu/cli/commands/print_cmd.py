@@ -379,8 +379,8 @@ def print_command(
         from wairu.sessions.swarm_submissions import read_manifest
         from wairu.sessions.turn_findings import finding_contract
 
-        if darwin_recording is not None or preview_context or engine not in (None, "lite"):
-            print("Error: --require-findings requires a recorded headless Lite turn.", file=sys.stderr)
+        if preview_context or engine not in (None, "lite", "darwin"):
+            print("Error: --require-findings requires a recorded headless Lite or Darwin turn.", file=sys.stderr)
             return EXIT_FATAL
         try:
             required_findings = read_manifest(require_findings_path, "foreground finding")
@@ -389,7 +389,7 @@ def print_command(
             print(f"Error: {exc}", file=sys.stderr)
             return EXIT_FATAL
         if resume_turn is None:
-            engine, record_turn = "lite", True
+            engine, record_turn = engine or "lite", True
     if darwin_recording is not None:
         if darwin_recording.writer.category == INTERACTIVE_DARWIN_RECORDING:
             print("Error: Reopen this interactive turn with wairu run --resume-turn ID.", file=sys.stderr)
@@ -633,8 +633,6 @@ def print_command(
                 )
                 if not valid_findings_excerpt_bytes(findings_synthesis_excerpt_bytes):
                     raise ValueError("headless_findings_synthesis_excerpt_bytes must be a bounded nonnegative byte count")
-        if darwin_recording is not None and findings_repairs is not None:
-            raise ValueError("--findings-repairs requires a recorded headless Lite findings turn")
         keep_coding_journal_open = keep_coding_journal_open_from_config(protocol_section)
         stream_text = stream_text_from_config(protocol_section)
         offload_policy = offload_shell_feedback_from_config(protocol_section)
@@ -1002,6 +1000,8 @@ def print_command(
             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             policy=(permission_mode, policy_tools), authority_fields=authority_fields, route_hint=(provider, model),
             swarm_reader_assertion=reader_grant,
+            findings_assertion=required_findings,
+            findings_repair_assertion=findings_repairs,
             verifier_supervision=verifier_supervision,
             verify_after_edits=darwin_edit_paths,
             question_policy=question_policy,
@@ -1023,6 +1023,10 @@ def print_command(
                 "darwin_swarm_route": swarm_route, "darwin_swarm_budget": swarm_budget,
                 "darwin_parent_budget": budget,
                 "darwin_parent_pool": pool,
+                **({"darwin_findings": {"manifest": required_findings, "repairs": findings_repair_limit,
+                                       "excerpt_bytes": findings_repair_excerpt_bytes,
+                                       "synthesis_bytes": findings_synthesis_excerpt_bytes or 0}}
+                   if required_findings is not None and resume_turn is None else {}),
                 "council_preset": council_preset, "council_budget": council_budget,
                 "council_settings": wairu_config.get("council", {}),
                 "coordination_settings": wairu_config.get("coordination", {}),
@@ -1808,6 +1812,7 @@ async def _run_headless(
     darwin_swarm_budget: str | None = None,
     darwin_parent_budget: str | None = None,
     darwin_parent_pool: str | None = None,
+    darwin_findings: dict | None = None,
     validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
@@ -2204,7 +2209,13 @@ async def _run_headless(
                 grouped = recorded_config.setdefault("headless_grouped_patches", recorded_config["headless_observe_file_edits"])
                 if type(grouped) is not bool or (grouped and not recorded_config["headless_observe_file_edits"]):
                     raise ValueError("headless_grouped_patches requires a boolean and headless_observe_file_edits.")
+                from wairu.sessions.darwin_findings import DARWIN_FINDINGS, DEFAULT_FINDINGS_READ_BYTES
+
                 read_bytes = read_observation_limit(recorded_config, headless=True)
+                if darwin_findings is not None:
+                    read_bytes = read_bytes or DEFAULT_FINDINGS_READ_BYTES
+                    if darwin_findings["repairs"] and not callable(getattr(CognitiveCycle, "with_final_answer_gate", None)):
+                        raise ValueError("Darwin findings corrections require llmcore's final answer gate.")
                 if read_bytes and getattr(CognitiveCycle, "supports_observe_resume", False) is not True:
                     raise ValueError("headless_read_observation_bytes requires Darwin observation recovery support.")
                 recorded_config["headless_read_observation_bytes"] = read_bytes
@@ -2279,6 +2290,7 @@ async def _run_headless(
                     **({PARENT_SPEND: parent_scope} if parent_scope is not None else {}),
                     **({"local_hook_recovery": True} if recover_hooks else {}),
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
+                    **({DARWIN_FINDINGS: darwin_findings} if darwin_findings is not None else {}),
                     **({"swarm_scope": darwin_swarm_scope, "swarm_session_id": session_id,
                         "llmcore_bootstrap": darwin_launch_defaults}
                        if darwin_swarm_scope is not None else {}),

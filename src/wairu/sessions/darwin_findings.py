@@ -1,0 +1,190 @@
+"""Check recorded Darwin findings against delivered native source reads."""
+
+import json
+import re
+from ast import literal_eval
+from collections import defaultdict
+from pathlib import Path
+
+from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
+from wairu.sessions.darwin_read_observation import DarwinReadObservation, SOURCE_READERS
+from wairu.sessions.findings_source_guidance import joined_finding_line
+from wairu.sessions.journal import contract_bytes
+from wairu.sessions.swarm_findings import MAX_QUOTE, check_findings_from_rows, findings_pass
+from wairu.sessions.turn_findings import finding_contract, findings_verdict, valid_findings_excerpt_bytes
+
+DARWIN_FINDINGS = "darwin_findings"
+REQUIRED_FINDINGS = "required_findings"
+FINDINGS_FEEDBACK = "findings_feedback"
+FINDINGS_DEFERRAL = "findings_deferral"
+FINDINGS_SOURCE_EXCERPTS = "required_findings_source_excerpts"
+FINDINGS_DECISION_PHASES = frozenset({"think", "think.activity", "think_activity", "finalize"})
+DEFAULT_FINDINGS_READ_BYTES = 16_384
+
+
+def check_darwin_findings_contract(contract):
+    if (not isinstance(contract, dict) or contract.keys() != {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
+            or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
+            or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
+            or not valid_findings_excerpt_bytes(contract["synthesis_bytes"])):
+        raise ValueError("Invalid recorded Darwin findings policy.")
+    return finding_contract(contract["manifest"])
+
+
+def darwin_history_rows(messages):
+    """Read the structured history sections rendered by the Darwin cycle."""
+    decoder = json.JSONDecoder()
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
+        if not isinstance(content, str):
+            continue
+        for match in re.finditer(r'\{\s*"recent_iterations"\s*:', content):
+            try:
+                history, _ = decoder.raw_decode(content, match.start())
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(rows := history.get("recent_iterations"), list):
+                yield from (row for row in rows if isinstance(row, dict))
+
+
+def _read_payload(content):
+    try:
+        payload = json.loads(content)
+    except (ValueError, RecursionError):
+        try:
+            payload = literal_eval(content)
+        except (ValueError, SyntaxError, RecursionError):
+            return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+class DarwinFindings:
+    def __init__(self, recording, contract, read_limit):
+        self.recording = recording
+        policy, self.ranges = check_darwin_findings_contract(contract)
+        self.manifest = contract["manifest"]
+        self.policy = {**policy, "correction_excerpt_bytes": contract["excerpt_bytes"]}
+        self.repair_limit = contract["repairs"]
+        self.synthesis_bytes = contract["synthesis_bytes"]
+        self.deferrals = set()
+        self.join_fragments = self.manifest.get("join_numbered_fragments", True)
+        self._observation = DarwinReadObservation(recording, read_limit, {}, None)
+        self._reads = {}
+        self._parts = {}
+        self._delivered = set()
+
+    def source_read(self, sequence, observation):
+        action = observation.get("act", {}).get("action", {})
+        if action.get("name") not in SOURCE_READERS:
+            return
+        checkpoint = self._observation.load(observation, SOURCE_READERS)
+        if checkpoint.result.tool_call_id != checkpoint.action.id:
+            raise ValueError("A Darwin findings source must match the original native read.")
+        content = checkpoint.result.content
+        payload = _read_payload(content)
+        pages = [payload] if action["name"] == "read_file_lines" else payload.get("results", [])
+        root = Path(self.recording.writer.workspace)
+        parts = []
+        for page in pages if isinstance(pages, list) else ():
+            if not isinstance(page, dict) or not isinstance(page.get("path"), str):
+                continue
+            scopes = [(index, scope) for index, scope in enumerate(self.ranges, 1)
+                      if Path(page["path"]) == root / scope["path"] and page.get("revision") == scope["revision"]]
+            if not scopes:
+                continue
+            if self.join_fragments:
+                rows = numbered_row_fragments(page)
+            elif complete := complete_numbered_rows(page):
+                first, lines = complete
+                rows = ((line, 0, text.partition("|")[2], True) for line, text in enumerate(lines, first))
+            else:
+                continue
+            for line, column, text, final in rows:
+                for index, scope in scopes:
+                    if scope["start"] <= line <= scope["end"]:
+                        parts.append(((index, line), (column, text, final, sequence)))
+        if parts:
+            self._reads[checkpoint.iteration, checkpoint.action.id, checkpoint.action.name, content] = sequence
+            self._parts[sequence] = parts
+
+    def delivery_checkpoint(self, number, phase, messages):
+        if phase not in FINDINGS_DECISION_PHASES or not self._reads:
+            return {}
+        delivered = set()
+        for row in darwin_history_rows(messages):
+            action, result = row.get("action"), row.get("tool_result")
+            if not (isinstance(action, dict) and isinstance(result, dict)):
+                continue
+            iteration, call, name = row.get("iteration_number"), action.get("id"), action.get("name")
+            content = result.get("content")
+            if (type(iteration) is not int or not all(isinstance(value, str) for value in (call, name, content))
+                    or name not in SOURCE_READERS or result.get("tool_call_id") != call):
+                continue
+            if receipt := self._reads.get((iteration, call, name, content)):
+                delivered.add(receipt)
+        if new := delivered - self._delivered:
+            return {FINDINGS_FEEDBACK: {"attempt": number, "reads": sorted(new)}}
+        return {}
+
+    def confirm_delivery(self, receipt, attempt, sequence):
+        if (not isinstance(receipt, dict) or receipt.keys() != {"attempt", "reads"}
+                or type(receipt["attempt"]) is not int or receipt["attempt"] != attempt.get("number")
+                or attempt.get("outcome") != "completed" or attempt.get("phase") not in FINDINGS_DECISION_PHASES
+                or not isinstance(reads := receipt["reads"], list) or not reads
+                or any(type(read) is not int or read >= sequence or read not in self._parts or read in self._delivered
+                       for read in reads)
+                or reads != sorted(set(reads))):
+            raise ValueError("Darwin findings feedback must bind exact source reads to a settled decision.")
+        self._delivered.update(reads)
+
+    def available_rows(self):
+        parts = defaultdict(list)
+        for receipt in sorted(self._delivered):
+            for location, row in self._parts[receipt]:
+                parts[location].append(row)
+        return {location: joined for location, rows in parts.items()
+                if (joined := joined_finding_line(rows)) is not None}
+
+    def verdict(self, payload, through):
+        return findings_verdict(self.recording.writer.id, self.manifest, self.available_rows(), payload, through)
+
+    def synthesis_excerpts(self):
+        if not self.synthesis_bytes:
+            return None
+        relevant = {index for check in self.policy["checks"] for index in check["ranges"]}
+        view = {
+            "guidance": "These numbered excerpts have already reached a successful decision. "
+                        "Cite the matching range and line. Use the final findings format when the evidence is sufficient.",
+            "rows": [],
+        }
+        for (index, line), (_, text) in sorted(self.available_rows().items()):
+            if index not in relevant:
+                continue
+            view["rows"].append({"range": index, "line": line, "text": text[:MAX_QUOTE],
+                                 "complete_line": len(text) <= MAX_QUOTE})
+            if len(contract_bytes(view)) > self.synthesis_bytes:
+                view["rows"].pop()
+        return view if view["rows"] else None
+
+    def repair_feedback(self, response):
+        if len(self.deferrals) >= self.repair_limit:
+            return None
+        review = check_findings_from_rows(self.policy, self.ranges, self.available_rows(), response,
+                                          completion_required=False, prioritize_cited=True)
+        if findings_pass(review):
+            return None
+        issues = [{key: row[key] for key in ("id", "issue")} for row in review["findings"] if "issue" in row]
+        text = (
+            "The host could not verify all required findings. "
+            "Use the pinned findings contract. Read any missing source and return a corrected complete report.\n"
+            + json.dumps(issues, ensure_ascii=True)
+        )
+        if review["excerpts"]:
+            text += "\nPreviously delivered numbered source excerpts:\n" + json.dumps(review["excerpts"], ensure_ascii=True)
+        return text
+
+    def confirm_deferral(self, iteration, completed):
+        if (type(iteration) is not int or iteration < 1 or iteration != completed or iteration in self.deferrals
+                or len(self.deferrals) >= self.repair_limit):
+            raise ValueError("Darwin findings correction exceeds the recorded allowance.")
+        self.deferrals.add(iteration)

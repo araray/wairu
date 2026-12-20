@@ -426,7 +426,7 @@ def main_callback(
     ),
     require_findings: Path | None = typer.Option(
         None, "--require-findings", metavar="MANIFEST",
-        help="Require cited findings from observed source feedback in a recorded headless Lite turn.",
+        help="Require cited findings from observed source feedback in a recorded headless Lite or Darwin turn.",
     ),
     findings_repairs: int | None = typer.Option(
         None, "--findings-repairs", min=0, help="Maximum answer corrections for --require-findings. Use 0 to grade once.",

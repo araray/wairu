@@ -194,30 +194,38 @@ from a single page. The verdict survives a restart and requires no trace
 file. Resume with `--resume-turn TURN_ID` to use the pinned policy. Passing
 `--require-findings` again asserts that the manifest matches.
 
-When a numbered read stops mid-line and the reader is available on the
+Add `--engine darwin` to use the recorded Darwin engine. Darwin credits a
+successful native numbered read when the exact saved result reaches the
+assembled input of a successful decision. A Swarm summary can guide the
+review. The parent needs its own `read_file_lines` or `read_file_ranges`
+feedback for a required citation. If the draft fails verification,
+Darwin can use a bounded correction iteration with the admitted readers
+still available. Forced or exhausted turns still get a final verdict.
+
+In Lite, when a numbered read stops mid-line and the reader is available on the
 next request, Wairu gives the model the continuation's exact arguments.
 The model chooses whether to make the call. Set
 `[wairu.protocol].numbered_read_guidance = false` to disable the hint
 for new recorded turns.
 
 When native pages complete a line needed by the findings manifest,
-Wairu can provide the joined text with its range and line before the
+Lite can provide the joined text with its range and line before the
 answer. Larger lines can get a bounded excerpt around the page boundary
 with its starting UTF-8 byte offset. The source receipts still determine
 the final verdict.
 Set `[wairu.protocol].headless_findings_synthesis_excerpt_bytes` to change
 the 2,048-byte allowance. Zero disables the excerpts for new turns.
 
-When the draft has check failures and Wairu has usable source feedback,
-Wairu can ask the model to correct the answer with tools disabled. The default
-is one correction. Set `--findings-repairs N` on a request or
+When the draft has check failures and Lite has usable source feedback,
+it can ask the model to correct the answer with tools disabled. Both
+engines allow one correction by default. Set `--findings-repairs N` on a request or
 `[wairu.protocol].headless_findings_repairs` in the profile. Use zero to grade
 the first draft. The profile's `headless_findings_repair_excerpt_bytes` limits
 the source excerpts in each correction and defaults to 4096. Both settings
-are pinned at admission. JSONL emits `findings.repair_requested` with the
+are pinned at admission. Lite JSONL emits `findings.repair_requested` with the
 draft receipt and issue counts. `model.started.findings_repair_sequence` links
-the request to that event. `findings_repair_attempts` counts the settled
-corrections in the final result. The empty-answer recovery can redraft a blank
+the request to that event. Both engines report `findings_repair_attempts` in
+the final result. Lite's empty-answer recovery can redraft a blank
 correction using the same evidence and with tools still disabled.
 
 ## Recorded turn ID

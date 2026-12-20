@@ -563,21 +563,10 @@ class DarwinSwarmReports:
 
     def decision_coverage(self, messages):
         """Match the host's coverage projection in the assembled request."""
+        from wairu.sessions.darwin_findings import darwin_history_rows
+
         if self._coverage is None:
             return None
-        decoder = json.JSONDecoder()
-        for message in messages:
-            content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
-            if not isinstance(content, str) or SWARM_REPORT_COVERAGE not in content:
-                continue
-            for match in re.finditer(r'\{\s*"recent_iterations"\s*:', content):
-                try:
-                    history, _ = decoder.raw_decode(content, match.start())
-                except (ValueError, RecursionError):
-                    continue
-                rows = history.get("recent_iterations")
-                if isinstance(rows, list) and any(
-                    isinstance(row, dict) and row.get(SWARM_REPORT_COVERAGE) == self._coverage for row in rows
-                ):
-                    return self._coverage
+        if any(row.get(SWARM_REPORT_COVERAGE) == self._coverage for row in darwin_history_rows(messages)):
+            return self._coverage
         return None

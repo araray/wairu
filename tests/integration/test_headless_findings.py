@@ -11,6 +11,118 @@ from threading import Lock
 import pytest
 
 
+@pytest.mark.parametrize("mode", ["verified", "no-read", "correction"])
+def test_darwin_requires_delivered_numbered_evidence_and_recovers_the_verdict(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_recorded_darwin import invoke, profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    content = b"# Source\nanswer = 42\n"
+    (workspace / "source.py").write_bytes(content)
+    question = "Which integer is assigned to answer?"
+    contract = {
+        "ranges": [{"path": "source.py", "revision": "sha256:" + sha256(content).hexdigest(), "start": 2, "end": 2}],
+        "checks": [{"id": "value", "question": question, "ranges": [1], "expected_value": 42}],
+    }
+    prompt = "Review one source assignment."
+    manifest = tmp_path / "findings.json"
+    manifest.write_text(json.dumps(contract))
+    provider = Script()
+    reader = "read_file_ranges" if mode == "correction" else "read_file_lines"
+    proposals = 0
+    drafted = 0
+
+    def respond(body):
+        nonlocal proposals, drafted
+        history = "\n".join(str(message["content"]) for message in body["messages"])
+        assert prompt in history
+        if "strategic planning agent" in history:
+            return "1. Read the numbered source.\n2. Report the finding."
+        if "You are a reflective AI agent" in history:
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.8"
+        assert question in history
+        if not proposals and mode != "no-read":
+            proposals += 1
+            read = {"path": "source.py", "offset": 2, "limit": 1}
+            return "numbered", reader, {"ranges": [read]} if reader == "read_file_ranges" else read
+        value = 42
+        if mode != "no-read":
+            assert "2|answer = 42" in history
+        if mode == "correction":
+            if not drafted:
+                value = 7
+            else:
+                assert "expected_value_mismatch" in history
+                assert "required_findings_source_excerpts" in history
+        drafted += 1
+        answer = {"findings": [{"id": "value", "claim": "The source assigns an integer.", "value": value,
+                                "citation": {"range": 1, "line": 2, "quote": "answer = 42"}}]}
+        return "Final Answer: " + json.dumps(answer)
+
+    provider.answer = respond
+    host = """
+import os
+import sys
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+mode = sys.argv.pop(1)
+save = DarwinRecording.checkpoint
+async def stop(self, **kwargs):
+    await save(self, **kwargs)
+    fields = kwargs["extra"]
+    boundary = "findings_deferral" in fields if mode == "correction" else fields.get("final_ready")
+    if boundary:
+        os._exit(74)
+DarwinRecording.checkpoint = stop
+main()
+"""
+    with fixture.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if reader == "read_file_ranges":
+            profile.write_text(profile.read_text() + "\n[wairu.plugins.files]\nbatch_reads=true\n")
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        args = ["--engine", "darwin", "--tool-scope", reader, "--allowed-tools", reader,
+                "--require-findings", str(manifest), "--findings-repairs", str(int(mode == "correction")),
+                "-p", prompt, "--output-format", "jsonl"]
+        code, expired, out, err = fixture.invoke(
+            sys.executable, ["-B", "-c", host, mode, "--config", str(profile), *args], env, workspace, 90,
+        )
+        assert code == 74 and not expired and not provider.failures, (out, err, provider.failures)
+        opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        turn = opened["turn_id"]
+        with manifest.open("w") as file:
+            json.dump({**contract, "checks": [{**contract["checks"][0], "expected_value": 43}]}, file)
+        refused = invoke(workspace, env, profile, "--resume-turn", turn, "--require-findings", str(manifest))
+        assert refused.returncode != 0 and "originally recorded findings manifest" in refused.stderr
+        manifest.unlink()
+        before = len(provider.requests)
+        result = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=90)
+        expected = 12 if mode == "no-read" else 0
+        assert result.returncode == expected and not provider.failures, (result.stdout, result.stderr, provider.failures)
+        payload = json.loads(result.stdout)
+        assert payload["findings_repair_attempts"] == int(mode == "correction")
+        assert payload["required_findings"]["observed_lines"] == int(mode != "no-read")
+        assert payload["required_findings"]["status"] == ("incomplete" if mode == "no-read" else "verified")
+        assert payload["required_findings"]["issue_counts"] == ({"source_unavailable": 1} if mode == "no-read" else {})
+        assert (len(provider.requests) > before) == (mode == "correction")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        events = journal.events(str(workspace), "darwin-headless", turn)
+        assert sum("findings_feedback" in row["body"] for row in events) == int(mode != "no-read")
+        settled = len(provider.requests)
+        replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert replay.returncode == expected and len(provider.requests) == settled
+        assert json.loads(replay.stdout) == payload
+        manifest.write_text(json.dumps(contract))
+        verified = invoke(workspace, env, profile, "turn", "verify-findings", turn, str(manifest), "--json")
+        assert verified.returncode == int(mode == "no-read") and len(provider.requests) == settled
+        assert json.loads(verified.stdout) == payload["required_findings"]
+
+
 @pytest.mark.parametrize(("output_format", "expected", "repairs", "blank", "structured", "exit_code"), [
     ("json", 2, 0, False, False, 0), ("jsonl", 3, 0, False, False, 12),
     ("jsonl", 2, 1, False, False, 0), ("jsonl", 2, 1, True, False, 0),

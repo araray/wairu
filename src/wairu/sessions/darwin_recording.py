@@ -118,6 +118,7 @@ _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET = 1073741824
 _DARWIN_SWARM_REPORT_CONTEXT_OFFSET = 2147483648
 _DARWIN_SWARM_REPORT_CARRY_OFFSET = 4294967296
 _DARWIN_SWARM_REPORT_COVERAGE_OFFSET = 8589934592
+_DARWIN_FINDINGS_OFFSET = 17179869184
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -136,7 +137,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
     | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
     | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET | _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
-    | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET
+    | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET | _DARWIN_FINDINGS_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -263,6 +264,7 @@ class DarwinRecording:
         self.opening: dict = {}
         self.opened_at = ""
         self.extra: dict = {}
+        self.findings = None
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
         self.native_inputs: dict[int, dict] = {}
@@ -749,6 +751,15 @@ class DarwinRecording:
                 if self.writer.category != INTERACTIVE_DARWIN_RECORDING:
                     raise ValueError("Dialogue lookup requires a recorded interactive Darwin turn.")
                 DialogueLookupPolicy.from_record(body["dialogue_lookup"])
+            from wairu.sessions.darwin_findings import DARWIN_FINDINGS, DarwinFindings
+
+            if (DARWIN_FINDINGS in body) != bool(body["version"] & _DARWIN_FINDINGS_OFFSET):
+                raise ValueError("Darwin findings require their recorded opening format.")
+            if DARWIN_FINDINGS in body:
+                read_limit = read_observation_limit(config, headless=True)
+                if interactive or not read_limit:
+                    raise ValueError("Darwin findings require recorded headless numbered read observations.")
+                self.findings = DarwinFindings(self, body[DARWIN_FINDINGS], read_limit)
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
@@ -854,8 +865,19 @@ class DarwinRecording:
                     if "structured_outcome" in body:
                         self.response_contract.check_outcome(body["structured_outcome"])
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                from wairu.sessions.darwin_findings import FINDINGS_DEFERRAL, FINDINGS_FEEDBACK
                 from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE, validate_coverage_receipt
 
+                if self.findings is not None and isinstance(observation, dict):
+                    self.findings.source_read(sequence, observation)
+                if FINDINGS_FEEDBACK in body or FINDINGS_DEFERRAL in body:
+                    if self.findings is None:
+                        raise ValueError("Unexpected Darwin findings receipt.")
+                    if FINDINGS_FEEDBACK in body:
+                        latest = saved["recent"][-1] if saved and saved["recent"] else {}
+                        self.findings.confirm_delivery(body[FINDINGS_FEEDBACK], latest, sequence)
+                    if FINDINGS_DEFERRAL in body:
+                        self.findings.confirm_deferral(body[FINDINGS_DEFERRAL], body.get("iteration"))
                 if SWARM_REPORT_COVERAGE in body:
                     latest = saved["recent"][-1] if saved and saved["recent"] else {}
                     validate_coverage_receipt(body[SWARM_REPORT_COVERAGE], latest, self.opening["darwin_config"])
@@ -992,8 +1014,16 @@ class DarwinRecording:
 
                 apply_question_receipt(self, sequence, kind, body)
             elif kind == "darwin.completed":
+                from wairu.sessions.darwin_findings import REQUIRED_FINDINGS
                 from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE
 
+                if self.findings is not None:
+                    if (contract_digest(body.get(REQUIRED_FINDINGS)) != contract_digest(self.findings.verdict(body, sequence - 1))
+                            or type(body.get("findings_repair_attempts")) is not int
+                            or body.get("findings_repair_attempts") != len(self.findings.deferrals)):
+                        raise ValueError("Darwin completion differs from its verified findings.")
+                elif REQUIRED_FINDINGS in body:
+                    raise ValueError("Unexpected Darwin findings verdict.")
                 if body.get(SWARM_REPORT_COVERAGE) != self.swarm_report_coverage():
                     raise ValueError("Darwin completion differs from its recorded Swarm report coverage.")
                 if self.pending_question:
@@ -1355,8 +1385,11 @@ class DarwinRecording:
             version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
         if "headless_tool_scope" in body:
             version += _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET
+        from wairu.sessions.darwin_findings import DARWIN_FINDINGS
         from wairu.sessions.darwin_swarm_reports import SWARM_COVERAGE_LIMIT, SWARM_REPORT_CARRY, swarm_report_context_limit
 
+        if DARWIN_FINDINGS in body:
+            version += _DARWIN_FINDINGS_OFFSET
         if swarm_report_context_limit(body.get("darwin_config", {})):
             version += _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
         if SWARM_REPORT_CARRY in body.get("darwin_config", {}):
@@ -1415,6 +1448,7 @@ class DarwinRecording:
         return None if key in self.question_resolutions else self.questions[key]
 
     async def complete(self, result: dict):
+        from wairu.sessions.darwin_findings import REQUIRED_FINDINGS
         from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE
 
         if self.pending_question:
@@ -1443,6 +1477,11 @@ class DarwinRecording:
                       "required_check_final_inputs": observations}
         if coverage := self.swarm_report_coverage():
             result = {**result, SWARM_REPORT_COVERAGE: coverage}
+        if self.findings is not None:
+            if self.extra.get("answer_truncated") is True and "response_validation" not in result:
+                result = {**result, "output_truncated": True}
+            result = {**result, REQUIRED_FINDINGS: self.findings.verdict(result, self.writer.tail),
+                      "findings_repair_attempts": len(self.findings.deferrals)}
         published = result
         if self.opening.get("darwin_steering") == 1:
             result = {**result, "darwin_steering": 1}
@@ -1812,6 +1851,9 @@ class DarwinRecording:
             **({"paused": self.paused} if self.paused and self.pending else {}),
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
+            **({"required_findings": self.completed["required_findings"],
+                "findings_repair_attempts": self.completed["findings_repair_attempts"]}
+               if self.findings is not None and self.completed is not None else {}),
             **({"last_native_input": context} if (context := self.last_native_input()) else {}),
             **({"last_context_preflight": preflight} if (preflight := self.last_input_preflight()) else {}),
             **({"pool_input_exhausted_at": self.input_pool_exhausted} if self.input_pool_exhausted is not None else {}),

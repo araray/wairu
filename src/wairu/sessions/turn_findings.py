@@ -120,12 +120,17 @@ def _available_rows(turn, source_ranges, ranges, *, join_fragments=False):
 
 
 def _verdict(turn, manifest, source_ranges, payload, through, *, join_fragments=False):
-    policy, ranges = finding_contract(manifest)
+    _, ranges = finding_contract(manifest)
     available = _available_rows(turn, source_ranges, ranges, join_fragments=join_fragments)
+    return findings_verdict(turn.id, manifest, available, payload, through)
+
+
+def findings_verdict(turn_id, manifest, available, payload, through):
+    policy, ranges = finding_contract(manifest)
     answer = _answer(payload)
     locations = {(ranges[index - 1]["path"], ranges[index - 1]["revision"], line) for index, line in available}
     report = check_findings_from_rows(policy, ranges, available, answer, completion_required=False)
-    return {**_report_header(turn, manifest, through, report), "observed_lines": len(locations)}
+    return {**_report_header(turn_id, manifest, through, report), "observed_lines": len(locations)}
 
 
 def _answer(payload):
@@ -134,9 +139,9 @@ def _answer(payload):
     return payload.get("response", "")
 
 
-def _report_header(turn, manifest, through, report):
+def _report_header(turn_id, manifest, through, report):
     return {
-        "schema": "wairu.turn.findings.v1", "turn_id": turn.id, "through": through,
+        "schema": "wairu.turn.findings.v1", "turn_id": turn_id, "through": through,
         "status": "verified" if findings_pass(report) else "incomplete",
         "manifest_sha256": contract_digest(manifest), "ranges": manifest["ranges"],
         **finding_progress(report), "report": report,
@@ -272,16 +277,23 @@ def valid_closed_findings(turn, payload, through):
     lines = verdict.get("observed_lines")
     return (type(lines) is int and lines >= 0
             and contract_digest(verdict) == contract_digest({
-                **_report_header(turn, manifest, through, verdict["report"]), "observed_lines": lines,
+                **_report_header(turn.id, manifest, through, verdict["report"]), "observed_lines": lines,
             }))
 
 
 def verify_local_turn_findings(turn_id, manifest):
-    """Evaluate one closed Lite turn in the journal snapshot covered by its timeline."""
+    """Verify a closed recorded turn against its source evidence."""
+    from wairu.sessions.darwin_recording import find_darwin_recording
     from wairu.sessions.trace_timeline import inspect_local_timeline
 
     finding_contract(manifest)
     journal, workspace = default_journal(), str(Path.cwd().resolve())
+    if darwin := find_darwin_recording(turn_id, workspace=workspace, journal=journal):
+        darwin.load()
+        verdict = (darwin.completed or {}).get("required_findings")
+        if verdict is None or verdict["manifest_sha256"] != contract_digest(manifest):
+            raise ValueError("Choose a completed Darwin findings turn and its original manifest.")
+        return verdict
     timeline = inspect_local_timeline([], turn_id=turn_id)
     turn = CodingReceipts(journal, workspace, timeline["turn_id"])
     with journal.transaction() as db:

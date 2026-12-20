@@ -51,12 +51,13 @@ def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
     policy, authority_fields, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision, provider_config=None,
     worker_trace=None, council_trace=None, question_policy=None, pause_policy=None, verify_after_edits=None,
-    swarm_reader_assertion=None,
+    swarm_reader_assertion=None, findings_assertion=None, findings_repair_assertion=None,
 ):
     from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
     from wairu.sessions.approval_policy import build_approval_callback
+    from wairu.sessions.darwin_findings import DARWIN_FINDINGS
 
     resume = recording is not None
     recording = recording or DarwinRecording.create()
@@ -126,6 +127,11 @@ def run_recorded_darwin(
                     recording.opening.get("swarm_scope") or {}
                 ).get("review_readers"):
                     raise ValueError("Resume with the originally recorded --swarm-readers.")
+                findings = recording.opening.get(DARWIN_FINDINGS, {})
+                if findings_assertion is not None and contract_digest(findings_assertion) != contract_digest(findings.get("manifest")):
+                    raise ValueError("Resume with the originally recorded findings manifest.")
+                if findings_repair_assertion is not None and findings_repair_assertion != findings.get("repairs"):
+                    raise ValueError("Resume with the originally recorded findings correction limit.")
                 if options.get("swarm_retry") is not None:
                     effect = recording.extra.get("darwin_effect") or {}
                     if (not recording.pending or effect.get("state") not in {"started", "unknown"}

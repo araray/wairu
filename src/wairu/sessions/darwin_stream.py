@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from wairu.sessions.darwin_attempts import FlyDarwinAttempts
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+    from wairu.sessions.darwin_findings import DarwinFindings
     from wairu.sessions.darwin_questions import DarwinQuestions
     from wairu.sessions.darwin_read_observation import DarwinReadObservation
     from wairu.sessions.darwin_recording import DarwinRecording
@@ -468,8 +469,8 @@ class _MeteredDarwinProvider:
                                 )
                             elif steering is not None and self._phase == "plan":
                                 extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
-                            if coverage := self._usage.report_coverage_checkpoint(number, self._phase, wire_kwargs):
-                                extra = {**(extra or {}), **coverage}
+                            if evidence := self._usage.decision_evidence_checkpoint(number, self._phase, wire_kwargs):
+                                extra = {**(extra or {}), **evidence}
                         guard = (steering.finish_stream(number, record["outcome"])
                                  if steering is not None and native_budget is not None else None)
                         await checkpoint.finish(number, record, extra=extra, **({"before_insert": guard} if guard else {}))
@@ -652,8 +653,8 @@ class _MeteredDarwinProvider:
                 )
             guard = spend.settlement_check(binding, response)
             if failure is None and coverage_wire is not None:
-                if coverage := self._usage.report_coverage_checkpoint(binding["number"], self._phase, coverage_wire):
-                    extra = {**(extra or {}), **coverage}
+                if evidence := self._usage.decision_evidence_checkpoint(binding["number"], self._phase, coverage_wire):
+                    extra = {**(extra or {}), **evidence}
         record = self._usage.observe(provider, model, response, instance=instance,
                                      phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure,
                                      has_tool_schemas=bool(kwargs.get("tools")))
@@ -969,6 +970,7 @@ class DarwinUsage:
         read_observation: DarwinReadObservation | None = None,
         source_history: DarwinSourceHistory | None = None,
         swarm_reports: DarwinSwarmReports | None = None,
+        findings: DarwinFindings | None = None,
         attempt_writer: JournalWriter | None = None,
         max_model_attempts: int | None = None,
         fly_attempts: FlyDarwinAttempts | None = None,
@@ -996,6 +998,7 @@ class DarwinUsage:
         self.read_observation = read_observation
         self.source_history = source_history
         self.swarm_reports = swarm_reports
+        self.findings = findings
         self.attempt_writer = attempt_writer
         self.fly_attempts = fly_attempts
         self.inline_images = tuple(dict(image) for image in inline_images)
@@ -1025,13 +1028,18 @@ class DarwinUsage:
             return self.approvals.stage_response(state, response, attempt)
         return None
 
-    def report_coverage_checkpoint(self, number, phase, wire):
+    def decision_evidence_checkpoint(self, number, phase, wire):
+        context = wire.get("context") or ()
+        evidence = self.findings.delivery_checkpoint(number, phase, context) if self.findings is not None else {}
+        return {**evidence, **self.report_coverage_checkpoint(number, phase, context)}
+
+    def report_coverage_checkpoint(self, number, phase, context):
         from wairu.sessions.darwin_swarm_reports import SWARM_COVERAGE_PHASES, SWARM_REPORT_COVERAGE
 
         reports = self.swarm_reports
         if reports is None or not reports.coverage_limit or phase not in SWARM_COVERAGE_PHASES:
             return {}
-        view = reports.decision_coverage(wire.get("context") or ())
+        view = reports.decision_coverage(context)
         if view is None and reports.recording.swarm_report_coverage() is None:
             return {}
         return {SWARM_REPORT_COVERAGE: {"attempt": number, "view": view}}

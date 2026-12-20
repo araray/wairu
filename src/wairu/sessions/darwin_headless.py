@@ -341,6 +341,11 @@ async def run_headless_darwin_turn(
     recovered_read_iteration = None
     native_decision_stream_bytes = None
     earlier = recording.extra if recording is not None else {}
+    findings = recording.findings if recording is not None else None
+    if findings is not None:
+        from wairu.sessions.turn_findings import required_findings_prompt
+
+        initial_context = "\n\n".join(filter(None, (initial_context, required_findings_prompt(findings.manifest))))
     saved_verifier_guard = earlier.get(VERIFIER_PRE_HOOK)
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
@@ -687,15 +692,27 @@ async def run_headless_darwin_turn(
         if on_tool_outcome is not None:
             on_tool_outcome(outcome)
 
+    finding_excerpts = None
+    finding_excerpt_iteration = None
+
     async def prepare_history(agent_state, iterations):
+        nonlocal finding_excerpts, finding_excerpt_iteration
+
         if source_history is not None and source_history.checks_live_sources:
             await source_history.prepare(agent_state, iterations)
         if swarm_reports is not None:
             await swarm_reports.prepare(agent_state, iterations)
+        if findings is not None and iterations:
+            finding_excerpts = findings.synthesis_excerpts()
+            finding_excerpt_iteration = iterations[-1]
 
     def project_history(summary, bound):
         if source_history is not None:
             summary = source_history.project(summary, bound)
+        if finding_excerpts is not None and summary["iteration_number"] == finding_excerpt_iteration:
+            from wairu.sessions.darwin_findings import FINDINGS_SOURCE_EXCERPTS
+
+            summary = {**summary, FINDINGS_SOURCE_EXCERPTS: finding_excerpts}
         return swarm_reports.project(summary, bound) if swarm_reports is not None else summary
 
     def admit_focused_correction(name):
@@ -859,7 +876,7 @@ async def run_headless_darwin_turn(
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
-        read_observation=read_observation, source_history=source_history, swarm_reports=swarm_reports,
+        read_observation=read_observation, source_history=source_history, swarm_reports=swarm_reports, findings=findings,
         required_check=required_check,
         approvals=approvals,
         correct_read_prefixes=correct_read_prefixes,
@@ -907,6 +924,7 @@ async def run_headless_darwin_turn(
     settle_declines = checkpoint_focused_decline(recording.opening["darwin_config"]) if focus_continue else False
     pending_decline = None
     pending_correction = None
+    pending_finding_deferral = None
     repair_tools = frozenset()
     if focus_after:
         from wairu.sessions.coding_receipts import local_edit
@@ -987,6 +1005,19 @@ async def run_headless_darwin_turn(
         if feedback is not None:
             pending_decline = refocus_receipt(iteration)
         return feedback
+
+    def defer_unverified_answer(agent_state, decision):
+        nonlocal pending_finding_deferral
+
+        if focus_continue and (feedback := defer_focused_answer(agent_state, decision)):
+            return feedback
+        iteration = agent_state.current_iteration.iteration_number
+        if findings is None or iteration > last_repair_boundary or not usage.has_model_capacity():
+            return None
+        if feedback := findings.repair_feedback(decision.final_answer or ""):
+            pending_finding_deferral = iteration
+            return feedback
+        return None
 
     if settle_declines:
         project = getattr(cognitive_cycle_of(manager), "project_deferred_answer", None)
@@ -1084,7 +1115,7 @@ async def run_headless_darwin_turn(
         return False
 
     async def verify_before_publish(update: dict[str, Any]) -> None:
-        nonlocal pending_decline, pending_correction
+        nonlocal pending_decline, pending_correction, pending_finding_deferral
 
         iteration = prior_iterations + update["darwin_iteration"]
         if recording is not None:
@@ -1095,6 +1126,8 @@ async def run_headless_darwin_turn(
             if state.final_answer:
                 snapshot["final_answer"] = state.final_answer
             final_ready = bool(update["is_final"] and state.final_answer)
+            from wairu.sessions.darwin_findings import FINDINGS_DEFERRAL
+
             await recording.checkpoint(session_id=session_id, extra={
                 "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
                 "final_ready": final_ready,
@@ -1102,7 +1135,8 @@ async def run_headless_darwin_turn(
                 **({FOCUSED_CORRECTION: pending_correction} if pending_correction is not None and not state.is_finished else {}),
                 **(source_history.observe(state) if source_history is not None else {}),
                 **(swarm_reports.observe(state) if swarm_reports is not None else {}),
-                **({"answer_truncated": usage.answer_truncated} if final_ready and response_contract else {}),
+                **({"answer_truncated": usage.answer_truncated} if final_ready and (response_contract or findings) else {}),
+                **({FINDINGS_DEFERRAL: pending_finding_deferral} if pending_finding_deferral is not None else {}),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
                 **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
                 **({READ_POST_HOOK: None} if (read_hook := recording.extra.get(READ_POST_HOOK))
@@ -1112,6 +1146,7 @@ async def run_headless_darwin_turn(
             })
             pending_decline = None
             pending_correction = None
+            pending_finding_deferral = None
         if required_check is None:
             return
         if edit_gate is not None:
@@ -1205,16 +1240,17 @@ async def run_headless_darwin_turn(
                     (lambda tool: focused_patch_definition(tool, focused_candidate)) if focus_schema and repair_tools else None
                 ),
                 optional_phase_gate=optional_phase_gate if focus_correction else None,
-                final_answer_gate=defer_focused_answer if focus_continue else None,
+                final_answer_gate=defer_unverified_answer if focus_continue or (findings and findings.repair_limit) else None,
                 native_decision_prompt=native_decision_prompt,
                 act_resume=act_resume,
                 decision_resume=decision_resume,
                 observe_resume=observe_resume,
                 reflect_initial_context=reflect_context,
                 **({"history_summary_projection": project_history}
-                   if source_history is not None or swarm_reports is not None else {}),
+                   if source_history is not None or swarm_reports is not None or findings is not None else {}),
                 **({"prepare_history_projection": prepare_history}
-                   if swarm_reports is not None or (source_history is not None and source_history.checks_live_sources) else {}),
+                   if findings is not None or swarm_reports is not None
+                   or (source_history is not None and source_history.checks_live_sources) else {}),
                 **({"project_source_observation": source_history.project_observation}
                    if source_history is not None and source_history.checks_live_sources else {}),
             )))
