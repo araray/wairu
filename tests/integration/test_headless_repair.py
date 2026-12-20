@@ -204,6 +204,108 @@ def test_headless_repair_reuses_verified_output_scope_and_route(tmp_path, superv
         assert json.loads(output)["required_check"]["status"] == "passed" and len(script.requests) == 11
 
 
+@pytest.mark.parametrize("route_type", ["pinned", "buffered", "unproven"])
+def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    target.write_text("old\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'if Path("answer.txt").read_text().strip() != "new":\n'
+        '    raise SystemExit("answer is still old")\n'
+    )
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    tools = "patch_file,read_file_lines,run_command"
+    repair_scope = set(tools.split(","))
+    if route_type == "pinned":
+        repair_scope.update({"read_file", "glob", "grep", "list_dir"})
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            number = len(self.requests)
+            if number == 1:
+                return "read", "read_file_lines", {"path": "answer.txt"}
+            if number in (2, 5):
+                return "verify", "run_command", {"command": command}
+            if number == 4:
+                assert "answer is still old" in json.dumps(body["messages"])
+                assert {item["function"]["name"] for item in body["tools"]} == repair_scope
+                return "fix", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "new"}
+            assert number in (3, 6)
+            return "The verifier failed." if number == 3 else "The verifier passed."
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        if route_type != "unproven":
+            profile.write_text(profile.read_text().replace(
+                "[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"',
+            ).replace('thinking="disabled"\n', ""))
+        entry = Path(sys.executable).with_name("wairu")
+
+        def run(args, expected):
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, workspace, 60)
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return out, err
+
+        extra = ["--model", f"deepseek:{fixture.MODEL}"] if route_type == "pinned" else ["--tool-scope", tools]
+        output, _ = run(["-p", "Fix the answer and verify it.", "--record-turn", "--output-format", "json",
+                         "--allowed-tools", tools, "--require-check", command, "--max-tool-rounds", "5", *extra], 9)
+        original = json.loads(output)["turn_id"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        before = list(journal.replay(str(workspace), "coding", original))
+        opening = before[0]["body"]
+        assert not opening.get("reserve_check_round")
+        assert ("headless_route" in opening) is (route_type == "pinned")
+        assert ("headless_tool_scope" in opening) is (route_type != "pinned")
+        if route_type == "unproven":
+            _, error = run(["turn", "repair", original, "--plan"], 2)
+            assert b"verified buffered destination" in error and len(script.requests) == 3
+            return
+
+        output, _ = run(["turn", "repair", original, "--plan"], 0)
+        plan = json.loads(output)
+        assert plan["max_tool_rounds"] == 5
+        assert set(plan["tool_scope"]) == repair_scope
+        assert plan["route"] == opening.get("headless_route")
+        assert plan["check"]["command"] == command and plan["approval"] == opening["headless_approval_policy"]
+        if route_type == "buffered":
+            destination = plan["headless_repair_destination"]
+            assert destination["instance"] == "deepseek" and destination["grant"] == f"deepseek/{fixture.MODEL}"
+        assert len(script.requests) == 3 and target.read_text() == "old\n"
+
+        with fixture.serve(other := Script()) as changed_endpoint:
+            config = profile.read_text()
+            profile.write_text(config.replace(endpoint, changed_endpoint))
+            _, error = run(["turn", "repair", original, "--max-tool-rounds", "4"], 1)
+            expected = b"destination changed" if route_type == "buffered" else b"configuration changed"
+            assert expected in error
+            assert not other.requests
+            profile.write_text(config)
+        with journal.transaction() as db:
+            turns = db.execute("SELECT id FROM streams WHERE category='coding'")
+            assert [row["id"] for row in turns] == [original]
+
+        output, _ = run(["turn", "repair", original, "--max-tool-rounds", "4", "--output-format", "json"], 0)
+        result = json.loads(output)
+        assert result["required_check"]["status"] == "passed" and target.read_text() == "new\n"
+        child = next(journal.replay(str(workspace), "coding", result["turn_id"]))["body"]
+        assert child["headless_repair_source"] == plan["source"] and child["headless_tool_scope"] == plan["tool_scope"]
+        assert child.get("headless_repair_destination") == plan.get("headless_repair_destination")
+        assert list(journal.replay(str(workspace), "coding", original)) == before
+        run(["--resume-turn", result["turn_id"], "--output-format", "json"], 0)
+        assert len(script.requests) == 6
+
+
 def test_repair_checks_the_first_verified_edit_and_has_time_to_fix_a_timeout(tmp_path):
     from benchmarks import replacement as fixture
 
