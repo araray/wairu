@@ -16027,6 +16027,17 @@ to include those excerpts in subsequent requests as conversation history.
 Set `[wairu.protocol].last_required_edit_whole_file_reads = false` to
 use numbered reads alone as evidence for the reservation.
 
+Set `[wairu.protocol].last_required_edit_refresh_bytes = 1048576` to
+allow one source refresh before the reserved model request. The budget
+is shared across changed named files. Zero disables
+refresh. Wairu uses the same reader and file grants and reviews a patch
+against the new revisions. `wairu turn watch TURN_ID` shows the refresh.
+
+When the last-round policy allows an argument correction, a reserved
+group keeps the same files and revisions for that correction. Set
+`[wairu.protocol].last_required_edit_group_retry = false` to use the
+ordinary correction catalog for new turns.
+
 Use `--focus` after a repeated failure to narrow the repair to one
 previously edited file. For complete pytest reports with the same
 recorded failed cases, a change confined to the elapsed time in the
