@@ -1481,6 +1481,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
     scoped_rule = "Workspace guidance available to newly admitted turns."
     (tmp_path / "WAIRU.md").write_text(legacy_rule)
     (tmp_path / "AGENTS.md").write_text(scoped_rule)
+    reader = "read_file" if required_check else "read_file_lines"
 
     class StaleReview(Script):
         def answer(self, body):
@@ -1490,15 +1491,15 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
                 return "Using the current workspace guidance."
             results = [row for row in body["messages"] if row["role"] == "tool"]
             if not results:
-                return "read-original", "read_file_lines", {"path": "answer.py"}
+                return "read-original", reader, {"path": "answer.py"}
             last = results[-1]
             if last["tool_call_id"] == "read-original":
-                return "read-sibling", "read_file_lines", {"path": "sibling.py"}
+                return "read-sibling", reader, {"path": "sibling.py"}
             if last["tool_call_id"] == "old-patch":
                 assert "[stale_target]" in last["content"]
                 assert 'reviewed versions for ["answer.py"]' in last["content"]
                 assert "sibling.py" not in last["content"] and str(tmp_path) not in last["content"]
-                return "read-current", "read_file_lines", {"path": "answer.py"}
+                return "read-current", reader, {"path": "answer.py"}
             if last["tool_call_id"] == "new-patch":
                 assert json.loads(last["content"])["status"] == "applied"
                 assert any(tool["function"]["name"] == "run_command" for tool in body["tools"])
@@ -1510,11 +1511,15 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
             refreshed = last["tool_call_id"] == "read-current"
             read_id = "read-current" if refreshed else "read-original"
             read = json.loads(next(row["content"] for row in results if row["tool_call_id"] == read_id))
-            assert any("owner's note" in line for line in read["lines"]) is refreshed
+            if required_check:
+                assert read["revision_status"] == "complete" and ("owner's note" in read["content"]) is refreshed
+            else:
+                assert any("owner's note" in line for line in read["lines"]) is refreshed
+            sibling_read = json.loads(next(row["content"] for row in results if row["tool_call_id"] == "read-sibling"))
             return ("new-patch" if refreshed else "old-patch", "patch_files", {"files": [
                 {"path": "answer.py", "expected_revision": read["revision"],
                  "edits": [{"old": "value = 1", "new": "value = 2"}]},
-                {"path": "sibling.py", "expected_revision": byte_revision(b"other = 1\n"),
+                {"path": "sibling.py", "expected_revision": sibling_read["revision"],
                  "edits": [{"old": "other = 1", "new": "other = 2"}]},
             ]})
 
@@ -1522,7 +1527,8 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         home = Path(env["HOME"])
-        command = [str(entry), "--config", str(tmp_path / "wairu.toml")]
+        profile = tmp_path / "wairu.toml"
+        command = [str(entry), "--config", str(profile)]
         classic_command = [str(classic_entry), *command[1:], "run", "--engine", "lite", "--record-turns",
                            "--tui-backend", "avui", "--require-edit", "answer.py", "--require-edit", "sibling.py"]
         if required_check:
@@ -1534,7 +1540,9 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
             peer.process.kill()
         turn = _turn(tmp_path, home=home)
         assert "workspace_instructions" not in turn.opened and legacy_rule in turn.opened["system_prompt"]
+        assert turn.opened["revisioned_file_reads"] is True
         [original] = turn.status()["pending_approvals"]
+        profile.write_text(profile.read_text() + "\nrevisioned_file_reads=false\n")
         source.write_text("value = 1\n# owner's note\n")
         with Peer([*command, "--continue"], env, tmp_path, 45, tmp_path / "after.log", screen=True) as peer:
             peer.terminal("fresh approval required · answer.py".encode())
@@ -1572,6 +1580,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
     settled = CodingReceipts(turn.journal, str(tmp_path), turn.id, parent=turn.parent)
     settled.load()
     assert settled.opened["max_tool_rounds"] == 8
+    assert settled.status()["revisioned_file_reads"] is True
     stale, fresh = settled.call_key(2, "old-patch"), settled.call_key(4, "new-patch")
     assert stale not in settled.effects and stale not in settled.approvals
     assert settled.results[stale]["result"]["error_code"] == "stale_target"

@@ -121,6 +121,7 @@ from wairu.sessions.required_edits import (
     REQUIRED_EDIT_VERSION,
     read_edit_recovery_fields,
     required_edit_completion,
+    revisioned_file_read_fields,
 )
 from wairu.spec_verification import observe_spec_completion, spec_completion_failed
 from wairu.tui.components import (
@@ -1801,6 +1802,7 @@ class REPLSession:
                            "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "compact_numbered_feedback", "interactive_native_response_repair",
                            "required_read_page_defaults", "focus_required_edit_after_repeated_reads",
+                           "revisioned_file_reads",
                            "tool_schema_eager",
                            "tool_search_exact_names",
                            *RESERVED_CHECK_FIELDS}
@@ -2560,8 +2562,11 @@ class REPLSession:
             if version := self._interactive_question_version(planning):
                 questions = {"interactive_questions": True, "question_version": version}
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
+            editor_handoff = getattr(self._ui, "requires_editor_edit_handoff", False) is True
+            if max_tool_rounds and not (planning or restricted or editor_guard or editor_handoff):
+                response_fields.update(revisioned_file_read_fields(protocol, named_edits=bool(self._required_edit_paths)))
             if (participant_guidance or {}).get("patch_paths") and (
-                planning or editor_guard or getattr(self._ui, "requires_editor_edit_handoff", False) is True
+                planning or editor_guard or editor_handoff
             ):
                 raise UnsettledTurn("participant_patch_scope", "Use a direct workspace turn to review participant patches.")
             editor_reader = self._tool_dispatcher.editor_reader_admission(receipts.workspace) if editor_guard else None
@@ -2637,7 +2642,7 @@ class REPLSession:
                 **({"editor_reader": editor_reader} if editor_reader else {}),
                 **({"editor_patch": editor_patch} if editor_patch else {}),
                 **({"editor_edit_handoff": EDITOR_HANDOFF_VERSION}
-                   if getattr(self._ui, "requires_editor_edit_handoff", False) is True else {}),
+                   if editor_handoff else {}),
                 **({"compaction": compaction} if compaction else {}),
                 **({"interactive_compaction": rolling} if rolling else {}),
                 **context_options,

@@ -966,6 +966,12 @@ class CodingReceipts(JournalWriter):
                 or not body.get("required_edit_paths") or "plan_policy" in body
             ):
                 raise ValueError("Read recovery requires a recorded coding turn with named edits")
+            if "revisioned_file_reads" in body and (
+                body["revisioned_file_reads"] is not True or self.stream_category != "coding" or coding_opening_version(body) == 1
+                or {"plan_policy", "spec_workflow_scope", "participant_guidance", "editor_buffer_guard",
+                    "editor_edit_handoff", "headless_repair_source"} & body.keys()
+            ):
+                raise ValueError("Revision-bearing plain reads require a recorded local editing turn")
             if "required_edit_version" in body and ("required_edit_paths" not in body
                     or type(body["required_edit_version"]) is not int
                     or body["required_edit_version"] not in (REQUIRED_EDIT_VERSION, *REQUIRED_EDIT_VERIFIER_VERSIONS)
@@ -4904,6 +4910,10 @@ class CodingReceipts(JournalWriter):
         )
 
     @property
+    def revisioned_file_reads(self) -> bool:
+        return self.opened.get("revisioned_file_reads") is True or self.opened.get("repair_revisioned_reads") is True
+
+    @property
     def planning(self) -> bool:
         return self.session_profile in PLAN_TURN_VERSIONS
 
@@ -6629,6 +6639,7 @@ class CodingReceipts(JournalWriter):
             **({"truncated_tool_stream": True} if self.truncated_tool_stream else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
             **({"pin_task": True} if self.opened.get("pin_task") is True else {}),
+            **({"revisioned_file_reads": True} if self.revisioned_file_reads else {}),
             **({"offload_shell_feedback": True} if self.opened.get("offload_shell_feedback") else {}),
             **({"offload_file_feedback": True} if self.opened.get("offload_file_feedback") else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),

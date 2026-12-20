@@ -476,6 +476,8 @@ class CodingFrames:
             self._headless_questions = body.get("headless_questions") is True
             self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}),
                       **({"repair_source": body["headless_repair_source"]} if "headless_repair_source" in body else {}),
+                      **({"revisioned_file_reads": True} if body.get("revisioned_file_reads") is True
+                         or body.get("repair_revisioned_reads") is True else {}),
                       **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering", "headless_cancellation",
                                               "headless_pause", "headless_review", "headless_questions")
                          if body.get(key) is True})

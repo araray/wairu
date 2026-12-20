@@ -5447,6 +5447,13 @@ page. Pass it as `expected_revision` on `patch_file`, `edit_file` or `write_file
 Use `absent` to require exclusive creation. The lite dispatcher also binds a
 successfully computed local edit preview to its original bytes.
 
+In a recorded Lite turn with named required edits, a complete editable
+`read_file` also returns the exact byte revision with its text. Set
+`[wairu.protocol].revisioned_file_reads = true` to enable this in ordinary
+recorded coding turns without named edits, or `false` to opt out for new
+turns. Interrupted turns keep the setting they started with. Use
+`read_file_lines` if the whole-file result has no revision.
+
 A revision-pinned write stages the complete new image beside the target,
 checks the revision again, and publishes the image atomically. Replacing
 an existing file updates the reviewed directory entry. Other hard links

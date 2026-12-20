@@ -15,6 +15,13 @@ NATIVE_EDIT_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FI
 READ_EDIT_RECOVERY = "edit.read_recovery"
 
 
+def revisioned_file_read_fields(protocol, *, named_edits: bool) -> dict[str, bool]:
+    enabled = (protocol or {}).get("revisioned_file_reads", named_edits)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.protocol].revisioned_file_reads must be a boolean.")
+    return {"revisioned_file_reads": True} if enabled else {}
+
+
 def read_edit_recovery_fields(protocol):
     enabled = protocol.get("focus_required_edit_after_repeated_reads", False) if isinstance(protocol, dict) else False
     if type(enabled) is not bool:

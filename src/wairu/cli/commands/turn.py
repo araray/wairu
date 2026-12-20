@@ -376,7 +376,8 @@ def repair_turn(
                                      caller_seconds=caller_seconds, files=files)
         rounds = repair["max_tool_rounds"]
         repair.update(repair_edit_checkpoint_fields(protocol, rounds, focus=repair.get("headless_repair_focus")))
-        revisioned_reads = (protocol or {}).get("repair_revisioned_reads", True)
+        read_settings = protocol or {}
+        revisioned_reads = read_settings.get("repair_revisioned_reads", read_settings.get("revisioned_file_reads", True))
         if type(revisioned_reads) is not bool:
             raise ValueError("[wairu.protocol].repair_revisioned_reads must be a boolean.")
         if revisioned_reads and not repair.get("headless_repair_focus") and "read_file" in repair["tool_scope"]:

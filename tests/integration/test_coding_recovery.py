@@ -708,7 +708,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             if feedback:
                 [result] = feedback
                 assert result.tool_call_id == "whole-read"
-                assert result.content == "File size: 6 bytes\n--- content ---\nafter", result.content
+                if text_read_case == "recovery-revisioned":
+                    from wairu.plugins.text_edits import byte_revision
+
+                    assert json.loads(result.content) == {"revision": byte_revision(b"after\n"),
+                                                         "revision_status": "complete", "size": 6, "content": "after\n"}
+                else:
+                    assert result.content == "File size: 6 bytes\n--- content ---\nafter", result.content
                 return {"message": {"role": "assistant", "content": "Read the recovered source."}}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "whole-read", "type": "function", "function": {
@@ -6376,12 +6382,17 @@ def test_resume_an_interrupted_whole_file_read(workspace, case):
 
 
 @pytest.mark.parametrize("committed", [False, True])
-def test_resume_a_paired_whole_file_read(workspace, committed):
-    (workspace / "text-reads").write_text("recovery-paired")
+@pytest.mark.parametrize("revisioned", [False, True])
+def test_resume_a_paired_whole_file_read(workspace, committed, revisioned):
+    (workspace / "text-reads").write_text("recovery-revisioned" if revisioned else "recovery-paired")
+    profile = workspace / "fixture.toml"
+    settings = profile.read_text() + "\n[wairu.protocol]\n"
+    profile.write_text(settings + f"revisioned_file_reads={str(revisioned).lower()}\n")
     source = workspace / "sources" / "private.txt"
     source.parent.mkdir()
     source.write_text("after\n" if committed else "before\n")
     turn = interrupted(workspace, "paired-read-result" if committed else "read_file")
+    assert turn.status().get("revisioned_file_reads", False) is revisioned
     key = turn.call_key(0, "whole-read")
     if committed:
         assert turn.result_sequences[key] == turn.effect_sequences[key] + 1
@@ -6389,11 +6400,13 @@ def test_resume_a_paired_whole_file_read(workspace, committed):
         assert not turn.effects and not turn.results
         source.write_text("after\n")
 
+    profile.write_text(settings + f"revisioned_file_reads={str(not revisioned).lower()}\n")
     code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Read the recovered source.", (result, stderr)
     turn.load()
     assert turn.result_sequences[key] == turn.effect_sequences[key] + 1
-    assert turn.results[key]["result"]["result"]["content"] == "after\n"
+    payload = turn.results[key]["result"]["result"]
+    assert payload["content"] == "after\n" and ("revision" in payload) is revisioned
     assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
     assert (workspace / "handlers").read_text().splitlines() == ["read_file"] * (1 if committed else 2)
 

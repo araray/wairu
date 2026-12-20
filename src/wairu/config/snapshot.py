@@ -47,6 +47,7 @@ _REVIEWED: dict[tuple[str, ...], _BoundedInt | _Enum | tuple[str]] = {
     ("wairu", "protocol", "observe_required_check_edits"): ("bool",),
     ("wairu", "protocol", "repair_failed_draft_after_cutoff"): ("bool",),
     ("wairu", "protocol", "repair_revisioned_reads"): ("bool",),
+    ("wairu", "protocol", "revisioned_file_reads"): ("bool",),
     ("wairu", "protocol", "repair_timed_out_draft"): ("bool",),
     ("wairu", "protocol", "max_tool_rounds"): ("int", 0, 64),
     # Interactive launch and recording (wairu.interactive).

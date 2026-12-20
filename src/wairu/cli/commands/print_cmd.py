@@ -129,6 +129,7 @@ from wairu.sessions.required_edits import (
     REQUIRED_EDIT_VERSION,
     read_edit_recovery_fields,
     required_edit_completion,
+    revisioned_file_read_fields,
 )
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
@@ -1357,6 +1358,13 @@ def print_command(
                 repair_revisioned_reads = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "repair_revisioned_reads", False,
                 )
+                revisioned_reads = {}
+                if resume_turn is not None:
+                    if receipts.opened.get("revisioned_file_reads") is True:
+                        revisioned_reads = {"revisioned_file_reads": True}
+                elif (run_engine == "lite" and repair_plan is None and spec_workflow_scope is None
+                      and max_tool_rounds and (headless_tool_scope is None or "read_file" in effective_tool_allow)):
+                    revisioned_reads = revisioned_file_read_fields(protocol_section, named_edits=bool(required_edit_paths))
                 binding_fields = {
                     "provider": None if pinned_pool else effective_provider,
                     "model": None if pinned_pool else effective_model,
@@ -1375,6 +1383,7 @@ def print_command(
                     **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                     **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                     **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
+                    **revisioned_reads,
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
@@ -1528,6 +1537,7 @@ def print_command(
                         **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                         **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                         **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
+                        **revisioned_reads,
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         headless_approval_policy={"permission_mode": binding_fields["permission_mode"],
                                                   "allowed_tools": binding_fields["allowed_tools"]},
