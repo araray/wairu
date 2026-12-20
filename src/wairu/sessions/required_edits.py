@@ -15,7 +15,9 @@ REQUIRED_EDIT_VERIFIER_VERSIONS = (REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_
 NATIVE_EDIT_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 READ_EDIT_RECOVERY = "edit.read_recovery"
 LAST_EDIT_SOURCE_BYTES = "last_required_edit_source_bytes"
+LAST_EDIT_GROUP_LIMIT = "last_required_edit_group_limit"
 LAST_EDIT_BEFORE_VERIFIER = "last_edit_before_verifier"
+LAST_EDIT_GROUP_BEFORE_VERIFIER = "last_edit_group_before_verifier"
 
 
 def revisioned_file_read_fields(protocol, *, named_edits: bool) -> dict[str, bool]:
@@ -38,11 +40,24 @@ def valid_last_edit_source_bytes(value):
     return type(value) is int and 0 < value <= MAX_GUIDANCE_BYTES
 
 
+def valid_last_edit_group_limit(value):
+    return type(value) is int and 1 <= value <= MAX_FILES
+
+
 def last_edit_recovery_fields(protocol, *, reserves_check, rounds):
-    limit = (protocol or {}).get(LAST_EDIT_SOURCE_BYTES, 0)
+    settings = protocol or {}
+    limit = settings.get(LAST_EDIT_SOURCE_BYTES, 0)
     if not valid_last_edit_source_bytes(limit) and not (type(limit) is int and limit == 0):
         raise ValueError(f"[wairu.protocol].{LAST_EDIT_SOURCE_BYTES} must be a valid source byte limit or zero.")
-    return {LAST_EDIT_SOURCE_BYTES: limit} if limit and reserves_check and rounds >= 3 else {}
+    group_limit = settings.get(LAST_EDIT_GROUP_LIMIT, 1)
+    if not valid_last_edit_group_limit(group_limit):
+        raise ValueError(f"[wairu.protocol].{LAST_EDIT_GROUP_LIMIT} must be an integer from 1 to {MAX_FILES}.")
+    if not limit or not reserves_check or rounds < 3:
+        return {}
+    fields = {LAST_EDIT_SOURCE_BYTES: limit}
+    if group_limit > 1:
+        fields[LAST_EDIT_GROUP_LIMIT] = group_limit
+    return fields
 
 
 def _valid_edit_path(path):
@@ -216,11 +231,59 @@ def last_edit_source(turn, step, path, limit, *, result_sequence=None):
     return None
 
 
+def last_edit_group_source(turn, step, paths, limit):
+    """Budget source for every missing file before admitting one grouped patch."""
+    targets, excerpts = [], []
+    for index, path in enumerate(paths):
+        # The exact revision has a fixed encoded length. Reserve its header
+        # before choosing the complete rows for this file.
+        heading = {"path": path, "expected_revision": "sha256:" + "0" * 64}
+        share = limit // (len(paths) - index) - len(json.dumps(heading, ensure_ascii=False).encode("utf-8")) - 1
+        if share <= 0 or not (source := last_edit_source(turn, step, path, share)):
+            return None
+        target, excerpt = source
+        heading["expected_revision"] = target["revision"]
+        block = json.dumps(heading, ensure_ascii=False) + "\n" + excerpt
+        limit -= len(block.encode("utf-8")) + 1
+        targets.append(target)
+        excerpts.append(block)
+    return targets, "\n".join(excerpts)
+
+
+def read_recovery_editor(reservation):
+    return PATCH_FILES if reservation.get("reason") == LAST_EDIT_GROUP_BEFORE_VERIFIER else "patch_file"
+
+
+def read_recovery_targets(reservation):
+    return reservation["targets"] if read_recovery_editor(reservation) == PATCH_FILES else [reservation]
+
+
 def matches_read_edit_recovery_call(call, target):
     args = call["arguments"]
+    if read_recovery_editor(target) == PATCH_FILES:
+        return call["name"] == PATCH_FILES and _matches_reserved_patch_group(args, target["targets"])
     return (call["name"] == "patch_file" and args.get("path") == target["path"]
             and args.get("expected_revision") == target["revision"]
             and isinstance(args.get("old_string"), str) and bool(args["old_string"]))
+
+
+def _matches_reserved_patch_group(args, targets):
+    files = args.get("files")
+    if set(args) != {"files"} or not isinstance(files, list) or len(files) != len(targets):
+        return False
+    outstanding = {target["path"]: target["revision"] for target in targets}
+    for file in files:
+        if (not isinstance(file, dict) or set(file) != {"path", "expected_revision", "edits"}
+                or not isinstance(file["path"], str) or file["path"] not in outstanding
+                or file["expected_revision"] != outstanding.pop(file["path"])):
+            return False
+        edits = file["edits"]
+        if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_FILES or not all(
+            isinstance(edit, dict) and edit.keys() == {"old", "new"} and isinstance(edit["old"], str)
+            and edit["old"] and isinstance(edit["new"], str) for edit in edits
+        ):
+            return False
+    return not outstanding
 
 
 def required_edit_completion(turn):

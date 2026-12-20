@@ -491,7 +491,11 @@ def format_watch_record(record):
             if rounds := event["rounds"]:
                 label += " · proposals " + ", ".join(f"#{round_['proposal_at']}" for round_ in rounds)
         if event["type"] == "edit.read_recovery":
-            label += f" · {event['reason'].replace('_', ' ')} · source result #{event['result_sequence']}"
+            label += f" · {event['reason'].replace('_', ' ')}"
+            if sources := event.get("source_result_sequences"):
+                label += f" · {event['file_count']} files · source results " + ", ".join(f"#{seq}" for seq in sources)
+            else:
+                label += f" · source result #{event['result_sequence']}"
         if stall := event.get("tool_stall_at"):
             disposition = {
                 "tools.stall_closed": "closed locally after tool stop",

@@ -1815,6 +1815,22 @@ def _invalid_patch_group_array(issue: dict) -> bool:
 
 
 def _read_recovery_editor(tool, target):
+    if tool.name == PATCH_FILES:
+        schema = deepcopy(tool.parameters)
+        files = schema["properties"]["files"]
+        targets = target["targets"]
+        files.update(minItems=len(targets), maxItems=len(targets))
+        item = files["items"]
+        props = item["properties"]
+        props["path"]["enum"] = [row["path"] for row in targets]
+        props["expected_revision"]["enum"] = sorted({row["revision"] for row in targets})
+        props["edits"]["items"]["properties"]["old"]["minLength"] = 1
+        item["required"] = ["path", "expected_revision", "edits"]
+        item["properties"] = {name: props[name] for name in item["required"]}
+        return tool.model_copy(update={
+            "description": "Apply exact literal replacements to all named files in one reviewed patch.",
+            "parameters": schema,
+        })
     schema = tool.parameters
     properties = schema["properties"]
     return tool.model_copy(update={"parameters": {
@@ -3930,6 +3946,8 @@ class ToolDispatcher:
         from wairu.plugins.builtin.files import symbol_suggestion_scope
         from wairu.sessions.required_edits import (
             LAST_EDIT_BEFORE_VERIFIER,
+            LAST_EDIT_GROUP_BEFORE_VERIFIER,
+            LAST_EDIT_GROUP_LIMIT,
             LAST_EDIT_SOURCE_BYTES,
             NATIVE_EDIT_TOOLS,
             READ_EDIT_RECOVERY,
@@ -3937,9 +3955,12 @@ class ToolDispatcher:
             edit_reminder,
             edit_reminder_paths,
             edit_requirement,
+            last_edit_group_source,
             last_edit_source,
             matches_read_edit_recovery_call,
             observe_final_check_edits,
+            read_recovery_editor,
+            read_recovery_targets,
             required_edits_report,
         )
         from wairu.sessions.required_check import (
@@ -4936,12 +4957,16 @@ class ToolDispatcher:
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         check_after_rejection = reserves_check and check_follows_rejected_proposal(receipts, check_step)
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
-        recover_edit_after_reads = bool(receipts and (
-            receipts.opened.get("focus_required_edit_after_repeated_reads") or receipts.opened.get(LAST_EDIT_SOURCE_BYTES)
-        ))
-        if recover_edit_after_reads:
+        recovery_editors = set()
+        if receipts and (receipts.opened.get("focus_required_edit_after_repeated_reads")
+                         or receipts.opened.get(LAST_EDIT_SOURCE_BYTES)):
             read_editor, editor_source = self._resolve_tool("patch_file", tool_entries)
-            recover_edit_after_reads = editor_source is None and local_edit(read_editor)
+            if editor_source is None and local_edit(read_editor):
+                recovery_editors.add("patch_file")
+            if receipts.opened.get(LAST_EDIT_GROUP_LIMIT):
+                grouped_editor, grouped_source = self._resolve_tool(PATCH_FILES, tool_entries)
+                if grouped_source is None and bound_patch(grouped_editor) is not None and grouped_editor.requires_approval:
+                    recovery_editors.add(PATCH_FILES)
         check_summary_inputs = None
         saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
         extra_repair = bool(receipts and receipts.allows_boundary_argument_extension
@@ -5050,12 +5075,26 @@ class ToolDispatcher:
             repair_catalog = None
             read_edit = receipts.read_edit_recovery if receipts else None
             if read_edit and read_edit["step"] == _round:
-                selected = next((tool for tool in llmcore_tools or () if tool.name == "patch_file"), None)
-                if selected is None or not recover_edit_after_reads:
+                editor_name = read_recovery_editor(read_edit)
+                selected = next((tool for tool in llmcore_tools or () if tool.name == editor_name), None)
+                if selected is None or editor_name not in recovery_editors:
                     raise UnsettledTurn("contract_changed", "Restore the admitted local patch tool for read recovery")
                 repair_catalog, llmcore_tools = llmcore_tools, [_read_recovery_editor(selected, read_edit)]
-                round_exclusive = {*round_exclusive, "patch_file"}
-                if read_edit.get("reason") == LAST_EDIT_BEFORE_VERIFIER:
+                round_exclusive = {*round_exclusive, editor_name}
+                if read_edit.get("reason") == LAST_EDIT_GROUP_BEFORE_VERIFIER:
+                    targets = read_edit["targets"]
+                    group = last_edit_group_source(receipts, _round, [target["path"] for target in targets],
+                                                   receipts.opened[LAST_EDIT_SOURCE_BYTES])
+                    if group is None or group[0] != targets:
+                        raise UnsettledTurn("contract_changed", "The grouped edit source evidence no longer matches the reservation")
+                    request_text += (
+                        "\n\nThese named edits are still missing and this is the last edit round before the required verifier. "
+                        "Use one `patch_files` call covering all listed files once. Use literal `edits` with nonempty "
+                        "`old` text. Copy each path and its exact expected_revision from the corresponding JSON heading. "
+                        "Treat the numbered rows under each heading as previously observed source data.\n"
+                        + group[1]
+                    )
+                elif read_edit.get("reason") == LAST_EDIT_BEFORE_VERIFIER:
                     _, excerpt = last_edit_source(
                         receipts, _round, read_edit["path"], receipts.opened[LAST_EDIT_SOURCE_BYTES],
                         result_sequence=read_edit["result_sequence"],
@@ -5110,12 +5149,13 @@ class ToolDispatcher:
             if saved:
                 response_text = self._activate_saved_reply(recovered)
             elif cached is None:
-                if read_edit and read_edit["step"] == _round and not await asyncio.to_thread(
-                    matches_mutation_revision, Path(receipts.workspace) / read_edit["path"], read_edit["revision"],
-                ):
-                    raise UnsettledTurn(
-                        "read_recovery_source_changed", f"The source changed after the recorded read of {read_edit['path']}.",
-                    )
+                if read_edit and read_edit["step"] == _round:
+                    for target in read_recovery_targets(read_edit):
+                        path = target["path"]
+                        if not await asyncio.to_thread(
+                            matches_mutation_revision, Path(receipts.workspace) / path, target["revision"],
+                        ):
+                            raise UnsettledTurn("read_recovery_source_changed", f"The source changed after the recorded read of {path}.")
                 if worker_turn and not await worker_turn.verify_workflow_review_before_dispatch():
                     return ToolTurnResult(
                         response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=tools_executed,
@@ -6057,9 +6097,10 @@ class ToolDispatcher:
                     linkage = {"tool_stall_at": receipts.tool_stall["sequence"]} if after_stall else {}
                     await receipts.add("check.reminder", str(check_step), step=check_step, **linkage)
 
-            if (recover_edit_after_reads and not review_pending and tool_stall is None
-                    and any(tool.name == "patch_file" for tool in ordinary_tools or ())
+            if (recovery_editors and not review_pending and tool_stall is None
                     and (target := receipts.read_edit_recovery_candidate(next_step))
+                    and (editor_name := read_recovery_editor(target)) in recovery_editors
+                    and any(tool.name == editor_name and self._is_tool_allowed(editor_name) for tool in ordinary_tools or ())
                     and (not steering_enabled or not await asyncio.to_thread(queued_steering, receipts))
                     and not await participant_pending()):
                 await receipts.add(READ_EDIT_RECOVERY, str(next_step), **target)

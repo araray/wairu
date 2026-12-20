@@ -183,12 +183,15 @@ from wairu.sessions.session_plans import (
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.required_edits import (
     LAST_EDIT_BEFORE_VERIFIER,
+    LAST_EDIT_GROUP_BEFORE_VERIFIER,
+    LAST_EDIT_GROUP_LIMIT,
     LAST_EDIT_SOURCE_BYTES,
     READ_EDIT_RECOVERY,
     REQUIRED_EDIT_VERIFIER_VERSIONS,
     REQUIRED_EDIT_VERSION,
     checkpoint_edit_readiness,
     edit_reminder_paths,
+    last_edit_group_source,
     last_edit_source,
     matches_read_edit_recovery_call,
     observe_verifier_edits,
@@ -196,6 +199,7 @@ from wairu.sessions.required_edits import (
     read_edit_recovery_target,
     required_edits_report,
     valid_edit_paths,
+    valid_last_edit_group_limit,
     valid_last_edit_source_bytes,
     valid_required_edit_completion,
     validate_final_check_edits,
@@ -977,6 +981,11 @@ class CodingReceipts(JournalWriter):
                 or type(limit := body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)) is not int or limit < 3
             ):
                 raise ValueError("A final edit reservation needs named edits and a reserved verifier")
+            if LAST_EDIT_GROUP_LIMIT in body and (
+                LAST_EDIT_SOURCE_BYTES not in body or not valid_last_edit_group_limit(body[LAST_EDIT_GROUP_LIMIT])
+                or body[LAST_EDIT_GROUP_LIMIT] == 1
+            ):
+                raise ValueError("A grouped final edit reservation needs an admitted source budget and group limit")
             if "revisioned_file_reads" in body and (
                 body["revisioned_file_reads"] is not True or self.stream_category != "coding" or coding_opening_version(body) == 1
                 or {"plan_policy", "spec_workflow_scope", "participant_guidance", "editor_buffer_guard",
@@ -4020,6 +4029,9 @@ class CodingReceipts(JournalWriter):
                 missing = report["missing"] if report else []
                 if len(missing) == 1 and (source := last_edit_source(self, step, missing[0], limit)):
                     return {"step": step, "reason": LAST_EDIT_BEFORE_VERIFIER, **source[0]}
+                if (2 <= len(missing) <= self.opened.get(LAST_EDIT_GROUP_LIMIT, 1)
+                        and (group := last_edit_group_source(self, step, missing, limit))):
+                    return {"step": step, "reason": LAST_EDIT_GROUP_BEFORE_VERIFIER, "targets": group[0]}
         if (self.opened.get("focus_required_edit_after_repeated_reads") is not True
                 or step < 2 or self.has_step_input(step - 2)):
             return None

@@ -492,8 +492,13 @@ class CodingFrames:
         elif kind == "tools.stalled":
             self.emit(kind, **origin, **self._tool_stall.stop(body, at))
         elif kind == "edit.read_recovery":
-            self.emit(kind, **origin, step=body["step"], result_sequence=body["result_sequence"],
-                      reason=body.get("reason", "repeated_reads"))
+            if targets := body.get("targets"):
+                sources = {"file_count": len(targets), "source_result_sequences": list(dict.fromkeys(
+                    row["result_sequence"] for row in targets
+                ))}
+            else:
+                sources = {"result_sequence": body["result_sequence"]}
+            self.emit(kind, **origin, **sources, step=body["step"], reason=body.get("reason", "repeated_reads"))
         elif kind == "turn.closed" and "local_tool_stop_at" in body:
             self.emit("tools.stall_closed", tool_stall_at=body["local_tool_stop_at"], **origin)
         elif kind == "response.repair_requested":

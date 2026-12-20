@@ -16004,6 +16004,14 @@ turn already read complete numbered lines from that file. Wairu offers
 one revision-bound `patch_file` and keeps the reserved verifier. Zero
 keeps normal tool selection. `--plan` shows the admitted setting.
 
+Set `[wairu.protocol].last_required_edit_group_limit = 2` to extend
+that reservation to two missing paths. The limit accepts 1 to 16 and
+defaults to one. All missing paths must have usable saved numbered
+source, and the active tool scope must already admit `patch_files`.
+In a scoped headless launch, include `edit_file` to supply the native
+editor that backs `patch_files`. The source budget is shared across the
+files. The group receives one approval and the original verifier.
+
 Use `--focus` after a repeated failure to narrow the repair to one
 previously edited file. For complete pytest reports with the same
 recorded failed cases, a change confined to the elapsed time in the

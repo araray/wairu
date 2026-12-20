@@ -117,6 +117,7 @@ from wairu.sessions.tool_outcomes import (
 )
 from wairu.sessions.usage import UsageTally
 from wairu.sessions.required_edits import (
+    LAST_EDIT_GROUP_LIMIT,
     LAST_EDIT_SOURCE_BYTES,
     REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
     REQUIRED_EDIT_VERSION,
@@ -1803,7 +1804,8 @@ class REPLSession:
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
                            "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "compact_numbered_feedback", "interactive_native_response_repair",
-                           "required_read_page_defaults", "focus_required_edit_after_repeated_reads", LAST_EDIT_SOURCE_BYTES,
+                           "required_read_page_defaults", "focus_required_edit_after_repeated_reads",
+                           LAST_EDIT_SOURCE_BYTES, LAST_EDIT_GROUP_LIMIT,
                            "revisioned_file_reads",
                            "tool_schema_eager",
                            "tool_search_exact_names",

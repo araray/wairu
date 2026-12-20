@@ -749,6 +749,44 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "name": "read_file", "arguments": '{"path":"private.txt"}',
                 },
             }]}}
+        if repeat_read_case and repeat_read_case.startswith("last-edit-group-"):
+            from wairu.plugins.text_edits import byte_revision
+
+            ids = {row.tool_call_id for row in feedback}
+            names = [tool.name for tool in tools or ()]
+            paths = ["answer.py", "sibling.txt"]
+            revisions = [byte_revision(b"value = 1\n"), byte_revision(b"old\r\n")]
+            if not tools:
+                return {"message": {"role": "assistant", "content": "Reported the grouped edit check."}}
+            if names == ["patch_files"]:
+                [editor] = tools
+                array = editor.parameters["properties"]["files"]
+                assert array["minItems"] == array["maxItems"] == 2
+                assert set(array["items"]["properties"]) == {"path", "expected_revision", "edits"}
+                assert array["items"]["properties"]["path"]["enum"] == paths
+                prompt = context[-1].content
+                assert "last edit round before the required verifier" in prompt
+                for path, revision in zip(paths, revisions, strict=True):
+                    assert json.dumps({"path": path, "expected_revision": revision}) in prompt
+                assert '{"line": 1, "text": "value = 1"}' in prompt and '{"line": 1, "text": "old"}' in prompt
+                if repeat_read_case == "last-edit-group-crossed-revisions":
+                    revisions.reverse()
+                replacements = [("value = 1", "value = 2"), ("old", "new")]
+                inputs = [
+                    {"path": path, "expected_revision": revision, "edits": [{"old": old, "new": new}]}
+                    for path, revision, (old, new) in zip(paths, revisions, replacements, strict=True)
+                ]
+                name, call_id, args = "patch_files", "apply-group", {"files": list(reversed(inputs))}
+            elif names == ["run_command"]:
+                name, call_id, args = "run_command", "verify-group", {"command": shlex.join([sys.executable, "verify.py"])}
+            else:
+                path = paths[len(ids)] if len(ids) < 2 else "verify.py"
+                if path == "sibling.txt" and repeat_read_case == "last-edit-group-unread":
+                    path = "verify.py"
+                name, call_id, args = "read_file_lines", f"read-group-{len(ids)}", {"path": path, "limit": 1}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+            }]}}
         if repeat_read_case in {"focus-required-edit", "last-edit-before-verifier"}:
             from wairu.plugins.text_edits import byte_revision
 
@@ -1965,6 +2003,9 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
         allowed += ",search_code,read_file_lines,read_saved_text"
     if (workspace / "patch-group.json").exists():
         allowed += ",patch_files"
+    repeat_read = workspace / "repeat-read"
+    if repeat_read.exists() and repeat_read.read_text().startswith("last-edit-group-"):
+        allowed += ",patch_files,edit_file"
     if (workspace / "legacy-edit-batch").exists():
         allowed += ",edit_file"
     source_advice = workspace / "source-read-advice"
@@ -2905,6 +2946,76 @@ def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(
         assert code and result["required_edits"]["missing"] == ["answer.py"], (result, error)
         assert result["required_check"]["status"] == "failed"
         assert turn.read_edit_recovery is None
+    requests = (workspace / "requests").read_bytes()
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "requests").read_bytes() == requests
+
+
+@pytest.mark.parametrize("case", ["reservation", "approval", "changed", "crossed-revisions", "limit", "unread", "tool-scope"])
+def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspace, case):
+    from wairu.cli.turn_watch import format_watch_record, watch_turn
+
+    (workspace / "repeat-read").write_text(f"last-edit-group-{case}")
+    sibling = workspace / "sibling.txt"
+    sibling.write_bytes(b"old\r\n")
+    verifier = workspace / "verify.py"
+    verifier.write_text(verifier.read_text().replace(
+        'with Path("checks")', 'assert Path("sibling.txt").read_bytes() == b"new\\r\\n"\nwith Path("checks")',
+    ))
+    profile = workspace / "fixture.toml"
+    base = profile.read_text() + "\n[wairu.protocol]\nlast_required_edit_source_bytes = 512\n"
+    profile.write_text(base + f"last_required_edit_group_limit = {1 if case == 'limit' else 2}\n")
+    options = ("--require-edit", "answer.py", "--require-edit", "sibling.txt", "--require-check",
+               shlex.join([sys.executable, "verify.py"]), "--reserve-check-round", "--max-tool-rounds", "4")
+    if case == "tool-scope":
+        options += ("--tool-scope", "read_file_lines,patch_file,run_command")
+    ordinary = case in {"limit", "unread", "tool-scope"}
+    cut = "response-saved/2" if ordinary else "approval.decided" if case == "approval" else "edit.read_recovery"
+    turn = interrupted(workspace, cut, launch_options=options)
+    assert (workspace / "answer.py").read_text() == "value = 1\n" and sibling.read_bytes() == b"old\r\n"
+    assert not (workspace / "checks").exists()
+    if ordinary:
+        assert turn.read_edit_recovery is None
+    else:
+        assert turn.opened["last_required_edit_group_limit"] == 2
+        reservation = turn.read_edit_recovery
+        assert reservation["step"] == 2 and reservation["reason"] == "last_edit_group_before_verifier"
+        assert [row["path"] for row in reservation["targets"]] == ["answer.py", "sibling.txt"]
+        assert [row["result_sequence"] for row in reservation["targets"]] == [
+            turn.result_sequences[turn.call_key(step, f"read-group-{step}")] for step in range(2)
+        ]
+        records = []
+        watch_turn(turn.journal, str(workspace), turn.id, records.append, once=True)
+        [event] = [row for row in records if row.get("sequence") == reservation["sequence"]]
+        assert "last edit group before verifier · 2 files" in format_watch_record(event)
+        assert "value = 1" not in json.dumps(event)
+    if case == "approval":
+        approval = turn.approvals[turn.call_key(2, "apply-group")]
+        assert approval["approved"] is True and len(approval["files"]) == 2
+    profile.write_text(base + f"last_required_edit_group_limit = {2 if case == 'limit' else 1}\n")
+    resume = ["--resume-turn", turn.id]
+    if case == "changed":
+        sibling.write_bytes(b"updated by the owner\r\n")
+        code, result, error = run_host(workspace, resume)
+        assert code and result["state"] == "read_recovery_source_changed", (result, error)
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        sibling.write_bytes(b"old\r\n")
+    code, result, error = run_host(workspace, resume)
+    turn.load()
+    if ordinary or case == "crossed-revisions":
+        assert code and result["required_edits"]["missing"] == ["answer.py", "sibling.txt"], (result, error)
+        assert turn.call_key(2, "apply-group") not in turn.approvals
+        assert (workspace / "answer.py").read_text() == "value = 1\n" and sibling.read_bytes() == b"old\r\n"
+    else:
+        assert code == 0 and result["required_check"]["status"] == "passed", (result, error)
+        assert result["required_edits"]["status"] == "passed"
+        edit = turn.approvals[turn.call_key(2, "apply-group")]
+        assert len(edit["files"]) == 2 and edit["approved"] is True
+        if case == "approval":
+            assert edit == approval
+        assert sibling.read_bytes() == b"new\r\n"
+        assert (workspace / "checks").read_text() == "file checked\n"
     requests = (workspace / "requests").read_bytes()
     assert run_host(workspace, resume)[:2] == (code, result)
     assert (workspace / "requests").read_bytes() == requests
