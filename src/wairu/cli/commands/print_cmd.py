@@ -127,6 +127,7 @@ from wairu.sessions.required_edits import (
     NATIVE_EDIT_TOOLS,
     REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
     REQUIRED_EDIT_VERSION,
+    last_edit_recovery_fields,
     read_edit_recovery_fields,
     required_edit_completion,
     revisioned_file_read_fields,
@@ -1358,6 +1359,9 @@ def print_command(
                 repair_compiler_sources = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "headless_repair_compiler_sources",
                 )
+                repair_additional_edits = (repair_plan if repair_plan is not None else receipts.opened).get(
+                    "headless_repair_additional_edits",
+                )
                 repair_revisioned_reads = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "repair_revisioned_reads", False,
                 )
@@ -1386,6 +1390,7 @@ def print_command(
                     **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                     **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                     **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
+                    **({"headless_repair_additional_edits": repair_additional_edits} if repair_additional_edits else {}),
                     **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                     **revisioned_reads,
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
@@ -1525,7 +1530,9 @@ def print_command(
                            if findings_repair_excerpt_bytes is not None else {}),
                         **({"required_edit_paths": required_edit_paths,
                             "required_edit_version": REQUIRED_EDIT_CHECK_GUIDANCE_VERSION if require_check else REQUIRED_EDIT_VERSION,
-                            **read_edit_recovery_fields(protocol_section)}
+                            **read_edit_recovery_fields(protocol_section),
+                            **(last_edit_recovery_fields(protocol_section, reserves_check=reserve_check_round,
+                                                         rounds=max_tool_rounds) if repair_focus is None else {})}
                            if required_edit_paths else {}),
                         **({"reserve_check_round": True} if reserve_check_round else {}),
                         **check_fields,
@@ -1541,6 +1548,7 @@ def print_command(
                         **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                         **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                         **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
+                        **({"headless_repair_additional_edits": repair_additional_edits} if repair_additional_edits else {}),
                         **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                         **revisioned_reads,
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),

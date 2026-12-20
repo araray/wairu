@@ -182,17 +182,21 @@ from wairu.sessions.session_plans import (
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.required_edits import (
+    LAST_EDIT_BEFORE_VERIFIER,
+    LAST_EDIT_SOURCE_BYTES,
     READ_EDIT_RECOVERY,
     REQUIRED_EDIT_VERIFIER_VERSIONS,
     REQUIRED_EDIT_VERSION,
     checkpoint_edit_readiness,
     edit_reminder_paths,
+    last_edit_source,
     matches_read_edit_recovery_call,
     observe_verifier_edits,
     observes_verifier_edits,
     read_edit_recovery_target,
     required_edits_report,
     valid_edit_paths,
+    valid_last_edit_source_bytes,
     valid_required_edit_completion,
     validate_final_check_edits,
     validate_verifier_edit_observation,
@@ -966,6 +970,13 @@ class CodingReceipts(JournalWriter):
                 or not body.get("required_edit_paths") or "plan_policy" in body
             ):
                 raise ValueError("Read recovery requires a recorded coding turn with named edits")
+            if LAST_EDIT_SOURCE_BYTES in body and (
+                not valid_last_edit_source_bytes(body[LAST_EDIT_SOURCE_BYTES]) or self.stream_category != "coding"
+                or not body.get("required_edit_paths") or {"plan_policy", "headless_repair_focus"} & body.keys()
+                or coding_opening_version(body) not in RESERVED_CHECK_TURN_VERSIONS
+                or type(limit := body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)) is not int or limit < 3
+            ):
+                raise ValueError("A final edit reservation needs named edits and a reserved verifier")
             if "revisioned_file_reads" in body and (
                 body["revisioned_file_reads"] is not True or self.stream_category != "coding" or coding_opening_version(body) == 1
                 or {"plan_policy", "spec_workflow_scope", "participant_guidance", "editor_buffer_guard",
@@ -1191,6 +1202,11 @@ class CodingReceipts(JournalWriter):
                         raise ValueError("The repair route differs from its recorded buffered destination")
             elif "headless_repair_destination" in body:
                 raise ValueError("A buffered repair destination requires a failed verifier source")
+            if "headless_repair_additional_edits" in body and (
+                "headless_repair_source" not in body or not valid_edit_paths(body["headless_repair_additional_edits"])
+                or not set(body["headless_repair_additional_edits"]) <= set(body.get("required_edit_paths", ()))
+            ):
+                raise ValueError("Additional repair edits require a failed verifier and declared edit paths")
             if "headless_repair_compiler_sources" in body:
                 from wairu.sessions.repair_callers import valid_caller_revisions
                 from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS
@@ -2098,7 +2114,7 @@ class CodingReceipts(JournalWriter):
         elif kind == READ_EDIT_RECOVERY:
             target = self.read_edit_recovery_candidate(body.get("step"))
             if target is None or body != target:
-                raise ValueError("Read recovery requires two settled matching reads of the named edit revision")
+                raise ValueError("Read recovery does not match the admitted policy and settled source receipts")
             self.read_edit_recovery = {**body, "sequence": sequence}
         elif kind == "check.checkpoint":
             step = body.get("step")
@@ -3989,13 +4005,23 @@ class CodingReceipts(JournalWriter):
         return local_read_round(calls, results, order_independent=order_independent)
 
     def read_edit_recovery_candidate(self, step: object) -> dict | None:
-        if (self.opened.get("focus_required_edit_after_repeated_reads") is not True
-                or self.read_edit_recovery is not None or self.tool_stall or self.inflight is not None
+        if (self.read_edit_recovery is not None or self.tool_stall or self.inflight is not None
                 or self.closed is not None or self.cancelled or self.paused or self.archived
-                or type(step) is not int or not 2 <= step < self.ordinary_tool_round_limit
+                or type(step) is not int or not 1 <= step < self.ordinary_tool_round_limit
                 or step != max(self.steps, default=-1) + 1 or step in self.checkpoints
                 or self.check_reminder_step is not None or self.check_finish is not None
-                or self.has_step_input(step - 1) or self.has_step_input(step - 2)):
+                or self.has_step_input(step - 1)):
+            return None
+        if ((limit := self.opened.get(LAST_EDIT_SOURCE_BYTES)) and self.check_round_reserved
+                and step == self.ordinary_tool_round_limit - 1):
+            calls = self.steps[step - 1]["calls"]
+            if calls and all(self.call_key(step - 1, call["id"]) in self.results for call in calls):
+                report = required_edits_report(self, through_step=step - 1)
+                missing = report["missing"] if report else []
+                if len(missing) == 1 and (source := last_edit_source(self, step, missing[0], limit)):
+                    return {"step": step, "reason": LAST_EDIT_BEFORE_VERIFIER, **source[0]}
+        if (self.opened.get("focus_required_edit_after_repeated_reads") is not True
+                or step < 2 or self.has_step_input(step - 2)):
             return None
         context = self._read_cycle_context.get(step - 1)
         if context is None or context != self._read_cycle_context.get(step - 2):

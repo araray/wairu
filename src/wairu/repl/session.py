@@ -117,8 +117,10 @@ from wairu.sessions.tool_outcomes import (
 )
 from wairu.sessions.usage import UsageTally
 from wairu.sessions.required_edits import (
+    LAST_EDIT_SOURCE_BYTES,
     REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
     REQUIRED_EDIT_VERSION,
+    last_edit_recovery_fields,
     read_edit_recovery_fields,
     required_edit_completion,
     revisioned_file_read_fields,
@@ -1801,7 +1803,7 @@ class REPLSession:
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
                            "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "compact_numbered_feedback", "interactive_native_response_repair",
-                           "required_read_page_defaults", "focus_required_edit_after_repeated_reads",
+                           "required_read_page_defaults", "focus_required_edit_after_repeated_reads", LAST_EDIT_SOURCE_BYTES,
                            "revisioned_file_reads",
                            "tool_schema_eager",
                            "tool_search_exact_names",
@@ -2394,6 +2396,9 @@ class REPLSession:
                 response_fields["output_limit_redraft"] = output_limit_redraft_from_config(protocol)
             if self._required_edit_paths and "required_check" in response_fields:
                 response_fields["required_edit_version"] = REQUIRED_EDIT_CHECK_GUIDANCE_VERSION
+                response_fields.update(last_edit_recovery_fields(
+                    protocol, reserves_check=response_fields.get("reserve_check_round", False), rounds=max_tool_rounds,
+                ))
             if planning and not self._tool_dispatcher.supports_planning():
                 raise UnsettledTurn(
                     "planning_unavailable", "Planning requires native tool feedback from the configured llmcore route",

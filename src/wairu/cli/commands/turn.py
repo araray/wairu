@@ -342,6 +342,7 @@ def repair_turn(
                                          help="Bytes to read per verifier output stream. Zero omits output excerpts."),
     compiler_source_bytes: int | None = typer.Option(None, "--compiler-source-bytes", min=0,
                                                      help="Byte budget for current source at recorded compiler locations."),
+    require_edit: list[str] | None = typer.Option(None, "--require-edit", help="Require a settled edit of this workspace path. Repeatable."),
     focus: bool | None = typer.Option(None, "--focus/--full-scope", help="Focus on one prior edit when the failure repeats."),
     max_tool_rounds: int | None = typer.Option(None, "--max-tool-rounds", min=2, help="Override the original round cap."),
     output_format: str = typer.Option("text", "--output-format", help="Use text, json or jsonl."),
@@ -381,7 +382,7 @@ def repair_turn(
                                      regression_feedback=repair_progress_enabled(protocol),
                                      focus_unchanged_failure=focused, max_tool_rounds=max_tool_rounds,
                                      caller_seconds=caller_seconds, files=files,
-                                     compiler_context=compiler_context, compiler_files=compiler_files)
+                                     compiler_context=compiler_context, compiler_files=compiler_files, require_edit=require_edit)
         rounds = repair["max_tool_rounds"]
         repair.update(repair_edit_checkpoint_fields(protocol, rounds, focus=repair.get("headless_repair_focus")))
         read_settings = protocol or {}
@@ -392,9 +393,12 @@ def repair_turn(
             repair["repair_revisioned_reads"] = True
         if plan:
             from wairu.sessions.headless_compaction import headless_compaction_policy, repair_compaction_settings
+            from wairu.sessions.required_edits import last_edit_recovery_fields
 
             compaction = wairu.get("compaction")
             repair["headless_compaction"] = headless_compaction_policy(repair_compaction_settings(compaction))
+            if repair["required_edits"] and not repair.get("headless_repair_focus"):
+                repair.update(last_edit_recovery_fields(protocol, reserves_check=True, rounds=rounds))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     if plan:

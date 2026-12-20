@@ -64,13 +64,14 @@ def test_compiler_repair_pins_authorized_excerpts_through_opening_recovery(tmp_p
                         "--require-check", command, "--reserve-check-round", "--max-tool-rounds", "3", expected=9)
         original = json.loads(output)["turn_id"]
         base = ["turn", "repair", original, "--diagnostic-bytes", "0", "--output-format", "json"]
-        args = [*base, "--compiler-source-bytes", "2048"]
+        args = [*base, "--compiler-source-bytes", "2048", "--require-edit", "main.cpp"]
         output, _ = run(*args, "--plan")
         plan = json.loads(output)
         diagnostics = json.loads(plan["prompt"].partition("Recorded verifier diagnostics (JSON data)\n")[2])
         [excerpt] = diagnostics["current_compiler_source"]
         assert excerpt["path"] == "main.cpp" and excerpt["lines"][0] == "// " + marker
         assert plan["headless_repair_compiler_sources"] == [{"path": "main.cpp", "revision": excerpt["revision"]}]
+        assert plan["headless_repair_additional_edits"] == plan["required_edits"] == ["main.cpp"]
         text = profile.read_text()
         # Disabled enrichment retains compiler coordinates and leaves the target alone.
         output, _ = run(*base, "--plan")
@@ -114,6 +115,7 @@ main()
         output, _ = run("--resume-turn", pending["id"], "--output-format", "json")
         result = json.loads(output)
         assert result["required_check"]["status"] == "passed" and len(script.requests) == 5
+        assert result["required_edits"]["status"] == "passed"
         assert path.read_text() == previous.replace("missing_value", "42")
 
 

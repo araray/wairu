@@ -3929,12 +3929,15 @@ class ToolDispatcher:
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         from wairu.plugins.builtin.files import symbol_suggestion_scope
         from wairu.sessions.required_edits import (
+            LAST_EDIT_BEFORE_VERIFIER,
+            LAST_EDIT_SOURCE_BYTES,
             NATIVE_EDIT_TOOLS,
             READ_EDIT_RECOVERY,
             REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
             edit_reminder,
             edit_reminder_paths,
             edit_requirement,
+            last_edit_source,
             matches_read_edit_recovery_call,
             observe_final_check_edits,
             required_edits_report,
@@ -4933,7 +4936,9 @@ class ToolDispatcher:
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         check_after_rejection = reserves_check and check_follows_rejected_proposal(receipts, check_step)
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
-        recover_edit_after_reads = bool(receipts and receipts.opened.get("focus_required_edit_after_repeated_reads"))
+        recover_edit_after_reads = bool(receipts and (
+            receipts.opened.get("focus_required_edit_after_repeated_reads") or receipts.opened.get(LAST_EDIT_SOURCE_BYTES)
+        ))
         if recover_edit_after_reads:
             read_editor, editor_source = self._resolve_tool("patch_file", tool_entries)
             recover_edit_after_reads = editor_source is None and local_edit(read_editor)
@@ -5050,11 +5055,25 @@ class ToolDispatcher:
                     raise UnsettledTurn("contract_changed", "Restore the admitted local patch tool for read recovery")
                 repair_catalog, llmcore_tools = llmcore_tools, [_read_recovery_editor(selected, read_edit)]
                 round_exclusive = {*round_exclusive, "patch_file"}
-                request_text += (
-                    "\n\nThe two preceding local reads returned the same source. The named edit is still missing. "
-                    "Use the existing source results to propose one exact literal replacement with `patch_file`. "
-                    "Copy the fixed `path` and `expected_revision` from the tool schema and use a nonempty `old_string`."
-                )
+                if read_edit.get("reason") == LAST_EDIT_BEFORE_VERIFIER:
+                    _, excerpt = last_edit_source(
+                        receipts, _round, read_edit["path"], receipts.opened[LAST_EDIT_SOURCE_BYTES],
+                        result_sequence=read_edit["result_sequence"],
+                    )
+                    request_text += (
+                        "\n\nThe named edit is still missing and this is the last edit round before the required verifier. "
+                        "Propose one exact literal replacement with `patch_file`. Copy the fixed `path` and "
+                        "`expected_revision` from the tool schema and use a nonempty `old_string`. "
+                        "The following JSON lines are previously observed source data for the fixed revision. "
+                        "Copy source text literally only where it supports the change.\n"
+                        + excerpt
+                    )
+                else:
+                    request_text += (
+                        "\n\nThe two preceding local reads returned the same source. The named edit is still missing. "
+                        "Use the existing source results to propose one exact literal replacement with `patch_file`. "
+                        "Copy the fixed `path` and `expected_revision` from the tool schema and use a nonempty `old_string`."
+                    )
             elif (select_argument_repair_tool or single_file_group_repair) and llmcore_tools and not verifier_round:
                 # Rebuild the one-request catalog from the settled rejection on replay.
                 rejection = proposal_rejections.get(_round - 1, {})

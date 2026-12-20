@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path, PurePosixPath
 
+from wairu.plugins.line_reader import complete_numbered_rows
 from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES, inspect_patch_files
 
 EXIT_REQUIRED_EDIT_MISSING = 11
@@ -13,6 +14,8 @@ REQUIRED_EDIT_CHECK_GUIDANCE_VERSION = 3
 REQUIRED_EDIT_VERIFIER_VERSIONS = (REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_EDIT_CHECK_GUIDANCE_VERSION)
 NATIVE_EDIT_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 READ_EDIT_RECOVERY = "edit.read_recovery"
+LAST_EDIT_SOURCE_BYTES = "last_required_edit_source_bytes"
+LAST_EDIT_BEFORE_VERIFIER = "last_edit_before_verifier"
 
 
 def revisioned_file_read_fields(protocol, *, named_edits: bool) -> dict[str, bool]:
@@ -27,6 +30,19 @@ def read_edit_recovery_fields(protocol):
     if type(enabled) is not bool:
         raise ValueError("[wairu.protocol] focus_required_edit_after_repeated_reads must be true or false.")
     return {"focus_required_edit_after_repeated_reads": True} if enabled else {}
+
+
+def valid_last_edit_source_bytes(value):
+    from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+    return type(value) is int and 0 < value <= MAX_GUIDANCE_BYTES
+
+
+def last_edit_recovery_fields(protocol, *, reserves_check, rounds):
+    limit = (protocol or {}).get(LAST_EDIT_SOURCE_BYTES, 0)
+    if not valid_last_edit_source_bytes(limit) and not (type(limit) is int and limit == 0):
+        raise ValueError(f"[wairu.protocol].{LAST_EDIT_SOURCE_BYTES} must be a valid source byte limit or zero.")
+    return {LAST_EDIT_SOURCE_BYTES: limit} if limit and reserves_check and rounds >= 3 else {}
 
 
 def _valid_edit_path(path):
@@ -154,6 +170,49 @@ def read_edit_recovery_target(turn, previous_step):
     if len(candidates) == 1:
         [(path, revision)] = candidates
         return {"path": path, "revision": revision, "result_sequence": candidates[path, revision]}
+    return None
+
+
+def last_edit_source(turn, step, path, limit, *, result_sequence=None):
+    """Recover complete rows from an already executed native read of this target."""
+    absolute = str(Path(turn.workspace) / path)
+    for key in reversed(turn.results):
+        saved = turn.results[key]
+        sequence = turn.result_sequences[key]
+        if (saved["step"] >= step or (result_sequence is not None and sequence != result_sequence)
+                or saved.get("executed") is not True or turn.effects.get(key, {}).get("proof") != {"local_read": True}):
+            continue
+        result = saved["result"]
+        data = result.get("result")
+        if result.get("success") is not True or not isinstance(data, dict):
+            continue
+        if result.get("tool_name") == "read_file_lines":
+            pages = [data]
+        elif result.get("tool_name") == "read_file_ranges" and isinstance(data.get("results"), list):
+            pages = data["results"]
+        else:
+            continue
+        for page in reversed(pages):
+            if not isinstance(page, dict) or page.get("path") != absolute:
+                continue
+            revision = page.get("revision")
+            if not isinstance(revision, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", revision):
+                continue
+            if (complete := complete_numbered_rows(page)) is None:
+                continue
+            first, rows = complete
+            excerpt = []
+            for line, row in enumerate(rows, first):
+                item = json.dumps({"line": line, "text": row.partition("|")[2]}, ensure_ascii=False)
+                cost = len(item.encode("utf-8")) + 1
+                if cost > limit:
+                    break
+                excerpt.append(item)
+                limit -= cost
+            if excerpt:
+                target = {"path": path, "revision": revision, "result_sequence": sequence}
+                return target, "\n".join(excerpt)
+            return None
     return None
 
 

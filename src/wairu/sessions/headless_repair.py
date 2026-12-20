@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from uuid import UUID
 
-from wairu.sessions.required_edits import NATIVE_EDIT_TOOLS
+from wairu.sessions.required_edits import NATIVE_EDIT_TOOLS, prepare_edit_paths, valid_edit_paths
 from wairu.sessions.pytest_output import valid_pytest_failure_details
 from wairu.sessions.repair_focus import repair_focus
 from wairu.sessions.repair_progress import (
@@ -210,11 +210,18 @@ def _same_contract(child, opening, closing, authority):
         same_route = child_route.get("choice") == {"provider": legacy.instance, "model": legacy.model, "effort": None}
     else:
         same_route = child_route == route
+    inherited_edits = closing.get("required_edits", {}).get("missing", [])
+    additional_edits = child.get("headless_repair_additional_edits", [])
+    if additional_edits and (set(inherited_edits).intersection(additional_edits) or not NATIVE_EDIT_TOOLS.intersection(scope)):
+        return False
+    required_edits = [*inherited_edits, *additional_edits]
+    if additional_edits and (focus := child.get("headless_repair_focus")) and required_edits != [focus["path"]]:
+        return False
     return (same_route and child.get("headless_repair_destination") == destination
             and child.get("headless_tool_scope") == scope and not child.get("attachments")
             and not _UNSUPPORTED_CONTRACTS & child.keys()
             and all(child.get(key) == opening.get(key) for key in _INHERITED_FIELDS)
-            and child.get("required_edit_paths", []) == closing.get("required_edits", {}).get("missing", []))
+            and child.get("required_edit_paths", []) == required_edits)
 
 
 def require_repair_source_in(db, receipt, opening, *, files=None):
@@ -382,7 +389,7 @@ def _excerpt(turn, stream, payload, artifact, limit):
 
 def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
                          instruction="", regression_feedback=True, focus_unchanged_failure=False, max_tool_rounds=None,
-                         caller_seconds=0, files=None, compiler_context=(0, 0), compiler_files=None):
+                         caller_seconds=0, files=None, compiler_context=(0, 0), compiler_files=None, require_edit=()):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.compiler_feedback import valid_compiler_locations
     from wairu.sessions.python_failure_sites import valid_python_failure_sites
@@ -393,11 +400,17 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
 
     if type(diagnostic_bytes) is not int or not (diagnostic_bytes == 0 or 256 <= diagnostic_bytes <= RANGE_LIMIT):
         raise ValueError(f"Use zero or between 256 and {RANGE_LIMIT} diagnostic bytes per stream.")
+    requested_edits = prepare_edit_paths(workspace, require_edit) if require_edit else []
     previous = CodingReceipts(journal, workspace, UUID(turn_id).hex)
     with journal.transaction() as db:
         db.execute("BEGIN")
         previous.load_in(db)
         source, check, envelope, (route, destination, scope) = _closed_failure(db, previous)
+        inherited_edits = previous.closed.get("required_edits", {}).get("missing", [])
+        additional_edits = [path for path in requested_edits if path not in inherited_edits]
+        required_edits = [*inherited_edits, *additional_edits]
+        if additional_edits and (not valid_edit_paths(required_edits) or not NATIVE_EDIT_TOOLS.intersection(scope)):
+            raise ValueError("Additional required edits need distinct workspace paths and an editor in the original tool scope.")
         task_turn_id, task, comparison, best = _task_ancestry(
             db, workspace, source, previous.opened, envelope, progress_version=REPAIR_PROGRESS_VERSION,
         )
@@ -406,6 +419,8 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         rounds = max_tool_rounds if max_tool_rounds is not None else max(2, previous.admitted_tool_round_limit)
         focus = (repair_focus(previous, source, envelope, comparison[1], scope)
                  if focus_unchanged_failure and comparison and rounds >= 3 else None)
+        if focus and additional_edits and required_edits != [focus["path"]]:
+            focus = None
         settings = files or {}
         discover_callers = (focus and caller_seconds and repair_reads_admitted(scope, previous.opened, settings)
                             and _original_repair_readers(db, task_turn_id, CALLER_READERS))
@@ -510,6 +525,7 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
     )
     return {
         "source": source, "task_turn_id": task_turn_id, "prompt": prompt, "route": route,
+        **({"headless_repair_additional_edits": additional_edits} if additional_edits else {}),
         **({"headless_repair_destination": destination} if destination is not None else {}),
         **({"headless_repair_compiler_sources": compiler_pins} if compiler_pins else {}),
         **({"headless_repair_focus": focus} if focus else {}),
@@ -520,5 +536,5 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         "review_only": previous.opened.get("headless_review_only", []),
         "max_tool_rounds": rounds,
         "check": verifier_arguments(previous.opened, command),
-        "required_edits": previous.closed.get("required_edits", {}).get("missing", []),
+        "required_edits": required_edits,
     }

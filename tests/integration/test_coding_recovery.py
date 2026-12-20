@@ -749,12 +749,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "name": "read_file", "arguments": '{"path":"private.txt"}',
                 },
             }]}}
-        if repeat_read_case == "focus-required-edit":
+        if repeat_read_case in {"focus-required-edit", "last-edit-before-verifier"}:
             from wairu.plugins.text_edits import byte_revision
 
             if not tools:
                 response = "Verified the edit." if feedback[-1].tool_call_id == "verify-focus" else "The edit did not run."
                 return {"message": {"role": "assistant", "content": response}}
+            final_edit = repeat_read_case == "last-edit-before-verifier"
             ids = {row.tool_call_id for row in feedback}
             pinned = byte_revision(b"value = 1\n")
             if [tool.name for tool in tools] == ["patch_file"]:
@@ -763,15 +764,20 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert ids == {"read-focus-0", "read-focus-1"}
                 assert props["path"]["enum"] == ["answer.py"] and props["expected_revision"]["enum"] == [pinned]
                 assert "expected_revision" in editor.parameters["required"]
-                assert "two preceding local reads returned the same source" in context[-1].content
+                if final_edit:
+                    assert "last edit round before the required verifier" in context[-1].content
+                    assert '{"line": 1, "text": "value = 1"}' in context[-1].content
+                else:
+                    assert "two preceding local reads returned the same source" in context[-1].content
                 name, call_id = "patch_file", "apply-focus"
                 args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2", "expected_revision": pinned}
-            elif "apply-focus" in ids:
+            elif "apply-focus" in ids or (final_edit and [tool.name for tool in tools] == ["run_command"]):
                 name, call_id = "run_command", "verify-focus"
                 args = {"command": shlex.join([sys.executable, "verify.py"])}
             else:
                 name, call_id = "read_file_lines", f"read-focus-{len(feedback)}"
-                args = {"path": "answer.py", "limit": 1}
+                path = "verify.py" if final_edit and ids else "answer.py"
+                args = {"path": path, "limit": 1}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
             }]}}
@@ -2848,6 +2854,50 @@ def test_repeated_reads_pin_one_exact_edit_on_a_recorded_turn(workspace, enabled
         assert result["tool_stop"] == "repeated_unchanged_reads", (result, error)
         assert result["required_check"]["status"] == "missing" and handlers == ["read_file_lines"] * 3
         assert not (workspace / "checks").exists()
+    requests = (workspace / "requests").read_bytes()
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "requests").read_bytes() == requests
+
+
+@pytest.mark.parametrize("case", ["continued", "changed", "disabled", "insufficient_source_budget"])
+def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(workspace, case):
+    (workspace / "repeat-read").write_text("last-edit-before-verifier")
+    profile = workspace / "fixture.toml"
+    base = profile.read_text() + "\n[wairu.protocol]\n"
+    limit = {"disabled": 0, "insufficient_source_budget": 1}.get(case, 256)
+    profile.write_text(base + f"last_required_edit_source_bytes = {limit}\n")
+    options = ("--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+               "--reserve-check-round", "--max-tool-rounds", "4")
+    reserved = case in {"continued", "changed"}
+    turn = interrupted(workspace, "edit.read_recovery" if reserved else "response-saved/2", launch_options=options)
+    assert turn.opened.get("last_required_edit_source_bytes", 0) == limit
+    if reserved:
+        target = turn.read_edit_recovery
+        assert (target["step"], target["path"], target["reason"]) == (2, "answer.py", "last_edit_before_verifier")
+        assert target["result_sequence"] == turn.result_sequences[turn.call_key(0, "read-focus-0")]
+    else:
+        assert turn.read_edit_recovery is None
+    profile.write_text(base + f"last_required_edit_source_bytes = {0 if limit else 256}\n")
+    resume = ["--resume-turn", turn.id]
+    if case == "changed":
+        (workspace / "answer.py").write_text("value = 3\n")
+        code, result, error = run_host(workspace, resume)
+        assert code and result["state"] == "read_recovery_source_changed", (result, error)
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+        assert not (workspace / "checks").exists()
+        (workspace / "answer.py").write_text("value = 1\n")
+    code, result, error = run_host(workspace, resume)
+    turn.load()
+    assert turn.check_reminder_step == 3
+    if reserved:
+        assert code == 0 and result["required_edits"]["status"] == "passed", (result, error)
+        assert result["required_check"]["status"] == "passed"
+        assert (workspace / "checks").read_text() == "file checked\n"
+        assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 2 + ["patch_file", "run_command"]
+    else:
+        assert code and result["required_edits"]["missing"] == ["answer.py"], (result, error)
+        assert result["required_check"]["status"] == "failed"
+        assert turn.read_edit_recovery is None
     requests = (workspace / "requests").read_bytes()
     assert run_host(workspace, resume)[:2] == (code, result)
     assert (workspace / "requests").read_bytes() == requests

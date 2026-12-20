@@ -527,6 +527,7 @@ interactive_native_response_repair = false
 # defer_stall_check_until_edits = true  # skip the automatic verifier after a tool stall while required edits are missing
 # verify_when_required_edits_ready = false  # run the exact check once the named edits are confirmed, with time left to repair
 # focus_required_edit_after_repeated_reads = false  # offer one revision-bound edit after two identical reads of a named target
+# last_required_edit_source_bytes = 0  # reserve the last edit round for one missing named path with saved local numbered source (zero disables)
 # revisioned_file_reads = true  # defaults on for named edits and can be enabled for all recorded local Lite coding turns
 # native_argument_enum_repair_hint = true  # diagnose rejected enumerated arguments without echoing their values
 # retry_argument_at_boundary = true  # permit one correction after a verified schema rejection at the last ordinary round
