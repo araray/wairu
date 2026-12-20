@@ -5107,7 +5107,7 @@ class ToolDispatcher:
                         previous_context = (
                             await read_live_context(self._llmcore, self._session_id) if measure_context else None
                         )
-                        response = await self._chat_recorded(
+                        response, recovered = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory, mcp_catalog_sha256=mcp_catalog_sha256,
                             mcp_catalog_names=mcp_catalog_names,
@@ -5129,7 +5129,10 @@ class ToolDispatcher:
                             mcp_reader=mcp_reader if any(tool.name == READ_MCP_OUTPUT for tool in llmcore_tools or ()) else None,
                             live_source_allowed=self._live_source_checker(receipts, tool_entries),
                         )
-                        if measure_context:
+                        if recovered is not None:
+                            saved = recovered[1]
+                            response = self._activate_saved_reply(recovered)
+                        if measure_context and recovered is None:
                             details = await read_live_context(self._llmcore, self._session_id)
                             if details is not previous_context:
                                 observation = context_observation(details, self.last_service)
@@ -6170,8 +6173,8 @@ class ToolDispatcher:
         mcp_catalog_blocked_names: list[str] | None = None,
         review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False, verifier_cache=None,
         live_source_allowed=None, check_summary_inputs: list[dict] | None = None,
-    ) -> Any:
-        """Admit an exact request with its durable feedback projections."""
+    ) -> tuple[str | None, tuple[dict[str, Any], Any] | None]:
+        """Return the live answer or the exact saved reply recovered after dispatch."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
         if "pool_retry_at_ms" in receipts.pool_cooldown_status():
@@ -6186,7 +6189,7 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "The recorded turn cannot enforce its guarded context")
             options = {**options, "route_options": {**(options.get("route_options") or {}), "require_guarded_context": True}}
         from wairu.sessions.provider_failure import (
-            buffered_retry_failure, format_provider_failure, provider_failure_metadata, unconfirmed_buffered_failure,
+            format_provider_failure, provider_failure_metadata, unconfirmed_buffered_failure,
         )
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
@@ -7143,7 +7146,7 @@ class ToolDispatcher:
                         if not saved or saved[1].assistant.content != answer:
                             raise UnsettledTurn("provider_outcome_unknown", "The buffered reply lacks a matching receipt")
                         self._stream_completion = saved[1]
-                    return answer
+                    return answer, None
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
@@ -7313,7 +7316,8 @@ class ToolDispatcher:
                 )):
                     failure = provider_failure_metadata(exc) or {}
                     if failure.get("kind") in {"transport_timeout", "transport_connection"}:
-                        if worker_turn and receipts.opened.get("worker_retry_buffered_once") and buffered_retry_failure(failure):
+                        if (worker_turn and not (completion.get("stream") or completion.get("spend"))
+                                and unconfirmed_buffered_failure(failure)):
                             cursor = receipts.tail
                             try:
                                 recovered = await self._lookup_saved_completion(receipts)
@@ -7322,8 +7326,7 @@ class ToolDispatcher:
                                 pass
                             else:
                                 if recovered is not None:
-                                    self._stream_completion = recovered[1]
-                                    return self._activate_saved_reply(recovered)
+                                    return None, recovered
                                 if receipts.buffered_retry_scope(failure):
                                     await receipts.authorize_buffered_retry(cursor, failure)
                                     continue

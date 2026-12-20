@@ -2041,7 +2041,7 @@ def test_swarm_route_backpressure_waits_for_single_probe_after_disconnect(tmp_pa
 
 
 @pytest.mark.parametrize(("failure", "automatic"), [
-    ("timeout", False), ("disconnect", False), ("http_error", False), ("saved", False),
+    ("timeout", False), ("disconnect", False), ("http_error", False), ("saved", False), ("saved-opening", False),
     ("timeout", True), ("disconnect", True), ("twice", True), ("restart", True), ("saved", True),
 ])
 def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retry(tmp_path, failure, automatic):
@@ -2065,7 +2065,7 @@ def test_buffered_transport_failure_keeps_worker_feedback_for_an_authorized_retr
             if failure == "http_error" and request == 2:
                 self.held.set()
                 return replacement.HttpFailure(400, {"message": "The fixture rejected the submitted request"})
-            if (automatic or failure != "saved") and (not self.held.is_set() or failure == "twice"):
+            if (automatic or failure not in {"saved", "saved-opening"}) and (not self.held.is_set() or failure == "twice"):
                 def hold():
                     self.held.set()
                     if failure != "timeout":
@@ -2118,9 +2118,10 @@ main()
                 assert recovery["choices"][0]["retry_unknown"] is False
                 profile.write_text(profile.read_text().replace("worker_retry_buffered_once=true", "worker_retry_buffered_once=false"))
                 report = run("resume", record["id"], "--generation", "1", "--member", "1")
-            elif failure == "saved":
+            elif failure in {"saved", "saved-opening"}:
                 host = tmp_path / "lose-already-saved-reply"
                 marker = workspace / "lost-saved-reply"
+                lost_request = 1 if failure == "saved-opening" else 3 if automatic else 2
                 host.write_text(f"#!{sys.executable}\n" + f"""
 from functools import wraps
 from pathlib import Path
@@ -2136,7 +2137,7 @@ async def lose_reply(*args, **kwargs):
     global requests
     requests += 1
     reply = await original(*args, **kwargs)
-    if requests == {3 if automatic else 2}:
+    if requests == {lost_request}:
         Path({str(marker)!r}).touch()
         raise httpx.RemoteProtocolError("fixture lost the reply after saving it")
     return reply
@@ -2150,6 +2151,20 @@ main()
             else:
                 report = run(*launch)
             [member] = report["members"]
+            if failure in {"saved", "saved-opening"} and not automatic:
+                assert member["state"] == "completed" and report["generation"] == 1
+                assert member["result"]["summary"] == "Recovered the archived evidence."
+                assert len(script.requests) == 2
+                timeline = run("timeline", report["batch_id"])
+                rows = timeline["worker_events"]
+                assert [row["step"] for row in rows if row["kind"] == "attempt.started"] == [0, 1]
+                recovered_step = int(failure == "saved")
+                [settled] = [row for row in rows if row["kind"] == "attempt.settled"]
+                [adopted] = [row for row in rows if row["kind"] == "attempt.reconciled"]
+                assert adopted["step"] == recovered_step and settled["step"] == 1 - recovered_step
+                assert sum(row["kind"] == "tool.result" for row in rows) == 1
+                assert not any(row["kind"] in {"recovery.blocked", "attempt.buffered_retry"} for row in rows)
+                return
             if automatic:
                 assert script.held.is_set() and len(script.requests) == 3
                 assert script.requests[1] == script.requests[2]
@@ -2165,7 +2180,8 @@ main()
                 assert original["end_sequence"] == retry["sequence"]
                 assert original["state"] == "unconfirmed" and original["usage"] is None
                 assert resend["step"] == original["step"] == 1
-                assert resend["state"] == ("unconfirmed" if failure == "twice" else "observed")
+                expected_state = {"twice": "unconfirmed", "saved": "reconciled"}.get(failure, "observed")
+                assert resend["state"] == expected_state
                 expected = ({"kind": "transport_timeout", "timeout_scope": "read"} if failure == "timeout"
                             else {"kind": "transport_connection"})
                 assert retry["provider_failure"] == expected
@@ -2202,17 +2218,13 @@ main()
             assert lookup["members"] == resend["members"] == [1]
             assert lookup["retry_unknown"] is False and resend["retry_unknown"] is True
             resume = ("resume", batch, "--generation", "1", "--member", "1")
-            if failure == "saved":
-                recovered = run(*resume)
-                assert len(script.requests) == 2
-            else:
-                refusal = run(*resume, status=2)
-                assert "No saved provider reply for worker 1" in refusal and "--retry-unknown" in refusal
-                assert run("status", batch)["generation"] == 1 and len(script.requests) == 2
-                assert "--retry-unknown" in run(*resume, "--restart", status=2)
-                assert run("status", batch)["generation"] == 1 and len(script.requests) == 2
-                recovered = run(*resume, "--retry-unknown")
-                assert len(script.requests) == 3 and script.requests[1] == script.requests[2]
+            refusal = run(*resume, status=2)
+            assert "No saved provider reply for worker 1" in refusal and "--retry-unknown" in refusal
+            assert run("status", batch)["generation"] == 1 and len(script.requests) == 2
+            assert "--retry-unknown" in run(*resume, "--restart", status=2)
+            assert run("status", batch)["generation"] == 1 and len(script.requests) == 2
+            recovered = run(*resume, "--retry-unknown")
+            assert len(script.requests) == 3 and script.requests[1] == script.requests[2]
             [settled] = recovered["members"]
             assert recovered["generation"] == 2
             assert settled["state"] == "completed" and settled["result"]["summary"] == "Recovered the archived evidence."
