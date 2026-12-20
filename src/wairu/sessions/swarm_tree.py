@@ -99,7 +99,7 @@ def _native_wake(db, receipt, opening, root):
     }
 
 
-def _wake_rows(db, receipt, *, before):
+def _wake_rows(db, receipt, *, before, limit=None):
     if not has_wakes(db):
         return []
     return db.execute(
@@ -109,8 +109,17 @@ def _wake_rows(db, receipt, *, before):
              AND json_extract(e.body,'$.wake_ancestry.root_batch')=?
              AND json_type(e.body,'$.wake_ancestry.native_group')='text' AND w.sequence<=?
            ORDER BY w.sequence DESC LIMIT ?""",
-        (receipt.workspace, receipt.parent, receipt.id, MAX_SEQUENCE if before is None else before - 1, WAKE_PAGE_SIZE + 1),
+        (receipt.workspace, receipt.parent, receipt.id, MAX_SEQUENCE if before is None else before - 1,
+         WAKE_PAGE_SIZE + 1 if limit is None else limit),
     ).fetchall()
+
+
+def _wake_node(db, root, row, *, proof=None):
+    receipt = swarm_reader(root.journal, db, root.workspace, row["id"])
+    opening = json.loads(row["body"])
+    node = _batch_node(db, receipt, opening, None)
+    node.update(depth=opening["wake_ancestry"]["depth"], wake=proof or _native_wake(db, receipt, opening, root.id))
+    return node
 
 
 def _wake_page(db, root, selected, opening, before):
@@ -120,18 +129,66 @@ def _wake_page(db, root, selected, opening, before):
     if include_selected and selected.id not in {row["id"] for row in rows[:WAKE_PAGE_SIZE]}:
         before = anchor["sequence"] + 1
         rows = _wake_rows(db, root, before=before)
-    nodes = []
-    for row in reversed(rows[:WAKE_PAGE_SIZE]):
-        receipt = swarm_reader(root.journal, db, root.workspace, row["id"])
-        opened = json.loads(row["body"])
-        node = _batch_node(db, receipt, opened, None)
-        proof = anchor if anchor and row["id"] == selected.id else _native_wake(db, receipt, opened, root.id)
-        node.update(depth=opened["wake_ancestry"]["depth"], wake=proof)
-        nodes.append(node)
+    nodes = [_wake_node(db, root, row, proof=anchor if row["id"] == selected.id else None)
+             for row in reversed(rows[:WAKE_PAGE_SIZE])]
     if include_selected and selected.id not in {node["batch_id"] for node in nodes}:
         raise ValueError("The selected peer wake is unavailable in this tree")
     next_before = rows[WAKE_PAGE_SIZE - 1]["sequence"] if len(rows) > WAKE_PAGE_SIZE else None
     return nodes, {"before": before, "next_before": next_before}
+
+
+def swarm_tree_in(db, journal, workspace, batch, *, before=None, all_wakes=False):
+    """Resolve the root, original delegations and recorded wake admissions in a caller-owned snapshot."""
+    selected = swarm_reader(journal, db, workspace, batch)
+    manifest = _batch_manifest(db, selected, batch)
+    if manifest is None:
+        raise ValueError("Swarm has no recorded opening")
+    root_id = _native_root(manifest) or (manifest.get("parent_effect") or {}).get("root_batch", batch)
+    root = swarm_reader(journal, db, workspace, root_id)
+    root_manifest = _batch_manifest(db, root, root_id)
+    if (root.parent != selected.parent or root_manifest is None
+            or (root_manifest.get("parent_effect") or {}).get("root_batch")):
+        raise ValueError("The recorded swarm root is unavailable")
+    limit = root_manifest.get("nested_reviewers")
+    depth = (validate_nested_depth(root_manifest.get("nested_depth", 1)) if limit is not None else 0)
+    limit = validate_nested_limit(limit) if limit is not None else 0
+    if limit:
+        coding_parent_start(db, root, root_manifest["parent_effect"], opened=root_manifest)
+    rows = db.execute(
+        """SELECT s.id, e.body FROM events e JOIN streams s ON s.id=e.stream
+           WHERE e.kind='batch.opened' AND e.seq=1 AND s.workspace=? AND s.parent=? AND s.category='swarm'
+             AND json_extract(e.body,'$.parent_effect.root_batch')=?
+           ORDER BY e.rowid LIMIT ?""",
+        (workspace, root.parent, root_id, limit + 1),
+    ).fetchall()
+    children = defaultdict(list)
+    used = 0
+    for row in rows:
+        child = swarm_reader(journal, db, workspace, row["id"])
+        opening = json.loads(row["body"])
+        parent = nested_parent_start(db, child, opening["parent_effect"])
+        node = _batch_node(db, child, opening, parent)
+        used += node["member_count"]
+        children[parent.get("parent_batch", root_id)].append(node)
+    if used > limit:
+        raise ValueError("Recorded review tree exceeds its root allowance")
+    nodes = list(_ordered_nodes(_batch_node(db, root, root_manifest, None), children))
+    if len(nodes) != len(rows) + 1 or (not _native_root(manifest) and batch not in {node["batch_id"] for node in nodes}):
+        raise ValueError("Recorded review tree has a missing ancestor")
+    if all_wakes:
+        nodes.extend(_wake_node(db, root, row) for row in reversed(_wake_rows(db, root, before=None, limit=-1)))
+        wake_page = {"before": None, "next_before": None}
+    else:
+        wakes, wake_page = _wake_page(db, root, selected, manifest, before)
+        nodes.extend(wakes)
+    focus = batch if batch in {node["batch_id"] for node in nodes} else root_id
+    if all_wakes and focus != batch:
+        raise ValueError("The selected peer wake is unavailable in this tree")
+    return {
+        "schema": SCHEMA, "root_batch": root_id, "selected_batch": focus,
+        "nested_limit": limit, "nested_used": used, "nested_depth": depth, "nodes": nodes,
+        "wake_page": wake_page,
+    }
 
 
 def inspect_swarm_tree(journal, workspace, batch, *, before=None):
@@ -140,50 +197,7 @@ def inspect_swarm_tree(journal, workspace, batch, *, before=None):
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            selected = swarm_reader(journal, db, workspace, batch)
-            manifest = _batch_manifest(db, selected, batch)
-            if manifest is None:
-                raise ValueError("Swarm has no recorded opening")
-            root_id = _native_root(manifest) or (manifest.get("parent_effect") or {}).get("root_batch", batch)
-            root = swarm_reader(journal, db, workspace, root_id)
-            root_manifest = _batch_manifest(db, root, root_id)
-            if (root.parent != selected.parent or root_manifest is None
-                or (root_manifest.get("parent_effect") or {}).get("root_batch")):
-                raise ValueError("The recorded swarm root is unavailable")
-            limit = root_manifest.get("nested_reviewers")
-            depth = (validate_nested_depth(root_manifest.get("nested_depth", 1)) if limit is not None else 0)
-            limit = validate_nested_limit(limit) if limit is not None else 0
-            if limit:
-                coding_parent_start(db, root, root_manifest["parent_effect"], opened=root_manifest)
-            rows = db.execute(
-                """SELECT s.id, e.body FROM events e JOIN streams s ON s.id=e.stream
-                   WHERE e.kind='batch.opened' AND e.seq=1 AND s.workspace=? AND s.parent=? AND s.category='swarm'
-                     AND json_extract(e.body,'$.parent_effect.root_batch')=?
-                   ORDER BY e.rowid LIMIT ?""",
-                (workspace, root.parent, root_id, limit + 1),
-            ).fetchall()
-            children = defaultdict(list)
-            used = 0
-            for row in rows:
-                child = swarm_reader(journal, db, workspace, row["id"])
-                opening = json.loads(row["body"])
-                parent = nested_parent_start(db, child, opening["parent_effect"])
-                node = _batch_node(db, child, opening, parent)
-                used += node["member_count"]
-                children[parent.get("parent_batch", root_id)].append(node)
-            if used > limit:
-                raise ValueError("Recorded review tree exceeds its root allowance")
-            nodes = list(_ordered_nodes(_batch_node(db, root, root_manifest, None), children))
-            if len(nodes) != len(rows) + 1 or (not _native_root(manifest) and batch not in {node["batch_id"] for node in nodes}):
-                raise ValueError("Recorded review tree has a missing ancestor")
-            wakes, wake_page = _wake_page(db, root, selected, manifest, before)
-            nodes += wakes
-            focus = batch if batch in {node["batch_id"] for node in nodes} else root_id
-            return {
-                "schema": SCHEMA, "root_batch": root_id, "selected_batch": focus,
-                "nested_limit": limit, "nested_used": used, "nested_depth": depth, "nodes": nodes,
-                "wake_page": wake_page,
-            }
+            return swarm_tree_in(db, journal, workspace, batch, before=before)
     except sqlite3.Error as exc:
         raise ValueError("Recorded swarm tree is unavailable in this workspace") from exc
 
