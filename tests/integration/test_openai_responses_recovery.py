@@ -209,6 +209,69 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
 
 
+SWARM_STORED_RESPONSE_ENTRY = """
+import importlib
+import importlib.util
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+from threading import Event
+
+from wairu.sessions import stored_response
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+root = Path(os.environ['FIXTURE_ROOT'])
+http = importlib.import_module('httpx2' if importlib.util.find_spec('httpx2') else 'httpx')
+sibling_done = Event()
+
+async def transport(_self, request):
+    assert request.url.host == 'api.openai.com'
+    if request.url.path == '/v1/models':
+        return http.Response(200, json={'object': 'list', 'data': []})
+    if request.method == 'GET':
+        assert request.url.path == '/v1/responses/resp_feedback'
+        assert dict(request.url.params) == {'stream': 'true', 'starting_after': '0'}
+        phase, fixture = 'feedback', 'feedback-replay.sse'
+    else:
+        assert request.method == 'POST' and request.url.path == '/v1/responses'
+        body = json.loads(request.content)
+        assert body['stream'] is body['background'] is body['store'] is True
+        feedback = [item for item in body['input'] if item.get('type') == 'function_call_output']
+        if feedback:
+            assert len(feedback) == 1 and feedback[0]['call_id'] == 'read'
+            assert 'stored fixture line' in feedback[0]['output']
+            phase, fixture = 'feedback', 'feedback.sse'
+        elif 'SIBLING-ASSIGNMENT' in json.dumps(body['input']):
+            phase, fixture = 'sibling', 'sibling.sse'
+        else:
+            phase, fixture = 'initial', 'initial.sse'
+    with (root / 'requests.jsonl').open('a') as file:
+        file.write(json.dumps([request.method, phase]) + '\\n')
+    if request.method == 'GET' and os.getenv('FIXTURE_UNAVAILABLE'):
+        return http.Response(404, json={'error': {'message': 'Fixture operation unavailable'}})
+    return http.Response(200, headers={'Content-Type': 'text/event-stream'}, text=(root / fixture).read_text())
+
+http.AsyncHTTPTransport.handle_async_request = transport
+if os.getenv('FIXTURE_CUT'):
+    write = stored_response._write_checkpoint
+    def cut(turn, attempt, checkpoint):
+        write(turn, attempt, checkpoint)
+        if turn.worker.member == 1 and attempt['step'] == 1:
+            os._exit(76 if sibling_done.wait(30) else 77)
+    stored_response._write_checkpoint = cut
+
+    record_result = SwarmReceipts.member_event
+    async def settled(self, ordinal, result, **kwargs):
+        await record_result(self, ordinal, result, **kwargs)
+        if ordinal == 2 and result is not None and result.ok:
+            sibling_done.set()
+    SwarmReceipts.member_event = settled
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+
+
 @pytest.mark.parametrize("step", [0, 1])
 def test_resume_accepted_responses_without_a_second_generation(tmp_path, step):
     """Kill the CLI after checkpointing a proposal or its native feedback reply."""
@@ -274,6 +337,74 @@ def test_resume_accepted_responses_without_a_second_generation(tmp_path, step):
     assert [call[0] for call in calls] == (["POST", "GET", "GET", "POST"] if step == 0 else ["POST", "POST", "GET"])
     with journal.transaction() as db:
         assert db.execute("SELECT count(*) FROM coding_openai_response_checkpoints WHERE stream=?", (turn_id,)).fetchone()[0] == 0
+
+
+def test_swarm_recovers_original_openai_reply_after_native_feedback(tmp_path):
+    """Recover one scheduled worker without resending its verified read or restarting a settled sibling."""
+    import llmcore
+    import wairu
+
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_retry import SAVED_OPENAI_RESPONSE
+
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    (workspace / "proof.txt").write_text("stored fixture line\n")
+    env, profile = configure_responses(tmp_path, "https://api.openai.com", stream=True)
+    profile.write_text(profile.read_text().replace('responses_api="auto"', 'responses_api="always"').replace(
+        "[wairu.protocol]", "[wairu.protocol]\nrecover_openai_stored_responses=true",
+    ))
+    env["PYTHONPATH"] = os.pathsep.join(str(Path(package.__file__).resolve().parents[1]) for package in (wairu, llmcore))
+    env["FIXTURE_ROOT"] = str(tmp_path)
+    body = {"stream": True, "model": MODEL}
+    for stage, answer in (
+        ("initial", ("read", "read_file_lines", {"path": "proof.txt", "offset": 1, "limit": 1})),
+        ("feedback", "The verified line is stored fixture line. GOAL_COMPLETE"),
+        ("sibling", "The independent sibling is complete. GOAL_COMPLETE"),
+    ):
+        _, raw = responses_completion(body, answer)
+        raw = raw.replace("resp_fixture", f"resp_{stage}")
+        (tmp_path / f"{stage}.sse").write_text(raw)
+        if stage == "feedback":
+            (tmp_path / "feedback-replay.sse").write_text(raw.split("\n\n", 1)[1])
+    entry = Path(sys.executable).with_name("wairu")
+    base = ["-B", "-c", SWARM_STORED_RESPONSE_ENTRY, str(entry), "--config", str(profile)]
+
+    def cli(args, expected=0, **stage):
+        code, timed_out, output, error = replacement.invoke(sys.executable, [*base, *args], {**env, **stage}, workspace, 70)
+        assert not timed_out and code == expected, (code, output.decode(), error.decode())
+        return output, error
+
+    cli(["swarm", "run", "--stream", "--task", "Review line 1 of proof.txt using its numbered reader.",
+         "--task", "SIBLING-ASSIGNMENT: Confirm the independent control.", "--model", f"openai:{MODEL}"],
+        76, FIXTURE_CUT="1")
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    [batch] = journal.streams(str(workspace), "swarm")
+    batch_id = batch["id"]
+    roster = read_swarm(journal, str(workspace), batch_id)
+    worker, sibling = roster["members"]
+    assert worker["dispatch_state"] == SAVED_OPENAI_RESPONSE and sibling["state"] == "completed"
+    assert "resp_feedback" not in json.dumps(roster)
+    assert roster["generation"] == 1
+
+    profile.write_text(profile.read_text().replace("recover_openai_stored_responses=true", "recover_openai_stored_responses=false"))
+    resume = ["swarm", "resume", batch_id, "--member", "1"]
+    _, refusal = cli([*resume, "--generation", "1", "--restart-member", "1", "--retry-unknown"], 2)
+    assert b"accepted OpenAI response" in refusal
+    cli([*resume, "--generation", "1"], 1, FIXTURE_UNAVAILABLE="1")
+    pending = read_swarm(journal, str(workspace), batch_id)
+    assert pending["members"][0]["dispatch_state"] == SAVED_OPENAI_RESPONSE
+    assert pending["members"][1] == sibling
+    cli([*resume, "--generation", str(pending["generation"])])
+    final = read_swarm(journal, str(workspace), batch_id)
+    assert final["members"][1] == sibling
+    assert "stored fixture line" in json.dumps(final["members"][0]["result"])
+    calls = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    assert sorted(calls) == [["GET", "feedback"], ["GET", "feedback"], ["POST", "feedback"],
+                             ["POST", "initial"], ["POST", "sibling"]]
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM coding_openai_response_checkpoints").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM events WHERE kind='tool.result'").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("transport", ["sdk", "httpx"])

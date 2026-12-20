@@ -986,11 +986,13 @@ class CodingReceipts(JournalWriter):
                 or body.get("version") == 1 or "budget_id" in body or "pool_name" in body
             ):
                 raise ValueError("Invalid coding transport retry policy")
-            if "recover_openai_stored_responses" in body and (
-                body["recover_openai_stored_responses"] is not True or self.category != "coding"
-                or body.get("version") == 1 or "budget_id" in body or "pool_name" in body
-            ):
-                raise ValueError("Invalid stored OpenAI response policy")
+            if "recover_openai_stored_responses" in body:
+                from wairu.sessions.stored_response import stored_response_worker
+
+                if (body["recover_openai_stored_responses"] is not True
+                        or (self.category != "coding" and not stored_response_worker(getattr(self, "worker", None)))
+                        or body.get("version") == 1 or "budget_id" in body or "pool_name" in body):
+                    raise ValueError("Invalid stored OpenAI response policy")
             if "tool_limit_synthesis" in body:
                 policy = body["tool_limit_synthesis"]
                 supported = WORKER_SYNTHESIS_POLICIES if self.stream_category == "swarm-turn" else (
@@ -2241,10 +2243,14 @@ class CodingReceipts(JournalWriter):
             if "stored_response_route" in body:
                 from wairu.sessions.stored_response import validate_stored_response_route
 
-                if (self.category != "coding" or not self.opened.get("recover_openai_stored_responses")
+                if (not self.opened.get("recover_openai_stored_responses")
                         or not body.get("replay_pin") or not body.get("completion", {}).get("stream") or self.budget_id):
                     raise ValueError("Stored OpenAI responses require an admitted direct recorded stream")
-                validate_stored_response_route(body["stored_response_route"])
+                stored = validate_stored_response_route(body["stored_response_route"])
+                if self.category == "swarm-turn" and (
+                    stored.target != self.worker.route.target or stored.destination_revision != self.worker.route.destination_revision
+                ):
+                    raise ValueError("The stored OpenAI response changed the native worker route")
             if retry and body.get("stored_response_route") != (self.provider_attempt or {}).get("stored_response_route"):
                 raise ValueError("The retry changed its saved OpenAI response destination")
             if "replay_parts" in body:

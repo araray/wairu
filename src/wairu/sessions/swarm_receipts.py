@@ -77,6 +77,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_DARWIN_PHASE,
     SAVED_DARWIN_TURN,
     SAVED_PROVIDER_RETRY,
+    SAVED_OPENAI_RESPONSE,
     SAVED_DRAFT_CHECK,
     SAVED_DRAFT_FEEDBACK,
     SAVED_DRAFT_REPAIR,
@@ -792,7 +793,8 @@ def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
         return None
     checkpoint = body["worker_checkpoint"]
     if (
-        not isinstance(checkpoint, dict) or checkpoint.keys() - {"transport"} != {"version", "store", "system", "readers"}
+        not isinstance(checkpoint, dict)
+        or checkpoint.keys() - {"transport", "recover_openai_stored_responses"} != {"version", "store", "system", "readers"}
         or type(checkpoint["version"]) is not int or checkpoint["version"] != BUFFERED_WORKER_CHECKPOINT
         or not isinstance(checkpoint["readers"], list)
         or not all(isinstance(checkpoint[key], str) and checkpoint[key] for key in ("store", "system"))
@@ -809,6 +811,10 @@ def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
             or not all(isinstance(route, MemberRoute) and route.destination_revision for route in routes)
         ):
             raise ValueError("Invalid native streaming worker checkpoint")
+    if "recover_openai_stored_responses" in checkpoint and (
+        checkpoint["recover_openai_stored_responses"] is not True or checkpoint.get("transport") != OPERATOR_WORKER_STREAM
+    ):
+        raise ValueError("Stored OpenAI recovery requires a recorded native worker stream")
     return checkpoint
 
 
@@ -1026,6 +1032,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         if accounting := turn.pending_openrouter_reply_in(db) or turn.pending_card_reply_in(db):
             return {"dispatch_state": SAVED_ACCOUNTING_REPLY,
                     **({"saved_reply_charge_settled": True} if accounting == "settled" else {})}
+        if turn.recoverable_provider_attempt and not turn.cancelled and turn.has_stored_response(db):
+            return {"dispatch_state": SAVED_OPENAI_RESPONSE}
         no_send = (turn.provider_no_send_source(db)
                    if turn.provider_retry_eligible or (worker.engine and turn.inflight is not None) else None)
         resumed_pool = (
@@ -1166,11 +1174,13 @@ def _mark_saved_worker_requests(
                       "context_images_overflow", "context_handoff_overflow"}
     checkpoint = opened.get("worker_checkpoint") or {}
     buffered = bool(checkpoint and not (checkpoint.get("transport") or opened.get("budget_id")))
+    stored = checkpoint.get("recover_openai_stored_responses") is True
     candidates = [member for member in members if not member.get("dispatch_state")
                   and "stop_requested_at" not in member and (
                       member["state"] == "started" or (member["state"] == "failed"
                           and "stream_origin" in member and (
-                              buffered or member["result"].get("timed_out") is True
+                              buffered or (stored and member["result"].get("recovery_state") == "provider_outcome_unknown")
+                              or member["result"].get("timed_out") is True
                               or (opened.get("budget_id") and member["result"].get("recovery_state") in accounting_states)
                               or member["result"].get("recovery_state") in context_states
                               or member["result"].get("recovery_state") == "context_recovery_stopped"
@@ -1205,7 +1215,7 @@ def _mark_saved_worker_requests(
                     SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
                 }
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
-                    SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
+                    SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                 } or settled_at_cutoff:
                     member.update(projection)

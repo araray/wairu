@@ -9,6 +9,18 @@ from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_routes import MemberRoute, split_worker_route, worker_grant
 
 
+def stored_response_worker(worker):
+    return bool(worker and worker.engine is None and worker.native_stream and not worker.guarded
+                and isinstance(worker.route, MemberRoute) and worker.route.provider == "openai")
+
+
+def worker_stored_response_opening(worker):
+    events = worker.journal.events(worker.workspace, "swarm", worker.batch, limit=1)
+    if not events or events[0]["kind"] != "batch.opened":
+        raise JournalConflict("The native worker has no recorded batch admission")
+    return stored_response_opening(events[0]["body"].get("worker_checkpoint", {}))
+
+
 def stored_response_opening(protocol):
     enabled = protocol.get("recover_openai_stored_responses", False)
     if type(enabled) is not bool:
@@ -19,7 +31,7 @@ def stored_response_opening(protocol):
 def stored_response_route(client, turn, attempt, options, *, provider, model):
     from llmcore.exceptions import ConfigError
 
-    if (not turn.opened.get("recover_openai_stored_responses") or turn.category != "coding" or turn.budget_id
+    if (not turn.opened.get("recover_openai_stored_responses") or turn.budget_id
             or not attempt or not attempt.get("stream") or options.get("context_recovery") is not None):
         return None
     route = options.get("route_options") or {}
@@ -29,8 +41,19 @@ def stored_response_route(client, turn, attempt, options, *, provider, model):
     if not callable(preview):
         return None
     try:
-        selected = preview(options.get("provider") or provider, target=route.get("target"),
-                           model_name=options.get("model") or model)
+        worker = getattr(turn, "worker", None)
+        if worker is not None:
+            if not stored_response_worker(worker):
+                return None
+            member = worker.route
+            selected = preview(member.instance, target=member.target, model_name=member.model)
+            if selected and selected.revision != member.destination_revision:
+                return None
+        elif turn.category == "coding":
+            selected = preview(options.get("provider") or provider, target=route.get("target"),
+                               model_name=options.get("model") or model)
+        else:
+            return None
     except (ConfigError, ValueError):
         return None
     if selected:
@@ -55,18 +78,27 @@ def _verify_checkpoint(attempt, checkpoint):
             or checkpoint["operation"]["destination"] != route.destination_revision
             or checkpoint["pin"] != binding["session"] or checkpoint["key"] != binding["key"]):
         raise ValueError("The OpenAI checkpoint differs from the recorded provider attempt")
+    if "worker_generation" in attempt and (
+        checkpoint.get("scheduled") is not True or any(
+            item["message_id"] not in attempt["observe_results"] for item in checkpoint.get("tool_results", ())
+        )
+    ):
+        raise ValueError("The accepted OpenAI response differs from the worker's scheduled feedback")
     return route
 
 
 def _write_checkpoint(turn, attempt, checkpoint):
     _verify_checkpoint(attempt, checkpoint)
     with turn.journal.write_receipts() as db:
+        worker = getattr(turn, "worker", None)
+        if worker is not None:
+            worker.require_current(db)
         owner = db.execute("""
             SELECT 1 FROM streams s JOIN events a ON a.stream=s.id
-            WHERE s.id=? AND s.workspace=? AND s.category='coding' AND a.seq=? AND a.kind='attempt.started'
+            WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind='attempt.started'
             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.stream=s.id AND e.seq>a.seq
                             AND e.kind IN ('attempt.started', 'attempt.owner_retry', 'turn.closed'))
-        """, (turn.id, turn.workspace, attempt["sequence"])).fetchone()
+        """, (turn.id, turn.workspace, turn.category, attempt["sequence"])).fetchone()
         if owner is None:
             raise JournalConflict("The OpenAI checkpoint no longer belongs to the active attempt")
         db.execute("""
@@ -135,7 +167,7 @@ def _read_checkpoint(turn, attempt):
     return _verify_checkpoint(attempt, checkpoint), checkpoint
 
 
-async def recover_stored_response(client, turn, attempt, validator):
+async def recover_stored_response(client, turn, attempt, validator, *, schedule=None):
     from llmcore.exceptions import LLMCoreError, SessionInputChanged
     from llmcore.sessions import SessionInputPin
 
@@ -151,7 +183,8 @@ async def recover_stored_response(client, turn, attempt, validator):
         route, checkpoint = retained
         binding = attempt["completion"]
         return await recover(SessionInputPin(**binding["session"]), binding["key"], target=route.target,
-                             checkpoint=checkpoint, validate_tool_proposal=validator)
+                             checkpoint=checkpoint, validate_tool_proposal=validator,
+                             **({"request_schedule": schedule} if schedule is not None else {}))
     except SessionInputChanged:
         raise UnsettledTurn("history_changed", "The accepted OpenAI response no longer matches the saved session") from None
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error, LLMCoreError):

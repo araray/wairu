@@ -27,6 +27,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_DRAFT_FEEDBACK,
     SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
+    SAVED_OPENAI_RESPONSE,
     SAVED_PROVIDER_RETRY,
     SAVED_READ_CHECK,
     SAVED_READ_FEEDBACK,
@@ -172,6 +173,9 @@ def _worker_action(roster, member, *, findings_required=False):
         action = "resume"
         row["saved_accounting_reply"] = True
         reason = "The model reply is saved. Resume to verify the original charge and recover it."
+    elif member.get("dispatch_state") == SAVED_OPENAI_RESPONSE:
+        action = "resume"
+        reason = "OpenAI accepted this worker's request. Resume to look up its original reply."
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
         action = "resume"
         reason = ("The worker's deadline expired before provider dispatch. Resume can queue the same input."

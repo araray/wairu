@@ -27,6 +27,7 @@ SAVED_CAPACITY_REQUEST = "saved_capacity_request"
 SAVED_CONTEXT_PREFLIGHT = "saved_context_preflight"
 SAVED_CONTEXT_STOP = "saved_context_stop"
 SAVED_ACCOUNTING_REPLY = "saved_accounting_reply"
+SAVED_OPENAI_RESPONSE = "saved_openai_response"
 SAVED_PROVIDER_RETRY = "saved_provider_retry"
 SAVED_SYNTHESIS = "saved_synthesis"
 SAVED_ARGUMENT_REPAIR = "saved_argument_repair"
@@ -185,7 +186,7 @@ def needs_replay_authority(member):
     if member.get("pending_buffered_reply"):
         return True
     boundary = member.get("dispatch_state")
-    if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
+    if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
                     SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK}:
         return False
     if (member.get("result") or {}).get("timed_out") is True and boundary not in {
@@ -300,6 +301,8 @@ def select_retry_members(roster, members, retry_unknown, *, fresh_members=(), re
         selected = [m for m in selected if m["ordinal"] in requested]
     if not selected:
         raise ValueError("No eligible members to resume. Use swarm recovery to inspect the recorded outcomes.")
+    if any(row["ordinal"] in fresh_members and row.get("dispatch_state") == SAVED_OPENAI_RESPONSE for row in selected):
+        raise ValueError("Resume the accepted OpenAI response before restarting its worker.")
     if not retry_unknown and any(
         row["ordinal"] in fresh_members and row["ordinal"] not in retry_unknown_members
         and row.get("pending_buffered_reply") for row in selected

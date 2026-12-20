@@ -2532,12 +2532,17 @@ class LocalSwarm:
                 worker_checkpoint = None
                 if worker_store:
                     from wairu.subagents import subagent_system_prompt
+                    from wairu.sessions.stored_response import stored_response_opening
+
+                    config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+                    protocol = config.get("wairu", {}).get("protocol", {})
 
                     worker_checkpoint = {
                         "version": BUFFERED_WORKER_CHECKPOINT, "store": worker_store,
                         "system": role_manifest.get("default_system") or subagent_system_prompt(),
                         "readers": reader_catalog(scoped),
                         **({"transport": OPERATOR_WORKER_STREAM} if native_stream else {}),
+                        **(stored_response_opening(protocol) if native_stream else {}),
                     }
                 evidence_retries = 0
                 evidence_retries_findings_only = False

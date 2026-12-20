@@ -7506,7 +7506,10 @@ class ToolDispatcher:
         if saved is None and allow_remote and attempt.get("stored_response_route"):
             from wairu.sessions.stored_response import recover_stored_response
 
-            saved = await recover_stored_response(self._llmcore, receipts, attempt, self._tool_proposal_validator)
+            saved = await recover_stored_response(
+                self._llmcore, receipts, attempt, self._tool_proposal_validator,
+                schedule=self._request_schedule or self._recorded_capacity,
+            )
         if saved is None and binding.get("spend"):
             if receipts.managed_budget_route is not None:
                 saved = await self._recover_openrouter_native_reply(receipts, attempt, initial_pending=initial_pending)

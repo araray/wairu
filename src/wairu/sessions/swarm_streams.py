@@ -1564,6 +1564,10 @@ class RecordedWorkerTurn(CodingReceipts):
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
                    required_read_tool_repair=False, required_read_tool_opening=False,
                    required_read_tool_opening_batch=False, required_read_page_defaults=False, finding_carry=None) -> None:
+        from wairu.sessions.stored_response import stored_response_worker, worker_stored_response_opening
+
+        stored_response_policy = (await asyncio.to_thread(worker_stored_response_opening, self.worker)
+                                  if stored_response_worker(self.worker) else {})
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
@@ -1723,6 +1727,7 @@ class RecordedWorkerTurn(CodingReceipts):
             ) else {}),
             **({"worker_retry_buffered_once": True} if retry_buffered_once and self.supports_buffered_retry() else {}),
             **({"worker_retry_unsent_once": True} if retry_unsent_once and self.supports_buffered_retry() else {}),
+            **stored_response_policy,
             **({"required_read_tool_repair": True} if required_read_tool_repair else {}),
             **({"required_read_tool_opening": True} if required_read_tool_opening else {}),
             **({"required_read_tool_opening_batch": True} if required_read_tool_opening_batch else {}),
@@ -2199,7 +2204,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def _may_retry_unknown(self, db, attempt):
         worker = self.worker
-        if not worker.retry_unknown:
+        if not worker.retry_unknown or self.has_stored_response(db):
             return False
         root = worker.nested_parent["root_batch"] if worker.nested_parent else worker.batch
         workflow_member = worker.member if worker.workflow_review_file is not None else None
