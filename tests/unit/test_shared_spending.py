@@ -32,6 +32,65 @@ def ledger(path):
     return BudgetLedger(SessionJournal(path), "workspace")
 
 
+async def test_ready_swarm_admissions_wait_for_commit_and_rollback_denials(tmp_path, monkeypatch):
+    store = ledger(tmp_path)
+    journal = store.journal
+    quote = Quote()
+    budget = store.create(2 * quote.ceiling_nusd, quote.output_limit)
+    with journal.transaction(write=True) as db:
+        db.execute("CREATE TABLE budget_fence (member INTEGER)")
+
+    def bind(member):
+        return store.bind(budget, f"swarm/branch-{member}/member/1",
+                          check_admission=lambda db: db.execute("INSERT INTO budget_fence VALUES (?)", (member,)))
+
+    guards = [bind(member) for member in range(3)]
+    attempts = [f"attempt-{member}" for member in range(3)]
+    original = journal.transaction
+    finished_sql, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    commits = []
+
+    @contextmanager
+    def observe_transaction(**options):
+        write = options.get("write", False)
+        with original(**options) as db:
+            yield db
+            if write:
+                loop.call_soon_threadsafe(finished_sql.set)
+                assert release.wait(20)
+        if write:
+            commits.append(None)
+
+    async def admit(guard, attempt):
+        with batch_card_settlements(journal, 8):
+            await guard.admit(attempt, quote)
+
+    monkeypatch.setattr(journal, "transaction", observe_transaction)
+    with batch_card_settlements(journal, 8):
+        tasks = [asyncio.create_task(admit(guard, attempt)) for guard, attempt in zip(guards, attempts, strict=True)]
+        try:
+            await asyncio.wait_for(finished_sql.wait(), 20)
+            assert not any(task.done() for task in tasks)
+            assert store.status(budget)["held"] == 0
+            tasks[0].cancel("worker stopped before dispatch")
+        finally:
+            release.set()
+            await asyncio.wait(tasks)
+
+    with pytest.raises(asyncio.CancelledError, match="worker stopped before dispatch"):
+        tasks[0].result()
+    assert tasks[1].result() is None
+    with pytest.raises(ValueError, match="insufficient unreserved funds"):
+        tasks[2].result()
+    assert len(commits) == 1
+    status = store.status(budget, attempts=True)
+    assert [(row["id"], row["state"]) for row in status["attempts"]] == [(key, "started") for key in attempts[:2]]
+    assert status["held"] == 2 * quote.ceiling_nusd
+    with journal.transaction() as db:
+        assert [row[0] for row in db.execute("SELECT member FROM budget_fence ORDER BY member")] == [0, 1]
+
+
 @pytest.mark.parametrize("wait", [None, 3, 15], ids=["no-timeout", "fixed-wait", "default-budget-wait"])
 async def test_ready_card_settlements_share_commits_without_losing_retained_replies(tmp_path, monkeypatch, wait):
     store = ledger(tmp_path)

@@ -8,7 +8,7 @@ import json
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation
@@ -889,7 +889,8 @@ class BudgetLedger:
         totals = self._totals(db, budget, prefix)
         return owner.startswith(prefix) and denial["required_nusd"] <= cap - totals.held - totals.settled
 
-    def reserve(self, budget, owner, attempt, quote, *, dispatch=False, check_admission=None):
+    def reserve(self, budget, owner, attempt, quote, *, dispatch=False, check_admission=None, _db=None):
+        """Check admission and reserve funds in one transaction or its caller's savepoint."""
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
             raise ValueError("Invalid USD reservation")
@@ -907,7 +908,7 @@ class BudgetLedger:
         encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"))
         if self.owner_limit is not None and not owner.startswith(self.owner_limit[0]):
             raise ValueError("Spending attempt falls outside this operation")
-        with self.journal.transaction(write=True) as db:
+        with (self.journal.transaction(write=True) if _db is None else nullcontext(_db)) as db:
             if check_admission is not None:
                 check_admission(db)
             row = self._budget(db, budget)
@@ -1480,10 +1481,12 @@ class BudgetGuard:
         )
         peers = self.ledger._peer_reservations
         try:
-            if peers is None:
-                _, cancelled = await drain_write(self.ledger.journal.run_write(reserve))
-            else:
+            if peers is not None:
                 cancelled = await self._admit_with_peers(peers, attempt, quote.ceiling_nusd, reserve)
+            elif not hasattr(quote, "charge_basis") and (write := self._card_receipt_writer()):
+                _, cancelled = await drain_write(write(lambda db: reserve(_db=db)))
+            else:
+                _, cancelled = await drain_write(self.ledger.journal.run_write(reserve))
         except sqlite3.OperationalError as exc:
             if _is_contention(exc):
                 from llmcore.routing import reservations
