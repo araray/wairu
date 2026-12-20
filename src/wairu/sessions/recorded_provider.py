@@ -21,12 +21,14 @@ from uuid import UUID
 from wairu.sessions.conversation_index import coding_turn, conversation_positions
 from wairu.sessions.journal import SessionJournal, UninitializedJournal, drain_write, format_elapsed_us
 from wairu.sessions.provider_failure import (
+    CONNECTION_SCOPE_FIELD,
     format_provider_failure,
     format_provider_status,
     format_route_transport_failure,
     provider_failure_metadata,
     route_transport_diagnosis,
     valid_provider_failure,
+    valid_route_connection_scope,
     valid_route_transport_failure,
     valid_stream_error_status,
 )
@@ -80,6 +82,7 @@ _ROUTE_ATTACHMENTS = {
     "stream_drain": "stream_drain",
     "native_input": "native_input",
     "route_transport_failures": "transport_failure",
+    "route_connection_scopes": CONNECTION_SCOPE_FIELD,
     "numbered_feedback": "numbered_feedback",
     "budget_admission": "budget_admission",
 }
@@ -212,7 +215,7 @@ class ProviderObservation:
                 route["client_timing"] = self._current["client_timing"]
             if self._numbered_feedback and route["outcome"] == "returned" and "phases" in route:
                 route["numbered_feedback"] = self._numbered_feedback
-        for key in ("status_code", "status_source", "transport_failure"):
+        for key in ("status_code", "status_source", "transport_failure", CONNECTION_SCOPE_FIELD):
             if key in fields:
                 route[key] = fields[key]
         if active:
@@ -468,6 +471,7 @@ def _valid_route(route):
         and ("transport_failure" not in route or valid_route_transport_failure(
             route["transport_failure"], route["outcome"], route.get("status_code"),
         ))
+        and (CONNECTION_SCOPE_FIELD not in route or valid_route_connection_scope(route[CONNECTION_SCOPE_FIELD], route))
         and ("http" not in route or valid_wire(route["http"]))
         and ("http_transfers" not in route or valid_wire_transfers(route["http_transfers"], route.get("http")))
         and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
@@ -1100,6 +1104,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["route_transport_failures"]):
                 if valid_route_transport_failure(values, route["outcome"], route.get("status_code")):
                     route["transport_failure"] = values
+        if "route_connection_scopes" in columns:
+            for route, value in _evidence_items(result, raw, row["route_connection_scopes"]):
+                if valid_route_connection_scope(value, route):
+                    route[CONNECTION_SCOPE_FIELD] = value
     return result
 
 
@@ -1688,10 +1696,9 @@ def format_route_outcome(route, *, transport=False, request_failure=None):
     parts = [f"{route['instance']}:{route['model']}", _OUTCOMES[route["outcome"]]]
     if status := format_provider_status(route):
         parts.append(status)
-    if (failure := route.get("transport_failure")) and (
-        request_failure is None or request_failure != route_transport_diagnosis(route)
-    ):
-        parts.append(format_route_transport_failure(failure))
+    scope = route.get(CONNECTION_SCOPE_FIELD)
+    if (failure := route.get("transport_failure")) and (scope or request_failure != route_transport_diagnosis(route)):
+        parts.append(format_route_transport_failure(failure, connection_scope=scope))
     if "duration_ns" in route:
         parts.append(f"{route['duration_ns'] / 1_000_000_000:.2f}s")
     if route["outcome"] == "unconfirmed" and (phases := route.get("phases")):

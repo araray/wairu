@@ -33,6 +33,15 @@ _TIMEOUT_DETAILS = {
     "seat": ("Council seat deadline elapsed", "Check the seat timeout, route queue and request progress."),
     "stream_idle": ("Wairu stream idle deadline elapsed", "Check stream progress and wairu.protocol.stream_idle_seconds."),
 }
+CONNECTION_SCOPE_FIELD = "transport_connection_scope"
+_CONNECTION_LABELS = {
+    "connect": "Provider connection failed during setup",
+    "read": "Provider connection failed while receiving data",
+    "write": "Provider connection failed while sending data",
+    "close": "Provider connection failed while closing",
+    "protocol": "Provider connection failed at the HTTP protocol boundary",
+    "proxy": "Provider connection failed at the proxy",
+}
 _QUOTA_CODES = frozenset({"insufficient_quota", "billing_hard_limit_reached"})
 _MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
 
@@ -199,9 +208,14 @@ def valid_route_transport_failure(record, outcome, status=None):
     )
 
 
-def format_route_transport_failure(record):
+def valid_route_connection_scope(scope, route):
+    return (isinstance(scope, str) and scope in _CONNECTION_LABELS
+            and route.get("transport_failure") == {"kind": "connection"})
+
+
+def format_route_transport_failure(record, *, connection_scope=None):
     if record["kind"] == "connection":
-        return _DETAILS["transport_connection"][0]
+        return _CONNECTION_LABELS.get(connection_scope, _DETAILS["transport_connection"][0])
     return _TIMEOUT_DETAILS.get(record.get("timeout_scope"), _DETAILS["transport_timeout"])[0]
 
 

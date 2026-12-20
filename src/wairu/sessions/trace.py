@@ -85,7 +85,7 @@ from wairu.sessions.trace_links import (
     proposal_link,
 )
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
-from wairu.sessions.provider_failure import format_provider_status, format_route_transport_failure
+from wairu.sessions.provider_failure import CONNECTION_SCOPE_FIELD, format_provider_status, format_route_transport_failure
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
 from wairu.sessions.trace_tool_calls import (
     RECENT_TOOL_CALLS,
@@ -1496,7 +1496,7 @@ def format_trace(summary: dict) -> str:
         if status := format_provider_status(attempt):
             details.append(status)
         if failure := attempt.get("transport_failure"):
-            details.append(format_route_transport_failure(failure))
+            details.append(format_route_transport_failure(failure, connection_scope=attempt.get(CONNECTION_SCOPE_FIELD)))
         for key, label in (
             ("messages", "messages"), ("tools", "tools"), ("prompt_tokens", "reported input tokens"),
             ("cached_prompt_tokens", "reported cached input tokens"), ("completion_tokens", "reported output tokens"),

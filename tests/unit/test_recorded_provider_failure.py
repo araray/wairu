@@ -239,7 +239,13 @@ async def test_first_visible_text_survives_a_contended_live_checkpoint(tmp_path,
             assert outcome is None
 
 
-async def test_failed_route_keeps_typed_diagnosis_after_the_same_request_returns(tmp_path):
+@pytest.mark.parametrize(("diagnosis", "scope", "label"), [
+    ({"kind": "timeout", "timeout_scope": "read"}, None, "Provider read timed out"),
+    ({"kind": "connection"}, "connect", "Provider connection failed during setup"),
+    ({"kind": "connection"}, "protocol", "Provider connection failed at the HTTP protocol boundary"),
+    ({"kind": "connection"}, PRIVATE, "Provider connection failed"),
+])
+async def test_failed_route_keeps_typed_diagnosis_after_the_same_request_returns(tmp_path, diagnosis, scope, label):
     from wairu.sessions.recorded_provider import batch_provider_checkpoints, provider_diagnostic_lines, provider_summary
     from wairu.sessions.trace import TraceRecorder, format_trace, inspect_trace
     from wairu.sessions.trace_export import export_shareable_trace
@@ -251,7 +257,7 @@ async def test_failed_route_keeps_typed_diagnosis_after_the_same_request_returns
     trace = tmp_path / "trace.jsonl"
     recorder = TraceRecorder(trace, provider_attempts=True)
     request = uuid4().hex
-    diagnosis = {"kind": "timeout", "timeout_scope": "read"}
+    recorded_scope = scope if scope in {"connect", "protocol"} else None
 
     def backend(*, attempt_observer=None):
         pass
@@ -268,7 +274,8 @@ async def test_failed_route_keeps_typed_diagnosis_after_the_same_request_returns
                                              phase="resolved")
                     ended = SimpleNamespace(
                         **fields, sequence=ordinal * 2, elapsed_ns=ordinal * 10 + 5, phase="finished", outcome=outcome,
-                        transport_failure=SimpleNamespace(**diagnosis, message=PRIVATE) if ordinal == 1 else None,
+                        transport_failure=SimpleNamespace(**diagnosis, connection_scope=scope, message=PRIVATE)
+                        if ordinal == 1 else None,
                     )
                     for event in opened, ended:
                         observation.observe(event)
@@ -282,16 +289,19 @@ async def test_failed_route_keeps_typed_diagnosis_after_the_same_request_returns
         raw = db.execute("SELECT result FROM coding_provider_outcomes").fetchone()[0]
     first, second = report["routes"]
     assert first["transport_failure"] == diagnosis and "transport_failure" not in second
+    assert first.get("transport_connection_scope") == recorded_scope
+    assert "transport_connection_scope" not in second
     assert [first["outcome"], second["outcome"]] == ["failed", "returned"] and "failure" not in report
-    assert "Provider read timed out" in "\n".join(provider_diagnostic_lines(provider_summary(report)))
+    assert label in "\n".join(provider_diagnostic_lines(provider_summary(report)))
     assert "transport_failure" not in raw and PRIVATE not in json.dumps(report)
 
     capture = inspect_trace(trace)
     assert [route.get("transport_failure") for route in capture["provider_attempts"]] == [diagnosis, None]
-    assert "Provider read timed out" in format_trace(capture) and PRIVATE not in trace.read_text()
+    assert [route.get("transport_connection_scope") for route in capture["provider_attempts"]] == [recorded_scope, None]
+    assert label in format_trace(capture) and PRIVATE not in trace.read_text()
     shared = tmp_path / "shared.json"
     export_shareable_trace(trace, shared)
-    assert "transport_failure" not in shared.read_text()
+    assert "transport_failure" not in shared.read_text() and "transport_connection_scope" not in shared.read_text()
 
     with reopened.transaction(write=True) as db:
         db.execute("UPDATE coding_provider_outcomes SET route_transport_failures=?",
@@ -299,6 +309,7 @@ async def test_failed_route_keeps_typed_diagnosis_after_the_same_request_returns
         report = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
     assert [route["outcome"] for route in report["routes"]] == ["failed", "returned"]
     assert "transport_failure" not in report["routes"][0]
+    assert "transport_connection_scope" not in report["routes"][0]
 
 
 @pytest.mark.parametrize("request_scope", ["read", "seat"])
