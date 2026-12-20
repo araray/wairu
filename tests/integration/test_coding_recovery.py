@@ -717,11 +717,21 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             }]}}
         if text_read_case:
             if len(feedback) == 3:
-                expected = ["contentAhidden-1", "contentAhidden-1", "contentBhidden-2"]
+                actual = [row.content for row in feedback]
+                header = "File size: 16 bytes\n--- content ---\n"
                 if text_read_case == "builtin":
-                    expected = [value[:8] + "\n... (truncated at 8 chars)" for value in expected]
-                assert [row.content for row in feedback] == [f"File size: 16 bytes\n--- content ---\n{value}" for value in expected]
-                assert tools
+                    from wairu.plugins.text_edits import byte_revision
+
+                    source = (workspace / "private.txt").resolve()
+                    expected = {"source_revision_superseded": True, "read_current": {
+                        "path": str(source), "expected_revision": byte_revision(b"contentBhidden-2"),
+                    }}
+                    assert [json.loads(text) for text in actual[:2]] == [expected, expected]
+                    assert actual[2] == header + "contentB\n... (truncated at 8 chars)"
+                else:
+                    expected_text = ["contentAhidden-1", "contentAhidden-1", "contentBhidden-2"]
+                    assert actual == [header + value for value in expected_text]
+                assert tools, "expected tools after the third text read"
                 return {"message": {"role": "assistant", "content": "Compared the text reads."}}
             if text_read_case == "builtin" and len(feedback) == 1:
                 # Change only text beyond the returned prefix, preserving the byte count.
@@ -1810,7 +1820,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
-    if crash in {"paired-read-result", "check-text-read"}:
+    if crash in {"paired-read-result", "check-text-read", "tool.result"}:
         settle = CodingReceipts.settle_whole_file_read
 
         async def stop_after_paired_read(self, *args, **kwargs):
@@ -2792,15 +2802,15 @@ def test_repeated_successful_reads_stop_only_without_new_evidence(workspace, cas
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
-@pytest.mark.parametrize("case", ["builtin", "substitute"])
-def test_recorded_text_reads_count_only_trusted_equal_payloads(workspace, case, monkeypatch):
+@pytest.mark.parametrize(("case", "paired"), [("builtin", False), ("builtin", True), ("substitute", True)])
+def test_recorded_text_reads_count_only_trusted_equal_payloads(workspace, case, paired, monkeypatch):
     from benchmarks.chess_observations import report_trial
     from wairu.cli.main import app
 
     (workspace / "text-reads").write_text(case)
     (workspace / "private.txt").write_text("contentAhidden-1")
     with (workspace / "fixture.toml").open("a") as profile:
-        profile.write("max_read_size=8\n")
+        profile.write(f"max_read_size=8\npair_whole_file_read_receipts={str(paired).lower()}\n")
     turn = interrupted(workspace, "tool.result")
     [first] = turn.results.values()
     assert (first["result"].get("local_text_read") is True) is (case == "builtin")
