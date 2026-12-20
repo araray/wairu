@@ -120,20 +120,17 @@ def _focused_edit_guidance(read_rounds):
     return f"{serial} Use the retained source and revision with an editor. This turn has no read tools."
 
 
-def subagent_system_prompt() -> str:
+def subagent_system_prompt(*, nested_reviews: bool = False, runtime=None) -> str:
     """System prompt handed to every worker (W2, from the pack).
 
-    Renders the ``wairu/subagents/worker_system`` spell with the control
-    tokens from :mod:`wairu.sessions.signals` — it forbids further
-    delegation and asks for a terminal sentinel so the runner can detect
-    completion without a real LLM in tests.  Rendered from the bundled-only
-    runtime; a caller holding a session runtime (user overlay) threads its
-    own render via :class:`SubagentRunner`'s ``system_prompt`` parameter.
+    The nested variant follows the recorded worker's exposed tool scope.
+    The host renders and pins it when admitting a new review tree.
     """
     from wairu.integrations.grimoire_runtime import bundled_runtime
 
-    return bundled_runtime().render_system(
-        "wairu/subagents/worker_system",
+    spell = "wairu/subagents/nested_worker_system" if nested_reviews else "wairu/subagents/worker_system"
+    return (runtime or bundled_runtime()).render_system(
+        spell,
         goal_complete_token=_COMPLETE_MARKER,
         needs_escalation_token=_ESCALATE_MARKER,
     )

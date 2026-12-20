@@ -1888,7 +1888,17 @@ class LocalSwarm:
         spec_board = None
         member_eager = []
         native_engines = None
+        nested_worker_system = None
         try:
+            if nested_limit:
+                from wairu.subagents import subagent_system_prompt
+
+                config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+                guidance = config.get("wairu", {}).get("subagents", {}).get("nested_worker_guidance", True)
+                if type(guidance) is not bool:
+                    raise ValueError("wairu.subagents.nested_worker_guidance must be a boolean")
+                if guidance:
+                    nested_worker_system = subagent_system_prompt(nested_reviews=True, runtime=self.runtime)
             if board_tasks is not _OMITTED:
                 if not task_board or not _parent_effect or _parent_effect.get("board_tasks") != board_tasks:
                     raise ValueError("An approved recorded parent must select the exact board tasks.")
@@ -2409,7 +2419,7 @@ class LocalSwarm:
                 elif any(packets) or any(selected_roles):
                     from wairu.subagents import subagent_system_prompt
 
-                    base = subagent_system_prompt()
+                    base = nested_worker_system or subagent_system_prompt()
                     for ordinal, bound in enumerate(selected_roles, len(packets) + 1):
                         checkout = checkout_mounts.get(ordinal)
                         if bound and checkout:
@@ -2670,6 +2680,8 @@ class LocalSwarm:
                     nested["nested_reader_catalog"] = reader_catalog(scoped)
                     if nested_limit:
                         nested["nested_reviewers"] = nested_limit
+                        if nested_worker_system:
+                            nested["nested_worker_system"] = nested_worker_system
                     if nested_parent:
                         nested["nested_system"] = _delegated_system
                         if _delegating_worker.nested_depth is not None:
@@ -2806,7 +2818,7 @@ class LocalSwarm:
                     member_profiles=preset_admission.get("member_profiles"),
                     memory_manifest=launch_manifest if member_memory_pins else None,
                     default_system=(worker_checkpoint["system"] if worker_checkpoint else
-                                    _delegated_system or role_manifest.get("default_system")),
+                                    _delegated_system or role_manifest.get("default_system") or nested_worker_system),
                     routes=routes,
                     deadline=deadline,
                     member_timeout_seconds=member_timeout_seconds,
@@ -3312,7 +3324,8 @@ class LocalSwarm:
                     member_profiles=[member.get("worker_profile") for member in selected] if "worker_preset" in manifest else None,
                     memory_manifest=manifest if manifest.get("member_memory") else None,
                     default_system=(checkpoint["system"] if checkpoint else
-                                    manifest.get("nested_system") or manifest.get("default_system")),
+                                    manifest.get("nested_system") or manifest.get("default_system")
+                                    or manifest.get("nested_worker_system")),
                     routes=routes,
                     schedule=schedule == 1,
                     budget_id=budget_id,

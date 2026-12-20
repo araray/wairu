@@ -54,6 +54,11 @@ def nested_binding(opened):
             raise ValueError("Nested depth requires a root reviewer allowance")
         grant["nested_depth"] = validate_nested_depth(opened["nested_depth"])
     inherited = {}
+    if "nested_worker_system" in opened:
+        system = opened["nested_worker_system"]
+        if not grant or "root_batch" in effect or not isinstance(system, str) or not system.strip():
+            raise ValueError("Nested worker guidance needs a root reviewer grant and rendered instructions")
+        inherited["nested_worker_system"] = system
     if "nested_compaction" in opened:
         version = opened["nested_compaction"]
         if (type(version) is not int or version != NESTED_COMPACTION_VERSION

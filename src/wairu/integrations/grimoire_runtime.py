@@ -109,6 +109,7 @@ REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
     }),
     RequiredSpell("wairu/turn/continuation_direct_answer"),
     RequiredSpell("wairu/subagents/worker_system", dict(TOKEN_VARS), system=True),
+    RequiredSpell("wairu/subagents/nested_worker_system", dict(TOKEN_VARS), system=True),
     RequiredSpell("wairu/subagents/post_edit_evidence"),
     RequiredSpell("wairu/subagents/continuation", dict(TOKEN_VARS)),
     RequiredSpell("wairu/subagents/continue_after_tool_limit", {

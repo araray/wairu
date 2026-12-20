@@ -103,6 +103,7 @@ EXPECTED_CONTRACT_SPELLS = {
     "wairu/fly/system",
     "wairu/fly/continuation_tool_results",
     "wairu/subagents/worker_system",
+    "wairu/subagents/nested_worker_system",
     "wairu/subagents/continuation",
     "wairu/solvers/premature_complete",
     "wairu/solvers/plan_exhausted",

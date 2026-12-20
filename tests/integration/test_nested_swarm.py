@@ -264,6 +264,10 @@ class NestedScript:
         if query.endswith(("Review lead", "Review sibling")):
             assert "delegate_review" in tools and "agent_swarm" not in tools
             self.lead_system = messages[0]["content"]
+            if self.cut == "sent" and self.depth == 1:
+                assert "when the assignment calls for child reviews and delegate_review is available" in self.lead_system.lower()
+                assert "go directly to the numbered reader" in self.lead_system
+                assert "CANNOT delegate" not in self.lead_system
             return "child", "delegate_review", {
                 "description": "Confirm file sample", "prompt_template": "Inspect {{item}}",
                 "items": ["branch 1" if self.depth > 1 else "leaf"],
@@ -797,6 +801,9 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         generation = 1
         retry = ""
         if cut == "sent":
+            if depth is None:
+                with (tmp_path / "wairu.toml").open("a") as config:
+                    config.write("\n[wairu.subagents]\nnested_worker_guidance=false\n")
             with Peer([*command[:3], *launch, "--resume-turn", turn["id"]],
                       env, workspace, 35, tmp_path / "declined.log") as peer:
                 peer.terminal(b"swarm_pending")
