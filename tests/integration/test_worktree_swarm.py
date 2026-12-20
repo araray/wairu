@@ -6541,7 +6541,9 @@ def test_required_paths_focus_a_writer_that_stops_making_progress(tmp_path, case
             assert (checkout / test_path).read_text() == "regression proof\n" and len(script.requests) == 7
 
 
-@pytest.mark.parametrize("case", ["timeout", "pipeline", "unavailable", "unavailable-restart", "unavailable-disabled"])
+@pytest.mark.parametrize("case", [
+    "timeout", "pipeline", "unavailable", "unavailable-restart", "unavailable-disabled", "unavailable-guarded",
+])
 def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
     from shlex import quote
     from shutil import which
@@ -6649,8 +6651,11 @@ def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
 
         original = run("worktree", "create", str(tmp_path / "writer"), "--target", "main",
                        "--owns", "source.txt", "--verifier-profile", str(profile))
+        budget = (run("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
+                  if case == "unavailable-guarded" else None)
         launch = ("swarm", "run", "--task", "Write the verified text.", "--model", f"deepseek:{fixture.MODEL}",
-                  "--worktree", f"1={original['assignment']}", "--require-edit", "1", "--draft-check", f"1={selection}")
+                  "--worktree", f"1={original['assignment']}", "--require-edit", "1", "--draft-check", f"1={selection}",
+                  *(("--budget", budget) if budget else ()))
         if pipeline or case == "unavailable-restart":
             cut = """
 import os
@@ -6684,6 +6689,9 @@ main()
         if stops:
             assert first["members"][0]["result"]["recovery_state"] == "draft_verifier_unavailable"
             assert first["members"][0]["result"]["worktree_writes"] == 1
+        if budget:
+            attempts = run("budget", "show", budget, "--attempts")["attempts"]
+            assert len(attempts) == 2 and all(row["state"] == "settled" for row in attempts)
         requests = len(script.requests)
         advice = run("swarm", "recovery", first["batch_id"], "--member", "1")
         assert advice["workers"][0]["checked_draft"]["state"] == expected
@@ -6733,6 +6741,8 @@ main()
         assert packet["profile_sha256"] == chosen["verification_profile_sha256"]
         assert run(*recover)["check"] == source["check"]
         assert len(script.requests) == requests == (2 if stops else 3)
+        if budget:
+            assert run("budget", "show", budget, "--attempts")["attempts"] == attempts
         if pipeline:
             assert ledger.read_text().splitlines() == ["checked", "checked"]
         if unavailable:
