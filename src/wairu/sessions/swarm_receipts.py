@@ -951,7 +951,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                       json_extract(e.body,'$.result.tool_name') AS tool_name,
                       json_type(e.body,'$.draft_repair') AS draft_repair,
                       json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason,
-                      json_extract(o.body,'$.version') AS opening_version,
+                      coalesce(json_extract(o.body,'$.draft_verifier_block_profile_version'),
+                               json_extract(o.body,'$.version')) AS opening_version,
                       json_extract(o.body,'$.finding_correction_answer_only') AS answer_only_findings
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
                JOIN events o ON o.stream=s.id AND o.seq=1

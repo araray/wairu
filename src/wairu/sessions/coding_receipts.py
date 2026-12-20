@@ -236,6 +236,7 @@ from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
 from wairu.sessions.pool_input import (
     CAPPED_CODING_POOL_TURN_VERSION,
     DIRECT_INPUT_WINDOW_TURN_VERSION,
+    DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION,
     FOCUSED_EDIT_WORKER_TURN_VERSION,
     MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
     MODEL_WINDOW_INPUT_LIMIT,
@@ -904,6 +905,8 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if self.stream_category != "swarm-turn" and body.get("version") == DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION:
+                raise ValueError("Unavailable verifier stops require a recorded Swarm writer")
             if self.stream_category != "swarm-turn" and body.get("version") == FOCUSED_EDIT_WORKER_TURN_VERSION:
                 raise ValueError("Focused edit reminders require a recorded Swarm writer")
             if self.stream_category != "swarm-turn" and body.get("version") == MARKERLESS_FINDINGS_WORKER_TURN_VERSION:

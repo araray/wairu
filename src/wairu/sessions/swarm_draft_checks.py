@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, _is_contention, contract_digest
+from wairu.sessions.pool_input import DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION
 from wairu.sessions.required_edits import native_edit_images
 from wairu.sessions.signals import (
     GOAL_COMPLETE,
@@ -27,6 +28,7 @@ from wairu.sessions.swarm_diagnostic_source import (
     fit_profile_source_excerpts,
     valid_diagnostic_source,
 )
+from wairu.sessions.swarm_retry import WORKER_DRAFT_VERIFIER_UNAVAILABLE
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
@@ -706,6 +708,13 @@ def with_draft_check(turn, step, calls, results, *, historical=False):
         check = _check_round(turn, step, [results[index]["call_id"] for index in edited], historical=historical)
     except (OSError, ValueError) as exc:
         raise UnsettledTurn("draft_check_unavailable", str(exc)) from exc
+    if (check["state"] == "unavailable"
+            and turn.opened.get("version") == DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION):
+        raise UnsettledTurn(
+            WORKER_DRAFT_VERIFIER_UNAVAILABLE,
+            f"Draft check {check['check']!r} could not run. Inspect the retained draft with "
+            f"`wairu swarm recover-draft {turn.worker.batch} {turn.worker.member} --output`.",
+        )
     index = edited[-1]
     result = results[index]
     return [*results[:index], {**result, "result": {**result["result"], "draft_check": check}}, *results[index + 1:]]

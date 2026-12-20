@@ -9,11 +9,18 @@ VERIFIED_DRAFT_WORKER_TURN_VERSION = 60
 FOCUSED_EDIT_WORKER_TURN_VERSION = 61
 MARKERLESS_FINDINGS_WORKER_TURN_VERSION = 62
 READ_STALL_FINDINGS_WORKER_TURN_VERSION = 63
+DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION = 64
 MODEL_WINDOW_INPUT_LIMIT = "model-window"
 
 
-def coding_schema_profile_version(opening):
+def worker_policy_profile_version(opening):
     version = opening.get("version")
+    return (opening.get("draft_verifier_block_profile_version")
+            if version == DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION else version)
+
+
+def coding_schema_profile_version(opening):
+    version = worker_policy_profile_version(opening)
     if version == MARKERLESS_FINDINGS_WORKER_TURN_VERSION:
         return opening.get("markerless_findings_profile_version")
     if version == READ_STALL_FINDINGS_WORKER_TURN_VERSION:

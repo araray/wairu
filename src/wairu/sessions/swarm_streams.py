@@ -39,6 +39,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_SCHEMA_FIELDS, member_tool_schema
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest, drain_write
 from wairu.sessions.pool_input import (
+    DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION,
     FOCUSED_EDIT_WORKER_TURN_VERSION,
     MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
     READ_STALL_FINDINGS_WORKER_TURN_VERSION,
@@ -46,6 +47,7 @@ from wairu.sessions.pool_input import (
     coding_opening_profile_version,
     coding_schema_profile_version,
     coding_wire_profile_version,
+    worker_policy_profile_version,
 )
 from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.signals import NEEDS_CLARIFICATION, token_regex, worker_escalation
@@ -599,6 +601,15 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
+            policy_version = worker_policy_profile_version(body)
+            if body.get("version") == DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION:
+                if (type(policy_version) is not int or policy_version in {
+                    DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION, MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
+                    READ_STALL_FINDINGS_WORKER_TURN_VERSION,
+                } or self.worker.checkout is None or self.worker.draft_check is None or body["rounds"] < 1):
+                    raise ValueError("Unavailable verifier stops require a managed writer with a pinned draft check")
+            elif "draft_verifier_block_profile_version" in body:
+                raise ValueError("Unsupported unavailable draft verifier policy")
             answer_only = body.get("finding_correction_answer_only") is True
             if "finding_correction_answer_only" in body and (
                 not answer_only or not self._allows_finding_answer_only()
@@ -615,7 +626,7 @@ class RecordedWorkerTurn(CodingReceipts):
                     raise ValueError("Read-stall findings require an admitted Lite reviewer and its worker profile")
             elif "read_stall_findings_profile_version" in body:
                 raise ValueError("Unsupported read-stall findings protocol")
-            if body.get("version") == FOCUSED_EDIT_WORKER_TURN_VERSION:
+            if policy_version == FOCUSED_EDIT_WORKER_TURN_VERSION:
                 if (type(body.get("focused_edit_profile_version")) is not int or self.worker.engine is not None
                         or self.worker.checkout is None or body["rounds"] < 2
                         or body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds")) is None):
@@ -1352,7 +1363,7 @@ class RecordedWorkerTurn(CodingReceipts):
         return self.opened.get("edit_focus_read_rounds", self.opened.get("required_edit_opening_read_rounds"))
 
     def may_remind_focused_edit(self, step: int, previous=None) -> bool:
-        if (self.opened.get("version") != FOCUSED_EDIT_WORKER_TURN_VERSION
+        if (worker_policy_profile_version(self.opened) != FOCUSED_EDIT_WORKER_TURN_VERSION
                 or not self.focused_edit_read_rounds < step < self.ordinary_tool_round_limit
                 or self.edit_reminder_step not in (None, step) or self.tool_stall
                 or self.focused_edit_read_paths(step - 1)):
@@ -1701,7 +1712,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    required_read_tool_repair=False, required_read_tool_opening=False,
                    required_read_tool_opening_batch=False, required_read_page_defaults=False, finding_carry=None,
                    finding_correction_answer_only=False, markerless_findings=False, read_stall_findings=False,
-                   focused_edit_reminder=True) -> None:
+                   focused_edit_reminder=True, stop_on_unavailable_verifier=False) -> None:
         from wairu.sessions.stored_response import stored_response_worker, worker_stored_response_opening
 
         stored_response_policy = (await asyncio.to_thread(worker_stored_response_opening, self.worker)
@@ -1714,6 +1725,8 @@ class RecordedWorkerTurn(CodingReceipts):
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
         if type(focused_edit_reminder) is not bool:
             raise ValueError("wairu.protocol.worker_focused_edit_reminder must be a boolean")
+        if type(stop_on_unavailable_verifier) is not bool:
+            raise ValueError("wairu.protocol.worker_stop_on_unavailable_verifier must be a boolean")
         if type(feedback_assignment_bytes) is not int or not 0 <= feedback_assignment_bytes <= MAX_GUIDANCE_BYTES:
             raise ValueError(f"wairu.protocol.worker_feedback_assignment_bytes must be an integer from 0 to {MAX_GUIDANCE_BYTES}")
         if type(feedback_guidance_after_bytes) is not int or not 0 <= feedback_guidance_after_bytes <= MAX_GUIDANCE_BYTES:
@@ -1821,6 +1834,9 @@ class RecordedWorkerTurn(CodingReceipts):
         if read_stall_findings and rounds:
             context["read_stall_findings_profile_version"] = version
             version = READ_STALL_FINDINGS_WORKER_TURN_VERSION
+        if stop_on_unavailable_verifier and checkout is not None and self.worker.draft_check is not None and rounds:
+            context["draft_verifier_block_profile_version"] = version
+            version = DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION
         if register_capture is not None:
             admit_context = context.get("before_insert")
 

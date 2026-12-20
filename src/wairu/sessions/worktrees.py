@@ -106,7 +106,7 @@ def _valid_recovered_draft(provenance):
             and all(isinstance(value := provenance[key], str) and _OID.fullmatch(value) for key in commits)
             and isinstance(digest := provenance["evidence_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", digest)
             and isinstance(provenance["state"], str)
-            and provenance["state"] in {"passed", "unconfirmed", *VERIFIER_FAILURE_STATES}
+            and provenance["state"] in {"passed", "unconfirmed", "unavailable", *VERIFIER_FAILURE_STATES}
             and isinstance(provenance["check"], str) and bool(provenance["check"]))
 
 
@@ -617,11 +617,12 @@ class Worktrees:
         if not _valid_recovered_draft(provenance) or path.is_symlink():
             raise ValueError("Choose an unused worktree directory and a valid checked draft")
         needs_replacement = provenance["state"] == "unconfirmed"
+        unavailable = provenance["state"] == "unavailable"
         if needs_replacement and verification_profile is None:
             raise ValueError("Use a replacement verifier profile that preserves the test runner's exit")
         if verification_profile is not None:
-            if provenance["state"] != "timed_out" and not needs_replacement:
-                raise ValueError("A replacement verifier profile requires a timeout or an unconfirmed test exit")
+            if provenance["state"] not in {"timed_out", "unavailable", "unconfirmed"}:
+                raise ValueError("A replacement verifier profile requires an unavailable check, timeout, or unconfirmed test exit")
             validate_profile(verification_profile)
             if not profile_has_draft_check(verification_profile, provenance["check"]):
                 raise ValueError("The replacement profile must include the original draft check")
@@ -636,14 +637,15 @@ class Worktrees:
                       if key in source}
             if not profile_has_draft_check(policy.get("verification_profile"), provenance["check"]):
                 raise ValueError("The source verifier is not in the original assignment's pinned profile")
-            if needs_replacement:
+            if needs_replacement or unavailable:
                 from wairu.sessions.swarm_draft_recovery import recovered_draft_feedback_in
 
-                if verification_profile["sha256"] == policy["verification_profile"]["sha256"]:
+                if needs_replacement and verification_profile["sha256"] == policy["verification_profile"]["sha256"]:
                     raise ValueError("Use a different verifier profile that preserves the test runner's exit")
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    if not unconfirmed_verifier_pipeline(recovered_draft_feedback_in(db, self.journal, provenance)):
+                    feedback = recovered_draft_feedback_in(db, self.journal, provenance)
+                    if needs_replacement and not unconfirmed_verifier_pipeline(feedback):
                         raise ValueError("The selected draft has no settled test pipeline result")
             if verification_profile is not None:
                 policy["verification_profile"] = verification_profile

@@ -4880,10 +4880,20 @@ wairu swarm recover-draft BATCH_ID MEMBER --run RUN_ID --output
 wairu swarm recover-draft BATCH_ID MEMBER --run RUN_ID --worktree NEW_DIRECTORY
 ```
 
-The selected run must have a settled verifier exit for an edit by that
+The selected run must have a settled verifier result for an edit by that
 worker's current stream. The new assignment keeps its file scope, verifier
 profile and target. Repeating the same request at that path returns the
 same assignment.
+
+By default, Lite and Darwin writers stop when a named check on an edited
+draft settles as `unavailable`. `swarm recovery` offers the saved commit
+without sending another model request. Once the launcher works, recover
+the draft and run `worktree verify-profile` with the returned assignment,
+`target_head` as `--base` and `head` as `--head`. For a replacement profile,
+pass `--verifier-profile FILE` to `recover-draft` and include the original
+check in that profile. The original receipt and member result stay intact.
+Set `worker_stop_on_unavailable_verifier = false` under `[wairu.protocol]`
+to give future writers the diagnostic and let them continue.
 
 If the saved check reports an unconfirmed test exit from a shell
 pipeline, recover the draft with an explicit replacement profile. Set the

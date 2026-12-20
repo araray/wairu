@@ -39,6 +39,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_WORKER_TURN,
     SAVED_WORKTREE_FEEDBACK,
     WORKER_ACCOUNTING_PENDING,
+    WORKER_DRAFT_VERIFIER_UNAVAILABLE,
     WORKER_FEEDBACK_PENDING,
     WORKER_OPENING_OVER_BUDGET,
     WORKER_REPLY_PENDING,
@@ -79,6 +80,9 @@ def _worker_action(roster, member, *, findings_required=False):
     tools = result.get("tools_used")
     if row["state"] in {"failed", "cancelled", "stop_unconfirmed"} and tools and isinstance(tools, list):
         row["tools_used"] = [name for name in tools if isinstance(name, str) and name]
+    if result.get("recovery_state") == WORKER_DRAFT_VERIFIER_UNAVAILABLE:
+        return {**row, "action": None, "retry_unknown": False,
+                "reason": "The pinned verifier could not run. Restore its launcher or select a working verifier profile."}
     seal = result.get("failed_draft")
     incomplete = result.get("incomplete_draft")
     missing = settled_missing_edit(member)
@@ -450,14 +454,15 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             member = roster["members"][worker["ordinal"] - 1]
             context_stop = bool(worker.get("inspect_context"))
             failed_writer = (
-                submission == "operator" and member["state"] == "failed" and member.get("worktree")
+                (submission == "operator" or (member.get("result") or {}).get("recovery_state") == WORKER_DRAFT_VERIFIER_UNAVAILABLE)
+                and member["state"] == "failed" and member.get("worktree")
                 and worker["action"] in (None, "resume") and not member.get("continued_as")
                 and "stop_requested_at" not in member
             )
             if (member.get("draft_check") and (context_stop or failed_writer)
                     and (choice := _checked_draft_recovery(journal, workspace, batch, member, worker))):
                 (choices if worker["action"] == "recover_draft" else alternate_drafts).append(choice)
-            if failed_writer and not blockers and (sequences := _parked_writer_instructions(member)):
+            if failed_writer and submission == "operator" and not blockers and (sequences := _parked_writer_instructions(member)):
                 if opening is None:
                     opening = operator_manifest(journal, workspace, batch)
                 marker = (opening or {}).get("operator_submission")

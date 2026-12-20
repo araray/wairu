@@ -47,6 +47,7 @@ WORKER_FEEDBACK_PENDING = "worker_feedback_pending"
 WORKER_REPLY_PENDING = "worker_reply_pending"
 WORKER_BUDGET_WAIT = "worker_budget_wait"
 WORKER_OPENING_OVER_BUDGET = "context_opening_over_budget"
+WORKER_DRAFT_VERIFIER_UNAVAILABLE = "draft_verifier_unavailable"
 MIXED_CHECKPOINT_RESUME = 2
 SCOPED_OWNER_RECOVERY = 2
 
@@ -240,7 +241,7 @@ def retry_candidate(member: dict, *, fresh_reader=False) -> bool:
         and not member.get("continued_as")
         and not member.get("retained_completion")
         and "stop_requested_at" not in member
-        and recovery != WORKER_OPENING_OVER_BUDGET
+        and recovery not in {WORKER_OPENING_OVER_BUDGET, WORKER_DRAFT_VERIFIER_UNAVAILABLE}
         and result.get("error") not in {RANKED_SEARCH_REVOKED, WORKFLOW_REVIEW_REVISION_CHANGED}
         and not (member.get("engine") == "darwin" and recovery == "context_recovery_stopped")
         and not settled_context_stop(member)

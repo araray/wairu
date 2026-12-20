@@ -6541,7 +6541,7 @@ def test_required_paths_focus_a_writer_that_stops_making_progress(tmp_path, case
             assert (checkout / test_path).read_text() == "regression proof\n" and len(script.requests) == 7
 
 
-@pytest.mark.parametrize("case", ["timeout", "pipeline"])
+@pytest.mark.parametrize("case", ["timeout", "pipeline", "unavailable", "unavailable-restart", "unavailable-disabled"])
 def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
     from shlex import quote
     from shutil import which
@@ -6554,7 +6554,11 @@ def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
     pipeline = case == "pipeline"
-    expected = "unconfirmed" if pipeline else "timed_out"
+    unavailable = case.startswith("unavailable")
+    stops = unavailable and case != "unavailable-disabled"
+    verify_log = tmp_path / "verifier.log"
+    launcher_ready = tmp_path / "launcher.ready"
+    expected = "unavailable" if unavailable else "unconfirmed" if pipeline else "timed_out"
     selection = "@all" if pipeline else "acceptance"
     if pipeline:
         if os.name != "posix" or not all(which(binary) for binary in ("sh", "tee", "tail")):
@@ -6575,11 +6579,22 @@ def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
     if pipeline:
         repaired = [sys.executable, "-B", "-m", "unittest", "checked_test"]
         argv = [which("sh"), "-c", f"{quote(sys.executable)} -B -m unittest checked_test 2>&1 | tee checked.log | tail -n 1"]
+    elif unavailable:
+        launcher = tmp_path / "launcher.py"
+        launcher.write_text(
+            "from pathlib import Path\n"
+            f"with Path({str(verify_log)!r}).open('a') as log: print('checked', file=log)\n"
+            f"if not Path({str(launcher_ready)!r}).is_file(): raise SystemExit(125)\n"
+            "assert Path('source.txt').read_text() == 'verified\\n'\n"
+        )
+        argv = repaired = [sys.executable, "-B", str(launcher)]
     else:
         argv = repaired = [sys.executable, "-B", "-c", "import time; from pathlib import Path; time.sleep(2); "
                            "assert Path('source.txt').read_text() == 'verified\\n'"]
     definition = 'version=1\n[[checks]]\nname="acceptance"\ntimeout_seconds={timeout}\nargv={argv}\n'
-    verifier = definition.format(timeout=15 if pipeline else 1, argv=json.dumps(argv))
+    if unavailable:
+        definition += 'unavailable_exit_codes=[125]\n'
+    verifier = definition.format(timeout=10 if unavailable else 15 if pipeline else 1, argv=json.dumps(argv))
     profile.write_text(verifier)
     replacement.write_text(definition.format(timeout=15, argv=json.dumps(repaired)))
 
@@ -6596,6 +6611,8 @@ def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
                 if pipeline:
                     assert check["exit_code"] == 0 and check["test_pipeline_runner"] == "unittest"
                     assert check["checks"][0]["test_pipeline_runner"] == "unittest"
+                if unavailable:
+                    assert not stops and check["exit_code"] == 125
                 return "Wrote the assigned bytes. GOAL_COMPLETE"
             if read := fixture.native_feedback(messages, "read"):
                 return "edit", "patch_file", {
@@ -6609,8 +6626,17 @@ def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
-        with Path(flags[1]).open("a") as config:
-            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+
+        def disable_verifier_stop():
+            config.write_text(config.read_text().replace(
+                "[wairu.protocol]\n", "[wairu.protocol]\nworker_stop_on_unavailable_verifier=false\n",
+            ))
+
+        if case == "unavailable-disabled":
+            disable_verifier_stop()
 
         def run(*args, error=None, expected_code=0):
             status, expired, out, err = fixture.invoke(cli, [*flags[:2], *args], env, origin, 70)
@@ -6618,14 +6644,14 @@ def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
             if error is not None:
                 assert status == 2 and error in err.decode(), (out, err)
                 return None
-            assert status == expected_code, (out, err)
+            assert status == expected_code, (out.decode(), err.decode())
             return json.loads(out)
 
         original = run("worktree", "create", str(tmp_path / "writer"), "--target", "main",
                        "--owns", "source.txt", "--verifier-profile", str(profile))
         launch = ("swarm", "run", "--task", "Write the verified text.", "--model", f"deepseek:{fixture.MODEL}",
                   "--worktree", f"1={original['assignment']}", "--require-edit", "1", "--draft-check", f"1={selection}")
-        if pipeline:
+        if pipeline or case == "unavailable-restart":
             cut = """
 import os
 import signal
@@ -6645,17 +6671,25 @@ main()
 """
             status, expired, out, err = fixture.invoke(sys.executable, ["-B", "-c", cut, *flags[:2], *launch], env, origin, 45)
             assert status == -signal.SIGKILL and not expired and not script.failures, (out, err, script.failures)
-            assert len(script.requests) == 2 and ledger.read_text().splitlines() == ["checked"]
+            log = ledger if pipeline else verify_log
+            assert len(script.requests) == 2 and log.read_text().splitlines() == ["checked"]
+            if unavailable:
+                disable_verifier_stop()
             [batch] = run("swarm", "list")
             first = run("swarm", "resume", batch["id"], "--member", "1", "--generation", "1", expected_code=1)
-            assert ledger.read_text().splitlines() == ["checked"]
+            assert log.read_text().splitlines() == ["checked"]
         else:
             first = run(*launch)
         assert first["members"][0]["state"] == "failed"
+        if stops:
+            assert first["members"][0]["result"]["recovery_state"] == "draft_verifier_unavailable"
+            assert first["members"][0]["result"]["worktree_writes"] == 1
         requests = len(script.requests)
         advice = run("swarm", "recovery", first["batch_id"], "--member", "1")
         assert advice["workers"][0]["checked_draft"]["state"] == expected
         assert any(choice["action"] == "recover_draft" and not choice["retry_unknown"] for choice in advice["choices"])
+        if stops:
+            assert advice["workers"][0]["action"] == "recover_draft"
         recover = ("swarm", "recover-draft", first["batch_id"], "1")
         source = run(*recover, "--output")
         assert source["check"]["state"] == source["diagnostics"]["state"] == expected
@@ -6667,20 +6701,25 @@ main()
             run(*recovery, error="Use a replacement verifier profile")
             run(*recovery, "--verifier-profile", str(profile), error="Use a different verifier profile")
             assert not destination.exists()
-        chosen = run(*recovery, "--verifier-profile", str(replacement))["worktree"]
+        replacement_args = ("--verifier-profile", str(replacement)) if case != "unavailable-restart" else ()
+        chosen = run(*recovery, *replacement_args)["worktree"]
         assert chosen["base"] == chosen["head"] == source["check"]["draft_commit"]
         assert chosen["review_base"] == chosen["target_head"] == original["base"]
-        assert chosen["verification_profile_sha256"] != source["verifier"]["profile_sha256"]
+        assert (chosen["verification_profile_sha256"] == source["verifier"]["profile_sha256"]) == (not replacement_args)
         assert chosen["owned_paths"] == ["source.txt"]
         assert (destination / "source.txt").read_text() == "verified\n"
-        assert run(*recovery, "--verifier-profile", str(replacement))["worktree"] == chosen
-        run(*recovery, error="Use a replacement verifier profile" if pipeline else "uses a different verifier")
+        assert run(*recovery, *replacement_args)["worktree"] == chosen
+        if replacement_args:
+            run(*recovery, error="Use a replacement verifier profile" if pipeline else "uses a different verifier")
 
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         manager = Worktrees(journal, origin)
         identity = (chosen["assignment"], chosen["target_head"], chosen["head"])
         with pytest.raises(ValueError, match="verification|verifier"):
             manager.council_packet(*identity, [], pin=False)
+        if unavailable:
+            assert source["check"]["exit_code"] == 125
+            launcher_ready.touch()
         verified = run("worktree", "verify-profile", chosen["assignment"],
                        "--base", chosen["target_head"], "--head", chosen["head"])
         assert verified["state"] == "passed"
@@ -6693,9 +6732,11 @@ main()
         assert packet["verifications"][0]["state"] == "passed"
         assert packet["profile_sha256"] == chosen["verification_profile_sha256"]
         assert run(*recover)["check"] == source["check"]
-        assert len(script.requests) == requests == 3
+        assert len(script.requests) == requests == (2 if stops else 3)
         if pipeline:
             assert ledger.read_text().splitlines() == ["checked", "checked"]
+        if unavailable:
+            assert verify_log.read_text().splitlines() == ["checked", "checked"]
         assert (origin / "source.txt").read_text() == "original\n"
 
 

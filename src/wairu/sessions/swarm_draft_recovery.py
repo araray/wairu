@@ -90,9 +90,10 @@ def _checked_draft(receipt, manager, member, *, run, output, require_recoverable
         exited = ((check["state"] == "passed" and type(exit_code) is int and exit_code == 0)
                   or failed_verifier_exit(diagnostics))
         pipeline = unconfirmed_verifier_pipeline(diagnostics)
-        if not exited and check["state"] != "timed_out" and not pipeline:
+        unavailable = check["state"] == diagnostics.get("state") == "unavailable"
+        if not exited and check["state"] != "timed_out" and not pipeline and not unavailable:
             selection = "selected" if run else "latest"
-            raise ValueError(f"The {selection} edited draft has no settled verifier exit or timeout")
+            raise ValueError(f"The {selection} edited draft has no settled verifier result")
         check_generation = admission.get("worker_generation")
         if type(check_generation) is not int or starts.get((member, check_generation), {}).get("origin") != origin:
             raise ValueError("The draft check has no matching worker generation")

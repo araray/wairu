@@ -76,7 +76,10 @@ from wairu.sessions.swarm_findings import (
 )
 from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
-from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING
+from wairu.sessions.swarm_retry import (
+    WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_DRAFT_VERIFIER_UNAVAILABLE,
+    WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING,
+)
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
@@ -887,7 +890,7 @@ class SubagentRunner:
                             not self._recorded_worker.guarded
                             or self._recorded_worker.engine is not None
                             or status in (WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING,
-                                          "context_recovery_stopped")
+                                          WORKER_DRAFT_VERIFIER_UNAVAILABLE, "context_recovery_stopped")
                             or (self._delegation and status == "swarm_pending")
                             or (self._recorded_worker.workflow_review_file and status == "provider_outcome_unknown")
                             or ((self._recorded_worker.nested_parent or self._recorded_worker.attached_retry)
@@ -1475,6 +1478,7 @@ class SubagentRunner:
                     output_limit=output_limit, response_token_reserve=reserve,
                     edit_focus_read_rounds=edit_focus_read_rounds,
                     focused_edit_reminder=(protocol or {}).get("worker_focused_edit_reminder", True),
+                    stop_on_unavailable_verifier=(protocol or {}).get("worker_stop_on_unavailable_verifier", True),
                     darwin_limit_edit_focus=scope_darwin_edit,
                     darwin_opening_sources=darwin_opening_sources,
                     required_edit_opening_read_rounds=opening_reads,
