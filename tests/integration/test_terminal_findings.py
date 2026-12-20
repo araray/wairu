@@ -202,10 +202,11 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         assert report["observed_lines"] == (3 if followup else int(checked))
         if nested:
             [child, root] = journal.streams(str(workspace), "swarm")
-            assert len(recorded_worker_captures(journal, str(workspace), child["id"])) == 1
             assert len(recorded_worker_captures(journal, str(workspace), root["id"])) == 2
             result = read_swarm(journal, str(workspace), child["id"])
             [leaf] = result["members"]
+            captures = recorded_worker_captures(journal, str(workspace), child["id"])
+            assert sorted(capture.binding.worker["iteration"] for capture in captures) == list(range(leaf["result"]["iterations"]))
             assert leaf["result"]["read_evidence"]["verified"]
             [finding] = leaf["result"]["finding_evidence"]["findings"]
             assert finding.get("issue") == (None if checked else "citation_literal_missing")
