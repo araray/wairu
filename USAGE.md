@@ -15998,7 +15998,10 @@ without contacting a provider or opening a turn.
 If a repair edited one file and its verifier returned the same saved
 failure, the next repair can focus on that file while its verified
 postimage is current. The focused request offers the numbered reader,
-one already permitted editor, and the exact verifier. `--plan` shows
+one already permitted editor, and the exact verifier. The opening round
+reads source and requirements within the usual workspace access. Later
+edits are scoped to the identified file. The repair needs at least three
+tool rounds to leave time for the read, edit, and verifier. `--plan` shows
 `headless_repair_focus` and `focused_tools` when that policy applies.
 Use `--full-scope` to use the original catalog, or set
 `[wairu.protocol].repair_focus_unchanged_failure = false` for the profile.

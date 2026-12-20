@@ -4915,6 +4915,8 @@ class ToolDispatcher:
             if check_step is not None and _round >= check_step:
                 llmcore_tools = None
             ordinary_tools, ordinary_exclusive = llmcore_tools, exclusive
+            if repair_focus and repair_focus.get("read_first") and _round == 0:
+                llmcore_tools = [tool for tool in llmcore_tools or () if tool.name == "read_file_lines"]
             if verifier_round:
                 command = receipts.checkpoint_command(_round) if checkpoint_round else receipts.opened["required_check"]
                 if command is None or check_tool is None or not self._is_tool_allowed("run_command"):
@@ -5368,7 +5370,7 @@ class ToolDispatcher:
                     _validate_exclusive_group(tool_calls, round_exclusive)
                     if repair_focus:
                         for position, call in enumerate(tool_calls, 1):
-                            if not matches_repair_focus(call, repair_focus):
+                            if not matches_repair_focus(call, repair_focus, _round):
                                 raise _ToolProposalError(
                                     "use the exact path and tools admitted for focused repair", "argument_schema", position,
                                 )

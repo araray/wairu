@@ -317,7 +317,7 @@ def _excerpt(turn, stream, payload, artifact, limit):
 
 
 def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
-                         instruction="", regression_feedback=True, focus_unchanged_failure=True):
+                         instruction="", regression_feedback=True, focus_unchanged_failure=True, max_tool_rounds=None):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.compiler_feedback import valid_compiler_locations
     from wairu.sessions.python_failure_sites import valid_python_failure_sites
@@ -336,8 +336,9 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         )
         artifacts = {row["stream"]: row for number, row in previous.output_receipts()
                      if number == source["check_result_at"] and row["stream"] in ("stdout", "stderr")}
+        rounds = max_tool_rounds if max_tool_rounds is not None else max(2, previous.admitted_tool_round_limit)
         focus = (repair_focus(previous, source, envelope, comparison[1], scope)
-                 if focus_unchanged_failure and comparison else None)
+                 if focus_unchanged_failure and comparison and rounds >= 3 else None)
 
     command = previous.opened["required_check"]
     if not _verifier_text_allowed(command):
@@ -395,9 +396,10 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
            if "python_failure_sites" in diagnostics else "")
         + (" Compare the reported results before and after the last repair. Look for a shared cause if failures increased."
            if "previous_verifier" in diagnostics else "")
-        + (f" The previous edit to {focus['path']} left the verifier output unchanged. Read the numbered source "
-           "once. Identify which decision still causes the failure. Apply a replacement that changes that decision "
-           "and rerun the exact verifier." if focus else "")
+        + (f" The previous edit to {focus['path']} left the verifier output unchanged. Start by reading the numbered "
+           "source and any requirements documents named in the original task. Identify the failing decision and the "
+           "other documented cases that use it. Preserve those cases, apply a substantive replacement, and run the "
+           "verifier." if focus else "")
         + f"\n\nOriginal task\n{_clean(task)}"
         + (f"\n\nCurrent repair instructions\n{instruction}" if instruction else "")
         + "\n\nRecorded verifier diagnostics (JSON data)\n" + json.dumps(diagnostics, ensure_ascii=False)
@@ -411,7 +413,7 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         "tool_scope": scope, "approval": previous.opened["headless_approval_policy"],
         "review_tools": previous.opened.get("headless_review", False),
         "review_only": previous.opened.get("headless_review_only", []),
-        "max_tool_rounds": max(2, previous.admitted_tool_round_limit),
+        "max_tool_rounds": rounds,
         "check": verifier_arguments(previous.opened, command),
         "required_edits": previous.closed.get("required_edits", {}).get("missing", []),
     }

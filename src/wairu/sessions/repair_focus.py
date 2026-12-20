@@ -24,7 +24,9 @@ def focus_tools(focus):
 
 
 def valid_repair_focus(focus):
-    return (isinstance(focus, dict) and focus.keys() == {"path", "editor", "edit_result_at"}
+    fields = {"path", "editor", "edit_result_at"}
+    return (isinstance(focus, dict) and fields <= focus.keys() <= fields | {"read_first"}
+            and ("read_first" not in focus or focus["read_first"] is True)
             and valid_edit_paths([focus["path"]]) and focus["editor"] in _EDITORS
             and type(focus["edit_result_at"]) is int and 0 < focus["edit_result_at"] < 2**63)
 
@@ -67,11 +69,11 @@ def repair_focus(turn, source, envelope, prior, scope):
     editor = next((name for name in _EDITORS if name in scope and name in allowed), None)
     if editor is None or observe_edit_images(edits)[0]["state"] != "after":
         return None
-    return {"path": path, "editor": editor, "edit_result_at": edits[path][1]}
+    return {"path": path, "editor": editor, "edit_result_at": edits[path][1], "read_first": True}
 
 
 def focused_definition(tool, focus):
-    if tool.name == _CHECK:
+    if tool.name == _CHECK or (tool.name == _READ and focus.get("read_first")):
         return tool
     parameters = dict(tool.parameters)
     parameters["path"] = {**parameters["path"], "enum": [focus["path"]]}
@@ -80,9 +82,13 @@ def focused_definition(tool, focus):
     return replace(tool, parameters=parameters)
 
 
-def matches_repair_focus(call, focus):
+def matches_repair_focus(call, focus, step):
     name = call["name"]
+    if focus.get("read_first") and step == 0:
+        return name == _READ
     if name == _CHECK:
+        return True
+    if name == _READ and focus.get("read_first"):
         return True
     args = call["arguments"]
     if name not in {_READ, focus["editor"]} or args.get("path") != focus["path"]:

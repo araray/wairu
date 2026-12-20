@@ -361,8 +361,9 @@ def repair_turn(
         repair = read_headless_repair(default_journal(), str(Path.cwd().resolve()), turn_id,
                                      diagnostic_bytes=diagnostic_bytes, instruction=instruction,
                                      regression_feedback=repair_progress_enabled(protocol),
-                                     focus_unchanged_failure=repair_focus_enabled(protocol) if focus is None else focus)
-        rounds = max_tool_rounds if max_tool_rounds is not None else repair["max_tool_rounds"]
+                                     focus_unchanged_failure=repair_focus_enabled(protocol) if focus is None else focus,
+                                     max_tool_rounds=max_tool_rounds)
+        rounds = repair["max_tool_rounds"]
         repair.update(repair_edit_checkpoint_fields(wairu.get("protocol"), rounds))
         if plan:
             from wairu.sessions.headless_compaction import headless_compaction_policy, repair_compaction_settings

@@ -336,13 +336,16 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path):
             if step == 3:
                 return "ineffective", "edit_file", {"path": "answer.txt", "edits": [{"old": "old", "new": "old  "}]}
             if step == 6:
+                assert [tool["function"]["name"] for tool in body["tools"]] == ["read_file_lines"]
+                return [("read-answer", "read_file_lines", {"path": "answer.txt"}),
+                        ("read-contract", "read_file_lines", {"path": "other.txt"})]
+            if step == 7:
                 tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body["tools"]}
                 assert set(tools) == {"edit_file", "read_file_lines", "run_command"}
                 assert tools["edit_file"]["properties"]["edits"]["maxItems"] == 1
-                assert tools["read_file_lines"]["properties"]["path"]["enum"] == ["answer.txt"]
+                assert tools["edit_file"]["properties"]["path"]["enum"] == ["answer.txt"]
+                assert "preserve this" in json.dumps(body["messages"])
                 return "wrong", "edit_file", {"path": "other.txt", "edits": [{"old": "preserve", "new": "changed"}]}
-            if step == 7:
-                return "read", "read_file_lines", {"path": "answer.txt"}
             assert step == 8
             return "right", "edit_file", {"path": "answer.txt", "edits": [{"old": "old  ", "new": "new"}]}
 
@@ -369,11 +372,12 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path):
         base = ["turn", "repair", first["turn_id"]]
         plan = run([*base, "--plan"], 0)
         focused = plan["headless_repair_focus"]
-        assert focused["path"] == "answer.txt" and focused["editor"] == "edit_file"
+        assert focused["path"] == "answer.txt" and focused["editor"] == "edit_file" and focused["read_first"] is True
         assert plan["task_turn_id"] == original["turn_id"] and plan["focused_tools"] == [
             "edit_file", "read_file_lines", "run_command",
         ]
         assert "headless_repair_focus" not in run([*base, "--plan", "--full-scope"], 0)
+        assert "headless_repair_focus" not in run([*base, "--plan", "--max-tool-rounds", "2"], 0)
         target.write_text("external change\n")
         assert "headless_repair_focus" not in run([*base, "--plan"], 0)
         target.write_text("old  \n")
@@ -386,8 +390,9 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path):
         saved = list(journal.replay(str(workspace), "coding", result["turn_id"]))
         assert saved[0]["body"]["headless_repair_focus"] == focused
         assert saved[0]["body"]["headless_tool_scope"] == plan["tool_scope"]
-        assert all(row["body"].get("arguments", {}).get("path") != "other.txt"
-                   for row in saved if row["kind"] == "tool.result")
+        edits = [row["body"]["proof"]["path"] for row in saved
+                 if row["kind"] == "effect.started" and row["body"].get("proof", {}).get("after")]
+        assert edits == [str(target)]
         run(["--resume-turn", result["turn_id"], "--output-format", "json"], 0)
         assert len(script.requests) == 10
 
