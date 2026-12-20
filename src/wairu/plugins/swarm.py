@@ -55,10 +55,12 @@ from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_file
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import MAX_MEMBERS, check_member_timeout
 from wairu.sessions.swarm_parent import (
+    SWARM_BATCH_LIMIT,
     board_draft_bindings,
     foreground_draft_bindings,
     recorded_swarm_result,
     require_parent_effect,
+    swarm_batch_limit,
     validate_board_draft_grants,
     validate_foreground_draft_grants,
     validate_review_readers,
@@ -318,6 +320,7 @@ class LocalSwarm:
         self._worktree_catalog_digest = worktree_catalog_digest
         self.worker_compaction = None
         self.member_timeout_seconds: int | None = None
+        self.max_batches_per_turn = 0
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
         self.nested_compaction: int | None = None
@@ -434,6 +437,7 @@ class LocalSwarm:
         worker_default: str | dict | None = None,
         code_index: str | None = None,
         member_timeout_seconds: int | None = None,
+        max_batches_per_turn: int = 0,
         worker_tool_schema: dict | None = None,
         allow_darwin_workers: bool = False,
         darwin_worker_policy: dict | None = None,
@@ -441,6 +445,7 @@ class LocalSwarm:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
         from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
 
+        swarm_batch_limit(max_batches_per_turn)
         if member_timeout_seconds is not None:
             check_member_timeout(member_timeout_seconds)
         if review_readers is not None:
@@ -606,6 +611,7 @@ class LocalSwarm:
         self.allow_peers = enabled and allow_peers
         self.worker_compaction = compaction
         self.member_timeout_seconds = member_timeout_seconds if enabled else None
+        self.max_batches_per_turn = max_batches_per_turn if enabled else 0
         self.nested_reviewers = nested_reviewers if enabled else None
         self.nested_depth = nested_depth if enabled else None
         self.nested_compaction = NESTED_COMPACTION_VERSION if self.nested_reviewers and compaction else None
@@ -693,6 +699,11 @@ class LocalSwarm:
             }
         else:
             properties.pop("member_worktrees", None)
+        if self.max_batches_per_turn:
+            description += (
+                f" The new batch limit for this turn is {self.max_batches_per_turn}. "
+                "Read the saved results before asking for more workers."
+            )
         self._tool.description = description
         support = getattr(self.plugin, "supports_continuations", None)
         if enabled and callable(support) and support() is True:
@@ -897,6 +908,8 @@ class LocalSwarm:
         if not self.enabled:
             return "Local swarm off."
         lines = ["Local swarm on."]
+        if self.max_batches_per_turn:
+            lines.append(f"New batch limit per recorded turn · {self.max_batches_per_turn}.")
         if self.member_timeout_seconds is not None:
             lines.append(f"Reviewer time limit {self.member_timeout_seconds:,} seconds after start.")
         if self.worker_preset:
@@ -1139,6 +1152,7 @@ class LocalSwarm:
             "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
             "guarded_streams": self.guarded_streams, "history": history,
             **({"member_timeout_seconds": self.member_timeout_seconds} if self.member_timeout_seconds is not None else {}),
+            **({SWARM_BATCH_LIMIT: self.max_batches_per_turn} if self.max_batches_per_turn else {}),
             **({"worker_role_bindings": deepcopy(self._worker_role_bindings)} if self._worker_role_bindings else {}),
             **({"worker_tool_schema": deepcopy(self._worker_tool_schema)} if self._worker_tool_schema else {}),
             **({"darwin_worker_policy": deepcopy(self.darwin_worker_policy)} if self.darwin_worker_policy else {}),

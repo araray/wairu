@@ -38,6 +38,17 @@ from wairu.sessions.workflow_parent import (
 
 
 SWARM_READERS = frozenset({"list_dir", "glob", "grep", "read_file", "read_file_lines", "read_file_ranges"})
+SWARM_BATCH_LIMIT = "max_batches_per_turn"
+SWARM_BATCH_LIMIT_MESSAGE = (
+    "This turn used its Swarm batch allowance. Use the saved results. "
+    "A new batch requires a new turn."
+)
+
+
+def swarm_batch_limit(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("Swarm max_batches_per_turn must be a nonnegative integer.")
+    return value
 
 
 def validate_review_readers(names):
@@ -46,7 +57,7 @@ def validate_review_readers(names):
 
 
 def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None, worktrees=None,
-                         required_edits=None, review_readers=None, require_reads=False):
+                         required_edits=None, review_readers=None, require_reads=False, max_batches_per_turn=0):
     return {
         "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
         "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
@@ -56,6 +67,7 @@ def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_sch
         **({"required_edit_worktrees": required_edits} if required_edits else {}),
         **({"review_readers": review_readers} if review_readers is not None else {}),
         **({"require_reads": True} if require_reads else {}),
+        **({SWARM_BATCH_LIMIT: max_batches_per_turn} if max_batches_per_turn else {}),
     }
 
 
@@ -69,6 +81,7 @@ def _headless_base_scope(scope, route):
             worker_tool_schema=scope.get("worker_tool_schema"), worktrees=scope.get("worktree_grants"),
             required_edits=scope.get("required_edit_worktrees"), review_readers=scope.get("review_readers"),
             require_reads=scope.get("require_reads", False),
+            max_batches_per_turn=scope.get(SWARM_BATCH_LIMIT, 0),
         ),
         **roles,
         **({"darwin_worker_policy": scope["darwin_worker_policy"]} if "darwin_worker_policy" in scope else {}),
@@ -130,11 +143,13 @@ def validate_swarm_scope(scope, session):
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
                 "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
-                "darwin_worker_policy", "worker_role_bindings", "review_readers", "require_reads"}
+                "darwin_worker_policy", "worker_role_bindings", "review_readers", "require_reads", SWARM_BATCH_LIMIT}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
         check_member_timeout(scope["member_timeout_seconds"])
+    if SWARM_BATCH_LIMIT in scope and not swarm_batch_limit(scope[SWARM_BATCH_LIMIT]):
+        raise ValueError("A recorded Swarm batch limit must be positive.")
     if "worker_tool_schema" in scope:
         validate_worker_tool_schema(scope["worker_tool_schema"])
     if "review_readers" in scope:
@@ -317,6 +332,19 @@ def coding_swarm_effects(turn, *, pending=False):
         swarm for key, effect in turn.effects.copy().items()
         if (not pending or key not in turn.results) and (swarm := (effect.get("proof") or {}).get("swarm"))
     ]
+
+
+def coding_swarm_batch_usage(turn):
+    if not (limit := (turn.opened.get("swarm_scope") or {}).get(SWARM_BATCH_LIMIT)):
+        return None
+    # A hook can make a call non-recoverable, but its recorded start
+    # still consumed an authorization. Count those starts as well.
+    started = sum(
+        any(call["id"] == effect["call_id"] and call["name"] == "agent_swarm"
+            for call in turn.steps.get(effect.get("step"), {}).get("calls", ()))
+        for effect in turn.effects.values()
+    )
+    return {"started": started, "limit": limit}
 
 
 def workflow_swarm_effect(run, step, call_id, request):

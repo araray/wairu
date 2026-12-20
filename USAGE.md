@@ -384,6 +384,15 @@ offset. The latest successful decision's receipt appears in
 `wairu turn show` and JSON output. AVUI and plain output flag incomplete
 coverage. Set the allowance to zero to disable coverage for new turns.
 
+Use `--swarm-max-batches 1` with a headless Swarm to allow one new
+batch in the recorded turn. In the REPL, use `/swarm on --max-batches 1`
+with recorded turns enabled. Set the profile default with
+`[wairu.subagents].max_batches_per_turn`. Zero leaves the batch count
+unlimited. An admitted launch consumes one slot, including a launch
+recovered after an interruption. Continuing its saved batch or opening
+report pages uses no additional slot. `wairu turn show` reports the
+saved limit and number of starts.
+
 #### Recover an interactive coding turn
 
 Enable recording with `--record-turns` or the [interactive profile](#save-an-interactive-profile).

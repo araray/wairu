@@ -1137,6 +1137,11 @@ class DarwinRecording:
             raise ValueError("The grouped dispatch does not match its recorded workspace review.")
 
     def _project_effect(self, effect: dict, sequence: int, *, recovered: bool) -> None:
+        if effect.get("swarm") and effect["state"] == "started" and effect["id"] not in self.native_effects:
+            from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT_MESSAGE
+
+            if (swarm_usage := self.swarm_batch_usage()) and swarm_usage["started"] >= swarm_usage["limit"]:
+                raise ValueError(SWARM_BATCH_LIMIT_MESSAGE)
         if effect.get("patch_files") and self.writer.category == DARWIN_RECORDING and not self.headless_grouped_patches:
             raise ValueError("The grouped patch does not have recorded headless authority.")
         if (effect["state"] == "started" and not recovered
@@ -1767,6 +1772,13 @@ class DarwinRecording:
             if not guard or guard["job"] != body[key] or guard.get("outcome", {}).get("allowed") is not True:
                 raise ValueError("The Darwin verifier needs its saved pre-tool guard approval.")
 
+    def swarm_batch_usage(self):
+        from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT
+
+        if limit := (self.opening.get("swarm_scope") or {}).get(SWARM_BATCH_LIMIT):
+            return {"started": sum("swarm_id" in effect for effect in self.native_effects.values()), "limit": limit}
+        return None
+
     def swarm_report_coverage(self):
         from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE
 
@@ -1812,6 +1824,7 @@ class DarwinRecording:
             **({"headless_tool_scope": self.opening["headless_tool_scope"]} if "headless_tool_scope" in self.opening else {}),
             **({"swarm_readers": readers} if (readers := worker_scope.get("review_readers")) else {}),
             **({"swarm_require_reads": True} if worker_scope.get("require_reads") else {}),
+            **({"swarm_batches": used} if (used := self.swarm_batch_usage()) else {}),
             **({SWARM_REPORT_CARRY: config[SWARM_REPORT_CARRY]} if SWARM_REPORT_CARRY in config else {}),
             **({SWARM_COVERAGE_LIMIT: config[SWARM_COVERAGE_LIMIT]} if SWARM_COVERAGE_LIMIT in config else {}),
             **({SWARM_REPORT_COVERAGE: coverage} if (coverage := self.swarm_report_coverage()) else {}),

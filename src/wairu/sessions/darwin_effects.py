@@ -883,6 +883,15 @@ class DarwinEffectCheckpoint:
         await save(None, fields)
         return result
 
+    def swarm_batch_limit_reached(self):
+        from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT
+
+        scope = getattr(self._manager, "opening", {}).get("swarm_scope") or {}
+        if scope.get(SWARM_BATCH_LIMIT):
+            usage = self._manager.swarm_batch_usage()
+            return usage["started"] >= usage["limit"]
+        return False
+
     async def begin(
         self, name: str, arguments: dict, review: MutationPreview | None = None, *, closes_approval: bool = False,
         reviewed_shell: bool = False, trace_call: dict | None = None, council_scope: dict | None = None,
@@ -909,10 +918,13 @@ class DarwinEffectCheckpoint:
             receipt["private_council"] = darwin_council_effect(self._manager, receipt["id"], arguments)
         if swarm_scope is not None:
             from wairu.sessions.darwin_stream import DarwinStop
-            from wairu.sessions.swarm_parent import darwin_swarm_effect
+            from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT_MESSAGE, darwin_swarm_effect
+            from wairu.sessions.tool_outcomes import SWARM_BATCH_LIMIT_CODE
 
             if getattr(self._manager, "opening", {}).get("swarm_scope") != swarm_scope:
                 raise DarwinStop("approval_changed", "The Swarm grant changed since the Darwin turn opened.")
+            if self.swarm_batch_limit_reached():
+                raise DarwinStop(SWARM_BATCH_LIMIT_CODE, SWARM_BATCH_LIMIT_MESSAGE)
             receipt["swarm_arguments"] = arguments
             receipt["swarm"] = darwin_swarm_effect(self._manager, receipt["id"], arguments, swarm_routes)
         if reviewed_shell:

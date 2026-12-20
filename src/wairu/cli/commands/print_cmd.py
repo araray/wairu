@@ -284,6 +284,7 @@ def print_command(
     swarm: bool = False,
     swarm_readers: str | None = None,
     swarm_require_reads: bool = False,
+    swarm_max_batches: int | None = None,
     swarm_route: str | None = None,
     swarm_budget: str | None = None,
     swarm_worktrees: list[str] | None = None,
@@ -825,6 +826,7 @@ def print_command(
     if swarm:
         from wairu.sessions.deferred_tools import worker_tool_schema_from_config
         from wairu.sessions.swarm_compaction import worker_compaction_policy
+        from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT, swarm_batch_limit
 
         # Lite shares these options with its workers. Darwin binds the
         # separate reviewer route and budget when it opens the recording.
@@ -839,11 +841,17 @@ def print_command(
                     raise ValueError("Choose --model INSTANCE:MODEL or --pool for a budgeted swarm.")
                 worker_route = worker_grant(effective_provider, effective_model, None)
             compaction = worker_compaction_policy(wairu_config.get("swarm_compaction", {}))
-            worker_tool_schema = worker_tool_schema_from_config(wairu_config.get("subagents", {}))
+            subagents = wairu_config.get("subagents", {})
+            worker_tool_schema = worker_tool_schema_from_config(subagents)
+            configured_batches = subagents.get(SWARM_BATCH_LIMIT, 0) if isinstance(subagents, dict) else 0
+            max_batches_per_turn = swarm_batch_limit(
+                configured_batches if swarm_max_batches is None else swarm_max_batches,
+            )
             swarm_scope = headless_swarm_scope(worker_budget, worker_route, compaction=compaction,
                                                worker_tool_schema=worker_tool_schema, worktrees=swarm_worktrees,
                                                required_edits=swarm_required_edits, review_readers=reader_grant,
-                                               require_reads=swarm_require_reads)
+                                               require_reads=swarm_require_reads,
+                                               max_batches_per_turn=max_batches_per_turn)
             validate_headless_swarm_scope(swarm_scope, worker_budget, worker_pool)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)

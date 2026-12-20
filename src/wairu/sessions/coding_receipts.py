@@ -197,7 +197,7 @@ from wairu.sessions.required_edits import (
 from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF
 from wairu.sessions.swarm_source import REVIEW_FILE_READER
 from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
-from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
+from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT_MESSAGE, coding_swarm_batch_usage, swarm_effect, validate_swarm_scope
 from wairu.sessions.private_council import admission_from_scope, council_effect
 from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
@@ -3022,6 +3022,12 @@ class CodingReceipts(JournalWriter):
             self.blocked = body
         elif kind == "effect.started":
             key = self.call_key(body.get("step"), body["call_id"])
+            if (swarm_usage := coding_swarm_batch_usage(self)) and any(
+                call["id"] == body["call_id"] and call["name"] == "agent_swarm"
+                for call in self.steps.get(body.get("step"), {}).get("calls", ())
+            ):
+                if key in self.effects or swarm_usage["started"] >= swarm_usage["limit"]:
+                    raise ValueError(SWARM_BATCH_LIMIT_MESSAGE)
             validate_verifier_edit_observation(self, kind, body)
             proof = body.get("proof")
             request = self.requests.get(key) or {}
@@ -6263,6 +6269,7 @@ class CodingReceipts(JournalWriter):
             **({"headless_tool_scope": self.opened["headless_tool_scope"]} if "headless_tool_scope" in self.opened else {}),
             **({"swarm_readers": readers} if (readers := self.opened.get("swarm_scope", {}).get("review_readers")) else {}),
             **({"swarm_require_reads": True} if self.opened.get("swarm_scope", {}).get("require_reads") else {}),
+            **({"swarm_batches": used} if (used := coding_swarm_batch_usage(self)) else {}),
             **({"headless_repair_source": self.opened["headless_repair_source"]}
                if "headless_repair_source" in self.opened else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),

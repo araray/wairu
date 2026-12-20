@@ -2669,7 +2669,7 @@ class REPLCommandHandler:
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
-            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--require-reads] "
+            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--require-reads] [--max-batches N] "
             "[--worktree ASSIGNMENT] [--worker-engine darwin] [--require-edit ASSIGNMENT] "
             "[--draft-check ASSIGNMENT=CHECK] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
@@ -2948,6 +2948,7 @@ class REPLCommandHandler:
         else:
             if choice.split()[:1] == ["on"]:
                 from wairu.sessions.swarm_member_limits import parse_member_timeout
+                from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT, swarm_batch_limit
                 from wairu.sessions.swarm_routes import canonical_worker_route
 
                 tokens = args.split()[1:]
@@ -2958,6 +2959,7 @@ class REPLCommandHandler:
                 preset_selector = code_index = None
                 nested_reviewers = nested_depth = None
                 member_timeout = None
+                max_batches = None
                 worker_engine = None
                 routes, roles, worktrees, required_edits = [], [], [], []
                 draft_checks = {}
@@ -2992,6 +2994,8 @@ class REPLCommandHandler:
                             nested_depth = int(tokens.pop(0))
                         elif option == "--member-timeout" and member_timeout is None and tokens:
                             member_timeout = parse_member_timeout(tokens.pop(0))
+                        elif option == "--max-batches" and max_batches is None and tokens:
+                            max_batches = swarm_batch_limit(int(tokens.pop(0)))
                         elif option == "--worker-engine" and worker_engine is None and tokens:
                             worker_engine = tokens.pop(0)
                             if worker_engine not in {"lite", "darwin"}:
@@ -3013,6 +3017,11 @@ class REPLCommandHandler:
                             raise ValueError("Unknown or incomplete /swarm on option. See /help swarm.")
                     darwin = self.session.active_engine == "darwin" and self.session._recorded_darwin_swarm()
                     recorded = getattr(self.session, "_record_coding_turns", False) or darwin
+                    if max_batches is None:
+                        profile = self.session._wairu_config_section("subagents")
+                        max_batches = swarm_batch_limit(profile.get(SWARM_BATCH_LIMIT, 0))
+                    if max_batches and not recorded:
+                        raise ValueError("Record the parent turn to use a Swarm batch limit.")
                     if darwin and (allow_fork or board):
                         raise ValueError("Swarm history forks and specification boards use the recorded Lite parent.")
                     if (required_edits or draft_checks) and not recorded:
@@ -3049,6 +3058,7 @@ class REPLCommandHandler:
                         secondary = None
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
+                        **({"max_batches_per_turn": max_batches} if max_batches else {}),
                         **({"worker_default": secondary} if secondary else {}),
                         **({"routes": routes} if routes else {}),
                         **({"roles": roles} if roles else {}),

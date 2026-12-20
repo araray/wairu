@@ -214,7 +214,12 @@ from wairu.sessions.spending import (
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn, SteeringError, WorkerInbox
 from wairu.sessions.swarm_job_notices import notice_tip, review_notice_guidance, select_review_notices
-from wairu.sessions.swarm_parent import recorded_swarm_result, swarm_effect
+from wairu.sessions.swarm_parent import (
+    SWARM_BATCH_LIMIT_MESSAGE,
+    coding_swarm_batch_usage,
+    recorded_swarm_result,
+    swarm_effect,
+)
 from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_task_proposals import lead_tools, record_lead_call
 from wairu.sessions.swarm_tasks import BOARD_TOOLS, record_board_call
@@ -251,6 +256,7 @@ from wairu.sessions.tool_artifacts import (
     read_artifact,
 )
 from wairu.sessions.tool_outcomes import (
+    SWARM_BATCH_LIMIT_CODE,
     RESEARCH_EVIDENCE_FEEDBACK,
     format_research_evidence,
     BRIEF_ENUM_ARGUMENT_REPAIR,
@@ -9277,6 +9283,17 @@ class ToolDispatcher:
                     await self._emit_tool_activity(name, call["arguments"], "success" if result["success"] else "error")
                 round_results.append({"tool_name": name, "call_id": call["id"], **result})
                 continue
+
+            if receipts is not None and name == "agent_swarm" and type(tool_source) is LocalSwarm:
+                if (usage := coding_swarm_batch_usage(receipts)) and usage["started"] >= usage["limit"]:
+                    if recorder:
+                        recorder.tool_event("call.denied", ref)
+                    await self._emit_tool_activity(name, call["arguments"], "denied")
+                    round_results.append({
+                        "tool_name": name, "call_id": call["id"],
+                        **tool_failure(SWARM_BATCH_LIMIT_CODE, SWARM_BATCH_LIMIT_MESSAGE),
+                    })
+                    continue
 
             if (verifier_preflight and tool_source is None and receipts is not None
                     and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote"

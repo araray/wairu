@@ -17,7 +17,9 @@ from tests.integration.test_recorded_darwin import cut, invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT_MESSAGE
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.tool_outcomes import SWARM_BATCH_LIMIT_CODE
 
 
 def test_headless_darwin_scope_blocks_unadvertised_native_proposal(tmp_path):
@@ -50,6 +52,95 @@ def test_headless_darwin_scope_blocks_unadvertised_native_proposal(tmp_path):
         assert not provider.failures and attempted_write, (result.stderr, provider.failures)
         assert result.returncode == 0 and json.loads(result.stdout)["response"] == "The tool scope was inspected."
         assert not (workspace / "excluded.txt").exists()
+
+
+@pytest.mark.parametrize("engine", ["lite", "darwin"])
+def test_recorded_parent_fences_a_second_swarm_after_recovery(tmp_path, engine):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "source.txt").write_text("PINNED-ALLOWANCE-LINE\n")
+    prompt = "Use the reviewer evidence for this bounded launch exercise."
+    answer = "The original reviews settled under the saved Swarm limit."
+    proposed_again = False
+    provider = Script()
+
+    def respond(body):
+        nonlocal proposed_again
+        messages = body["messages"]
+        wire = "\n".join(str(row["content"]) for row in messages)
+        if prompt not in wire:
+            assert "EXTRA-ASSIGNMENT" not in wire
+            if any(row["role"] == "tool" for row in messages):
+                assert "PINNED-ALLOWANCE-LINE" in wire
+                return "ORIGINAL REVIEW EVIDENCE GOAL_COMPLETE"
+            return "read", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+        if "strategic planning agent" in wire:
+            return "1. Run two independent reviewers.\n2. Report their evidence."
+        if "You are a reflective AI agent" in wire:
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.8"
+        if SWARM_BATCH_LIMIT_MESSAGE in wire:
+            assert proposed_again
+            return "Final Answer: " + answer if engine == "darwin" else answer
+        if "ORIGINAL REVIEW EVIDENCE" in wire:
+            proposed_again = True
+            items = ["EXTRA-ASSIGNMENT", "second-extra"]
+        else:
+            assert not proposed_again
+            items = ["first-original", "second-original"]
+        return "same-wire-call-id", "agent_swarm", {
+            "description": "Attempt another batch" if proposed_again else "Read the original source",
+            "items": items, "prompt_template": "Review only {{item}}.",
+            "member_required_reads": [[{"path": "source.txt", "start": 1, "end": 1}]] * 2,
+        }
+
+    provider.answer = respond
+    host = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+write = JournalWriter.record
+
+async def checkpoint(self, command, kind, body, **kwargs):
+    sequence = await write(self, command, kind, body, **kwargs)
+    if kind == 'batch.closed' and body.get('coding_result'):
+        os._exit(74)
+    return sequence
+
+JournalWriter.record = checkpoint
+main()
+"""
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        profile.write_text(profile.read_text() + '\n[wairu.subagents]\nmax_batches_per_turn=3\n'
+                           'allow_tools=["read_file_lines"]\n')
+        args = ["--engine", engine, "--swarm", "--swarm-require-reads", "--swarm-max-batches", "1",
+                "--tool-scope", "agent_swarm", "--allowed-tools", "agent_swarm",
+                "-p", prompt, "--output-format", "jsonl"]
+        status, expired, out, err = replacement.invoke(
+            sys.executable, ["-B", "-c", host, "--config", str(profile), *args], env, workspace, 120,
+        )
+        assert not expired and status == 74 and not provider.failures, (out, err, provider.failures)
+        opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        result = invoke(workspace, env, profile, "--resume-turn", opened["turn_id"], "--output-format", "json", timeout=100)
+        assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
+        response = json.loads(result.stdout)
+        assert proposed_again and response["response"] == answer
+        if engine == "lite":
+            events = journal.events(str(workspace), "coding", opened["turn_id"])
+            denials = [row["body"]["result"] for row in events if row["kind"] == "tool.result"
+                       and row["body"]["result"].get("error_code") == SWARM_BATCH_LIMIT_CODE]
+        else:
+            denials = [row for row in response["tool_calls"] if row.get("error_code") == SWARM_BATCH_LIMIT_CODE]
+        assert len(denials) == 1
+        assert journal.streams(str(workspace), "swarm") == [batch]
+        shown = invoke(workspace, env, profile, "turn", "show", opened["turn_id"])
+        assert shown.returncode == 0, shown.stderr
+        assert json.loads(shown.stdout)["swarm_batches"] == {"started": 1, "limit": 1}
 
 
 @pytest.mark.parametrize("engine", ["lite", "darwin"])

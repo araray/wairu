@@ -273,12 +273,13 @@ FOCUSED_ANCHOR_READ = "focused_anchor_read"
 FOCUSED_REVISION_READ = "focused_revision_read"
 FOCUSED_PATCH_REJECTED = "focused_patch_rejected"
 TOOL_APPROVAL_PENDING = "approval_pending"
+SWARM_BATCH_LIMIT_CODE = "swarm_batch_limit"
 TOOL_ERROR_CODES = frozenset({
     "batch_predecessor_failed",
     "invalid_args", "unknown_tool", "denied", "approval_expired", "stale_target", "unavailable", "timeout", "execution_failed",
     "outcome_unknown", *PUBLICATION_LABELS, DIRECTORY_BUSY, SOURCE_READ_SUGGESTED, WORKSPACE_PATH_PREFIX,
     "preview_unavailable", "preview_too_large", FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ, FOCUSED_PATCH_REJECTED,
-    TOOL_APPROVAL_PENDING,
+    TOOL_APPROVAL_PENDING, SWARM_BATCH_LIMIT_CODE,
 })
 
 

@@ -62,6 +62,7 @@ from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, NativeDeci
 from wairu.sessions.darwin_response import reply_choice
 from wairu.sessions.hooks import HookRunner, check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
+    SWARM_BATCH_LIMIT_CODE,
     format_nested_tool_argument_contract,
     format_tool_argument_contract,
     format_tool_proposal_issue,
@@ -1954,6 +1955,14 @@ def build_darwin_tool_handler(
                 _emit_outcome(on_outcome, name, False, False)
                 raise
         if swarm is not None:
+            from llmcore.models import ToolFailure
+
+            from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT_MESSAGE
+
+            if effects.swarm_batch_limit_reached():
+                result = tool_failure(SWARM_BATCH_LIMIT_CODE, SWARM_BATCH_LIMIT_MESSAGE)
+                _emit_outcome(on_outcome, name, False, False, result, denied=True)
+                return ToolFailure(SWARM_BATCH_LIMIT_MESSAGE, kind=SWARM_BATCH_LIMIT_CODE)
             if any(key.startswith("_") for key in arguments):
                 raise PermissionError("Internal Swarm arguments are unavailable to the model.")
             coordination_review, swarm_routes = await swarm.review(arguments)

@@ -328,6 +328,9 @@ def main_callback(
     swarm_require_reads: bool = typer.Option(
         False, "--swarm-require-reads", help="Require an observed numbered source read for each fresh Swarm assignment.",
     ),
+    swarm_max_batches: int | None = typer.Option(
+        None, "--swarm-max-batches", min=0, help="Cap new batches in this recorded turn. Zero means unlimited.",
+    ),
     swarm_worktree: list[str] = typer.Option(
         [], "--swarm-worktree", metavar="ASSIGNMENT", help="Grant a managed checkout to the headless Swarm. Repeat for more workers.",
     ),
@@ -616,6 +619,8 @@ def main_callback(
         raise typer.BadParameter("--swarm-readers requires --swarm on a new --print prompt or --resume-turn.")
     if swarm_require_reads and (print_prompt is None or not swarm or resume_turn is not None):
         raise typer.BadParameter("--swarm-require-reads requires --swarm on a new --print prompt.")
+    if swarm_max_batches is not None and (print_prompt is None or not swarm or resume_turn is not None):
+        raise typer.BadParameter("--swarm-max-batches requires --swarm on a new --print prompt.")
     if allow_questions and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-questions requires a new headless turn with -p")
     if trace_draft and (print_prompt is None or resume_turn is not None or preview_context or trace_file is None):
@@ -676,6 +681,7 @@ def main_callback(
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_readers": swarm_readers} if swarm_readers is not None else {}),
                 **({"swarm_require_reads": True} if swarm_require_reads else {}),
+                **({"swarm_max_batches": swarm_max_batches} if swarm_max_batches is not None else {}),
                 **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),
                 **({"swarm_worker_engine": swarm_worker_engine} if swarm_worker_engine is not None else {}),
                 **({"swarm_required_edits": swarm_require_edit} if swarm_require_edit else {}),

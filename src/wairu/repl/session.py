@@ -2211,15 +2211,20 @@ class REPLSession:
 
     @contextmanager
     def _one_turn_swarm(self, spending=None):
+        from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT, swarm_batch_limit
+
         swarm = self._swarm
         if swarm.enabled:
             yield
             return
         options = {"worker_default": self.worker_route} if self.worker_route else {}
+        if self._record_coding_turns or self._recorded_darwin_swarm():
+            if limit := swarm_batch_limit(self._wairu_config_section("subagents").get(SWARM_BATCH_LIMIT, 0)):
+                options[SWARM_BATCH_LIMIT] = limit
         if spending:
             swarm.set_enabled(
                 True, budget_id=self._recorded_budget, guarded_streams=True,
-                routes=[spending[1].grant] if not options else None, **options,
+                routes=None if self.worker_route else [spending[1].grant], **options,
             )
         else:
             swarm.set_enabled(True, **options)
