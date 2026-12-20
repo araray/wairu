@@ -583,7 +583,8 @@ def print_command(
             reader_grant = sorted(set(reader_grant or ()) | {"read_file_lines"})
         if swarm_nested_reviewers is not None:
             from wairu.sessions.swarm_nested import (
-                nested_findings_from_config, validate_nested_depth, validate_nested_limit, validate_nested_read_policy,
+                nested_findings_from_config, nested_read_targets_from_config, validate_nested_depth,
+                validate_nested_limit, validate_nested_read_policy,
             )
 
             if (not swarm or not record_turn or resume_turn is not None or preview_context
@@ -596,6 +597,8 @@ def print_command(
                 "required" if swarm_require_nested_reads else settings.get("nested_read_policy", "optional"),
             )
             nested_scope = {"nested_reviewers": validate_nested_limit(swarm_nested_reviewers), "nested_read_policy": read_policy}
+            if nested_read_targets_from_config(settings, read_policy):
+                nested_scope["nested_read_targets"] = True
             if swarm_nested_depth is not None:
                 nested_scope["nested_depth"] = validate_nested_depth(swarm_nested_depth)
             if read_policy == "required" or (read_policy == "optional" and reader_grant is None):
@@ -1045,6 +1048,12 @@ def print_command(
                     darwin_findings["swarm_only"] = True
                     if synthesize:
                         darwin_findings["synthesize_when_covered"] = True
+                    if nested_scope.get("nested_read_targets"):
+                        target_gaps = protocol_section.get("headless_findings_target_missing", True)
+                        if type(target_gaps) is not bool:
+                            raise ValueError("headless_findings_target_missing must be a boolean.")
+                        if target_gaps:
+                            darwin_findings["target_nested_gaps"] = True
             pause_policy = headless_pause_policy(darwin_section) if resume_turn is None else None
             question_policy = validate_question_policy({
                 "version": 1, "shared": darwin_section.get("headless_share_questions", True),

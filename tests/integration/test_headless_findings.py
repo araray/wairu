@@ -123,26 +123,39 @@ main()
         assert json.loads(verified.stdout) == payload["required_findings"]
 
 
-@pytest.mark.parametrize("mode", ["direct", "disabled", "nested", "nested-no-child"])
+@pytest.mark.parametrize("mode", ["direct", "disabled", "nested", "nested-no-child", "nested-followup"])
 def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
     from benchmarks import replacement as fixture
     from tests.integration.test_recorded_darwin import invoke, profile_for
     from tests.integration.test_repl_route_picker import Script
-    from wairu.sessions.darwin_findings import FINDINGS_SWARM_EXCERPTS, darwin_history_rows
+    from wairu.sessions.darwin_findings import (
+        FINDINGS_SOURCE_EXCERPTS,
+        FINDINGS_SWARM_EXCERPTS,
+        FINDINGS_SWARM_GAPS,
+        darwin_history_rows,
+    )
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
 
     nested = mode.startswith("nested")
     borrow_reads = mode != "disabled"
-    checked = mode in {"direct", "nested"}
+    followup = mode == "nested-followup"
+    checked = mode in {"direct", "nested"} or followup
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     content = b"answer = 42\nWORKER_SCOPE_ONLY\n"
+    missing = {"path": "source.py", "start": 3, "end": 3}
+    if followup:
+        content += b"other = 7\n"
     (workspace / "source.py").write_bytes(content)
     manifest = tmp_path / "findings.json"
+    revision = "sha256:" + sha256(content).hexdigest()
     manifest.write_text(json.dumps({
-        "ranges": [{"path": "source.py", "revision": "sha256:" + sha256(content).hexdigest(), "start": 1, "end": 1}],
-        "checks": [{"id": "value", "question": "Which integer is assigned?", "ranges": [1], "expected_value": 42}],
+        "ranges": [{"path": "source.py", "revision": revision, "start": 1, "end": 1},
+                   *([{**missing, "revision": revision}] if followup else [])],
+        "checks": [{"id": "value", "question": "Which integer is assigned?", "ranges": [1], "expected_value": 42},
+                   *([{"id": "other", "question": "What is the other integer?", "ranges": [2], "expected_value": 7}]
+                     if followup else [])],
         "join_numbered_fragments": False,
     }))
     prompt = "Audit one assignment with a checked reviewer."
@@ -154,6 +167,27 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
         messages = body["messages"]
         history = "\n".join(str(message["content"]) for message in messages)
         if nested and prompt not in history:
+            if "Recover lead other." in history:
+                if fixture.native_feedback(messages, "scoped-child"):
+                    assert "other = 7" in history
+                    return "The missing source was recovered. GOAL_COMPLETE"
+                rejected = fixture.native_feedback(messages, "out-of-bounds-child")
+                if rejected:
+                    assert "Child source ranges must stay inside" in history
+                return ("scoped-child" if rejected else "out-of-bounds-child"), "delegate_review", {
+                    "description": "Recover the other assignment", "items": ["other"],
+                    "prompt_template": "Recover child {{item}}.",
+                    "member_required_reads": [[missing if rejected else {**missing, "start": 2}]],
+                    "member_required_findings": [[{"id": "other", "question": "Quote the other assignment.",
+                                                    "ranges": [1], "citation_literal": "7"}]],
+                }
+            if "Recover child other." in history:
+                if fixture.native_feedback(messages, "other-read"):
+                    assert "3|other = 7" in history and "WORKER_SCOPE_ONLY" not in history
+                    report = {"findings": [{"id": "other", "claim": "The other assignment uses seven.",
+                                            "citation": {"range": 1, "line": 3, "quote": "other = 7"}}]}
+                    return json.dumps(report) + "\nGOAL_COMPLETE"
+                return "other-read", "read_file_lines", {"path": "source.py"}
             if "Review lead lead." in history:
                 if mode == "nested-no-child":
                     if fixture.native_feedback(messages, "lead-read"):
@@ -189,6 +223,17 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
             return "1. Assign a source review. 2. Report the finding."
         if "You are a reflective AI agent" in history:
             return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+        rows = list(darwin_history_rows(messages))
+        if followup and (gaps := [row[FINDINGS_SWARM_GAPS] for row in rows if FINDINGS_SWARM_GAPS in row]):
+            assert gaps[-1] == {"ranges": [missing], "omitted": 0}
+            properties = body["tools"][0]["function"]["parameters"]["properties"]
+            assert "nested_read_targets" in properties and properties["items"]["minItems"] == 1
+            rejected = "Supply nested_read_targets limited to uncovered lines" in history
+            return ("recover" if rejected else "redundant"), "agent_swarm", {
+                "description": "Recover missing source", "items": ["other"],
+                "prompt_template": "Recover lead {{item}}.",
+                "nested_read_targets": [missing if rejected else {**missing, "start": 1}],
+            }
         if "The source was checked." not in history:
             if nested:
                 assert "For nested findings, give leads" in history
@@ -199,15 +244,21 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
                 "prompt_template": "Review assignment {{item}}.",
                 "member_required_reads": [[source_range]],
             }
-        excerpts = [row[FINDINGS_SWARM_EXCERPTS]["rows"] for row in darwin_history_rows(messages)
-                    if FINDINGS_SWARM_EXCERPTS in row]
-        assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if checked else [])
+        excerpts = [row[FINDINGS_SWARM_EXCERPTS]["rows"] for row in rows if FINDINGS_SWARM_EXCERPTS in row]
+        if followup:
+            assert excerpts == [[{"range": 2, "line": 3, "text": "other = 7"}]]
+            carried = [source for row in rows for source in row.get(FINDINGS_SOURCE_EXCERPTS, {}).get("rows", [])]
+            assert carried == [{"range": 1, "line": 1, "text": "answer = 42", "complete_line": True}]
+        else:
+            assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if checked else [])
         if nested and checked:
             assert not body.get("tools")
         observed.extend(excerpts)
         report = json.dumps({
             "findings": [{"id": "value", "claim": "The source assigns an integer.", "value": 42,
-                          "citation": {"range": 1, "line": 1, "quote": "answer = 42"}}],
+                          "citation": {"range": 1, "line": 1, "quote": "answer = 42"}},
+                         *([{"id": "other", "claim": "The other assignment uses seven.", "value": 7,
+                             "citation": {"range": 2, "line": 3, "quote": "other = 7"}}] if followup else [])],
         })
         return "Final Answer: " + (f"```json\n{report}\n```\n\nEnd of review." if nested else report)
 
@@ -233,9 +284,9 @@ main()
         profile.write_text(profile.read_text().replace("[wairu.protocol]\n",
                                                        "[wairu.protocol]\nheadless_findings_from_swarm=true\n"))
         with profile.open("a") as file:
-            file.write('\n[wairu.subagents]\nmax_iterations_per_child=2\nallow_tools=["read_file_lines"]\n'
+            file.write(f'\n[wairu.subagents]\nmax_iterations_per_child={3 if followup else 2}\nallow_tools=["read_file_lines"]\n'
                        f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(workspace))}]\n')
-        args = ["--engine", "darwin", "--swarm", "--swarm-max-batches", "1",
+        args = ["--engine", "darwin", "--swarm", "--swarm-max-batches", "2" if followup else "1",
                 "--tool-scope", "agent_swarm", "--allowed-tools", "agent_swarm", "--require-findings", str(manifest),
                 "--findings-repairs", "0", "--findings-from-swarm" if borrow_reads else "--no-findings-from-swarm",
                 "-p", prompt, "--output-format", "jsonl"]
@@ -271,7 +322,7 @@ main()
             assert events[0]["body"]["darwin_findings"]["from_nested_swarm"]
             assert events[0]["body"]["darwin_findings"]["synthesize_when_covered"]
         receipts = [event for event in events if "findings_feedback" in event["body"]]
-        assert len(receipts) == int(checked)
+        assert len(receipts) == int(checked) + int(followup)
         if checked:
             feedback = receipts[0]["body"]["findings_feedback"]
             assert not feedback["reads"]
@@ -284,7 +335,17 @@ main()
             (workspace / "source.py").write_text("answer = 43\n")
             if nested:
                 profile.write_text(profile.read_text().replace('[wairu.subagents]\n', '[wairu.subagents]\n'
-                                                               'nested_findings=false\nnested_read_policy="off"\n'))
+                                                               'nested_findings=false\nnested_read_policy="off"\n'
+                                                               'nested_read_targets=false\n'))
+        if followup:
+            assert events[0]["body"]["darwin_findings"]["target_nested_gaps"]
+            [recovered] = receipts[1]["body"]["findings_feedback"]["swarm_reads"]
+            assert recovered["batch_id"] != row["batch_id"]
+            assert (recovered["range"], recovered["line"], recovered["text"]) == (2, 3, "other = 7")
+            batches = [journal.events(str(workspace), "swarm", stream["id"])[0]["body"]
+                       for stream in journal.streams(str(workspace), "swarm")]
+            assert len(batches) == 4
+            assert [batch["nested_read_targets"] for batch in batches if "nested_read_targets" in batch] == [[missing]]
         before = len(provider.requests)
         reopened = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=90)
         assert reopened.returncode == (0 if checked else 12) and not provider.failures, (
@@ -293,7 +354,7 @@ main()
         assert len(provider.requests) == before
         verdict = json.loads(reopened.stdout)["required_findings"]
         assert verdict["status"] == ("verified" if checked else "incomplete")
-        assert verdict["observed_lines"] == int(checked)
+        assert verdict["observed_lines"] == int(checked) + int(followup)
         if mode == "nested-no-child":
             assert verdict["issue_counts"] == {"source_unavailable": 1}
             [root] = journal.streams(str(workspace), "swarm")

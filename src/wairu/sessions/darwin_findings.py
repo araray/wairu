@@ -11,6 +11,7 @@ from wairu.sessions.darwin_findings_swarm import verified_swarm_finding_rows
 from wairu.sessions.darwin_read_observation import SOURCE_READERS, DarwinReadObservation
 from wairu.sessions.findings_source_guidance import joined_finding_line
 from wairu.sessions.journal import contract_bytes
+from wairu.sessions.swarm_evidence import ranges_within, validate_foreground_reads, validate_nested_read_targets
 from wairu.sessions.swarm_findings import MAX_QUOTE, check_findings_from_rows, findings_pass
 from wairu.sessions.turn_findings import (
     finding_contract,
@@ -42,14 +43,15 @@ def bind_nested_swarm_findings(contract, scope, protocol, *, fenced_prose_settin
         raise ValueError(f"{fenced_prose_setting} must be a boolean.")
     bound = {**contract, "from_nested_swarm": True, **({"allow_fenced_prose": True} if allow_prose else {})}
     if not scope.get("require_reads"):
-        bound.pop("target_missing", None)
+        if bound.pop("target_missing", False) and scope.get("nested_read_targets"):
+            bound["target_nested_gaps"] = True
     return bound
 
 
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
     optional = {"from_swarm", "from_nested_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches",
-                "target_missing", "allow_fenced_prose"}
+                "target_missing", "target_nested_gaps", "allow_fenced_prose"}
     if (not isinstance(contract, dict) or contract.keys() - optional != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
@@ -65,6 +67,10 @@ def check_darwin_findings_contract(contract):
             ))
             or ("target_missing" in contract and (
                 contract["target_missing"] is not True or contract.get("swarm_only") is not True
+            ))
+            or ("target_nested_gaps" in contract and (
+                contract["target_nested_gaps"] is not True or contract.get("from_nested_swarm") is not True
+                or contract.get("swarm_only") is not True or "target_missing" in contract
             ))
             or ("synthesize_when_covered" in contract and (
                 contract["synthesize_when_covered"] is not True or contract.get("swarm_only") is not True
@@ -139,6 +145,8 @@ class DarwinFindings:
         self.synthesize_when_covered = contract.get("synthesize_when_covered", False)
         self.include_partial_batches = contract.get("include_partial_batches", False)
         self.target_missing = contract.get("target_missing", False)
+        self.target_nested_gaps = contract.get("target_nested_gaps", False)
+        self.target_swarm_followups = self.target_missing or self.target_nested_gaps
         self.relevant_ranges = {index for check in self.policy["checks"] for index in check["ranges"]}
         self.deferrals = set()
         self.join_fragments = self.manifest.get("join_numbered_fragments", True)
@@ -201,21 +209,25 @@ class DarwinFindings:
 
     def check_swarm_followup(self, arguments):
         """Validate new assignments before requesting approval or launching any worker."""
-        if not self.target_missing or not self._swarm_effects:
+        if not self.target_swarm_followups or not self._swarm_effects:
             return None
-        from wairu.sessions.swarm_evidence import validate_foreground_reads
-
         available = self.available_rows()
         gaps = self._swarm_missing(available, self._swarm_candidates(available))
-        items = arguments.get("items")
-        proposed = validate_foreground_reads(arguments.get("member_required_reads"), len(items) if isinstance(items, list) else 0)
-        if all(any(row["path"] == gap["path"] and gap["start"] <= row["start"] <= row["end"] <= gap["end"]
-                   for gap in gaps) for member in proposed for row in member):
-            return None
         if not gaps:
             return "Every required source line already has verified evidence. Use the numbered excerpts for the findings."
+        if self.target_nested_gaps:
+            if "nested_read_targets" in arguments and ranges_within(
+                validate_nested_read_targets(arguments["nested_read_targets"]), gaps,
+            ):
+                return None
+            message = "Supply nested_read_targets limited to uncovered lines in the findings manifest."
+        else:
+            items = arguments.get("items")
+            proposed = validate_foreground_reads(arguments.get("member_required_reads"), len(items) if isinstance(items, list) else 0)
+            if ranges_within((row for member in proposed for row in member), gaps):
+                return None
+            message = "Follow-up Swarm reads must target only uncovered lines in the findings manifest."
         view = self._gap_view(gaps, self.synthesis_bytes)
-        message = "Follow-up Swarm reads must target only uncovered lines in the findings manifest."
         return f"{message} Missing source ranges: {contract_bytes(view).decode()}" if view and view["ranges"] else message
 
     def prepare_history(self, visible):
@@ -232,7 +244,7 @@ class DarwinFindings:
             }
             available = self.available_rows()
             candidates = self._swarm_candidates(available)
-            if self.target_missing:
+            if self.target_swarm_followups:
                 gaps = self._swarm_missing(available, candidates)
                 if gaps and (gap_view := self._gap_view(gaps, budget // 2)) and gap_view["ranges"]:
                     fields[FINDINGS_SWARM_GAPS] = gap_view
@@ -397,9 +409,19 @@ class DarwinFindings:
         if findings_pass(review):
             return None
         issues = [{key: row[key] for key in ("id", "issue")} for row in review["findings"] if "issue" in row]
+        guidance = "Read any missing source and return a corrected complete report."
+        if self.target_nested_gaps:
+            available = self.available_rows()
+            gaps = self._swarm_missing(available, self._swarm_candidates(available))
+            guidance = "Return a corrected complete report using the verified numbered evidence."
+            if gaps:
+                guidance = ("Use agent_swarm with nested_read_targets for the uncovered lines and tell the leads to call "
+                            "delegate_review with checked findings. Keep the evidence already verified.")
+                if (view := self._gap_view(gaps, self.synthesis_bytes)) and view["ranges"]:
+                    guidance += f" Uncovered source ranges: {contract_bytes(view).decode()}"
         text = (
             "The host could not verify all required findings. "
-            "Use the pinned findings contract. Read any missing source and return a corrected complete report.\n"
+            f"Use the pinned findings contract. {guidance}\n"
             + json.dumps(issues, ensure_ascii=True)
         )
         if review["excerpts"]:

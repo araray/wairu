@@ -1762,7 +1762,7 @@ class REPLSession:
         if frozen_nested_worker_guidance:
             nested_keys.add("nested_worker_guidance")
         if frozen_nested_read_policy:
-            nested_keys.update(("nested_read_policy", "nested_findings", "nested_findings_opening_read",
+            nested_keys.update(("nested_read_policy", "nested_read_targets", "nested_findings", "nested_findings_opening_read",
                                 "nested_findings_allow_prose",
                                 "nested_findings_repair_excerpt_bytes", "nested_findings_synthesis_excerpt_bytes"))
         if (nested_keys and isinstance(config, dict)

@@ -50,7 +50,9 @@ from wairu.sessions.swarm_index import (
     preview_review_index,
     reviewed_index,
 )
-from wairu.sessions.swarm_evidence import MISSING_FOREGROUND_READS, required_read_schema, validate_foreground_reads
+from wairu.sessions.swarm_evidence import (
+    MISSING_FOREGROUND_READS, required_read_schema, validate_foreground_reads, validate_nested_read_targets,
+)
 from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_files, reviewed_commits
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import MAX_MEMBERS, check_member_timeout
@@ -77,6 +79,7 @@ from wairu.sessions.swarm_nested import (
     has_nested_worker_guidance,
     nested_binding,
     nested_findings_from_config,
+    nested_read_targets_from_config,
     nested_worker_system_from_config,
     validate_nested_depth,
     validate_nested_findings_policy,
@@ -330,6 +333,7 @@ class LocalSwarm:
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
         self.nested_read_policy: str | None = None
+        self.nested_read_targets = False
         self.nested_findings_policy: dict | None = None
         self._nested_worker_system = _OMITTED
         self.nested_compaction: int | None = None
@@ -442,6 +446,7 @@ class LocalSwarm:
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
         nested_read_policy: object = _OMITTED,
+        nested_read_targets: object = _OMITTED,
         nested_findings_policy: object = _OMITTED,
         nested_worker_system: object = _OMITTED,
         worker_preset: dict | None = None,
@@ -521,6 +526,8 @@ class LocalSwarm:
                 nested_read_policy = settings.get("nested_read_policy", "optional")
             if nested_read_policy is not None:
                 nested_read_policy = validate_nested_read_policy(nested_read_policy)
+            if nested_read_targets is _OMITTED:
+                nested_read_targets = nested_read_targets_from_config(settings, nested_read_policy)
             if nested_read_policy == "required" and review_readers is not None and "read_file_lines" not in review_readers:
                 raise ValueError("Required nested reads need the numbered workspace reader")
             if nested_findings_policy is _OMITTED:
@@ -539,6 +546,11 @@ class LocalSwarm:
             raise ValueError("A nested read policy requires --nested-reviewers")
         if enabled and nested_reviewers is None and nested_findings_policy not in (_OMITTED, None):
             raise ValueError("A nested findings policy requires --nested-reviewers")
+        if enabled and nested_read_targets is not _OMITTED and (
+            type(nested_read_targets) is not bool
+            or (nested_read_targets and (nested_reviewers is None or nested_read_policy != "required" or require_reads))
+        ):
+            raise ValueError("Nested source targets require a root Swarm grant with required nested reads.")
         if enabled and worktree_grants:
             if any(not isinstance(key, str) or not ASSIGNMENT_ID.fullmatch(key) for key in worktree_grants):
                 raise ValueError("Supply managed worktree assignment IDs")
@@ -647,6 +659,7 @@ class LocalSwarm:
         self.nested_reviewers = nested_reviewers if enabled else None
         self.nested_depth = nested_depth if enabled else None
         self.nested_read_policy = nested_read_policy if self.nested_reviewers else None
+        self.nested_read_targets = enabled and nested_read_targets is True
         self.nested_findings_policy = nested_findings_policy if self.nested_reviewers else None
         self._nested_worker_system = nested_worker_system if self.nested_reviewers is not None else _OMITTED
         self.nested_compaction = NESTED_COMPACTION_VERSION if self.nested_reviewers and compaction else None
@@ -764,6 +777,15 @@ class LocalSwarm:
             self._tool.parameters["required"] = ["description", "prompt_template", "items", "member_required_reads"]
         else:
             properties.pop("member_required_reads", None)
+        if self.nested_read_targets:
+            properties["items"]["minItems"] = 1
+            properties["nested_read_targets"] = {
+                **required_read_schema(1)["items"],
+                "description": "Approved workspace-relative inclusive source ranges for all child assignments in this batch. "
+                               "For a findings follow-up, select ranges from required_findings_swarm_gaps.",
+            }
+        else:
+            properties.pop("nested_read_targets", None)
         self.role_grants = tuple(pins.values()) if enabled else ()
         self._worker_role_bindings = deepcopy(worker_role_bindings) if archived_roles else {}
         self._archived_roles = archived_roles
@@ -1192,6 +1214,7 @@ class LocalSwarm:
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
             **({"nested_read_policy": self.nested_read_policy} if self.nested_read_policy is not None else {}),
+            **({"nested_read_targets": True} if self.nested_read_targets else {}),
             **({"nested_findings_policy": self.nested_findings_policy} if self.nested_findings_policy is not None else {}),
             **({"nested_worker_system": self._nested_worker_system} if self._nested_worker_system is not _OMITTED else {}),
             **({"nested_compaction": self.nested_compaction} if self.nested_compaction is not None else {}),
@@ -1232,7 +1255,7 @@ class LocalSwarm:
             True, accept_attached_retries=accept_attached_retries, accept_worker_wakes=accept_worker_wakes,
             **{key: value for key, value in {
                 "worker_tool_schema": {}, "nested_worker_system": None, "nested_read_policy": None,
-                "nested_findings_policy": None, **scope,
+                "nested_findings_policy": None, "nested_read_targets": False, **scope,
             }.items()
                if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers",
                               "nested_peer_group", "nested_peer_wakes"}},
@@ -1291,6 +1314,8 @@ class LocalSwarm:
 
     def review_proposal(self, arguments: dict[str, Any]) -> dict | None:
         """Check fresh and continued inputs before asking the owner to approve."""
+        if "nested_read_targets" in arguments:
+            self._review_nested_read_targets(arguments["nested_read_targets"], arguments.get("resume_agent_ids", _OMITTED))
         if "board_tasks" in arguments:
             binding, prompts = self._board_launch(
                 arguments["board_tasks"], description=arguments.get("description"), template=arguments.get("prompt_template"),
@@ -1320,6 +1345,11 @@ class LocalSwarm:
                 **({"draft_checks": deepcopy(self.foreground_draft_checks)} if self.foreground_draft_checks else {}),
             }
         return None
+
+    def _review_nested_read_targets(self, targets, continuations):
+        if not self.nested_read_targets or continuations is not _OMITTED:
+            raise ValueError("Use nested_read_targets with a granted root Swarm and fresh review items.")
+        return validate_nested_read_targets(targets)
 
     def _configured_worker_tool_schema(self) -> dict:
         config = getattr(self.dispatcher._llmcore, "config", {}) or {}
@@ -1862,6 +1892,7 @@ class LocalSwarm:
         member_timeout_seconds: int | None = None,
         member_required_reads: list | None = None,
         member_required_findings: list | None = None,
+        nested_read_targets: object = _OMITTED,
         board_tasks: object = _OMITTED,
         member_tool_schema_eager: object = _OMITTED,
         member_engines: object = _OMITTED,
@@ -1919,6 +1950,10 @@ class LocalSwarm:
         native_engines = None
         nested_worker_system = self._nested_worker_system if nested_limit and isinstance(self._nested_worker_system, str) else None
         try:
+            if nested_read_targets is not _OMITTED:
+                if not nested_limit:
+                    raise ValueError("Nested source targets need a recorded root Swarm.")
+                nested_read_targets = self._review_nested_read_targets(nested_read_targets, resume_agent_ids)
             if board_tasks is not _OMITTED:
                 if not task_board or not _parent_effect or _parent_effect.get("board_tasks") != board_tasks:
                     raise ValueError("An approved recorded parent must select the exact board tasks.")
@@ -1929,7 +1964,7 @@ class LocalSwarm:
                 prompt_template = ITEM
             solo_allowed = (
                 foreground_reads or spec_board is not None or _operator_submission is not None or goal_round
-                or nested_parent or (workflow_review and workflow_review.get("discovery"))
+                or nested_parent or self.nested_read_targets or (workflow_review and workflow_review.get("discovery"))
             )
             items, prompts, requests = _review_inputs(
                 description, prompt_template, items, resume_agent_ids,
@@ -2726,6 +2761,8 @@ class LocalSwarm:
                         nested["nested_findings_policy"] = findings_policy
                     if nested_limit:
                         nested["nested_reviewers"] = nested_limit
+                        if nested_read_targets is not _OMITTED:
+                            nested["nested_read_targets"] = nested_read_targets
                         if nested_worker_system:
                             nested["nested_worker_system"] = nested_worker_system
                             nested["nested_worker_guidance"] = NESTED_WORKER_GUIDANCE_VERSION
@@ -4354,7 +4391,9 @@ class NestedReviewSource:
 
     async def run_recorded(self, turn, step, call):
         from wairu.sessions.coding_receipts import UnsettledTurn
-        from wairu.sessions.swarm_nested import nested_effect, nested_reader_grant, nested_review_feedback
+        from wairu.sessions.swarm_nested import (
+            nested_effect, nested_reader_grant, nested_review_feedback, require_nested_read_targets,
+        )
 
         worker = self.worker
         if turn.worker is not worker or not worker.can_delegate or not worker.guarded or worker.checkout:
@@ -4381,7 +4420,14 @@ class NestedReviewSource:
         admitted, sealed = await observe()
         if sealed is not None:
             return nested_review_feedback(sealed, checks)
-        readers = await asyncio.to_thread(nested_reader_grant, worker, effect["root_batch"])
+        readers, targets = await asyncio.to_thread(nested_reader_grant, worker, effect["root_batch"])
+        if not admitted and targets is not None:
+            arguments = call["arguments"]
+            try:
+                reads = validate_foreground_reads(arguments.get("member_required_reads"), len(arguments["items"]))
+                require_nested_read_targets(reads, targets)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         swarm = LocalSwarm(self.plugin._parent_dispatcher, self.plugin, journal=worker.journal, worker_capture=worker.capture)
         swarm.set_enabled(
             True, budget_id=worker.budget, routes=[worker.route.grant], guarded_streams=True,

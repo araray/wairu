@@ -10,7 +10,7 @@ from uuid import uuid4
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.deferred_tools import normalize_member_eager_tools, valid_tool_names, validate_worker_tool_schema
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.swarm_evidence import validate_foreground_reads
+from wairu.sessions.swarm_evidence import validate_foreground_reads, validate_nested_read_targets
 from wairu.sessions.swarm_index import parse_review_index, reviewed_index
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_nested import (
@@ -49,7 +49,7 @@ SWARM_BATCH_LIMIT_MESSAGE = (
 )
 _HEADLESS_NESTED_FIELDS = (
     "nested_reviewers", "nested_depth", "nested_read_policy", "nested_findings_policy", "nested_worker_system",
-    "nested_compaction",
+    "nested_compaction", "nested_read_targets",
 )
 
 
@@ -156,7 +156,7 @@ def validate_swarm_scope(scope, session):
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
-                "nested_worker_system", "nested_read_policy", "nested_findings_policy",
+                "nested_worker_system", "nested_read_policy", "nested_findings_policy", "nested_read_targets",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
                 "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
@@ -258,6 +258,10 @@ def validate_swarm_scope(scope, session):
             raise ValueError("A nested read policy requires a nested review grant")
     if "nested_findings_policy" in scope:
         validate_nested_findings_policy(scope["nested_findings_policy"], scope.get("nested_read_policy"))
+    if "nested_read_targets" in scope and (
+        scope["nested_read_targets"] is not True or scope.get("nested_read_policy") != "required" or scope.get("require_reads")
+    ):
+        raise ValueError("Nested source targets require a root Swarm grant with required nested reads.")
     if "nested_depth" in scope:
         validate_nested_depth(scope["nested_depth"])
         if "nested_reviewers" not in scope:
@@ -509,7 +513,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         check_launch = ("worker_tool_schema" in scope or "member_tool_schema_eager" in opened.get("worker_tool_schema", {})
                         or "darwin_worker_policy" in scope or "member_engines" in opened
                         or "worker_role_bindings" in scope
-                        or "require_reads" in scope or "foreground_required_reads" in opened)
+                        or "require_reads" in scope or "foreground_required_reads" in opened
+                        or "nested_read_targets" in scope or "nested_read_targets" in opened)
         if inherited or check_launch:
             step = effect["step"]
             settled = db.execute(
@@ -534,6 +539,7 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             _require_worker_engines(scope, opened, call["arguments"])
             require_parent_worker_roles(scope, opened, call["arguments"])
             _require_foreground_reads(scope, opened, call["arguments"])
+            _require_nested_read_targets(scope, opened, call["arguments"])
         _require_scope_manifest(scope, receipt, effect, opened)
     return started["seq"]
 
@@ -582,6 +588,7 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
         _require_worker_engines(scope, opened, arguments)
         require_parent_worker_roles(scope, opened, arguments)
         _require_foreground_reads(scope, opened, arguments)
+        _require_nested_read_targets(scope, opened, arguments)
         if inherited := opened.get("inherited_worker_route"):
             route = FlyDarwinRoute.from_extra(opening)
             if (inherited != {"instance": route.provider, "model": route.model}
@@ -612,6 +619,16 @@ def _require_foreground_reads(scope, opened, arguments):
         pinned = validate_foreground_reads(opened.get("member_required_reads"), count, admitted=True)
         if [[{key: row[key] for key in ("path", "start", "end")} for row in member] for member in pinned] != approved:
             raise ValueError("Required source ranges differ from the approved parent proposal")
+
+
+def _require_nested_read_targets(scope, opened, arguments):
+    field = "nested_read_targets"
+    if field not in arguments and field not in opened:
+        return
+    if (not scope.get(field) or field not in arguments or opened.get(field) != arguments[field]
+            or "resume_agent_ids" in arguments or continuation_records(opened)):
+        raise ValueError("Nested source targets differ from the approved parent proposal.")
+    validate_nested_read_targets(arguments[field])
 
 
 def _require_worker_tool_schema(scope, opened, arguments):

@@ -1976,7 +1976,7 @@ def build_darwin_tool_handler(
             if any(key.startswith("_") for key in arguments):
                 raise PermissionError("Internal Swarm arguments are unavailable to the model.")
             findings = usage.findings if usage is not None else None
-            if findings is not None and findings.target_missing and not restored_review:
+            if findings is not None and findings.target_swarm_followups and not restored_review:
                 try:
                     problem = await asyncio.to_thread(findings.check_swarm_followup, arguments)
                 except ValueError as exc:

@@ -2429,6 +2429,13 @@ and finding checks in `delegate_review`. Wairu checks the sealed child
 result and its original read receipts, then sends only cited lines
 within the final findings manifest into Darwin's decision context.
 The journal keeps the original child and source receipts for replay.
+If a batch leaves sources uncovered, Darwin lists those line intervals
+in `required_findings_swarm_gaps`. A fresh root call uses the optional
+`nested_read_targets` array of workspace-relative `{path, start, end}`
+objects to select the missing intervals. Wairu checks the proposed ranges
+before approval and checks every child assignment against those exact
+approved bounds. The follow-up can use one lead. It preserves evidence
+already verified in earlier batches.
 New nested Darwin reviews accept one fenced JSON report with surrounding
 prose. Set `[wairu.protocol].repl_nested_findings_allow_fenced_prose`
 to `false` for a strict report envelope on new reviews.
@@ -2439,7 +2446,7 @@ and enable nested source checks on the new prompt.
 ```sh
 wairu --engine darwin --swarm --swarm-budget BUDGET \
   --swarm-route INSTANCE:MODEL --swarm-nested-reviewers 4 \
-  --swarm-require-nested-reads --swarm-max-batches 1 \
+  --swarm-require-nested-reads --swarm-max-batches 2 \
   --tool-scope agent_swarm --allowed-tools agent_swarm \
   --require-findings findings.json --findings-from-swarm -p 'Review the pinned findings.'
 ```
@@ -2453,6 +2460,11 @@ With `--tool-scope agent_swarm`, headless Darwin switches to a
 tool-free final decision once all required lines fit. Set
 `[wairu.protocol].headless_findings_synthesize_when_covered` to
 `false` to keep the Swarm tool available at that decision.
+The two-batch allowance leaves room for one follow-up after an incomplete
+initial batch. Set `[wairu.protocol].headless_findings_target_missing` or
+`repl_findings_target_missing` to `false` to disable automatic gap checks
+for that entry point. Set `[wairu.subagents].nested_read_targets` to
+`false` to omit root source targets from new grants.
 
 For checked workspace reviews, the numbered reader fills a missing
 `limit` from the assigned range that covers the requested offset. If

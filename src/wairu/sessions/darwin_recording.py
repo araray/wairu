@@ -765,6 +765,8 @@ class DarwinRecording:
                 scope = body.get("swarm_scope") or {}
                 if self.findings.from_nested_swarm and not nested_swarm_findings_enabled(scope):
                     raise ValueError("Nested worker findings require a recorded checked delegation grant.")
+                if self.findings.target_nested_gaps and scope.get("nested_read_targets") is not True:
+                    raise ValueError("Targeted nested findings require a recorded Swarm source target grant.")
                 if (self.findings.from_swarm and not scope.get("require_reads")
                         and (not self.findings.from_nested_swarm or self.findings.target_missing)):
                     raise ValueError("Worker findings require checked Swarm reads in the recorded opening.")

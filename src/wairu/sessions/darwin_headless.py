@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
-from wairu.sessions.darwin_read_observation import READ_POST_HOOK, SOURCE_READERS
+from wairu.sessions.darwin_read_observation import READ_POST_HOOK
 from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK
 
 if TYPE_CHECKING:
@@ -363,11 +363,14 @@ async def run_headless_darwin_turn(
             )
         if findings.synthesize_when_covered:
             initial_context += "\nOnce all required lines fit in context, the next decision is a tool-free synthesis."
-        if findings.target_missing:
+        if findings.target_swarm_followups:
             initial_context += (
                 "\nAfter a batch settles, use required_findings_swarm_gaps to assign fresh reviewers only the "
                 "uncovered source intervals. Keep the verified lines already supplied by earlier workers."
             )
+            if findings.target_nested_gaps:
+                initial_context += (" Every follow-up agent_swarm call must supply nested_read_targets from those gaps. "
+                                    "Pass each assigned target to a lead for checked child delegation.")
     saved_verifier_guard = earlier.get(VERIFIER_PRE_HOOK)
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_evidence import ranges_within, validate_nested_read_targets
 from wairu.sessions.swarm_findings import (
     COMPACT_FINDING_PROMPT_VERSION,
     MAX_EXCERPT_BYTES,
@@ -31,6 +32,13 @@ def validate_nested_read_policy(policy):
     if not isinstance(policy, str) or policy not in {"off", "optional", "required"}:
         raise ValueError("Use off, optional or required for the nested Swarm read policy")
     return policy
+
+
+def nested_read_targets_from_config(settings, read_policy):
+    enabled = settings.get("nested_read_targets", True)
+    if type(enabled) is not bool:
+        raise ValueError("nested_read_targets must be a boolean.")
+    return enabled and read_policy == "required"
 
 
 def validate_nested_findings_policy(policy, read_policy):
@@ -134,6 +142,10 @@ def nested_binding(opened):
         if not grant and "root_batch" not in effect:
             raise ValueError("A nested read policy requires a nested review grant")
         inherited["nested_read_policy"] = validate_nested_read_policy(opened["nested_read_policy"])
+    if "nested_read_targets" in opened:
+        if not grant or "root_batch" in effect or inherited.get("nested_read_policy") != "required":
+            raise ValueError("Source targets require a root Swarm grant with required nested reads.")
+        inherited["nested_read_targets"] = validate_nested_read_targets(opened["nested_read_targets"])
     if "root_batch" in effect and "member_required_reads" in opened:
         inherited["member_required_reads"] = opened["member_required_reads"]
     if "nested_findings_policy" in opened:
@@ -209,7 +221,7 @@ def has_nested_worker_guidance(receipt, root):
 
 
 def nested_reader_grant(worker, root):
-    """Look up the independent reader grant on the root's original parent turn."""
+    """Read the original parent reader grant and the approved root assignment bounds."""
     with worker.journal.transaction() as db:
         db.execute("BEGIN")
         opened = _batch_manifest(db, worker, root)
@@ -220,7 +232,12 @@ def nested_reader_grant(worker, root):
         ).fetchone()
     if turn is None:
         raise ValueError("The nested review has no original parent reader grant")
-    return json.loads(turn["body"])["swarm_scope"].get("review_readers")
+    return json.loads(turn["body"])["swarm_scope"].get("review_readers"), opened.get("nested_read_targets")
+
+
+def require_nested_read_targets(member_reads, targets):
+    if targets is not None and not ranges_within((row for member in member_reads for row in member), targets):
+        raise ValueError(f"Child source ranges must stay inside the approved nested_read_targets: {json.dumps(targets)}")
 
 
 def require_live_wake_root(db, journal, workspace, parent, root):
@@ -429,6 +446,7 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             selectors = [[{key: row[key] for key in ("path", "start", "end")} for row in rows] for rows in pinned]
             if source.nested_read_policy not in {"optional", "required"} or selectors != approved:
                 raise ValueError("Nested required reads differ from the recorded assignment")
+            require_nested_read_targets(approved, root.get("nested_read_targets"))
         elif source.nested_read_policy == "required" or "member_required_reads" in opened:
             raise ValueError("Nested reviewers need the source ranges from the recorded assignment")
         findings = (bind_nested_findings(args["member_required_findings"], opened.get("member_required_reads"),

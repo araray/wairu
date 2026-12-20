@@ -63,6 +63,19 @@ def validate_foreground_reads(value, count, *, admitted=False):
     return rows
 
 
+def validate_nested_read_targets(value):
+    if (not isinstance(value, list) or not 1 <= len(value) <= MAX_RANGES
+            or any(not _valid_range(row, admitted=False, commits=None) for row in value)
+            or len({(row["path"], row["start"], row["end"]) for row in value}) != len(value)):
+        raise ValueError(f"Supply 1 to {MAX_RANGES} distinct workspace source ranges in nested_read_targets.")
+    return value
+
+
+def ranges_within(rows, allowed):
+    return all(any(row["path"] == scope["path"] and scope["start"] <= row["start"] <= row["end"] <= scope["end"]
+                   for scope in allowed) for row in rows)
+
+
 def required_read_schema(max_members):
     return {
         "type": "array", "minItems": 1, "maxItems": max_members,
