@@ -19,18 +19,20 @@ from wairu.sessions.darwin_findings import (
 )
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_view import project_swarm_view
 from wairu.sessions.trace_catalog import recorded_worker_captures
 
 
 @pytest.mark.parametrize("mode", ["avui-swarm", "avui-partial", "avui-followup", "avui-nested", "avui-nested-wrong",
-                                  "avui-nested-deep",
+                                  "avui-nested-deep", "avui-nested-followup",
                                   "classic-direct", "classic-unsupported"])
 def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
     swarm = mode.startswith("avui-")
     nested = mode.startswith("avui-nested")
     deep = mode == "avui-nested-deep"
     partial = mode == "avui-partial"
-    followup = mode == "avui-followup"
+    nested_followup = mode == "avui-nested-followup"
+    followup = mode == "avui-followup" or nested_followup
     checked = mode not in {"classic-unsupported", "avui-nested-wrong"}
     if swarm:
         pytest.importorskip("avui")
@@ -39,13 +41,17 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    content = b"answer = 42\nstatus = 'ready'\n# end\n" if followup else b"answer = 42\n"
+    content = b"answer = 42\n"
+    if followup:
+        content += b"status = 'ready'\n"
+    if followup and not nested:
+        content += b"# end\n"
     if nested:
         content += b"Unassigned source line.\n"
     source = workspace / "source.py"
     source.write_bytes(content)
     manifest = workspace / "audit scope.json"
-    indices = [1, 2, 3] if followup else [1, 2] if nested else [1]
+    indices = [1, 2, 3] if followup and not nested else [1, 2] if nested else [1]
     manifest_range = {"path": "source.py", "revision": "sha256:" + sha256(content).hexdigest(), "start": 1, "end": indices[-1]}
     second_check = {"id": "status", "question": "Which status is assigned?", "ranges": [1], "expected_value": "ready"}
     checks = [{"id": "answer", "question": "Which integer is assigned?", "ranges": [1], "expected_value": 42}]
@@ -66,7 +72,7 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
 
     checked_child = {
         "description": "Check the exact assignment", "prompt_template": "Check child {{item}}.",
-        "items": ["answer"], "member_required_reads": [[interval(1, 2)]],
+        "items": ["answer"], "member_required_reads": [[interval(1, 1 if nested_followup else 2)]],
         "member_required_findings": [[{"id": "child-answer", "question": "Quote the assignment.",
                                        "ranges": [1], "citation_literal": "42"}]],
     }
@@ -79,6 +85,15 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         if prompt not in text:
             if nested:
                 tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+                if "Recover lead status." in text:
+                    if replacement.native_feedback(messages, "delegate-status"):
+                        assert "status = 'ready'" in text
+                        return "The missing child check settled. GOAL_COMPLETE"
+                    return "delegate-status", "delegate_review", {
+                        **checked_child, "items": ["status"], "member_required_reads": [[interval(2)]],
+                        "member_required_findings": [[{"id": "child-status", "question": "Quote the status.",
+                                                       "ranges": [1], "citation_literal": "ready"}]],
+                    }
                 if "Lead the review lead." in text:
                     if replacement.native_feedback(messages, "delegate"):
                         assert "Unassigned source line" not in text
@@ -98,10 +113,21 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
                         return "branch-read", "read_file_lines", {"path": "source.py"}
                     assert "Unassigned source line" in text and "delegate_review" in tools
                     return "branch-delegate", "delegate_review", checked_child
-                assert "Check child answer." in text and "delegate_review" not in tools
+                assert "delegate_review" not in tools
+                if "Check child status." in text:
+                    if replacement.native_feedback(messages, "status-read"):
+                        assert "2|status = 'ready'" in text and "answer = 42" not in text
+                        report = {"findings": [{"id": "child-status", "claim": "The status is assigned.",
+                                                "citation": {"range": 1, "line": 2, "quote": "status = 'ready'"}}]}
+                        return json.dumps(report) + "\nGOAL_COMPLETE"
+                    return "status-read", "read_file_lines", {"path": "source.py"}
+                assert "Check child answer." in text
                 if not replacement.native_feedback(messages, "child-read"):
                     return "child-read", "read_file_lines", {"path": "source.py"}
-                assert "Unassigned source line" in text
+                if nested_followup:
+                    assert "1|answer = 42" in text and "status = 'ready'" not in text
+                else:
+                    assert "Unassigned source line" in text
                 quote = "answer = 4" if not checked else "answer = 42"
                 return json.dumps({"findings": [{"id": "child-answer", "claim": "The source assigns an integer.",
                                                  "citation": {"range": 1, "line": 1, "quote": quote}}]}) + "\nGOAL_COMPLETE"
@@ -136,6 +162,10 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             return swarm_call("Check the assignment", items, [interval(1)] * len(items))
         if followup and (gaps := [item[FINDINGS_SWARM_GAPS] for item in rows if FINDINGS_SWARM_GAPS in item]):
             assert gaps == [{"ranges": [interval(2)], "omitted": 0}]
+            if nested_followup:
+                return "follow-up", "agent_swarm", {"description": "Read the missing line", "items": ["status"],
+                                                    "prompt_template": "Recover lead {{item}}.",
+                                                    "nested_read_targets": [interval(2)]}
             if "Follow-up Swarm reads must target only uncovered lines" not in text:
                 return swarm_call("Redundant proposal", ["whole source"], [interval(1, 3)])
             return swarm_call("Read the missing line", ["status"], [interval(2)])
@@ -146,8 +176,11 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         if swarm:
             assert "Unverified worker text" not in text
             assert "Unassigned source line" not in text
-            if checked and not nested:
+            if checked and (not nested or nested_followup):
                 assert not body.get("tools")
+        if nested_followup:
+            [saved] = [row for item in rows for row in item.get(FINDINGS_SOURCE_EXCERPTS, {}).get("rows", [])]
+            assert (saved["line"], saved["text"]) == (1, "answer = 42")
         findings = [{"id": "answer", "claim": "The line assigns an integer.", "value": 42,
                      "citation": {"range": 1, "line": 1, "quote": "answer = 42"}}]
         if followup:
@@ -184,7 +217,8 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             budget = json.loads(create.stdout)["budget_id"]
             depth = 2 if deep else 1
             grant = (f"/swarm on --guarded-stream --budget {budget} --route deepseek/{replacement.MODEL} "
-                     f"--nested-reviewers {depth} --nested-depth {depth} --require-nested-reads --max-batches 1\r").encode()
+                     f"--nested-reviewers {depth} --nested-depth {depth} --require-nested-reads "
+                     f"--max-batches {2 if nested_followup else 1}\r").encode()
         else:
             grant = b"/swarm on --require-reads --max-batches 2\r"
         with Peer(launcher, env, workspace, 90, tmp_path / "review.log") as peer:
@@ -205,10 +239,29 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
                 events = journal.events(str(workspace), "darwin-interactive", run["id"])
                 approvals = [event["body"]["pending_approval"] for event in events
                              if event["body"].get("pending_approval")]
-                proposal = approvals[-1]["act"]["action"]["arguments"]
-                assert proposal["member_required_reads"] == [[interval(2)]]
-                peer.send(b"/allow 2\r")
-            peer.terminal(b"tokens:" if checked else b"source unavailable")
+                pending = approvals[-1]
+                proposal = pending["act"]["action"]["arguments"]
+                if nested_followup:
+                    assert proposal["nested_read_targets"] == [interval(2)]
+                    assert len(journal.streams(str(workspace), "swarm")) == 2
+                    peer.kill()
+                else:
+                    assert proposal["member_required_reads"] == [[interval(2)]]
+                    peer.send(b"/allow 2\r")
+            if not nested_followup:
+                peer.terminal(b"tokens:" if checked else b"source unavailable")
+        if nested_followup:
+            requests_at_cut = len(provider.requests)
+            profile.write_text(profile.read_text() + "nested_read_targets=false\n")
+            with Peer(launcher, env, workspace, 90, tmp_path / "approval-resume.log") as peer:
+                peer.terminal(initial)
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"/deny 1")
+                assert len(provider.requests) == requests_at_cut
+                events = journal.events(str(workspace), "darwin-interactive", run["id"])
+                assert [event["body"]["pending_approval"] for event in events if event["body"].get("pending_approval")][-1] == pending
+                peer.send(b"/allow 1\r")
+                peer.terminal("Findings · Verified · 2/2".encode())
         assert not provider.failures, provider.failures
         before = len(provider.requests)
         saved = invoke(workspace, env, profile, "turn", "list")
@@ -218,8 +271,26 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         verify = invoke(workspace, env, profile, "turn", "verify-findings", turn, str(manifest), "--json")
         report = json.loads(verify.stdout)
         assert verify.returncode == int(not checked) and report["verified"] == (2 if followup else int(checked))
-        assert report["observed_lines"] == (3 if followup else int(checked))
-        if nested:
+        assert report["observed_lines"] == (len(indices) if followup else int(checked))
+        if nested_followup:
+            assert turn == run["id"]
+            streams = journal.streams(str(workspace), "swarm")
+            assert len(streams) == 4
+            events = journal.events(str(workspace), "darwin-interactive", turn)
+            [[first], [second]] = [event["body"]["findings_feedback"]["swarm_reads"] for event in events
+                                   if "findings_feedback" in event["body"]]
+            assert first["batch_id"] != second["batch_id"] and (first["line"], second["line"]) == (1, 2)
+            batch = second["batch_id"]
+            followup_opening = journal.events(str(workspace), "swarm", batch)[0]["body"]
+            status = invoke(workspace, env, profile, "swarm", "status", batch)
+            roster = json.loads(status.stdout)
+            assert roster["nested_read_targets"] == followup_opening["nested_read_targets"] == [interval(2)]
+            watch = invoke(workspace, env, profile, "swarm", "watch", batch, "--once")
+            scope = "Approved child source ranges\n  source.py:2-2"
+            assert scope in watch.stdout
+            view = project_swarm_view(batch, roster)
+            assert scope in view["nodes"][0]["detail"]
+        elif nested:
             [child, *intermediate, root] = journal.streams(str(workspace), "swarm")
             assert len(intermediate) == int(deep)
             assert len(recorded_worker_captures(journal, str(workspace), root["id"])) == 2
@@ -243,7 +314,7 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             [batch] = journal.streams(str(workspace), "swarm")
             result = read_swarm(journal, str(workspace), batch["id"])
             assert [member["state"] for member in result["members"]] == ["completed", "failed"]
-        if followup:
+        if followup and not nested:
             assert len(journal.streams(str(workspace), "swarm")) == 2
         manifest.unlink()
         with Peer(launcher, env, workspace, 60, tmp_path / "reopened.log") as peer:

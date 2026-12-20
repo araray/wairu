@@ -1867,6 +1867,7 @@ def read_swarm(
            if compaction and "max_context_retries" in compaction["policy"] else {}),
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),
         **({"nested_depth": opened["nested_depth"]} if "nested_depth" in opened else {}),
+        **({"nested_read_targets": opened["nested_read_targets"]} if "nested_read_targets" in opened else {}),
         **({"peer_tree_root": effect.get("root_batch", batch)} if opened.get("nested_peer_group") else {}),
         **({"peer_tree_root": opened["wake_ancestry"]["root_batch"]}
            if (opened.get("wake_ancestry") or {}).get("native_group") else {}),

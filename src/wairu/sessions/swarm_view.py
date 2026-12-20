@@ -16,7 +16,7 @@ from wairu.sessions.council_blind import completed_finding
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, UnknownJournalStream, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
-from wairu.sessions.swarm_evidence import read_evidence_summary
+from wairu.sessions.swarm_evidence import format_nested_read_targets, read_evidence_summary
 from wairu.sessions.swarm_receipts import operator_settlement_command, operator_settlement_offer, read_swarm
 from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
@@ -965,6 +965,8 @@ def _retry_progress(request, roster, members_by_ordinal):
 
 def _batch_detail(batch, roster, requests):
     lines = [f"Batch {batch}", f"{roster['state']} · journal event {roster['through_seq']}"]
+    if targets := roster.get("nested_read_targets"):
+        lines.extend(format_nested_read_targets(targets))
     if commits := roster.get("review_commits"):
         lines.append(f"Committed review source · base {commits['base'][:12]} · head {commits['head'][:12]}")
     if index := roster.get("code_index_grant"):

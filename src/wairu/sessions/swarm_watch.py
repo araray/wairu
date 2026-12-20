@@ -30,7 +30,7 @@ from wairu.sessions.recorded_provider import (
     read_first_stream_text_in,
 )
 from wairu.sessions.spending import BudgetLedger, format_budget_denial
-from wairu.sessions.swarm_evidence import check_required_reads, read_evidence_summary
+from wairu.sessions.swarm_evidence import check_required_reads, format_nested_read_targets, read_evidence_summary
 from wairu.sessions.swarm_findings import finding_progress
 from wairu.sessions.swarm_inbox import _stopped
 from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, roster_worker
@@ -428,7 +428,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
         rows.append(row)
     return {"schema": "wairu.swarm.watch.v1", "batch_id": batch, "generation": roster["generation"],
             "through_seq": roster["through_seq"], "state": roster["state"], "members": rows,
-            "coordinator_active": activity["coordinator_active"], "observation": activity["observation"]}
+            "coordinator_active": activity["coordinator_active"], "observation": activity["observation"],
+            **({"nested_read_targets": roster["nested_read_targets"]} if "nested_read_targets" in roster else {})}
 
 
 def _wait_for_batch(journal, workspace, batch, seconds):
@@ -612,6 +613,8 @@ def format_swarm_watch(snapshot):
              f"{snapshot['state']} · {coordinator} · through #{snapshot['through_seq']}"]
     if snapshot["observation"] == "roster_advanced":
         lines.append("Roster advanced during the observation")
+    if targets := snapshot.get("nested_read_targets"):
+        lines.extend(format_nested_read_targets(targets))
     for member in snapshot["members"]:
         waiting = member.get("budget_wait")
         state = "waiting for budget" if waiting else member["state"]

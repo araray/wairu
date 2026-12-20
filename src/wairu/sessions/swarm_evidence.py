@@ -76,6 +76,10 @@ def ranges_within(rows, allowed):
                    for scope in allowed) for row in rows)
 
 
+def format_nested_read_targets(targets):
+    return ["Approved child source ranges", *(f"  {row['path']}:{row['start']}-{row['end']}" for row in targets)]
+
+
 def required_read_schema(max_members):
     return {
         "type": "array", "minItems": 1, "maxItems": max_members,
