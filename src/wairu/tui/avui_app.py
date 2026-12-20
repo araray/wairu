@@ -69,6 +69,7 @@ from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_client_timing,
+    format_budget_admission,
     format_dispatch_timing,
     format_native_input,
     format_prepared_change,
@@ -231,6 +232,8 @@ class _ModelRequest:
         rows = [("Model request", " · ".join(progress))]
         if timing := format_dispatch_timing(fields.get("dispatch_timing")):
             rows.append(("Dispatch timing", " · ".join(timing)))
+        if budget := format_budget_admission(fields.get("budget_admission")):
+            rows.append(("Budget admission", budget))
         if timing := format_client_timing(fields):
             rows.append(("Observed client timing", " · ".join(timing)))
         if self.first_visible_ms is not None:

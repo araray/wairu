@@ -47,7 +47,13 @@ from wairu.sessions.trace_context import (
     valid_context_packing,
 )
 from wairu.sessions.trace_http import HttpProjection, http_fields
-from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, _PHASE_ORDER, provider_fields, valid_native_input
+from wairu.sessions.trace_provider import (
+    BUDGET_ADMISSION_PHASES,
+    NATIVE_INPUT_PHASE,
+    _PHASE_ORDER,
+    provider_fields,
+    valid_native_input,
+)
 from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK
 
 logger = logging.getLogger(__name__)
@@ -75,6 +81,7 @@ _ROUTE_ATTACHMENTS = {
     "native_input": "native_input",
     "route_transport_failures": "transport_failure",
     "numbered_feedback": "numbered_feedback",
+    "budget_admission": "budget_admission",
 }
 _ATTACHED_FIELDS = frozenset(_ROUTE_ATTACHMENTS.values())
 _STREAM_PAYLOAD_FIELDS = {"reasoning": "reasoning_chunks", "text": "text_chunks", "tool_call": "tool_call_chunks"}
@@ -173,6 +180,10 @@ class ProviderObservation:
                         self._current["context_packing"] = packing
                     if timing := self._current.get("dispatch_timing"):
                         self._current["dispatch_timing"] = {**timing, "adapter_entered_ns": monotonic_ns() - self.started_ns}
+                if "budget_admission_ns" in fields:
+                    admission = {"state": BUDGET_ADMISSION_PHASES[phase], "elapsed_ns": fields["budget_admission_ns"]}
+                    if _valid_budget_admission(admission, self._current["phases"]):
+                        self._current["budget_admission"] = admission
                 self._publish()
             return
         route = {
@@ -187,6 +198,8 @@ class ProviderObservation:
                     route["context_packing"] = self._current["context_packing"]
                 if "stream_activity" in self._current:
                     route["stream_activity"] = self._current["stream_activity"]
+                if "budget_admission" in self._current:
+                    route["budget_admission"] = self._current["budget_admission"]
                 if drain := self._current.get("stream_drain"):
                     route["stream_drain"] = {**drain, "finish_ns": monotonic_ns() - self.started_ns}
             if "prepared_context" in self._current:
@@ -344,6 +357,16 @@ def _valid_dispatch_timing(timing, phases):
     )
 
 
+def _valid_budget_admission(timing, phases):
+    return (
+        isinstance(timing, dict) and timing.keys() == {"state", "elapsed_ns"}
+        and type(timing["elapsed_ns"]) is int and timing["elapsed_ns"] >= 0
+        and timing["state"] in ("admitted", "denied")
+        and any(BUDGET_ADMISSION_PHASES.get(row["phase"]) == timing["state"]
+                and timing["elapsed_ns"] <= row["elapsed_ns"] for row in phases or ())
+    )
+
+
 def _valid_client_timing(timing, route):
     if not isinstance(timing, dict) or not timing or not timing.keys() <= {"queue_wait", "first_payload"}:
         return False
@@ -452,6 +475,7 @@ def _valid_route(route):
         and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
         and ("numbered_feedback" not in route or _valid_numbered_feedback(route["numbered_feedback"], route))
         and ("dispatch_timing" not in route or _valid_dispatch_timing(route["dispatch_timing"], route.get("phases")))
+        and ("budget_admission" not in route or _valid_budget_admission(route["budget_admission"], route.get("phases")))
         and ("context_packing" not in route or _valid_route_packing(route["context_packing"], route))
         and ("stream_activity" not in route or _valid_stream_activity(route["stream_activity"]))
         and ("stream_drain" not in route or _valid_stream_drain(route["stream_drain"], route))
@@ -1044,6 +1068,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["dispatch_timing"]):
                 if _valid_dispatch_timing(values, route.get("phases")):
                     route["dispatch_timing"] = values
+        if "budget_admission" in columns:
+            for route, values in _evidence_items(result, raw, row["budget_admission"]):
+                if _valid_budget_admission(values, route.get("phases")):
+                    route["budget_admission"] = values
         if "context_packing" in columns:
             for route, values in _evidence_items(result, raw, row["context_packing"]):
                 if _valid_route_packing(values, route):
@@ -1193,7 +1221,8 @@ def parse_turn_attempt_options(terms, *, default_turn=None, usage_command=False)
     return options
 
 
-def trim_provider_timing(route, *, include_phases, include_client_timing, include_stream_drain=True):
+def trim_provider_timing(route, *, include_phases, include_client_timing, include_stream_drain=True,
+                         include_budget_admission=True):
     if not include_phases:
         for key in ("phases", "dispatch_timing", "context_packing"):
             route.pop(key, None)
@@ -1201,11 +1230,14 @@ def trim_provider_timing(route, *, include_phases, include_client_timing, includ
         route.pop("client_timing", None)
     if not include_phases or not include_stream_drain:
         route.pop("stream_drain", None)
+    if not include_phases or not include_budget_admission:
+        route.pop("budget_admission", None)
 
 
 def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None,
                        include_timing=True, include_usage=False, include_phases=True, include_context_change=True,
-                       include_headless=False, include_client_timing=True, include_stream_drain=True):
+                       include_headless=False, include_client_timing=True, include_stream_drain=True,
+                       include_budget_admission=True):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
@@ -1265,7 +1297,8 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
                             row["context_change"] = change
                     for route in outcome["routes"]:
                         trim_provider_timing(route, include_phases=include_phases, include_client_timing=include_client_timing,
-                                             include_stream_drain=include_stream_drain)
+                                             include_stream_drain=include_stream_drain,
+                                             include_budget_admission=include_budget_admission)
                     row["provider_outcome"] = outcome
             return {
                 "schema": TURN_ATTEMPTS_SCHEMA, "turn_id": turn.id, "through_seq": turn.tail,
@@ -1356,6 +1389,8 @@ def turn_attempt_rows(report):
                     rows.append(("Provider phases", _format_route_phases(route)))
                 if timing := format_dispatch_timing(route.get("dispatch_timing")):
                     rows.append(("Dispatch timing", " · ".join(timing)))
+                if budget := format_budget_admission(route.get("budget_admission")):
+                    rows.append(("Budget admission", budget))
                 if timing := format_client_timing(route):
                     rows.append(("Observed client timing", " · ".join(timing)))
                 if estimate := format_native_input(route.get("native_input")):
@@ -1434,6 +1469,8 @@ def provider_activity_fields(summary):
         fields["provider_phase"] = phases[-1]["phase"]
     if timing := route.get("dispatch_timing"):
         fields["dispatch_timing"] = timing
+    if budget := route.get("budget_admission"):
+        fields["budget_admission"] = budget
     if timing := route.get("client_timing"):
         fields["client_timing"] = timing
     if context := route.get("prepared_context"):
@@ -1543,6 +1580,12 @@ def format_prepared_change(change):
 
 def format_provider_phase(phase):
     return _PHASE_LABELS[phase]
+
+
+def format_budget_admission(budget):
+    if budget:
+        return f"{budget['state']} · {format_elapsed_us(budget['elapsed_ns'] // 1_000)}"
+    return None
 
 
 def format_dispatch_timing(timing):

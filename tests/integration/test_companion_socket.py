@@ -466,6 +466,7 @@ async def test_workspace_usage_counts_each_local_workload_with_its_own_date_and_
 async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_path, monkeypatch):
     from wairu.host.protocol import (
         TURN_CONTEXT_CHANGE,
+        TURN_PROVIDER_BUDGET_ADMISSION,
         TURN_PROVIDER_CLIENT_TIMING,
         TURN_PROVIDER_PHASES,
         TURN_PROVIDER_STREAM_DRAIN,
@@ -482,10 +483,12 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
     phases = [
         {"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 500_000},
         {"phase": "stream_opened", "elapsed_ns": 1_500_000}, {"phase": "stream_consumed", "elapsed_ns": 2_500_000},
+        {"phase": "sdk_entered", "elapsed_ns": 4_500_000},
         {"phase": "finished", "elapsed_ns": 42_000_000},
     ]
     queue_timing = {"queue_wait": {"state": "admitted", "queued_ns": 600_000, "end_ns": 900_000}}
     drain_timing = {"at_ns": 10_000_000, "finish_ns": 42_500_000}
+    budget_timing = {"state": "admitted", "elapsed_ns": 1_500_000}
 
     async def close_turn(parent, input_tokens, *, directory=workspace, retry=False, provider_tool=False):
         turn = CodingReceipts(journal, str(directory), parent=parent)
@@ -516,7 +519,7 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                     {"instance": "research", "model": "team/chat-model", "outcome": "returned", "status_code": 200,
                      "duration_ns": 42_000_000, "phases": phases, "prepared_context": {"messages": 4},
                      "dispatch_timing": {"resolved_ns": 500_000, "adapter_entered_ns": 1_000_000},
-                     "client_timing": queue_timing, "stream_drain": drain_timing},
+                     "client_timing": queue_timing, "stream_drain": drain_timing, "budget_admission": budget_timing},
                 ],
             })
         if provider_tool:
@@ -590,6 +593,7 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 assert returned["provider_outcome"]["routes"][-1]["phases"] == phases
                 assert returned["provider_outcome"]["routes"][-1]["client_timing"] == queue_timing
                 assert returned["provider_outcome"]["routes"][-1]["stream_drain"] == drain_timing
+                assert returned["provider_outcome"]["routes"][-1]["budget_admission"] == budget_timing
                 assert returned["context_change"] == {"from_request": 2, "state": "unavailable"}
                 older = await client.read_turn_attempts(anchor, limit=1, before=latest["next_before"])
                 [unsent] = older["requests"]
@@ -603,6 +607,12 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 cli = await asyncio.to_thread(read_cli, "turn", "attempts", anchor, "--json", "--limit", "1",
                                               "--socket", str(endpoint), user_home=observer_home)
                 assert cli == latest
+                client.hello["capabilities"].remove(TURN_PROVIDER_BUDGET_ADMISSION)
+                legacy_budget = await client.read_turn_attempts(anchor, limit=1)
+                legacy_route = legacy_budget["requests"][0]["provider_outcome"]["routes"][-1]
+                assert "budget_admission" not in legacy_route and legacy_route["client_timing"] == queue_timing
+                legacy_tools = await client.turn_tools(anchor, attempt=4)
+                assert legacy_tools["provider_outcome"]["routes"][-1] == legacy_route
                 client.hello["capabilities"].remove(TURN_PROVIDER_STREAM_DRAIN)
                 legacy_drain = await client.read_turn_attempts(anchor, limit=1)
                 legacy_route = legacy_drain["requests"][0]["provider_outcome"]["routes"][-1]

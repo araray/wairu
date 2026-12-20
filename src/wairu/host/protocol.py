@@ -25,6 +25,7 @@ TURN_RECEIPT_TIMING = "turn.receipt_timing"
 TURN_RECEIPT_DARWIN = "turn.receipt_darwin"
 TURN_PROVIDER_PHASES = "turn.provider_phases"
 TURN_PROVIDER_CLIENT_TIMING = "turn.provider_client_timing"
+TURN_PROVIDER_BUDGET_ADMISSION = "turn.provider_budget_admission"
 TURN_PROVIDER_STREAM_DRAIN = "turn.provider_stream_drain"
 TURN_CONTEXT_CHANGE = "turn.context_change"
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")

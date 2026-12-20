@@ -609,7 +609,9 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         "state": "observed", "exchanges": [{"exchange": 1, "outcome": "unconfirmed", "status_code": 200}],
         "missing": 0, "limited": False,
     }, "http_transfers": [transfer], "dispatch_timing": {"resolved_ns": 11, "adapter_entered_ns": 23},
-        "phases": [{"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 12}],
+        "phases": [{"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 12},
+                   {"phase": "sdk_entered", "elapsed_ns": 16}],
+        "budget_admission": {"state": "admitted", "elapsed_ns": 3},
         "prepared_context": {"messages": 1},
         "stream_activity": {"chunks": 6, "reasoning_chunks": 3, "text_chunks": 1,
                             "tool_call_chunks": 1, "usage_chunks": 1, "latest_payload": "tool_call"},
@@ -627,7 +629,14 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         [raw] = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=?", (writer.id,)).fetchone()
         core = json.loads(raw)
         assert {"http_transfers", "dispatch_timing", "context_packing", "stream_activity",
-                "client_timing", "stream_drain"}.isdisjoint(core["routes"][0])
+                "client_timing", "stream_drain", "budget_admission"}.isdisjoint(core["routes"][0])
+        [budget] = db.execute("SELECT budget_admission FROM coding_provider_outcomes").fetchone()
+        invalid = json.loads(budget)
+        invalid["routes"][0]["state"] = "denied"
+        db.execute("UPDATE coding_provider_outcomes SET budget_admission=?", (json.dumps(invalid),))
+        checked = provider_outcomes_in(db, writer.id, attempt_sequence=at, step=0)["routes"][0]
+        assert "budget_admission" not in checked and checked["client_timing"] == route["client_timing"]
+        db.execute("UPDATE coding_provider_outcomes SET budget_admission=?", (budget,))
         [drain] = db.execute("SELECT stream_drain FROM coding_provider_outcomes").fetchone()
         invalid = json.loads(drain)
         invalid["routes"][0]["at_ns"] = 7
@@ -680,7 +689,9 @@ async def test_provider_latency_keeps_fallbacks_http_retries_and_gaps_scoped(tmp
                     {"exchange": 2, "headers_after_request_ns": 4 * ms, "body_sample_after_request_ns": 5 * ms},
                 ]}
     second = {"instance": "fallback", "model": "team/chess", "outcome": "returned", "duration_ns": 73 * ms,
-              "phases": [resolved, entering, {"phase": "finished", "elapsed_ns": 73 * ms}],
+              "phases": [resolved, entering, {"phase": "sdk_entered", "elapsed_ns": 9 * ms},
+                         {"phase": "finished", "elapsed_ns": 73 * ms}],
+              "budget_admission": {"state": "admitted", "elapsed_ns": 4 * ms},
               "dispatch_timing": {"resolved_ns": 76 * ms, "adapter_entered_ns": 79 * ms},
               "stream_drain": {"at_ns": 120 * ms, "finish_ns": 149 * ms},
               "http": {"state": "observed", "missing": 0, "limited": False, "exchanges": [
@@ -708,6 +719,9 @@ async def test_provider_latency_keeps_fallbacks_http_retries_and_gaps_scoped(tmp
                                        routes_with_http_observations=2, observed_http_exchanges=3,
                                        http_observation_gaps=1, routes_with_http_limit=1)
     stages = profile["stages"]
+    assert stages["budget_admission"]["p50_ns"] == 4 * ms
+    assert stages["budget_admission"]["measured"] == 1
+    assert stages["budget_admission"]["longest"]["admission"] == "admitted"
     assert stages["adapter_to_stream_drain"]["p50_ns"] == 41 * ms
     assert stages["stream_drain_to_finish"]["p95_ns"] == 29 * ms
     assert stages["stream_drain_to_finish"]["measured"] == 1

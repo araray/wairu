@@ -17,6 +17,7 @@ from wairu.host.protocol import (
     TRANSCRIPT_TEXT_LIMIT,
     TRANSCRIPT_WINDOW_LIMIT,
     TURN_CONTEXT_CHANGE,
+    TURN_PROVIDER_BUDGET_ADMISSION,
     TURN_PROVIDER_CLIENT_TIMING,
     TURN_PROVIDER_PHASES,
     TURN_PROVIDER_STREAM_DRAIN,
@@ -142,7 +143,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "darwin.review.read", "darwin.turn.follow", "darwin.response", "darwin.response.page",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", TURN_RECEIPT_DARWIN,
          "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
-         TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_PROVIDER_STREAM_DRAIN, TURN_CONTEXT_CHANGE,
+         TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_PROVIDER_BUDGET_ADMISSION, TURN_PROVIDER_STREAM_DRAIN,
+         TURN_CONTEXT_CHANGE,
          TURN_TOOL_PROPOSAL_ISSUES,
          TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
          TURN_TOOL_PROPOSAL_SCHEMA_FIELDS,
@@ -329,7 +331,8 @@ class HostService:
             case "turn.tools" | "turn.tools.transport":
                 require_fields(params, ("turn_id",), (
                     "attempt", "include_timing", "include_phases", "include_client_timing", "include_issues", "include_schema_limits",
-                    "include_schema_fields", "include_stream_drain", "include_string_constraints", "include_enum_constraints",
+                    "include_schema_fields", "include_stream_drain", "include_budget_admission",
+                    "include_string_constraints", "include_enum_constraints",
                 ))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 attempt = _number(params["attempt"], "attempt", 1) if "attempt" in params else None
@@ -337,6 +340,7 @@ class HostService:
                 include_phases = _boolean(params.get("include_phases", False), "include_phases")
                 include_client_timing = _boolean(params.get("include_client_timing", False), "include_client_timing")
                 include_stream_drain = _boolean(params.get("include_stream_drain", False), "include_stream_drain")
+                include_budget_admission = _boolean(params.get("include_budget_admission", False), "include_budget_admission")
                 include_issues = _boolean(params.get("include_issues", False), "include_issues")
                 include_schema_limits = _boolean(params.get("include_schema_limits", False), "include_schema_limits")
                 include_schema_fields = _boolean(params.get("include_schema_fields", False), "include_schema_fields")
@@ -362,7 +366,8 @@ class HostService:
                             route.pop("http", None)
                             route.pop("http_transfers", None)
                         trim_provider_timing(route, include_phases=include_phases, include_client_timing=include_client_timing,
-                                             include_stream_drain=include_stream_drain)
+                                             include_stream_drain=include_stream_drain,
+                                             include_budget_admission=include_budget_admission)
                 return self._open_view("turn tools", view)
             case "turn.tools.page":
                 require_fields(params, ("snapshot_id", "offset"))
@@ -373,7 +378,7 @@ class HostService:
 
                 require_fields(params, ("turn_id",), (
                     "anchor_turn_id", "before", "limit", "include_timing", "include_phases", "include_context_change",
-                    "include_client_timing", "include_stream_drain",
+                    "include_client_timing", "include_stream_drain", "include_budget_admission",
                 ))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 limit = _number(params.get("limit", 12), "limit", 1, 50)
@@ -382,6 +387,7 @@ class HostService:
                 include_phases = _boolean(params.get("include_phases", False), "include_phases")
                 include_client_timing = _boolean(params.get("include_client_timing", False), "include_client_timing")
                 include_stream_drain = _boolean(params.get("include_stream_drain", False), "include_stream_drain")
+                include_budget_admission = _boolean(params.get("include_budget_admission", False), "include_budget_admission")
                 include_context_change = _boolean(params.get("include_context_change", False), "include_context_change")
                 parent = None
                 if "anchor_turn_id" in params:
@@ -395,7 +401,7 @@ class HostService:
                     self.journal, self.workspace, turn, parent=parent, limit=limit, before=before,
                     include_timing=include_timing, include_phases=include_phases,
                     include_context_change=include_context_change, include_client_timing=include_client_timing,
-                    include_stream_drain=include_stream_drain,
+                    include_stream_drain=include_stream_drain, include_budget_admission=include_budget_admission,
                 ))
             case "turn.attempts.page":
                 require_fields(params, ("snapshot_id", "offset"))
@@ -1052,6 +1058,7 @@ class HostService:
             case "swarm.usage":
                 require_fields(params, ("batch_id",), (
                     "member", "generation", "details", "include_phases", "include_client_timing", "include_stream_drain",
+                    "include_budget_admission",
                 ))
                 batch = _stream_id(params["batch_id"], "batch_id")
                 self._scope("swarm", batch)
@@ -1061,13 +1068,15 @@ class HostService:
                 include_phases = _boolean(params.get("include_phases", False), "include_phases")
                 include_client_timing = _boolean(params.get("include_client_timing", False), "include_client_timing")
                 include_stream_drain = _boolean(params.get("include_stream_drain", False), "include_stream_drain")
+                include_budget_admission = _boolean(params.get("include_budget_admission", False), "include_budget_admission")
                 report = read_swarm_usage(
                     self.journal, self.workspace, batch, member=member, generation=generation, details=details,
                 )
                 for request in report.get("provider_requests", ()):
                     for route in request["routes"]:
                         trim_provider_timing(route, include_phases=include_phases, include_client_timing=include_client_timing,
-                                             include_stream_drain=include_stream_drain)
+                                             include_stream_drain=include_stream_drain,
+                                             include_budget_admission=include_budget_admission)
                 return self._open_view("swarm usage", report)
             case "swarm.usage.page":
                 require_fields(params, ("snapshot_id", "offset"))

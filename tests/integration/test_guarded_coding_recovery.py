@@ -299,8 +299,12 @@ def test_structured_repair_is_charged_to_the_same_guarded_turn(tmp_path, use_poo
 
 
 def test_jsonl_projects_live_guarded_text_and_replays_the_committed_turn(tmp_path):
+    from llmcore.routing.observations import AttemptObservation
+
     from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.recorded_provider import read_turn_attempts
     from wairu.sessions.swarm_scheduling import RouteScheduler
+    from wairu.sessions.trace import inspect_trace
 
     release = threading.Event()
     with guarded_coding(tmp_path, "deepseek", "deepseek-chat", preview_release=release) as harness:
@@ -327,7 +331,9 @@ print_cmd._create_llmcore = noisy
 main()
 """
         exe = [*harness.exe[:2], entry, *harness.exe[3:]]
-        command = [*exe, *args, "--record-turn", "--budget", budget, "-p", "Set the fixture answer to one."]
+        trace = tmp_path / "guarded.jsonl"
+        command = [*exe, *args, "--record-turn", "--budget", budget, "--trace-file", str(trace),
+                   "-p", "Set the fixture answer to one."]
         with peer.claim():
             scheduler.start_generation(peer.id, 1)
             member = scheduler.bind(peer.id, 1, 1, time.time() + 30)
@@ -373,6 +379,14 @@ main()
         assert terminal["exit_code"] == 0 and terminal["replayed"] is False
         turn = terminal["turn_id"]
         saved = {event["seq"]: event for event in journal.replay(str(tmp_path), "coding", turn)}
+        if hasattr(AttemptObservation, "budget_admission_ns"):
+            attempts = read_turn_attempts(journal, str(tmp_path), turn, include_headless=True)["requests"]
+            timings = [request["provider_outcome"]["routes"][0]["budget_admission"] for request in attempts]
+            trace_admissions = [attempt["budget_admission_ns"] for attempt in inspect_trace(trace)["provider_attempts"]]
+            assert len(timings) == 2 and all(timing["state"] == "admitted" for timing in timings)
+            assert [timing["elapsed_ns"] for timing in timings] == trace_admissions
+            assert any(frame.get("budget_admission") == timings[0] for frame in frames)
+            assert all("budget_admission" not in frame for frame in frames if frame.get("activity") == "waiting_for_route")
         [proposed] = [frame for frame in frames if frame["type"] == "tool.proposed"]
         [settled] = [frame for frame in frames if frame["type"] == "tool.settled"]
         assert proposed["call_id"] == settled["call_id"] == "edit"
@@ -1390,7 +1404,8 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider
                 basic = await client.turn_tools(turn["id"], attempt=original)
                 [basic_route] = basic["provider_outcome"]["routes"]
                 assert basic_route == {key: value for key, value in legacy_route.items()
-                                       if key not in {"phases", "dispatch_timing", "context_packing", "client_timing"}}
+                                       if key not in {"phases", "dispatch_timing", "context_packing",
+                                                      "client_timing", "budget_admission"}}
 
         asyncio.run(inspect_rejected())
 

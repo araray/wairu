@@ -11,6 +11,7 @@ _STAGES = {
     "adapter_to_finish": ("Adapter entry to route finish", "observed_routes"),
     "route_queue_to_admission": ("Observed route wait to slot grant", "observed_routes"),
     "route_queue_to_exit": ("Observed route wait to exit before grant", "observed_routes"),
+    "budget_admission": ("Shared budget admission", "observed_routes"),
     "adapter_to_first_payload": ("Adapter entry to first observed model payload", "observed_routes"),
     "adapter_to_stream_drain": ("Adapter entry to verified stream drain", "observed_routes"),
     "stream_drain_to_finish": ("Verified stream drain to route observation end", "observed_routes"),
@@ -21,10 +22,11 @@ _STAGES = {
 }
 _OPTIONAL_STAGES = {
     "route_queue_to_admission", "route_queue_to_exit", "adapter_to_first_payload",
-    "adapter_to_stream_drain", "stream_drain_to_finish",
+    "adapter_to_stream_drain", "stream_drain_to_finish", "budget_admission",
 }
 _COORDINATION_TEXT_STAGES = (
-    "route_queue_to_admission", "route_queue_to_exit", "http_to_headers", "adapter_to_first_payload", "adapter_to_finish",
+    "route_queue_to_admission", "route_queue_to_exit", "budget_admission",
+    "http_to_headers", "adapter_to_first_payload", "adapter_to_finish",
     "adapter_to_stream_drain", "stream_drain_to_finish",
 )
 
@@ -91,6 +93,10 @@ class _LatencyProfile:
             if "end_ns" in wait:
                 name = "route_queue_to_admission" if wait["state"] == "admitted" else "route_queue_to_exit"
                 samples[name].append({**coordinate, "elapsed_ns": wait["end_ns"] - wait["queued_ns"]})
+        if budget := route.get("budget_admission"):
+            samples["budget_admission"].append({
+                **coordinate, "elapsed_ns": budget["elapsed_ns"], "admission": budget["state"],
+            })
         if payload := client.get("first_payload"):
             samples["adapter_to_first_payload"].append({
                 **coordinate, "elapsed_ns": payload["at_ns"] - timing["adapter_entered_ns"],

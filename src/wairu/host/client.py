@@ -30,6 +30,7 @@ from wairu.host.protocol import (
     TRANSCRIPT_TEXT_LIMIT,
     TRANSCRIPT_WINDOW_LIMIT,
     TURN_CONTEXT_CHANGE,
+    TURN_PROVIDER_BUDGET_ADMISSION,
     TURN_PROVIDER_CLIENT_TIMING,
     TURN_PROVIDER_PHASES,
     TURN_PROVIDER_STREAM_DRAIN,
@@ -706,6 +707,8 @@ class HostClient:
             scope["include_phases"] = True
         if TURN_PROVIDER_CLIENT_TIMING in capabilities:
             scope["include_client_timing"] = True
+        if TURN_PROVIDER_BUDGET_ADMISSION in capabilities:
+            scope["include_budget_admission"] = True
         if TURN_PROVIDER_STREAM_DRAIN in capabilities:
             scope["include_stream_drain"] = True
         if TURN_TOOL_PROPOSAL_ISSUES in capabilities:
@@ -760,6 +763,8 @@ class HostClient:
             scope["include_phases"] = True
         if TURN_PROVIDER_CLIENT_TIMING in self.hello["capabilities"]:
             scope["include_client_timing"] = True
+        if TURN_PROVIDER_BUDGET_ADMISSION in self.hello["capabilities"]:
+            scope["include_budget_admission"] = True
         if TURN_PROVIDER_STREAM_DRAIN in self.hello["capabilities"]:
             scope["include_stream_drain"] = True
         if TURN_CONTEXT_CHANGE in self.hello["capabilities"]:
@@ -1595,6 +1600,8 @@ class HostClient:
             scope["include_phases"] = True
         if details and TURN_PROVIDER_CLIENT_TIMING in self.hello["capabilities"]:
             scope["include_client_timing"] = True
+        if details and TURN_PROVIDER_BUDGET_ADMISSION in self.hello["capabilities"]:
+            scope["include_budget_admission"] = True
         if details and TURN_PROVIDER_STREAM_DRAIN in self.hello["capabilities"]:
             scope["include_stream_drain"] = True
         report = await self._read_view("swarm.usage", "swarm.usage.page", batch_id=batch, details=details, **scope)

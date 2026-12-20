@@ -52,13 +52,14 @@ _PREFLIGHT = ("required_input_tokens", "available_input_tokens")
 _PREFLIGHT_SOURCE = "required_context_source"
 _PREFLIGHT_SOURCE_V2 = "required_context_source_v2"
 NATIVE_INPUT_PHASE = "native_input_prepared"
+BUDGET_ADMISSION_PHASES = {"sdk_entered": "admitted", "budget_denied": "denied"}
 _NAMES = {
     "provider_request": "request_id", "provider_attempt": "attempt_id",
     "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
     **{name: name for name in (
         "phase", "streaming", "dropped_before", "reservation_id", "status_code", "status_source", "outcome",
         *_LABELS, _PREFLIGHT_SOURCE,
-        *_COUNTS, *_PREFLIGHT, _DESTINATION, "http_observation",
+        *_COUNTS, *_PREFLIGHT, _DESTINATION, "http_observation", "budget_admission_ns",
     )},
 }
 
@@ -156,6 +157,11 @@ def _validate_provider_fields(row):
         row["phase"] not in {"sdk_returned", "finished"} or row["reasoning_tokens"] > row.get("completion_tokens", -1)
     ):
         raise ValueError("Provider reasoning tokens require a measured completion")
+    if "budget_admission_ns" in row and (
+        row["phase"] not in BUDGET_ADMISSION_PHASES or row.get("reservation_id") is None
+        or not _integer(row["budget_admission_ns"]) or row["budget_admission_ns"] > row["observed_ns"]
+    ):
+        raise ValueError("Invalid guarded budget admission timing")
     if row["phase"] == NATIVE_INPUT_PHASE:
         if not valid_native_input(row.get("native_input")):
             raise ValueError("Invalid native input estimate")
@@ -277,7 +283,7 @@ class ProviderProjection:
         if "reservation_id" in event and "reservation_id" in item and event["reservation_id"] != item["reservation_id"]:
             raise ValueError("Inconsistent provider reservation")
         for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code",
-                    "status_source", _DESTINATION, "http_observation", "transport_failure"):
+                    "status_source", _DESTINATION, "http_observation", "transport_failure", "budget_admission_ns"):
             if key in event:
                 item[key] = event[key]
         participant = scope.get("participant")
