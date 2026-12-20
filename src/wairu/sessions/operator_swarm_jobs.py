@@ -19,7 +19,7 @@ from wairu.sessions.process_jobs import JobError, job_command_digest
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_follow_up import bind_operator_follow, follow_arguments
 from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_retry import coordinator_available, select_retry_members
+from wairu.sessions.swarm_retry import coordinator_available, select_retry_members, unknown_retry_selection
 from wairu.sessions.swarm_routes import (
     MemberRoute,
     WorkerRoute,
@@ -169,7 +169,7 @@ def owned_operator_manifest(jobs, batch, *, opening=None):
 
 
 def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, *, config_path, cursor=None,
-                      credential_session=None, fresh_members=()):
+                      credential_session=None, fresh_members=(), retry_unknown_members=None):
     """Queue recovery of an owned operator batch from one reviewed roster."""
     from wairu.plugins.swarm import GENERATION_SECONDS
 
@@ -179,11 +179,13 @@ def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, 
     roster = read_swarm(journal, workspace, batch)
     if cursor is None:
         cursor = roster["through_seq"]
+    resend = unknown_retry_selection(members, retry_unknown, retry_unknown_members)
     argv = [*_swarm_argv(config_path, "resume"), batch, f"--generation={generation}", f"--at={cursor}"]
     argv.extend(f"--member={member}" for member in sorted(members))
     argv.extend(f"--restart-member={member}" for member in sorted(fresh_members))
     if retry_unknown:
         argv.append("--retry-unknown")
+    argv.extend(f"--retry-unknown-member={member}" for member in sorted(resend))
     label = f"Retry swarm {batch} from generation {generation}"
     seconds = GENERATION_SECONDS + 120
     job_id = contract_digest({"workspace": workspace, "owner": jobs.owner, "swarm_retry": request})[:32]
@@ -198,7 +200,8 @@ def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, 
         raise ValueError("Stale swarm cursor or generation. Inspect the current roster before retrying.")
     if not coordinator_available(journal, workspace, batch):
         raise ValueError("This swarm still has an active coordinator")
-    selected = select_retry_members(roster, members, retry_unknown, fresh_members=fresh_members)
+    selected = select_retry_members(roster, members, retry_unknown,
+                                    fresh_members=fresh_members, retry_unknown_members=resend)
     if fresh_members and (not roster.get("worker_checkpoint") or set(fresh_members) - set(members)):
         raise ValueError("A fresh restart requires selected workers with buffered checkpoints.")
     if any(member["ordinal"] in fresh_members and member.get("worktree") for member in selected):

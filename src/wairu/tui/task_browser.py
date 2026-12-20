@@ -974,9 +974,10 @@ class TaskBrowser(Stack):
         self.worker = position
         self.title.set_text("Retry unconfirmed worker" if len(targets) == 1 else "Retry selected workers")
         ordinals = ", ".join(str(target.ordinal) for target in targets)
+        unconfirmed = ", ".join(str(target.ordinal) for target in targets if target.unknown)
         details = "\n\n".join(self.nodes[f"{target.batch}/{target.ordinal}"]["detail"] for target in targets)
         self._show_detail(
-            "An earlier request may have reached the provider.\nRetrying can incur another charge.\n\n"
+            f"Unconfirmed requests · workers {unconfirmed}\nRetrying can incur another charge.\n\n"
             f"Selected {ordinals} · generation {targets[0].generation}\nRoster cursor {targets[0].cursor}\n\n{details}",
         )
         self.hint.set_text("Enter requests this retry · Esc returns to roster")

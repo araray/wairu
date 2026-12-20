@@ -337,20 +337,26 @@ class ConversationTasks:
                for item in targets):
             raise ValueError("Review all retry workers at the same roster cursor and generation")
         members = [item.ordinal for item in targets]
-        unknown = any(item.unknown for item in targets)
+        unconfirmed = [item.ordinal for item in targets if item.unknown]
         if self.owns_background_swarm(target.batch):
-            return self.retry_background_swarm(target.batch, target.generation, target.cursor, members, unknown, request_id)
+            scoped = unconfirmed if 0 < len(unconfirmed) < len(members) else None
+            return self.retry_background_swarm(
+                target.batch, target.generation, target.cursor, members, bool(unconfirmed) and scoped is None, request_id,
+                retry_unknown_members=scoped,
+            )
         if not self._swarms(target.batch):
             raise ValueError("No matching swarm in this conversation")
         return request_retry(
             self.journal, self.workspace, self.parent, target.batch, target.generation, target.cursor,
-            members, unknown, request_id,
+            members, bool(unconfirmed), request_id,
         )
 
-    def retry_background_swarm(self, batch, generation, cursor, members, retry_unknown, request_id):
+    def retry_background_swarm(self, batch, generation, cursor, members, retry_unknown, request_id, *,
+                               retry_unknown_members=None):
         return queue_swarm_retry(
             self.jobs, batch, generation, members, retry_unknown, request_id,
             config_path=self.config_path, cursor=cursor, credential_session=self.credential_session,
+            retry_unknown_members=retry_unknown_members,
         )
 
     async def settle_background_swarm(self, batch, generation, cursor):

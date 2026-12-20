@@ -60,6 +60,7 @@ from wairu.sessions.swarm_peer_authority import (
 )
 from wairu.sessions.swarm_recovery_view import parse_swarm_recovery_members
 from wairu.sessions.swarm_reads import READ_PAGE_SIZE, WORKER_READ_PAGE, WORKER_READ_SCHEMA
+from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_tree import SCHEMA as SWARM_TREE_SCHEMA
 from wairu.sessions.swarm_usage import format_swarm_usage, parse_swarm_usage_args, read_swarm_usage
 from wairu.sessions.swarm_view import (
@@ -344,7 +345,9 @@ class SwarmInspector(AgentTaskActionService):
             commands.append("GEN MEMBER TEXT")
         if view.get("steering") and self._permits(_WITHDRAW):
             commands.append("/withdraw GEN MEMBER SEQUENCE")
-        if self.background_tasks is not None or not view.get("steering"):
+        if self.background_tasks is not None:
+            retry += " [--retry-unknown | --retry-unknown-member N]"
+        elif not view.get("steering"):
             retry += " [--retry-unknown]"
         commands.extend(
             command for method, command in (
@@ -436,14 +439,21 @@ class SwarmInspector(AgentTaskActionService):
             return
         if parts[:1] == ["/retry"]:
             tokens = draft.split()[1:]
-            unknown = tokens[-1:] == ["--retry-unknown"]
-            if unknown:
-                tokens.pop()
-            if len(tokens) < 3 or not all(p.isascii() and p.isdecimal() and len(p) <= 19 for p in tokens):
+            boundary = next((n for n, token in enumerate(tokens) if token.startswith("--")), len(tokens))
+            numbers, flags = tokens[:boundary], tokens[boundary:]
+            if (len(numbers) < 3 or not all(p.isascii() and p.isdecimal() and len(p) <= 19 for p in numbers)
+                    or any(p.startswith("--") and p not in {"--retry-unknown", "--retry-unknown-member"} for p in flags)):
                 self._reject(done, "Enter /retry GEN CURSOR MEMBER … [--retry-unknown]")
                 return
-            generation, cursor, *members = map(int, tokens)
-            self._enqueue_retry(generation, cursor, members, unknown, done)
+            generation, cursor = map(int, numbers[:2])
+            positions = [value for member in numbers[2:] for value in ("--member", member)]
+            try:
+                options = parse_retry_options([*positions, *flags], allow_unknown_members=self.background_tasks is not None)
+            except ValueError as exc:
+                self._reject(done, str(exc))
+                return
+            self._enqueue_retry(generation, cursor, options["members"], options.get("retry_unknown", False), done,
+                                retry_unknown_members=options.get("retry_unknown_members"))
             return
         if parts[:1] == ["/address"]:
             if len(parts) != 2:
@@ -648,6 +658,7 @@ class SwarmInspector(AgentTaskActionService):
             return await asyncio.to_thread(
                 self.background_tasks.retry_background_swarm, self.batch, params["generation"], params["at"],
                 params["members"], params["retry_unknown"], params["request_id"],
+                **({"retry_unknown_members": params["retry_unknown_members"]} if "retry_unknown_members" in params else {}),
             )
         if self.owner is not None and method == "swarm.steer.member":
             return await self.owner.steer_roster_member(
@@ -1564,18 +1575,22 @@ class SwarmInspector(AgentTaskActionService):
         targets, fresh = self._retry_selection(node)
         generation, cursor = self.last_roster["generation"], self.last_roster["through_seq"]
         members = [ordinal for ordinal, _ in targets]
-        unconfirmed = any(unknown for _, unknown in targets)
+        unconfirmed = [ordinal for ordinal, unknown in targets if unknown]
         if self.stage_retry is not None:
-            asyncio.get_running_loop().call_soon(self.stage_retry, self, generation, cursor, members, unconfirmed, fresh)
+            asyncio.get_running_loop().call_soon(self.stage_retry, self, generation, cursor, members, bool(unconfirmed), fresh)
         elif unconfirmed:
             numbers = " ".join(map(str, members))
-            self._stage_worker_message(f"/retry {generation} {cursor} {numbers} --retry-unknown",
-                                       "Worker outcome unconfirmed · Enter authorizes retry")
+            options = "--retry-unknown"
+            hint = "Worker outcome unconfirmed · Enter authorizes retry"
+            if self.background_tasks is not None and len(unconfirmed) < len(members):
+                options = " ".join(f"--retry-unknown-member {ordinal}" for ordinal in unconfirmed)
+                hint = "Enter authorizes resend for workers " + ", ".join(map(str, unconfirmed))
+            self._stage_worker_message(f"/retry {generation} {cursor} {numbers} {options}", hint)
         else:
             self._enqueue_retry(generation, cursor, members, False)
         return CommandResult.pending()
 
-    def _enqueue_retry(self, generation, cursor, members, unknown, done=None):
+    def _enqueue_retry(self, generation, cursor, members, unknown, done=None, *, retry_unknown_members=None):
         if self.batch in self.pending or self.retry_job is not None:
             if done:
                 done(False, "Another batch request is being sent")
@@ -1585,6 +1600,7 @@ class SwarmInspector(AgentTaskActionService):
                 receipt = await self._action("swarm.retry", {
                     "batch_id": self.batch, "generation": generation, "at": cursor,
                     "members": members, "retry_unknown": unknown,
+                    **({"retry_unknown_members": retry_unknown_members} if retry_unknown_members is not None else {}),
                 })
                 if job := receipt.get("job_id"):
                     self.retry_job = job

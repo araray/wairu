@@ -48,10 +48,12 @@ WORKER_OPENING_OVER_BUDGET = "context_opening_over_budget"
 MIXED_CHECKPOINT_RESUME = 2
 
 
-def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_restart_members: bool = False) -> dict:
+def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_restart_members: bool = False,
+                        allow_unknown_members: bool = False) -> dict:
     options = {}
     members = []
     restart_members = []
+    retry_unknown_members = []
     numbers = {"--generation": "generation"}
     if allow_cursor:
         numbers["--at"] = "reviewed_at"
@@ -62,6 +64,7 @@ def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_
         elif flag == "--restart" and "restart" not in options:
             options["restart"] = True
         elif (flag == "--member" or (flag == "--restart-member" and allow_restart_members)
+              or (flag == "--retry-unknown-member" and allow_unknown_members)
               or (flag in numbers and numbers[flag] not in options)):
             value = next(it, "")
             if not value.isascii() or not value.isdecimal() or len(value) > 19 or int(value) < 1:
@@ -70,6 +73,8 @@ def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_
                 members.append(int(value))
             elif flag == "--restart-member":
                 restart_members.append(int(value))
+            elif flag == "--retry-unknown-member":
+                retry_unknown_members.append(int(value))
             else:
                 options[numbers[flag]] = int(value)
         else:
@@ -79,6 +84,9 @@ def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_
     if restart_members:
         fresh_worker_selection(members, options.get("restart", False), restart_members)
         options["restart_members"] = restart_members
+    if retry_unknown_members:
+        unknown_retry_selection(members, options.get("retry_unknown", False), retry_unknown_members)
+        options["retry_unknown_members"] = retry_unknown_members
     if "reviewed_at" in options and not (members and "generation" in options):
         raise ValueError("Use --at with the reviewed --generation and at least one --member.")
     return options
@@ -123,14 +131,16 @@ def member_can_retry_unknown(admission, member):
     return admission.get("retry_unknown") is True or member in admission.get("retry_unknown_members", ())
 
 
-def swarm_recovery_command(operation, batch, generation, cursor, members, fresh, retry_unknown):
+def swarm_recovery_command(operation, batch, generation, cursor, members, fresh, retry_unknown, *, retry_unknown_members=()):
     command = f"{operation} {batch} --generation {generation} --at {cursor}"
     command += "".join(f" --member {ordinal}" for ordinal in members)
     if fresh:
         command += " --restart" if len(fresh) == len(members) else "".join(
             f" --restart-member {ordinal}" for ordinal in fresh
         )
-    return command + (" --retry-unknown" if retry_unknown else "")
+    if retry_unknown:
+        return command + " --retry-unknown"
+    return command + "".join(f" --retry-unknown-member {ordinal}" for ordinal in retry_unknown_members)
 
 
 def resumed_fresh_members(body, checkpoint_version) -> set[int]:

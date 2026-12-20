@@ -487,11 +487,12 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
                 })
 
-        def command_for(ordinals, fresh, unknown):
+        def command_for(ordinals, fresh, unknown, *, retry_unknown_members=()):
             if headless_parent and not resume_after_parent_result:
                 selection = swarm_recovery_command("", batch, generation, cursor, ordinals, fresh, unknown).strip()
                 return f"{operation} {shlex.quote(selection)}"
-            return swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown)
+            return swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown,
+                                          retry_unknown_members=retry_unknown_members)
 
         for action, unknown in (("resume", False), ("resume", True), ("restart", False), ("restart", True)):
             matches = [worker for worker in workers if worker["action"] == action and (
@@ -507,7 +508,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 fresh = ordinals if action == "restart" else []
                 choices.append({"action": action, "members": ordinals, "retry_unknown": unknown,
                                 "command": command_for(ordinals, fresh, unknown)})
-        if operation == "wairu swarm resume" and submission == "operator" and not parent_turn:
+        if operation in {"wairu swarm resume", "/swarm retry"} and submission == "operator" and not parent_turn:
             ready = [w["ordinal"] for w in workers if w["action"] == "resume" and not w["retry_unknown"]]
             uncertain = [w["ordinal"] for w in workers if w["action"] == "resume" and w["retry_unknown"]]
             if ready and uncertain:
@@ -515,9 +516,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 choices.append({
                     "action": "resume", "members": ordinals, "retry_unknown": True,
                     "retry_unknown_members": uncertain,
-                    "command": command_for(ordinals, [], False) + "".join(
-                        f" --retry-unknown-member {ordinal}" for ordinal in uncertain
-                    ),
+                    "command": command_for(ordinals, [], False, retry_unknown_members=uncertain),
                 })
         for worker in workers:
             if worker.get("replay_changes") and worker["action"] == "restart":

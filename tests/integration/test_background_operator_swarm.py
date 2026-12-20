@@ -2661,6 +2661,116 @@ main()
         assert len(script.requests) == 3 and not script.failures
 
 
+@pytest.mark.parametrize("surface", ["tasks", "roster", "classic"])
+def test_background_mixed_retry_keeps_resend_permission_on_one_worker(tmp_path, monkeypatch, surface):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+    from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+
+    if surface != "classic":
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+
+    class Reviews(Script):
+        def answer(self, body):
+            return "Saved review. GOAL_COMPLETE"
+
+    host = """
+import asyncio
+import os
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+saved = RecordedWorkerTurn.add
+async def cut(self, kind, key, **body):
+    await saved(self, kind, key, **body)
+    if self.worker.member == 1 and kind == 'turn.closed':
+        Path('saved-worker').touch()
+        await asyncio.Event().wait()
+    if self.worker.member == 2 and kind == 'attempt.started':
+        while not Path('saved-worker').exists():
+            await asyncio.sleep(.05)
+        os._exit(76)
+
+RecordedWorkerTurn.add = cut
+main()
+"""
+    with replacement.serve(script := Reviews()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.chdir(tmp_path)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write("\n[wairu.subagents]\nmax_parallel=2\n")
+        workspace = str(tmp_path.resolve())
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        jobs = ProcessJobs(journal, workspace, "owner")
+        manifest = tmp_path / "mixed.json"
+        manifest.write_text(json.dumps({
+            "description": "Mixed retry", "prompt_template": "Review {{item}}",
+            "items": ["saved worker", "interrupted worker"], "model": f"deepseek:{replacement.MODEL}",
+        }))
+        request = uuid4().hex
+        submission = OperatorSubmission.bind(workspace, request, read_submission(manifest), None)
+        batch = submission.batch
+        initial = jobs.start([
+            sys.executable, "-P", "-c", host, *flags[:2], "swarm", "run", "--manifest", str(manifest),
+            "--request-id", request, "--expected-submission", submission.sha256,
+        ], swarm_review={"batch": batch, "sha256": submission.sha256})["job_id"]
+        assert not asyncio.run(_wait_for_fixture_job(jobs, initial))["timed_out"]
+        assert jobs.inspect(initial)["returncode"] == 76 and len(script.requests) == 1
+        before = read_swarm(journal, workspace, batch)
+        recovery = read_swarm_recovery(journal, workspace, batch, conversation="owner")
+        [mixed] = [choice for choice in recovery["choices"] if choice.get("retry_unknown_members")]
+        assert mixed["command"].startswith("/swarm retry ")
+        assert mixed["members"] == [1, 2] and mixed["retry_unknown_members"] == [2]
+        with pytest.raises(ValueError, match="Ineligible swarm members"):
+            retry_operator_swarm(mixed["command"].split(maxsplit=2)[2].replace("--retry-unknown-member 2", "--retry-unknown-member 1"),
+                                 owner="owner", config_path=profile)
+        assert len(jobs.list()) == len(script.requests) == 1
+
+        if surface == "classic":
+            retry_operator_swarm(mixed["command"].split(maxsplit=2)[2], owner="owner", config_path=profile)
+        else:
+            command = [str(entry), *flags[:2], "run", "--engine", "lite", "--session", "owner",
+                       "--record-turns", "--tui-backend", "avui"]
+            with Peer(command, env, tmp_path, 65, tmp_path / "scoped-retry.log") as peer:
+                peer.terminal(b"Enter sends")
+                if surface == "tasks":
+                    peer.send(b"/tasks\r")
+                    peer.terminal(b"Esc chat")
+                    peer.send(b"\r")
+                    peer.terminal(b"t retry")
+                else:
+                    peer.send(f"/swarm watch {batch}\r".encode())
+                    peer.terminal(b"r Retry workers")
+                peer.send(b"\x1b[B \x1b[B " + (b"t" if surface == "tasks" else b"r"))
+                peer.terminal("Unconfirmed requests · workers 2".encode() if surface == "tasks" else b"--retry-unknown-member 2")
+                assert len(script.requests) == len(jobs.list()) == 1
+                peer.send(b"\r")
+                peer.terminal(b"Background retry queued")
+
+        [retry] = [row["id"] for row in jobs.list() if row["id"] != initial]
+        assert not asyncio.run(_wait_for_fixture_job(jobs, retry))["timed_out"]
+        assert jobs.inspect(retry)["returncode"] == 0, jobs.read(retry, "stderr", 0, 4096)
+        final = read_swarm(journal, workspace, batch)
+        assert final["state"] == "completed" and final["generation"] == 2
+        assert [member["agent_id"] for member in final["members"]] == [member["agent_id"] for member in before["members"]]
+        [admission] = [row["body"] for row in journal.replay(workspace, "swarm", batch) if row["kind"] == "batch.resumed"]
+        assert admission["ordinals"] == [1, 2]
+        assert admission["retry_unknown"] is False and admission["retry_unknown_members"] == [2]
+        assert len(script.requests) == 2 and not script.failures
+        assert "interrupted worker" in script.requests[-1]["body"]["messages"][-1]["content"]
+
+
 @pytest.mark.parametrize(
     "backend", ["classic", "avui", "avui-publication", "native-tool", "native-cut-before-commit", "native-cut"],
 )

@@ -3052,8 +3052,9 @@ To recover unfinished background reviewers, open the swarm in `/tasks`.
 Press `t` on one eligible worker, or press Space on each worker you want to
 mark before pressing `t`. If any marked worker has an uncertain provider
 outcome, Enter confirms the reviewed selection. Wairu queues one job using
-each selected worker's saved history, route and budget. Other workers keep
-their results.
+each selected worker's saved history, route and budget. A mixed selection
+names the unconfirmed workers and grants resend permission to those workers
+only. Other workers keep their results.
 In `/swarm watch BATCH`, press `r` on an eligible worker in your background
 batch, or mark several with Space first. For an unconfirmed outcome, the
 roster fills in the exact retry command and waits for Enter before queuing it.
@@ -3072,6 +3073,8 @@ In either terminal, select one or more unfinished members by ordinal.
 Copy the generation and cursor from `/swarm recovery BATCH_ID` so Wairu can
 refuse a stale selection before queuing it. Add `--retry-unknown` to authorize
 another attempt when the previous request may have reached the provider.
+For mixed recovery, repeat `--member` for the entire selection and use
+`--retry-unknown-member N` only for each worker whose request may be resent.
 With buffered checkpoints, `--restart-member N` starts a fresh session for
 that selected read-only worker while the others resume their saved sessions.
 
