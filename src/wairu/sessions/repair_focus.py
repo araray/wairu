@@ -23,6 +23,22 @@ def focus_tools(focus):
     return {_READ, _CHECK, focus["editor"]}
 
 
+def focused_correction_source(turn, step):
+    from wairu.sessions.required_check import focused_correction_editor
+
+    if not focused_correction_editor(turn, step):
+        return None
+    path = turn.opened["headless_repair_focus"]["path"]
+    target = Path(turn.workspace) / path
+    # The correction is only available if the early check followed this
+    # edit and no later effects superseded the failed candidate.
+    source = None
+    for image, sequence, _ in native_edit_images(turn, through_step=step - 1):
+        if Path(image["path"]) == target and image["before"] != image["after"]:
+            source = {"path": path, "revision": image["after"], "edit_result_sequence": sequence}
+    return source
+
+
 def valid_repair_focus(focus):
     from wairu.sessions.repair_callers import valid_caller_revisions
 

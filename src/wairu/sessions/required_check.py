@@ -181,7 +181,8 @@ RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "chec
                          "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance",
                          "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached",
                          "observe_required_check_edits", "local_verifier_fallback", "python_verifier_sites",
-                         "pytest_verifier_cases", "repair_verify_after_edit", "repair_edit_check_limit")
+                         "pytest_verifier_cases", "repair_verify_after_edit", "repair_edit_check_limit",
+                         "repair_reserve_correction")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
@@ -945,6 +946,21 @@ def check_follows_tool_stall(turn, step: int | None) -> bool:
     )
 
 
+def focused_correction_editor(turn, step: int) -> str | None:
+    if (turn.opened.get("repair_reserve_correction") is not True
+            or step != turn.ordinary_tool_round_limit - 1):
+        return None
+    report = required_check_report(turn, pending=True)
+    if report is None or report.get("step") not in turn.checkpoints:
+        return None
+    retryable = report["status"] in {"failed", "inconsistent"} or (
+        report["status"] == "timed_out" and turn.opened.get("required_check_evidence") in _TIMEOUT_RECHECK_POLICIES
+    )
+    if retryable and not _later_effect(turn, report["result_sequence"]):
+        return turn.opened["headless_repair_focus"]["editor"]
+    return None
+
+
 def checkpoint_repair_prompt(turn, step: int) -> str | None:
     if step >= turn.ordinary_tool_round_limit:
         return None
@@ -979,6 +995,15 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
         outcome = "timed out" if timed_out_now else "failed"
         failure = (f"The required check {outcome} on the current candidate. "
                    "Use the saved output and native tools to make a repair before running it again. ")
+    if editor := focused_correction_editor(turn, step):
+        return (
+            f"{failure}One ordinary tool round remains, reserved for {editor} on the admitted file. "
+            "The opening reads are complete and the checkpoint observed the previous edit on disk. "
+            "When an earlier source page says superseded_by_applied_edit, the live revision matches your successful edit. "
+            "Use the successful edit's replacement text as the matching source for your correction. "
+            "Apply a change that addresses the new verifier result and preserves the original requirements. "
+            "The next tool round can only run the exact verifier. If the evidence is insufficient, report the failed check."
+        )
     return (
         f"{failure}{budget} before the reserved verification round, which can only run the exact check. "
         "If the available evidence identifies a repair, apply it now. "

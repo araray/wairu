@@ -3923,6 +3923,7 @@ class ToolDispatcher:
             check_still_needs_repair,
             check_summary_guidance,
             checkpoint_repair_prompt,
+            focused_correction_editor,
             readiness_guidance,
             reserved_round_notice,
             required_check_report,
@@ -4998,6 +4999,8 @@ class ToolDispatcher:
                 )
                 withdrawn = peers.tool_names - current
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name not in withdrawn] or None
+            if llmcore_tools and receipts and (editor := focused_correction_editor(receipts, _round)):
+                llmcore_tools = [tool for tool in llmcore_tools if tool.name == editor] or None
             repair_catalog = None
             if select_argument_repair_tool and llmcore_tools and not verifier_round:
                 # Rebuild the one-request catalog from the settled rejection on replay.
@@ -6771,6 +6774,7 @@ class ToolDispatcher:
             )
             from wairu.sessions.live_native_sources import LiveNativeSources, live_grep_enabled, live_native_source_limits
             from wairu.sessions.prior_live_sources import admitted_prior_live_turn_limit
+            from wairu.sessions.repair_focus import focused_correction_source
 
             prior_live = admitted_prior_live_turn_limit(receipts.opened)
             if (step or prior_live) and live_source_allowed and live_native_source_limits(receipts.opened):
@@ -6781,7 +6785,10 @@ class ToolDispatcher:
                                   and receipts.summary_verifier(step) is not None)
                 replay_revisions = (previous.get("live_source_retirement", {})
                                     if owner_retry and (worker_turn or replay_summary) else None)
-                live = LiveNativeSources(receipts, live_source_allowed, replay_revisions=replay_revisions)
+                live = LiveNativeSources(
+                    receipts, live_source_allowed, replay_revisions=replay_revisions,
+                    correction_source=focused_correction_source(receipts, step),
+                )
                 if not worker_turn:
                     staged = await asyncio.to_thread(live.staged, step, prepared_options, self._session_id)
                     if staged:

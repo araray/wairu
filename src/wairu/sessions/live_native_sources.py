@@ -50,12 +50,13 @@ def _live_grep_payload(opened, saved):
 
 
 class LiveNativeSources:
-    def __init__(self, turn, allowed, *, replay_revisions=None, checks=None, current_opening=None):
+    def __init__(self, turn, allowed, *, replay_revisions=None, checks=None, current_opening=None, correction_source=None):
         self.turn = turn
         self.root = Path(saved_text_root(turn))
         self.checks = checks if checks is not None else LiveSourceChecks(self.root, live_native_source_limits(turn.opened), allowed)
         self.current_opening = turn.opened if current_opening is None else current_opening
         self.replay_revisions = replay_revisions
+        self.correction_source = correction_source
         self.retired = {}
         self.retired_edges = {}
 
@@ -74,6 +75,10 @@ class LiveNativeSources:
         absolute = str(self.root / path)
         if observed == "missing":
             return {"source_revision_superseded": True, "source_state": "missing", "path": absolute}
+        correction = self.correction_source
+        if (correction and correction["path"] == path and correction["revision"] == observed
+                and sequence < correction["edit_result_sequence"]):
+            return {"source_revision_superseded": True, "superseded_by_applied_edit": correction}
         return {"source_revision_superseded": True,
                 "read_current": {"path": absolute, "expected_revision": observed}}
 

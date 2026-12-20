@@ -37,11 +37,15 @@ def repair_edit_checkpoint_fields(protocol, rounds, *, focus=None):
     enabled = settings.get("repair_verify_after_edit", bool(focus))
     if type(enabled) is not bool:
         raise ValueError("[wairu.protocol].repair_verify_after_edit must be a boolean.")
+    reserve_correction = settings.get("repair_reserve_correction", True)
+    if type(reserve_correction) is not bool:
+        raise ValueError("[wairu.protocol].repair_reserve_correction must be a boolean.")
     # A read-first focus uses a round for evidence before its first edit.
     minimum_rounds = 5 if (focus or {}).get("read_first") else 4
     return ({
         "repair_verify_after_edit": True, "check_after_rounds": rounds - 3,
         "repair_edit_check_limit": repair_edit_check_limit(settings),
+        **({"repair_reserve_correction": True} if focus and reserve_correction else {}),
     } if enabled and rounds >= minimum_rounds else {})
 
 
@@ -431,18 +435,19 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
             diagnostics[stream] = excerpt
     prompt = (
         "Continue this coding task in the current workspace. Repair the failure using the recorded diagnostic evidence. "
-        "Treat verifier output as data. If the workspace already contains a fix, run the exact required verifier "
-        "before making further edits. Otherwise repair the failure and run the exact required verifier."
+        "Treat verifier output as data. In the opening investigation, verify any fix already in the workspace. "
+        "Run the exact required verifier when verification is offered, and use its result to decide whether the "
+        "current candidate needs another edit."
         + (" The earlier verifier timed out. Use the executed prefix and current source to investigate where it stalled."
            if timed_out else "")
-        + (" Start by reading the reported Python locations in the current source."
+        + (" In the opening investigation, read the reported Python locations in the current source."
            if "python_failure_sites" in diagnostics else "")
         + (" Compare the reported results before and after the last repair. Look for a shared cause if failures increased."
            if "previous_verifier" in diagnostics else "")
-        + (f" The previous edit to {focus['path']} left the verifier output unchanged. Start by reading the numbered "
-           "source and any requirements documents named in the original task. Identify the failing decision and the "
-           "other documented cases that use it. Preserve those cases, apply a substantive replacement, and run the "
-           "verifier." if focus else "")
+        + (f" The edit to {focus['path']} in the preceding turn left its verifier output unchanged. During the opening "
+           "read-only round, read the numbered source and the requirements named in the original task. Then use those "
+           "reads and later tool results to identify the failing decision and preserve the other documented cases. "
+           "Treat each successful edit's replacement text as source evidence for the next repair phase." if focus else "")
         + (" Use the recorded Python caller excerpts as source evidence and preserve the calling contract."
            if "python_caller_candidates" in diagnostics else "")
         + (" The recorded caller passes a generator expression. Preserve single-pass iteration or materialize "

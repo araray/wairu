@@ -118,6 +118,7 @@ from wairu.sessions.required_check import (
     check_follows_tool_stall,
     check_reminder_needed,
     checkpoint_ready_edit_paths,
+    focused_correction_editor,
     matches_scoped_verifier_call,
     matches_verifier_call,
     observe_ready_files,
@@ -1183,6 +1184,11 @@ class CodingReceipts(JournalWriter):
                 repair_edit_check_limit(body)
                 if body.get("repair_verify_after_edit") is not True:
                     raise ValueError("A repair check limit requires post-edit verification")
+            if "repair_reserve_correction" in body and (
+                body["repair_reserve_correction"] is not True or "headless_repair_focus" not in body
+                or body.get("repair_verify_after_edit") is not True
+            ):
+                raise ValueError("A reserved correction requires focused post-edit verification")
             if "local_verifier_fallback" in body and (
                 self.stream_category != "coding" or version not in RESERVED_CHECK_TURN_VERSIONS
                 or body["local_verifier_fallback"] is not True
@@ -2761,6 +2767,10 @@ class CodingReceipts(JournalWriter):
 
                 if any(not matches_repair_focus(call, focus, body["step"]) for call in body["calls"]):
                     raise ValueError("Recorded tool call is outside the focused repair scope")
+                if (editor := focused_correction_editor(self, body["step"])) and any(
+                    call["name"] != editor for call in body["calls"]
+                ):
+                    raise ValueError("The last ordinary repair round requires the focused editor")
             if self.opened.get("verifier_only_run_command") and any(
                 call["name"] == "run_command" and not matches_scoped_verifier_call(self.opened, call)
                 for call in body["calls"]
