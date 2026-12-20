@@ -98,6 +98,7 @@ def _authority(session) -> str:
 
 async def _render(session, recording, payload: dict) -> str:
     from wairu.repl.session import _UnavailableReply, logger
+    from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE, coverage_notices
 
     if recording.opening.get("darwin_steering") and not recording.opening.get("editor_buffer_guard"):
         from wairu.sessions.turn_steering import steering_receipts
@@ -111,6 +112,8 @@ async def _render(session, recording, payload: dict) -> str:
         else:
             if outstanding := sum(row["state"] != "delivered" for row in steering):
                 session._recorded_notice(f"Steering corrections without confirmed delivery · {outstanding}.")
+    for notice in coverage_notices(payload.get(SWARM_REPORT_COVERAGE)):
+        session._recorded_notice(notice)
     answer = payload["response"]
     check = payload.get("required_check")
     if validation := payload.get("response_validation"):
@@ -488,13 +491,14 @@ async def start_recorded_darwin(
         swarm = getattr(session, "_swarm", None)
         swarm_scope = await asyncio.to_thread(swarm.admit_recorded_scope) if swarm is not None else None
         from wairu.sessions.darwin_swarm_reports import (
+            SWARM_COVERAGE_LIMIT,
             SWARM_REPORT_CARRY,
             SWARM_REPORT_CONTEXT,
             SWARM_REPORT_PAGE_BYTES,
             admit_swarm_report_context,
         )
 
-        for setting in (SWARM_REPORT_CONTEXT, SWARM_REPORT_PAGE_BYTES, SWARM_REPORT_CARRY):
+        for setting in (SWARM_REPORT_CONTEXT, SWARM_REPORT_PAGE_BYTES, SWARM_REPORT_CARRY, SWARM_COVERAGE_LIMIT):
             if setting in cfg:
                 darwin_config[setting] = cfg[setting]
         admit_swarm_report_context(darwin_config, swarm_scope)

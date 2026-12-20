@@ -179,6 +179,8 @@ max_phase_input_tokens = 0
 # swarm_report_page_bytes = 1800
 # Encoded bytes of earlier Swarm report pages to retain beyond the ordinary decision history.
 # swarm_report_carry_bytes = 8192
+# Encoded report coverage metadata per recorded Darwin decision.
+# swarm_report_coverage_bytes = 4096
 
 # Streaming cognitive loop for `wairu fly --engine darwin`: live
 # perceive → plan → act phase updates per iteration. The darwin engine is

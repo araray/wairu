@@ -259,19 +259,20 @@ def test_foreground_swarm_keeps_unread_claims_out_of_parent_feedback(tmp_path, e
         assert repaired["result"]["read_evidence"]["verified"] is True
 
 
-@pytest.mark.parametrize("limit", [768, 8192], ids=["omitted-with-reader", "complete-reports"])
-def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_path, limit):
+@pytest.mark.parametrize(("limit", "excerpt_only"), [(768, False), (8192, False), (768, True)],
+                         ids=["omitted-with-reader", "complete-reports", "excerpt"])
+def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_path, limit, excerpt_only):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "source.txt").write_text("READ-SOURCE\n")
     prompt = "Use the two exact Swarm reports for this audit."
     reports = {position: f"Reviewer {position} reports. " * 34 + f"FINDING-END-{position}" for position in (1, 2)}
     provider = Script()
-    saw_complete = False
+    visible_coverage = []
     offsets = []
+    answer = "The exact second finding was recovered."
 
     def respond(body):
-        nonlocal saw_complete
         messages = body["messages"]
         history = "\n".join(str(message["content"]) for message in messages)
         if prompt not in history:
@@ -282,12 +283,20 @@ def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_pat
             return f"lines-{position}", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
         if "strategic planning agent" in history:
             return "1. Get the two independent reports.\n2. Use both reports to answer."
+        for match in re.finditer(r'\{\s*"recent_iterations"\s*:', history):
+            recent, _ = json.JSONDecoder().raw_decode(history, match.start())
+            visible_coverage.extend(row["swarm_report_coverage"] for row in recent["recent_iterations"]
+                                    if "swarm_report_coverage" in row)
+        if excerpt_only and offsets and any(
+            group["excerpts"] for view in visible_coverage for group in view["batches"]
+        ):
+            assert "FINDING-END-2" not in history
+            return f"Final Answer: {answer}"
         if "FINDING-END-2" in history:
             assert reports[2] in history or offsets
-            saw_complete = True
             if "You are a reflective AI agent" in history:
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
-            return "Final Answer: The exact second finding was recovered."
+            return f"Final Answer: {answer}"
         if "Use the sealed reports." in history or offsets:
             assert limit == 768
             unescaped = history.replace('\\"', '"')
@@ -320,13 +329,37 @@ def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_pat
                         "--tool-scope", "agent_swarm,read_swarm_report", "-p", prompt,
                         "--allowed-tools", "agent_swarm", "--output-format", "json", timeout=110)
         assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
-        assert json.loads(result.stdout)["response"] == "The exact second finding was recovered."
-        assert saw_complete
-        assert len(offsets) >= 2 if limit == 768 else not offsets
+        payload = json.loads(result.stdout)
+        assert payload["response"] == answer
+        coverage = payload["swarm_report_coverage"]
+        assert coverage["view"] in visible_coverage
+        [observed] = coverage["view"]["batches"]
+        assert observed["workers"] == observed["workers_completed"] == 2
+        assert observed["no_saved_report"] == []
+        if excerpt_only:
+            assert offsets == [0]
+            assert observed["complete"] == []
+            [excerpt] = observed["excerpts"]
+            assert excerpt["member"] == 2 and 0 < excerpt["next_offset"] < excerpt["report_chars"]
+        elif limit == 768:
+            assert len(offsets) >= 2
+            assert observed["complete"] == [2] and observed["excerpts"] == []
+        else:
+            assert not offsets
+            assert observed["complete"] == [1, 2] and observed["excerpts"] == []
+        assert observed["not_visible"] == ([1] if limit == 768 else [])
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
+        assert observed["batch_id"] == batch["id"]
         assert all(member["result"]["read_evidence"]["verified"]
                    for member in read_swarm(journal, str(workspace), batch["id"])["members"])
+        shown = invoke(workspace, env, profile, "turn", "show", payload["turn_id"])
+        assert shown.returncode == 0 and json.loads(shown.stdout)["swarm_report_coverage"] == coverage
+        requests = len(visible_coverage)
+        resumed = invoke(workspace, env, profile, "--resume-turn", payload["turn_id"], "--output-format", "text")
+        assert resumed.returncode == 0 and resumed.stdout.strip() == answer
+        assert ("Swarm report coverage at decision" in resumed.stderr) == (limit == 768)
+        assert len(visible_coverage) == requests
 
 
 def test_darwin_carries_read_swarm_pages_across_history_and_restart(tmp_path):
@@ -440,6 +473,10 @@ main()
         turn = json.loads(status.stdout)
         assert turn["swarm_report_carry_bytes"] == 8192
         assert turn["last_swarm_report_page"]["offset"] == offsets[-1]
+        coverage = turn["swarm_report_coverage"]
+        assert coverage == json.loads(result.stdout)["swarm_report_coverage"]
+        [observed] = coverage["view"]["batches"]
+        assert observed["complete"] == [1] and observed["excerpts"] == []
 
 
 @pytest.mark.parametrize("boundary", ["parent", "parent-tools", "partial", "retained", "seal", "stream-seal", "denied"])

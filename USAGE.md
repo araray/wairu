@@ -376,6 +376,14 @@ available after they leave ordinary decision history, including after
 resume. Set it to zero to use ordinary page history. `wairu turn show`
 lists the saved allowance and the last page address.
 
+`swarm_report_coverage_bytes` defaults to 4,096 when report projection is
+enabled. The parent receives the worker completion count and which
+reports are complete, excerpted, absent from its decision context, or
+without saved text. A partial report lists the first uncovered character
+offset. The latest successful decision's receipt appears in
+`wairu turn show` and JSON output. AVUI and plain output flag incomplete
+coverage. Set the allowance to zero to disable coverage for new turns.
+
 #### Recover an interactive coding turn
 
 Enable recording with `--record-turns` or the [interactive profile](#save-an-interactive-profile).

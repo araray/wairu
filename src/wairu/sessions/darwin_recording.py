@@ -117,6 +117,7 @@ _DARWIN_NAMED_EDIT_CORRECT_OFFSET = 536870912
 _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET = 1073741824
 _DARWIN_SWARM_REPORT_CONTEXT_OFFSET = 2147483648
 _DARWIN_SWARM_REPORT_CARRY_OFFSET = 4294967296
+_DARWIN_SWARM_REPORT_COVERAGE_OFFSET = 8589934592
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -135,7 +136,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
     | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
     | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET | _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
-    | _DARWIN_SWARM_REPORT_CARRY_OFFSET
+    | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -494,8 +495,10 @@ class DarwinRecording:
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
             from wairu.sessions.darwin_swarm_reports import (
+                SWARM_COVERAGE_LIMIT,
                 SWARM_REPORT_CARRY,
                 SWARM_REPORT_PAGE_BYTES,
+                swarm_coverage_limit,
                 swarm_report_carry_limit,
                 swarm_report_context_limit,
                 swarm_report_page_limit,
@@ -511,6 +514,11 @@ class DarwinRecording:
             ):
                 raise ValueError("Invalid recorded Darwin Swarm page retention policy.")
             swarm_report_carry_limit(config)
+            if (SWARM_COVERAGE_LIMIT in config) != bool(body["version"] & _DARWIN_SWARM_REPORT_COVERAGE_OFFSET) or (
+                SWARM_COVERAGE_LIMIT in config and not report_context
+            ):
+                raise ValueError("Invalid recorded Darwin Swarm coverage policy.")
+            swarm_coverage_limit(config)
             prompt_pinned = HEADLESS_NATIVE_PROMPT in config
             if (prompt_pinned != bool(body["version"] & _DARWIN_HEADLESS_PROMPT_OFFSET)
                     or (prompt_pinned and (interactive or type(config[HEADLESS_NATIVE_PROMPT]) is not bool))):
@@ -846,6 +854,11 @@ class DarwinRecording:
                     if "structured_outcome" in body:
                         self.response_contract.check_outcome(body["structured_outcome"])
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE, validate_coverage_receipt
+
+                if SWARM_REPORT_COVERAGE in body:
+                    latest = saved["recent"][-1] if saved and saved["recent"] else {}
+                    validate_coverage_receipt(body[SWARM_REPORT_COVERAGE], latest, self.opening["darwin_config"])
                 if SETTLED_FOCUSED_DECLINE in body:
                     self._validate_settled_focused_decline(body, saved)
                 if INPUT_PREFLIGHT in body:
@@ -979,6 +992,10 @@ class DarwinRecording:
 
                 apply_question_receipt(self, sequence, kind, body)
             elif kind == "darwin.completed":
+                from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE
+
+                if body.get(SWARM_REPORT_COVERAGE) != self.swarm_report_coverage():
+                    raise ValueError("Darwin completion differs from its recorded Swarm report coverage.")
                 if self.pending_question:
                     raise ValueError("Settle the recorded question before closing Darwin.")
                 if self.response_contract is not None and (
@@ -1333,12 +1350,14 @@ class DarwinRecording:
             version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
         if "headless_tool_scope" in body:
             version += _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET
-        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_CARRY, swarm_report_context_limit
+        from wairu.sessions.darwin_swarm_reports import SWARM_COVERAGE_LIMIT, SWARM_REPORT_CARRY, swarm_report_context_limit
 
         if swarm_report_context_limit(body.get("darwin_config", {})):
             version += _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
         if SWARM_REPORT_CARRY in body.get("darwin_config", {}):
             version += _DARWIN_SWARM_REPORT_CARRY_OFFSET
+        if SWARM_COVERAGE_LIMIT in body.get("darwin_config", {}):
+            version += _DARWIN_SWARM_REPORT_COVERAGE_OFFSET
         if body.get("darwin_config", {}).get("headless_named_edit_progress") is True:
             version += _DARWIN_EDIT_PROGRESS_OFFSET
         if repair_evidence_limit(body.get("darwin_config", {})):
@@ -1391,6 +1410,8 @@ class DarwinRecording:
         return None if key in self.question_resolutions else self.questions[key]
 
     async def complete(self, result: dict):
+        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE
+
         if self.pending_question:
             raise ValueError("Settle the recorded question before closing Darwin.")
         report, images = self._terminal_verifier_completion_inputs()
@@ -1415,6 +1436,8 @@ class DarwinRecording:
             observations = await asyncio.to_thread(observe_edit_images, images)
             result = {**result, "required_check": validate_final_verifier_edits(report, images, observations),
                       "required_check_final_inputs": observations}
+        if coverage := self.swarm_report_coverage():
+            result = {**result, SWARM_REPORT_COVERAGE: coverage}
         published = result
         if self.opening.get("darwin_steering") == 1:
             result = {**result, "darwin_steering": 1}
@@ -1674,6 +1697,7 @@ class DarwinRecording:
     def recover_completion(self) -> dict | None:
         from wairu.repl.session import clean_assistant_text
         from wairu.sessions.darwin_stream import terminal_mode_from_termination_reason
+        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE
 
         if (snapshot := self.final_response_snapshot()) is None:
             return None
@@ -1692,6 +1716,7 @@ class DarwinRecording:
             "usage": usage, "tokens_used": usage["total_tokens"], "tool_calls": self.extra.get("tool_calls", []),
             "native_effects": list(self.native_effects.values()),
             **({"required_check": check} if check else {}),
+            **({SWARM_REPORT_COVERAGE: coverage} if (coverage := self.swarm_report_coverage()) else {}),
         }
 
     def _verifier_job_scope(self, key):
@@ -1742,9 +1767,20 @@ class DarwinRecording:
             if not guard or guard["job"] != body[key] or guard.get("outcome", {}).get("allowed") is not True:
                 raise ValueError("The Darwin verifier needs its saved pre-tool guard approval.")
 
+    def swarm_report_coverage(self):
+        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE
+
+        receipt = self.extra.get(SWARM_REPORT_COVERAGE)
+        return receipt if receipt and receipt["view"] is not None else None
+
     def status(self):
         from wairu.sessions.darwin_dialogue import dialogue_metadata
-        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_CARRY, SWARM_REPORT_PAGE
+        from wairu.sessions.darwin_swarm_reports import (
+            SWARM_COVERAGE_LIMIT,
+            SWARM_REPORT_CARRY,
+            SWARM_REPORT_COVERAGE,
+            SWARM_REPORT_PAGE,
+        )
 
         route = FlyDarwinRoute.from_extra(self.opening)
         effect = self.extra.get("darwin_effect")
@@ -1777,6 +1813,8 @@ class DarwinRecording:
             **({"swarm_readers": readers} if (readers := worker_scope.get("review_readers")) else {}),
             **({"swarm_require_reads": True} if worker_scope.get("require_reads") else {}),
             **({SWARM_REPORT_CARRY: config[SWARM_REPORT_CARRY]} if SWARM_REPORT_CARRY in config else {}),
+            **({SWARM_COVERAGE_LIMIT: config[SWARM_COVERAGE_LIMIT]} if SWARM_COVERAGE_LIMIT in config else {}),
+            **({SWARM_REPORT_COVERAGE: coverage} if (coverage := self.swarm_report_coverage()) else {}),
             **({"last_swarm_report_page": page["address"]} if (page := self.extra.get(SWARM_REPORT_PAGE)) else {}),
             **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
                                    "guarded": worker_scope["guarded_streams"]}}

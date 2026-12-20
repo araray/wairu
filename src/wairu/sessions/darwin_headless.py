@@ -373,6 +373,7 @@ async def run_headless_darwin_turn(
         from wairu.sessions.darwin_source_guidance import workspace_read_resolver
         from wairu.sessions.darwin_swarm_reports import (
             READ_SWARM_REPORT,
+            SWARM_COVERAGE_LIMIT,
             SWARM_REPORT_CARRY,
             DarwinSwarmReports,
             swarm_report_context_limit,
@@ -421,6 +422,7 @@ async def run_headless_darwin_turn(
            **({"swarm_result_observation_bytes": swarm_result_bytes} if swarm_result_bytes else {}),
            **({"swarm_report_context_bytes": report_context_bytes} if report_context_bytes else {}),
            **({SWARM_REPORT_CARRY: darwin_config[SWARM_REPORT_CARRY]} if SWARM_REPORT_CARRY in darwin_config else {}),
+           **({SWARM_COVERAGE_LIMIT: darwin_config[SWARM_COVERAGE_LIMIT]} if SWARM_COVERAGE_LIMIT in darwin_config else {}),
            **({"retire_stale_tool_sources": True} if darwin_config.get("retire_stale_tool_sources") is True else {}),
            **({"retire_whole_file_sources": True} if darwin_config.get("retire_whole_file_sources") is True else {}),
            **({"live_source_limits": darwin_config["live_source_limits"]} if "live_source_limits" in darwin_config else {}),
@@ -857,7 +859,7 @@ async def run_headless_darwin_turn(
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
-        read_observation=read_observation, source_history=source_history,
+        read_observation=read_observation, source_history=source_history, swarm_reports=swarm_reports,
         required_check=required_check,
         approvals=approvals,
         correct_read_prefixes=correct_read_prefixes,

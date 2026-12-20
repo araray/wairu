@@ -2884,6 +2884,7 @@ def _emit_headless(
     *, empty_catalog_rejection: bool = False,
 ) -> int:
     from wairu.spec_verification import spec_completion_failed, spec_completion_notices
+    from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE, coverage_notices
     from wairu.sessions.required_edits import EXIT_REQUIRED_EDIT_MISSING, required_edit_notice
     from wairu.sessions.turn_findings import EXIT_REQUIRED_FINDINGS_MISSING
 
@@ -2900,6 +2901,9 @@ def _emit_headless(
     missing_findings = findings and findings["status"] != "verified"
     if missing_findings:
         print(f"Required findings incomplete ({findings['verified']}/{findings['required']} verified).", file=sys.stderr)
+    if output_format == "text":
+        for notice in coverage_notices(payload.get(SWARM_REPORT_COVERAGE)):
+            print(notice, file=sys.stderr)
     spec_check = payload.get("spec_verification")
     if check and (check["status"] != "passed" or check.get("reconfirmed_edit_inputs")):
         detail = (required_check_summary(check) if check.get("unconfirmed_edit_inputs") or check.get("reconfirmed_edit_inputs")

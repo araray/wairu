@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.darwin_source_history import DarwinSourceHistory
     from wairu.sessions.darwin_steering import DarwinSteering
+    from wairu.sessions.darwin_swarm_reports import DarwinSwarmReports
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.trace import TraceRecorder
@@ -466,6 +467,8 @@ class _MeteredDarwinProvider:
                                 )
                             elif steering is not None and self._phase == "plan":
                                 extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
+                            if coverage := self._usage.report_coverage_checkpoint(number, self._phase, wire_kwargs):
+                                extra = {**(extra or {}), **coverage}
                         guard = (steering.finish_stream(number, record["outcome"])
                                  if steering is not None and native_budget is not None else None)
                         await checkpoint.finish(number, record, extra=extra, **({"before_insert": guard} if guard else {}))
@@ -500,8 +503,12 @@ class _MeteredDarwinProvider:
         coordinate = (adapter_name(self._provider), self._instance, model, self._phase, wire, iteration)
         binding, response, native_input, rejected, input_rejections = await spend.recover(*coordinate, steering=prepared)
         if binding is not None and not spend.already_completed(binding):
+            selected_wire = (
+                spend.offer_wire(binding["offer"], wire, binding["options"], phase=self._phase)
+                if "offer" in binding else wire
+            )
             await self._finish_guarded(checkpoint, binding, response, kwargs,
-                                       recovering=True, native_input=native_input)
+                                       recovering=True, native_input=native_input, coverage_wire=selected_wire)
         if response is not None:
             self._guarded_finish_reason(response, native_budget)
             return response
@@ -594,7 +601,8 @@ class _MeteredDarwinProvider:
                 raise
             finally:
                 await self._finish_guarded(checkpoint, binding, response, kwargs, failure=failure,
-                                           elapsed=monotonic_ns() - started, rejection=rejection, timing=timing)
+                                           elapsed=monotonic_ns() - started, rejection=rejection, timing=timing,
+                                           coverage_wire=wire)
         return response
 
     @staticmethod
@@ -622,7 +630,7 @@ class _MeteredDarwinProvider:
                 raise DarwinStop("native_stream_unconfirmed", "The saved native decision reached its output limit.")
 
     async def _finish_guarded(self, checkpoint, binding, response, kwargs, *, recovering=False, failure=None, elapsed=0,
-                              rejection=None, native_input=None, timing=None):
+                              rejection=None, native_input=None, timing=None, coverage_wire=None):
         from wairu.sessions.darwin_parent_spending import PARENT_REJECTION
 
         spend = self._usage.parent_spend
@@ -642,6 +650,9 @@ class _MeteredDarwinProvider:
                     self._provider, model, response, binding["number"], native=bool(kwargs.get("tools")),
                 )
             guard = spend.settlement_check(binding, response)
+            if failure is None and coverage_wire is not None:
+                if coverage := self._usage.report_coverage_checkpoint(binding["number"], self._phase, coverage_wire):
+                    extra = {**(extra or {}), **coverage}
         record = self._usage.observe(provider, model, response, instance=instance,
                                      phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure,
                                      has_tool_schemas=bool(kwargs.get("tools")))
@@ -956,6 +967,7 @@ class DarwinUsage:
         effects: DarwinEffectCheckpoint | None = None,
         read_observation: DarwinReadObservation | None = None,
         source_history: DarwinSourceHistory | None = None,
+        swarm_reports: DarwinSwarmReports | None = None,
         attempt_writer: JournalWriter | None = None,
         max_model_attempts: int | None = None,
         fly_attempts: FlyDarwinAttempts | None = None,
@@ -982,6 +994,7 @@ class DarwinUsage:
         self.effects = effects
         self.read_observation = read_observation
         self.source_history = source_history
+        self.swarm_reports = swarm_reports
         self.attempt_writer = attempt_writer
         self.fly_attempts = fly_attempts
         self.inline_images = tuple(dict(image) for image in inline_images)
@@ -1010,6 +1023,17 @@ class DarwinUsage:
         if native and self.approvals is not None:
             return self.approvals.stage_response(state, response, attempt)
         return None
+
+    def report_coverage_checkpoint(self, number, phase, wire):
+        from wairu.sessions.darwin_swarm_reports import SWARM_COVERAGE_PHASES, SWARM_REPORT_COVERAGE
+
+        reports = self.swarm_reports
+        if reports is None or not reports.coverage_limit or phase not in SWARM_COVERAGE_PHASES:
+            return {}
+        view = reports.decision_coverage(wire.get("context") or ())
+        if view is None and reports.recording.swarm_report_coverage() is None:
+            return {}
+        return {SWARM_REPORT_COVERAGE: {"attempt": number, "view": view}}
 
     def live_phase(self, number):
         from wairu.sessions.live_response import live_response_supported, publish_darwin_progress
