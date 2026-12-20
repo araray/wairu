@@ -2449,6 +2449,10 @@ lead. Its default is one. Use `--budget` with recorded Lite to share
 the headless turn's budget with its nested reviewers. On resume, pass
 the turn ID with `--resume-turn` to recover its original grants and
 checked source receipts.
+With `--tool-scope agent_swarm`, headless Darwin switches to a
+tool-free final decision once all required lines fit. Set
+`[wairu.protocol].headless_findings_synthesize_when_covered` to
+`false` to keep the Swarm tool available at that decision.
 
 For checked workspace reviews, the numbered reader fills a missing
 `limit` from the assigned range that covers the requested offset. If

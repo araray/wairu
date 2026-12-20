@@ -196,6 +196,8 @@ def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, mode):
         excerpts = [row[FINDINGS_SWARM_EXCERPTS]["rows"] for row in darwin_history_rows(messages)
                     if FINDINGS_SWARM_EXCERPTS in row]
         assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if borrow_reads else [])
+        if nested:
+            assert not body.get("tools")
         observed.extend(excerpts)
         report = json.dumps({
             "findings": [{"id": "value", "claim": "The source assigns an integer.", "value": 42,
@@ -261,6 +263,7 @@ main()
             assert scope["nested_read_policy"] == "required" and scope["nested_reviewers"] == 1
             assert scope["nested_findings_policy"]["require_opening_read"] and scope["nested_worker_system"]
             assert events[0]["body"]["darwin_findings"]["from_nested_swarm"]
+            assert events[0]["body"]["darwin_findings"]["synthesize_when_covered"]
         receipts = [event for event in events if "findings_feedback" in event["body"]]
         assert len(receipts) == int(borrow_reads)
         if borrow_reads:

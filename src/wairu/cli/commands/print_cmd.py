@@ -1038,6 +1038,13 @@ def print_command(
                     "synthesis_bytes": findings_synthesis_excerpt_bytes or 0,
                     **({"from_swarm": True, "include_partial_batches": True} if use_swarm_findings else {}),
                 }, nested_scope, protocol_section, fenced_prose_setting="headless_nested_findings_allow_fenced_prose")
+                if darwin_findings.get("from_nested_swarm") and headless_tool_scope == ["agent_swarm"]:
+                    synthesize = protocol_section.get("headless_findings_synthesize_when_covered", True)
+                    if type(synthesize) is not bool:
+                        raise ValueError("headless_findings_synthesize_when_covered must be a boolean.")
+                    darwin_findings["swarm_only"] = True
+                    if synthesize:
+                        darwin_findings["synthesize_when_covered"] = True
             pause_policy = headless_pause_policy(darwin_section) if resume_turn is None else None
             question_policy = validate_question_policy({
                 "version": 1, "shared": darwin_section.get("headless_share_questions", True),
