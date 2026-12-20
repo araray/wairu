@@ -306,6 +306,92 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         assert len(script.requests) == 6
 
 
+def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    target.write_text("old\n")
+    (workspace / "other.txt").write_text("preserve this\n")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'if Path("answer.txt").read_text().strip() != "new":\n'
+        '    raise SystemExit("expected a new answer")\n'
+    )
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    scope = "edit_file,read_file_lines,run_command,glob"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests)
+            if step in (1, 4, 9):
+                return f"verify-{step}", "run_command", {"command": command}
+            if step in (2, 5, 10):
+                return "The verifier passed." if step == 10 else "The verifier failed."
+            if step == 3:
+                return "ineffective", "edit_file", {"path": "answer.txt", "edits": [{"old": "old", "new": "old  "}]}
+            if step == 6:
+                tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body["tools"]}
+                assert set(tools) == {"edit_file", "read_file_lines", "run_command"}
+                assert tools["edit_file"]["properties"]["edits"]["maxItems"] == 1
+                assert tools["read_file_lines"]["properties"]["path"]["enum"] == ["answer.txt"]
+                return "wrong", "edit_file", {"path": "other.txt", "edits": [{"old": "preserve", "new": "changed"}]}
+            if step == 7:
+                return "read", "read_file_lines", {"path": "answer.txt"}
+            assert step == 8
+            return "right", "edit_file", {"path": "answer.txt", "edits": [{"old": "old  ", "new": "new"}]}
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            "[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"',
+        ).replace('thinking="disabled"\n', ""))
+        entry = Path(sys.executable).with_name("wairu")
+
+        def run(args, expected):
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, workspace, 60)
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return json.loads(out)
+
+        original = run(["-p", "Fix the answer.", "--model", f"deepseek:{fixture.MODEL}", "--record-turn",
+                        "--output-format", "json", "--allowed-tools", scope, "--tool-scope", scope,
+                        "--require-check", command], 9)
+        first = run(["turn", "repair", original["turn_id"], "--output-format", "json"], 9)
+        assert target.read_text() == "old  \n"
+        base = ["turn", "repair", first["turn_id"]]
+        plan = run([*base, "--plan"], 0)
+        focused = plan["headless_repair_focus"]
+        assert focused["path"] == "answer.txt" and focused["editor"] == "edit_file"
+        assert plan["task_turn_id"] == original["turn_id"] and plan["focused_tools"] == [
+            "edit_file", "read_file_lines", "run_command",
+        ]
+        assert "headless_repair_focus" not in run([*base, "--plan", "--full-scope"], 0)
+        target.write_text("external change\n")
+        assert "headless_repair_focus" not in run([*base, "--plan"], 0)
+        target.write_text("old  \n")
+        assert len(script.requests) == 5
+
+        result = run([*base, "--max-tool-rounds", "5", "--output-format", "json"], 0)
+        assert target.read_text() == "new\n" and (workspace / "other.txt").read_text() == "preserve this\n"
+        assert result["required_check"]["status"] == "passed"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        saved = list(journal.replay(str(workspace), "coding", result["turn_id"]))
+        assert saved[0]["body"]["headless_repair_focus"] == focused
+        assert saved[0]["body"]["headless_tool_scope"] == plan["tool_scope"]
+        assert all(row["body"].get("arguments", {}).get("path") != "other.txt"
+                   for row in saved if row["kind"] == "tool.result")
+        run(["--resume-turn", result["turn_id"], "--output-format", "json"], 0)
+        assert len(script.requests) == 10
+
+
 def test_repair_checks_the_first_verified_edit_and_has_time_to_fix_a_timeout(tmp_path):
     from benchmarks import replacement as fixture
 

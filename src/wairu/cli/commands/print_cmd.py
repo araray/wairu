@@ -1350,6 +1350,7 @@ def print_command(
                                    else receipts.opened).get("headless_repair_progress")
                 repair_destination = (repair_plan if repair_plan is not None
                                       else receipts.opened).get("headless_repair_destination")
+                repair_focus = (repair_plan if repair_plan is not None else receipts.opened).get("headless_repair_focus")
                 binding_fields = {
                     "provider": None if pinned_pool else effective_provider,
                     "model": None if pinned_pool else effective_model,
@@ -1366,6 +1367,7 @@ def print_command(
                     **({"headless_repair_source": repair_source} if repair_source else {}),
                     **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                     **({"headless_repair_destination": repair_destination} if repair_destination else {}),
+                    **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
@@ -1516,6 +1518,7 @@ def print_command(
                         **({"headless_repair_source": repair_source} if repair_source else {}),
                         **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                         **({"headless_repair_destination": repair_destination} if repair_destination else {}),
+                        **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         headless_approval_policy={"permission_mode": binding_fields["permission_mode"],
                                                   "allowed_tools": binding_fields["allowed_tools"]},
@@ -2543,6 +2546,10 @@ async def _run_headless(
             tools_for_prompt = [td for td in tools_for_prompt if td.name in persona_tool_allow]
         if tool_scope is not None:
             tools_for_prompt = [td for td in tools_for_prompt if td.name in tool_scope]
+        if focus := check_opening.get("headless_repair_focus"):
+            from wairu.sessions.repair_focus import focus_tools
+
+            tools_for_prompt = [td for td in tools_for_prompt if td.name in focus_tools(focus)]
         if tool_catalog_permission is not None:
             tools_for_prompt = [td for td in tools_for_prompt
                                 if tool_catalog_permission(rune_catalog.inspect_policy(td) if rune_catalog else td)]

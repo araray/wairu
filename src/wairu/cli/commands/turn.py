@@ -340,6 +340,7 @@ def repair_turn(
     instruction: str = typer.Option("", "--instruction", help="Add an instruction to this repair."),
     diagnostic_bytes: int = typer.Option(DEFAULT_DIAGNOSTIC_BYTES, "--diagnostic-bytes", min=0, max=RANGE_LIMIT,
                                          help="Bytes to read per verifier output stream. Zero omits output excerpts."),
+    focus: bool | None = typer.Option(None, "--focus/--full-scope", help="Focus on one prior edit when the failure repeats."),
     max_tool_rounds: int | None = typer.Option(None, "--max-tool-rounds", min=2, help="Override the original round cap."),
     output_format: str = typer.Option("text", "--output-format", help="Use text, json or jsonl."),
     trace_file: Path | None = typer.Option(None, "--trace-file", help="Save a private trace of the new turn."),
@@ -348,6 +349,7 @@ def repair_turn(
     from wairu.cli.commands.print_cmd import OUTPUT_FORMATS, print_command
     from wairu.cli.headless_jsonl import jsonl_stdout
     from wairu.sessions.headless_repair import read_headless_repair, repair_edit_checkpoint_fields
+    from wairu.sessions.repair_focus import focus_tools, repair_focus_enabled
     from wairu.sessions.repair_progress import repair_progress_enabled
 
     if output_format not in OUTPUT_FORMATS:
@@ -355,9 +357,11 @@ def repair_turn(
     settings = ctx.obj or {}
     wairu = (settings.get("early_config") or {}).get("wairu", {})
     try:
+        protocol = wairu.get("protocol")
         repair = read_headless_repair(default_journal(), str(Path.cwd().resolve()), turn_id,
                                      diagnostic_bytes=diagnostic_bytes, instruction=instruction,
-                                     regression_feedback=repair_progress_enabled(wairu.get("protocol")))
+                                     regression_feedback=repair_progress_enabled(protocol),
+                                     focus_unchanged_failure=repair_focus_enabled(protocol) if focus is None else focus)
         rounds = max_tool_rounds if max_tool_rounds is not None else repair["max_tool_rounds"]
         repair.update(repair_edit_checkpoint_fields(wairu.get("protocol"), rounds))
         if plan:
@@ -368,6 +372,8 @@ def repair_turn(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     if plan:
+        if selected := repair.get("headless_repair_focus"):
+            repair["focused_tools"] = sorted(focus_tools(selected))
         typer.echo(json.dumps({**repair, "max_tool_rounds": rounds}, ensure_ascii=False, indent=2))
         return
     check = repair["check"]

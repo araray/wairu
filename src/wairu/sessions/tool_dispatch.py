@@ -4332,6 +4332,18 @@ class ToolDispatcher:
             schema, description = scoped_verifier_schema(verifier_opening)
             scoped_shell = replace(shell, parameters=schema, description=description)
             tool_entries = [(scoped_shell if td is shell else td, source) for td, source in tool_entries]
+        repair_focus = receipts.opened.get("headless_repair_focus") if receipts else None
+        if repair_focus:
+            from wairu.sessions.repair_focus import focus_tools, focused_definition, matches_repair_focus
+
+            focused_names = focus_tools(repair_focus)
+            focused = [(td, source) for td, source in tool_entries if td.name in focused_names]
+            if (len(focused) != len(focused_names) or {td.name for td, _ in focused} != focused_names
+                    or any(source is not None or not self._tool_is_advertisable(td) for td, source in focused)
+                    or not _direct_numbered_reader(*self._resolve_tool("read_file_lines", focused), worker=False)
+                    or not local_edit(self._resolve_tool(repair_focus["editor"], focused)[0])):
+                raise UnsettledTurn("contract_changed", "Restore the built-in reader, editor and verifier for focused repair")
+            tool_entries = [(focused_definition(td, repair_focus), source) for td, source in focused]
         # Keep blocked definitions available for diagnosis if a model invents a call.
         if advice_turn:
             from wairu.sessions.participant_guidance import participant_patch, participant_reader
@@ -4361,7 +4373,7 @@ class ToolDispatcher:
             if host_validation_policy in BATCH_PATCH_REVISION_POLICIES:
                 focused_tools |= {"read_file_ranges"}
             tool_entries = [(td, source) for td, source in tool_entries if td.name in focused_tools]
-        schema_budget = 0 if planning or advice_turn else (
+        schema_budget = 0 if planning or advice_turn or repair_focus else (
             receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
         )
         schema_eager = receipts.opened.get("tool_schema_eager") if receipts else self.tool_schema_eager
@@ -5354,6 +5366,12 @@ class ToolDispatcher:
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response, session=saved_session)
                     _validate_exclusive_group(tool_calls, round_exclusive)
+                    if repair_focus:
+                        for position, call in enumerate(tool_calls, 1):
+                            if not matches_repair_focus(call, repair_focus):
+                                raise _ToolProposalError(
+                                    "use the exact path and tools admitted for focused repair", "argument_schema", position,
+                                )
                     if len(focused_read_paths) == 1:
                         for position, call in enumerate(tool_calls, 1):
                             if call["name"] == "read_file_lines" and call["arguments"].get("path") != focused_read_paths[0]:
@@ -9737,6 +9755,17 @@ class ToolDispatcher:
                 if swarm_review is not None:
                     context.review_arguments = swarm_review
                 preview = context.preview
+                repair_focus = receipts.opened.get("headless_repair_focus") if receipts else None
+                if repair_focus and name == repair_focus["editor"] and (
+                    preview is None or Path(preview.path) != Path(receipts.workspace) / repair_focus["path"]
+                ):
+                    if recorder:
+                        recorder.tool_event("call.blocked", ref)
+                    round_results.append({
+                        "tool_name": name, "call_id": call["id"],
+                        **tool_failure("stale_target", "The focused repair path no longer resolves to its admitted file."),
+                    })
+                    continue
                 if index_launch is not None:
                     context.review_arguments = index_review["index_job"]["arguments"]
                 if swarm_launch is not None:

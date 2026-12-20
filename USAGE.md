@@ -15995,6 +15995,15 @@ from each retained verifier stream. Zero carries the structured
 diagnostics alone. `--plan` reads the same evidence
 without contacting a provider or opening a turn.
 
+If a repair edited one file and its verifier returned the same saved
+failure, the next repair can focus on that file while its verified
+postimage is current. The focused request offers the numbered reader,
+one already permitted editor, and the exact verifier. `--plan` shows
+`headless_repair_focus` and `focused_tools` when that policy applies.
+Use `--full-scope` to use the original catalog, or set
+`[wairu.protocol].repair_focus_unchanged_failure = false` for the profile.
+`--focus` enables the policy for one repair with eligible evidence.
+
 Recorded Python verifier failures can include workspace-relative source
 locations, exception types, and an identifier such as a missing
 attribute. These observations are available in JSONL tool results and

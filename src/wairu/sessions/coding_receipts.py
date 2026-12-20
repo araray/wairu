@@ -1155,6 +1155,14 @@ class CodingReceipts(JournalWriter):
                         raise ValueError("The repair route differs from its recorded buffered destination")
             elif "headless_repair_destination" in body:
                 raise ValueError("A buffered repair destination requires a failed verifier source")
+            if "headless_repair_focus" in body:
+                from wairu.sessions.repair_focus import focus_tools, valid_repair_focus
+
+                focus = body["headless_repair_focus"]
+                if ("headless_repair_source" not in body or not valid_repair_focus(focus)
+                        or not focus_tools(focus) <= set(body["headless_tool_scope"])
+                        or focus["edit_result_at"] >= body["headless_repair_source"]["check_result_at"]):
+                    raise ValueError("A focused repair requires a verified edit inside the recorded scope")
             if "headless_repair_progress" in body:
                 from wairu.sessions.repair_progress import valid_repair_progress
 
@@ -2746,6 +2754,11 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Tool schema recovery requires a matching local context refusal")
             self.tool_schema_recovery = {**body, "kind": kind, "sequence": sequence}
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if focus := self.opened.get("headless_repair_focus"):
+                from wairu.sessions.repair_focus import matches_repair_focus
+
+                if any(not matches_repair_focus(call, focus) for call in body["calls"]):
+                    raise ValueError("Recorded tool call is outside the focused repair scope")
             if self.opened.get("verifier_only_run_command") and any(
                 call["name"] == "run_command" and not matches_scoped_verifier_call(self.opened, call)
                 for call in body["calls"]

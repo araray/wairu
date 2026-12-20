@@ -9,6 +9,7 @@ from uuid import UUID
 
 from wairu.sessions.required_edits import NATIVE_EDIT_TOOLS
 from wairu.sessions.pytest_output import valid_pytest_failure_details
+from wairu.sessions.repair_focus import repair_focus
 from wairu.sessions.repair_progress import (
     REPAIR_PROGRESS_VERSION, prefer_reference, pytest_case_changes, pytest_reference, sealed_pytest_reference,
 )
@@ -192,11 +193,15 @@ def require_repair_source_in(db, receipt, opening):
     expected, _, envelope, authority = _closed_failure(db, previous)
     if expected != source or not _same_contract(opening, previous.opened, previous.closed, authority):
         raise ValueError("The repair launch differs from its recorded verifier or route.")
-    if policy := opening.get("headless_repair_progress"):
-        _, _, _, best = _task_ancestry(db, previous.workspace, source, previous.opened, envelope,
-                                      progress_version=policy["version"])
-        if policy["reference"] != best:
+    policy = opening.get("headless_repair_progress")
+    focus = opening.get("headless_repair_focus")
+    if policy or focus:
+        _, _, comparison, best = _task_ancestry(db, previous.workspace, source, previous.opened, envelope,
+                                               progress_version=policy["version"] if policy else REPAIR_PROGRESS_VERSION)
+        if policy and policy["reference"] != best:
             raise ValueError("The repair comparison differs from its recorded verifier results.")
+        if focus and repair_focus(previous, source, envelope, comparison[1] if comparison else None, authority[2]) != focus:
+            raise ValueError("The focused repair file or its verifier evidence changed. Preview the repair again.")
 
 
 def repair_source_in(db, turn):
@@ -312,7 +317,7 @@ def _excerpt(turn, stream, payload, artifact, limit):
 
 
 def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
-                         instruction="", regression_feedback=True):
+                         instruction="", regression_feedback=True, focus_unchanged_failure=True):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.compiler_feedback import valid_compiler_locations
     from wairu.sessions.python_failure_sites import valid_python_failure_sites
@@ -331,6 +336,8 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         )
         artifacts = {row["stream"]: row for number, row in previous.output_receipts()
                      if number == source["check_result_at"] and row["stream"] in ("stdout", "stderr")}
+        focus = (repair_focus(previous, source, envelope, comparison[1], scope)
+                 if focus_unchanged_failure and comparison else None)
 
     command = previous.opened["required_check"]
     if not _verifier_text_allowed(command):
@@ -388,6 +395,9 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
            if "python_failure_sites" in diagnostics else "")
         + (" Compare the reported results before and after the last repair. Look for a shared cause if failures increased."
            if "previous_verifier" in diagnostics else "")
+        + (f" The previous edit to {focus['path']} left the verifier output unchanged. Read the numbered source "
+           "once. Identify which decision still causes the failure. Apply a replacement that changes that decision "
+           "and rerun the exact verifier." if focus else "")
         + f"\n\nOriginal task\n{_clean(task)}"
         + (f"\n\nCurrent repair instructions\n{instruction}" if instruction else "")
         + "\n\nRecorded verifier diagnostics (JSON data)\n" + json.dumps(diagnostics, ensure_ascii=False)
@@ -395,6 +405,7 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
     return {
         "source": source, "task_turn_id": task_turn_id, "prompt": prompt, "route": route,
         **({"headless_repair_destination": destination} if destination is not None else {}),
+        **({"headless_repair_focus": focus} if focus else {}),
         **({"headless_repair_progress": {"version": REPAIR_PROGRESS_VERSION, "reference": best}}
            if regression_feedback else {}),
         "tool_scope": scope, "approval": previous.opened["headless_approval_policy"],
