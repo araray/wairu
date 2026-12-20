@@ -15981,8 +15981,10 @@ last ordinary round offers only the editor for the admitted file. Wairu
 uses complete saved reads and approved edits to reconstruct current
 source when both revisions can be verified. The source projection
 defaults to 4 KiB. Set `[wairu.protocol].repair_correction_source_bytes = 0`
-to supply revision evidence alone. Wairu verifies any correction in the
-final reserved round. Set
+to supply revision evidence alone. A rejected out-of-catalog tool proposal
+can get one additional model reply with the same editor and evidence.
+Set `[wairu.protocol].repair_retry_correction_proposal = false` to disable
+that retry. Wairu verifies any correction in the final reserved round. Set
 `[wairu.protocol].repair_reserve_correction = false` to keep the full
 focused tool set in the last ordinary round. Set
 `[wairu.protocol].repair_verify_after_edit = false`

@@ -1195,6 +1195,10 @@ class CodingReceipts(JournalWriter):
                 repair_correction_source_bytes(body)
                 if body.get("repair_reserve_correction") is not True:
                     raise ValueError("Correction source requires a reserved focused repair round")
+            if "repair_retry_correction_proposal" in body and (
+                body["repair_retry_correction_proposal"] is not True or body.get("repair_reserve_correction") is not True
+            ):
+                raise ValueError("A correction proposal retry requires a reserved focused repair round")
             if "local_verifier_fallback" in body and (
                 self.stream_category != "coding" or version not in RESERVED_CHECK_TURN_VERSIONS
                 or body["local_verifier_fallback"] is not True
@@ -4978,7 +4982,10 @@ class CodingReceipts(JournalWriter):
     @property
     def allows_boundary_argument_extension(self) -> bool:
         # Swarm uses the same field to admit repair in the next worker iteration.
-        return self.stream_category == "coding" and self.opened.get("retry_argument_at_boundary") is True
+        return self.stream_category == "coding" and (
+            self.opened.get("retry_argument_at_boundary") is True
+            or self.opened.get("repair_retry_correction_proposal") is True
+        )
 
     @property
     def boundary_argument_repair_step(self) -> int | None:
@@ -4995,8 +5002,13 @@ class CodingReceipts(JournalWriter):
                 or step in self.checkpoints or self.check_finish is not None or self.tool_stall):
             return False
         issue = rejection.get("issue")
-        return (rejection.get("reason") == "rejected" and valid_tool_proposal_issue(issue)
-                and issue["code"] == "argument_schema" and "violations" in issue)
+        if rejection.get("reason") != "rejected" or not valid_tool_proposal_issue(issue):
+            return False
+        if (issue["code"] == "unadvertised_tool" and self.opened.get("repair_retry_correction_proposal") is True
+                and focused_correction_editor(self, step)):
+            return True
+        return (self.opened.get("retry_argument_at_boundary") is True and issue["code"] == "argument_schema"
+                and "violations" in issue)
 
     @property
     def tool_round_limit(self) -> int:

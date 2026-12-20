@@ -182,7 +182,7 @@ RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "chec
                          "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached",
                          "observe_required_check_edits", "local_verifier_fallback", "python_verifier_sites",
                          "pytest_verifier_cases", "repair_verify_after_edit", "repair_edit_check_limit",
-                         "repair_reserve_correction", "repair_correction_source_bytes")
+                         "repair_reserve_correction", "repair_correction_source_bytes", "repair_retry_correction_proposal")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
@@ -990,12 +990,13 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     remaining -= min(pending, remaining - 1) if deferred else pending
     budget = ("One ordinary tool round remains" if remaining == 1 else
               f"{remaining} ordinary tool rounds remain")
+    editor = focused_correction_editor(turn, step)
     failure = ""
-    if failed_now or timed_out_now:
-        outcome = "timed out" if timed_out_now else "failed"
+    if editor or failed_now or timed_out_now:
+        outcome = "timed out" if report["status"] == "timed_out" else "failed"
         failure = (f"The required check {outcome} on the current candidate. "
                    "Use the saved output and native tools to make a repair before running it again. ")
-    if editor := focused_correction_editor(turn, step):
+    if editor:
         source_guidance = (
             "Use current_source when available, or the successful edit's replacement text, as the exact matching source. "
             if turn.opened.get("repair_correction_source_bytes") else

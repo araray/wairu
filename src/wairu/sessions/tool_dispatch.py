@@ -5673,10 +5673,14 @@ class ToolDispatcher:
                         previous_mixed_failure = None
                         request_text, request_options = _TOOL_REPAIR_PROMPT, {}
                         if receipts and receipts.boundary_argument_repair_step == _round + 1:
-                            request_text += (
-                                " Send one corrected native tool call for the next necessary action. "
-                                "Use the settled evidence and keep completed effects in place."
-                            )
+                            if (tool_rejection.get("issue", {}).get("code") == "unadvertised_tool"
+                                    and (guidance := checkpoint_repair_prompt(receipts, _round + 1))):
+                                request_text += f"\n\n{guidance}"
+                            else:
+                                request_text += (
+                                    " Send one corrected native tool call for the next necessary action. "
+                                    "Use the settled evidence and keep completed effects in place."
+                                )
                         elif host_validation_policy in EXCLUSIVE_TOOL_REPAIR_POLICIES:
                             available_exclusive = sorted(tool.name for tool in llmcore_tools or () if tool.name in exclusive)
                             if available_exclusive:

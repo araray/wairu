@@ -40,14 +40,22 @@ def repair_edit_checkpoint_fields(protocol, rounds, *, focus=None):
     reserve_correction = settings.get("repair_reserve_correction", True)
     if type(reserve_correction) is not bool:
         raise ValueError("[wairu.protocol].repair_reserve_correction must be a boolean.")
+    retry_correction = settings.get("repair_retry_correction_proposal", True)
+    if type(retry_correction) is not bool:
+        raise ValueError("[wairu.protocol].repair_retry_correction_proposal must be a boolean.")
     # A read-first focus uses a round for evidence before its first edit.
     minimum_rounds = 5 if (focus or {}).get("read_first") else 4
-    return ({
+    if not enabled or rounds < minimum_rounds:
+        return {}
+    fields = {
         "repair_verify_after_edit": True, "check_after_rounds": rounds - 3,
         "repair_edit_check_limit": repair_edit_check_limit(settings),
-        **({"repair_reserve_correction": True, "repair_correction_source_bytes": repair_correction_source_bytes(settings)}
-           if focus and reserve_correction else {}),
-    } if enabled and rounds >= minimum_rounds else {})
+    }
+    if focus and reserve_correction:
+        fields.update(repair_reserve_correction=True, repair_correction_source_bytes=repair_correction_source_bytes(settings))
+        if retry_correction:
+            fields["repair_retry_correction_proposal"] = True
+    return fields
 
 
 def repair_edit_check_limit(settings):

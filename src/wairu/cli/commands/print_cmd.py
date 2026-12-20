@@ -716,7 +716,7 @@ def print_command(
                 if repair_plan is not None:
                     check_fields.update((key, repair_plan[key]) for key in (
                         "repair_verify_after_edit", "repair_edit_check_limit", "repair_reserve_correction",
-                        "repair_correction_source_bytes",
+                        "repair_correction_source_bytes", "repair_retry_correction_proposal",
                     ) if key in repair_plan)
             check_fields["reserved_check_guidance"] = True
         if check_tail_lines is not None and resume_turn is None:

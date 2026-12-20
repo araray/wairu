@@ -311,7 +311,10 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
     0, False, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"),
 ), pytest.param(
     3, False, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"),
-), (None, True)], ids=["uninterrupted", "restart-after-reads", "restart-after-failed-check", "declines-correction"])
+), pytest.param(
+    4, False, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"),
+), (None, True)], ids=["uninterrupted", "restart-after-reads", "restart-after-failed-check",
+                     "restart-after-rejected-correction", "declines-correction"])
 def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_step, declines_correction):
     from benchmarks import replacement as fixture
 
@@ -334,6 +337,8 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_ste
     )
     command = f"{shlex.quote(sys.executable)} verify.py"
     scope = "edit_file,read_file_lines,run_command,glob,grep"
+    rejects_correction = cut_step == 4
+    final_check_request = 11 + rejects_correction
 
     class Script:
         def __init__(self):
@@ -342,14 +347,14 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_ste
 
         def answer(self, body):
             step = len(self.requests)
-            if step in (9, 11):
+            if step in (9, final_check_request):
                 assert [tool["function"]["name"] for tool in body["tools"]] == ["run_command"]
                 if step == 9:
                     assert "Run the early verification checkpoint now" in json.dumps(body["messages"])
-            if step in (1, 4, 9, 11):
+            if step in (1, 4, 9, final_check_request):
                 return f"verify-{step}", "run_command", {"command": command}
-            if step in (2, 5, 12):
-                return "The verifier passed." if step == 12 else "The verifier failed."
+            if step in (2, 5, final_check_request + 1):
+                return "The verifier passed." if step == final_check_request + 1 else "The verifier failed."
             if step == 3:
                 return "ineffective", "edit_file", {"path": "answer.py", "edits": [{"old": '"old"', "new": '"old  "'}]}
             if step == 6:
@@ -369,7 +374,7 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_ste
                 return "bad-first-patch", "edit_file", {
                     "path": "answer.py", "edits": [{"old": '"old  "', "new": '"still broken"'}],
                 }
-            assert step == 10
+            assert step == 10 or (step == 11 and rejects_correction)
             assert [tool["function"]["name"] for tool in body["tools"]] == ["edit_file"]
             messages = json.dumps(body["messages"])
             assert "The required check failed on the current candidate" in messages
@@ -385,6 +390,10 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_ste
             assert marker["superseded_by_applied_edit"]["revision"] == applied["revision"]
             assert marker["current_source"]["text"] == failed_source
             assert 0 < marker["current_source"]["read_result_sequence"] < marker["superseded_by_applied_edit"]["edit_result_sequence"]
+            if rejects_correction and step == 10:
+                return "unadvertised-read", "read_file_lines", {"path": "answer.py"}
+            if rejects_correction:
+                assert "last native tool proposal was rejected before any call was executed" in messages
             if declines_correction:
                 return "The check failed. The evidence is insufficient for a correction."
             return "corrected", "edit_file", {"path": "answer.py", "edits": [{"old": '"still broken"', "new": '"new"'}]}
@@ -416,6 +425,7 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_ste
         assert plan["repair_verify_after_edit"] is True and plan["check_after_rounds"] == 3
         assert plan["repair_reserve_correction"] is True
         assert plan["repair_correction_source_bytes"] == 4096
+        assert plan["repair_retry_correction_proposal"] is True
         focused = plan["headless_repair_focus"]
         assert focused["path"] == "answer.py" and focused["editor"] == "edit_file" and focused["read_first"] is True
         assert sorted(row["path"] for row in focused["caller_revisions"]) == ["caller.py", "verify.py"]
@@ -474,6 +484,8 @@ original = CodingReceipts.add
 
 async def add(self, kind, key, **body):
     await original(self, kind, key, **body)
+    if (CUT_STEP == 4 and kind == 'attempt.settled' and body.get('boundary_argument_repair')):
+        os.kill(os.getpid(), signal.SIGKILL)
     if (kind == 'tool.result' and body['step'] == CUT_STEP and self.opened.get('headless_repair_focus')
             and (CUT_STEP != 0 or len(self.results) == 2)):
         os.kill(os.getpid(), signal.SIGKILL)
@@ -489,9 +501,9 @@ next_main()
             opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
             assert len(script.requests) == 6 + cut_step
             assert target.read_text() == (failed_source if cut_step else ineffective_source)
-            if cut_step == 3:
+            if cut_step in (3, 4):
                 profile.write_text(config + "\nrepair_verify_after_edit=false\nrepair_reserve_correction=false\n"
-                                   "repair_correction_source_bytes=0\n")
+                                   "repair_correction_source_bytes=0\nrepair_retry_correction_proposal=false\n")
             result = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
             assert result["turn_id"] == opened["turn_id"]
         else:
@@ -505,15 +517,21 @@ next_main()
         assert saved[0]["body"]["headless_tool_scope"] == plan["tool_scope"]
         assert saved[0]["body"]["repair_reserve_correction"] is True
         assert saved[0]["body"]["repair_correction_source_bytes"] == plan["repair_correction_source_bytes"]
+        assert saved[0]["body"]["repair_retry_correction_proposal"] is True
         edits = [row["body"]["proof"]["path"] for row in saved
                  if row["kind"] == "effect.started" and row["body"].get("proof", {}).get("after")]
         assert edits == [str(target)] * (1 if declines_correction else 2)
         assert [row["body"]["step"] for row in saved if row["kind"] == "check.checkpoint"] == [3]
         checks = [row["body"]["step"] for row in saved if row["kind"] == "tool.result"
                   and row["body"]["result"]["tool_name"] == "run_command"]
-        assert checks == ([3] if declines_correction else [3, 5])
+        assert checks == ([3] if declines_correction else [3, 5 + rejects_correction])
+        rejected_boundary = [row["body"] for row in saved if row["body"].get("boundary_argument_repair") is True]
+        assert len(rejected_boundary) == int(rejects_correction)
+        if rejects_correction:
+            assert rejected_boundary[0]["tool_rejection"]["issue"]["code"] == "unadvertised_tool"
+            assert rejected_boundary[0]["calls"] == []
         run(["--resume-turn", result["turn_id"], "--output-format", "json"], 9 if declines_correction else 0)
-        assert len(script.requests) == (10 if declines_correction else 12)
+        assert len(script.requests) == (10 if declines_correction else 12 + rejects_correction)
 
 
 def test_repair_checks_the_first_verified_edit_and_has_time_to_fix_a_timeout(tmp_path):
