@@ -1976,6 +1976,141 @@ def interrupted(workspace, name, *, legacy_feedback=False, launch_options=()):
     return turn
 
 
+@pytest.mark.parametrize("mode", ["opening", "live", "restart", "disabled", "protocol"])
+def test_buffered_coding_resumes_only_a_certified_unsent_request(tmp_path, mode):
+    import llmcore
+    import wairu
+    from benchmarks import replacement
+
+    work = tmp_path / "work"
+    counter = tmp_path / "verified"
+    replacement.seed(work, verifier_counter=counter)
+    before = replacement.snapshot(work)
+    script = replacement.CodingScript("wairu", work)
+    transport_fixture = """
+import asyncio
+import hashlib
+import os
+import socket
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from llmcore.exceptions import ProviderRequestNotSent
+from wairu.cli.main import next_main
+from wairu.sessions import recorded_provider
+
+mode = os.environ['WAIRU_TEST_BUFFERED_RETRY']
+proof = Path(os.environ['WAIRU_TEST_BUFFERED_INPUT'])
+resume = proof.is_file()
+request_number = 0
+fault_number = 1 if mode == 'opening' else 3
+send = httpx.AsyncHTTPTransport.handle_async_request
+observe = recorded_provider.record_provider_outcomes
+
+async def transport(adapter, request):
+    global request_number
+    if not request.url.path.endswith('/chat/completions'):
+        return await send(adapter, request)
+    assert not request.headers.get('accept') == 'text/event-stream'
+    request_number += 1
+    body = hashlib.sha256(request.content).hexdigest()
+    if (resume and request_number == 1) or (not resume and request_number == fault_number + 1):
+        assert body == proof.read_text()
+    if resume or request_number != fault_number:
+        return await send(adapter, request)
+    proof.write_text(body)
+
+    async def close_after_post(reader, writer):
+        try:
+            headers = (await reader.readuntil(b'\\r\\n\\r\\n')).split(b'\\r\\n')
+            length = next(int(line.split(b':', 1)[1]) for line in headers if line.lower().startswith(b'content-length:'))
+            await reader.readexactly(length)
+            proof.with_suffix('.received').write_text(str(length))
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        serving = await asyncio.start_server(close_after_post, sock=listener) if mode == 'protocol' else None
+        original = request.url
+        request.url = original.copy_with(port=port)
+        try:
+            return await send(adapter, request)
+        finally:
+            request.url = original
+            if serving is not None:
+                serving.close()
+                await serving.wait_closed()
+
+@asynccontextmanager
+async def cut(turn, step, sequence, **options):
+    try:
+        async with observe(turn, step, sequence, **options) as observer:
+            yield observer
+    except ProviderRequestNotSent:
+        if mode == 'restart' and not resume and step == fault_number - 1:
+            os._exit(79)
+        raise
+
+httpx.AsyncHTTPTransport.handle_async_request = transport
+recorded_provider.record_provider_outcomes = cut
+next_main()
+"""
+
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = os.pathsep.join(str(Path(module.__file__).resolve().parents[1]) for module in (wairu, llmcore))
+        env["WAIRU_TEST_BUFFERED_RETRY"] = mode
+        evidence = tmp_path / "failed-input"
+        env["WAIRU_TEST_BUFFERED_INPUT"] = str(evidence)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace('[providers.deepseek]\n',
+            '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\n').replace('thinking="disabled"\n', '').replace(
+            '[wairu.protocol]\n', f'[wairu.protocol]\ncoding_retry_unsent_once={str(mode != "disabled").lower()}\n'))
+        host = tmp_path / "host"
+        host.write_text(f"#!{sys.executable}\n" + transport_fixture)
+        host.chmod(0o700)
+
+        def run(args):
+            code, expired, output, error = replacement.invoke(host, args, env, work, 45)
+            assert not expired and not script.failures, (output, error, script.failures)
+            return code, output, error
+
+        code, output, error = run(flags)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [row] = journal.streams(str(work), "coding")
+        turn = CodingReceipts(journal, str(work), row["id"])
+        turn.load()
+        assert evidence.is_file(), (code, output, error)
+        if mode == "restart":
+            assert code == 79 and len(script.requests) == 2 and not counter.exists()
+            assert turn.provider_recovery_status()["recovery"]["state"] == "not_sent"
+            profile.write_text(profile.read_text().replace("coding_retry_unsent_once=true", "coding_retry_unsent_once=false"))
+            code, output, error = run([*flags[:2], "--output-format", "json", "--resume-turn", turn.id])
+            turn.load()
+        if mode in {"disabled", "protocol"}:
+            assert code and turn.closed is None and not turn.provider_retries and len(script.requests) == 2
+            assert not counter.exists()
+            if mode == "protocol":
+                assert int(evidence.with_suffix(".received").read_text()) > 0
+                assert turn.provider_recovery_status()["recovery"]["state"] == "unsettled"
+                retry_code, _, _ = run([*flags[:2], "--output-format", "json", "--resume-turn", turn.id])
+                assert retry_code and len(script.requests) == 2
+        else:
+            assert code == 0 and turn.closed["response"] == replacement.FINAL, (output, error)
+            [retry] = list(turn.provider_retries.values())
+            assert retry["certified"] is True and retry["transport_scope"] == "connect"
+            assert retry["step"] == (0 if mode == "opening" else 2)
+            assert len(script.requests) == 4
+            assert counter.read_text() == "verified\n"
+            grade = replacement.grade(work, before)
+            assert grade["scoped_exact_edit"] and grade["held_out_pass"]
+            assert [entry["result"]["tool_name"] for entry in turn.results.values()].count("edit_file") == 1
+
+
 @pytest.mark.parametrize("mode", [
     "follow", "repeat", "verifier", "cat-follow", "cat-repeat", "cat-verifier", "cat-legacy", "cat-last",
     "ls-follow", "ls-legacy", "ls-verifier", "ls-no-reader",

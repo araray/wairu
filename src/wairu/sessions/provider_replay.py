@@ -18,6 +18,13 @@ _LABELS = {
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+def buffered_retry_opening(protocol: dict) -> dict:
+    enabled = protocol.get("coding_retry_unsent_once", True)
+    if type(enabled) is not bool:
+        raise ValueError("wairu.protocol.coding_retry_unsent_once must be a boolean")
+    return {"coding_retry_unsent_once": True} if enabled else {}
+
+
 def coding_request_config(config, receipts):
     """Capture effective request settings, with defaults scoped to the admission."""
     sections = {key: config.get(key, {}) for key in ("providers", "routing", "context_management", "llmcore")}

@@ -550,6 +550,10 @@ class CodingFrames:
         elif kind == "attempt.idle_retry":
             self.emit("model.retry_scheduled", step=body["step"], reason="stream_idle",
                       previous_attempt=body["attempt_sequence"], possible_additional_charge=True, **origin)
+        elif kind == "attempt.buffered_unsent_retry":
+            self.emit("model.retry_scheduled", step=body["step"], reason="buffered_unsent",
+                      previous_attempt=body["attempt_sequence"], request_not_sent=True,
+                      transport_scope=body["transport_scope"], **origin)
         elif kind == "attempt.pool_input_refused":
             proof = body["rejection"]
             fields = ("provider", "instance", "model", "input_tokens", "input_limit", "counted_input_tokens", "preparation_source")

@@ -324,7 +324,8 @@ def inspect_archive(turn):
 
 def archive_provider_lines(proof, unconfirmed_step):
     if proof:
-        boundary = "waiting for capacity" if proof["source"] == "capacity_queue" else "before spending admission"
+        boundary = {"capacity_queue": "waiting for capacity", "spend_ledger": "before spending admission",
+                    "buffered_unsent": "connection setup or pool acquisition"}[proof["source"]]
         yield f"Model step {proof['step'] + 1} · request #{proof['attempt_sequence']} · unsent · {boundary}"
     if unconfirmed_step is not None:
         if proof and proof["step"] == unconfirmed_step:

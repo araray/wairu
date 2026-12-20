@@ -699,7 +699,7 @@ def matches_editor_handoff_result(result, tool, request, offer):
     return result == editor_handoff_result(result["call_id"], tool, request, offer, confirmed, conflict=conflict)
 
 
-PROVIDER_NO_SEND_SOURCES = ("capacity_queue", "spend_ledger")
+PROVIDER_NO_SEND_SOURCES = ("capacity_queue", "spend_ledger", "buffered_unsent")
 
 
 class SavedAnswerNeedsReview(RuntimeError):
@@ -981,6 +981,11 @@ class CodingReceipts(JournalWriter):
                 or "budget_id" in body or "pool_name" in body or "swarm_scope" in body
             ):
                 raise ValueError("Invalid headless stream-idle retry policy")
+            if "coding_retry_unsent_once" in body and (
+                body["coding_retry_unsent_once"] is not True or self.category != "coding"
+                or body.get("version") == 1 or "budget_id" in body or "pool_name" in body
+            ):
+                raise ValueError("Invalid coding transport retry policy")
             if "tool_limit_synthesis" in body:
                 policy = body["tool_limit_synthesis"]
                 supported = WORKER_SYNTHESIS_POLICIES if self.stream_category == "swarm-turn" else (
@@ -2218,6 +2223,16 @@ class CodingReceipts(JournalWriter):
                 or not body.get("completion") or not body.get("replay_pin")
             ):
                 raise ValueError("Capacity recovery requires a pinned unguarded Lite request")
+            if "buffered_retry_route" in body:
+                route = self.buffered_unsent_route(body)
+                completion = body.get("completion") or {}
+                if (self.category != "coding" or self.opened.get("coding_retry_unsent_once") is not True
+                        or not body.get("replay_pin") or not route or not route.destination_revision
+                        or route.openrouter_quote or not completion
+                        or any(completion.get(key) for key in ("stream", "tool_stream", "spend"))):
+                    raise ValueError("Invalid saved buffered retry destination")
+            if (retry and body.get("buffered_retry_route") != (self.provider_attempt or {}).get("buffered_retry_route")):
+                raise ValueError("The retry changed its saved buffered destination")
             if "replay_parts" in body:
                 from wairu.sessions.provider_replay import valid_replay_parts
 
@@ -2417,7 +2432,11 @@ class CodingReceipts(JournalWriter):
                     replay_pin=body["replay_pin"], observed_sequence=body["observed_sequence"],
                     cursor=sequence - 1,
                 ))
-                or (kind in ("attempt.buffered_retry", "attempt.buffered_unsent_retry") and self.category != "swarm-turn")
+                or (kind == "attempt.buffered_retry" and self.category != "swarm-turn")
+                or (kind == "attempt.buffered_unsent_retry" and (
+                    not self.buffered_unsent_retry_scope() or body.get("transport_scope") not in ("connect", "pool")
+                    or ((self.category != "swarm-turn" or "certified" in body) and body.get("certified") is not True)
+                ))
                 or (kind == "attempt.capacity_retry" and (not attempt.get("capacity_queue")
                     or attempt.get("http_read_timeout") != body.get("http_read_timeout")))
                 or (kind == "attempt.undispatched_retry" and (
@@ -4167,6 +4186,10 @@ class CodingReceipts(JournalWriter):
                 from wairu.sessions.prior_live_sources import verify_prior_source_retirement
 
                 verify_prior_source_retirement(db, self, body["prior_live_source_retirement"])
+            if kind == "attempt.buffered_unsent_retry" and body.get("transport_scope") != self._unsent_scope_in(
+                db, self.provider_attempt or {}, certified=body.get("certified") is True,
+            ):
+                raise ValueError("The unsent retry no longer matches its original provider observation")
             self._apply(kind, body, sequence)
             if restored:
                 self.restored_saved_text_reads[sequence] = restored
@@ -5851,6 +5874,61 @@ class CodingReceipts(JournalWriter):
             self.load()
             return asyncio.run(self.authorize_coordinated_provider_retry(observed_sequence))
 
+    def buffered_unsent_route(self, attempt):
+        if binding := attempt.get("buffered_retry_route"):
+            from wairu.sessions.swarm_routes import MemberRoute
+
+            return MemberRoute(**binding)
+        return None
+
+    def buffered_unsent_retry_scope(self) -> bool:
+        attempt = self.provider_attempt or {}
+        completion = attempt.get("completion") or {}
+        return (
+            self.provider_retry_eligible and self.buffered_unsent_route(attempt) is not None
+            and bool(completion) and not any(completion.get(key) for key in ("stream", "tool_stream", "spend"))
+            and attempt.get("owner_retry_sequence") is None
+            and not any(retry.get("source") == "buffered_unsent" for retry in self.provider_retries.values())
+        )
+
+    def _unsent_scope_in(self, db, attempt, *, certified):
+        from wairu.sessions.recorded_provider import provider_outcomes_in, recorded_buffered_no_send
+
+        route = self.buffered_unsent_route(attempt)
+        if not route or not route.destination_revision:
+            return None
+        saved = provider_outcomes_in(db, self.id, attempt_sequence=attempt["sequence"], step=attempt["step"])
+        # Older worker retry events were authorized with the typed exception in memory.
+        return recorded_buffered_no_send(saved, route.instance, route.model, certified=certified)
+
+    def buffered_unsent_scope_in(self, db):
+        if self.buffered_unsent_retry_scope():
+            return self._unsent_scope_in(db, self.provider_attempt, certified=True)
+        return None
+
+    async def authorize_buffered_unsent_retry(self, observed_sequence: int) -> bool:
+        if observed_sequence != self.tail or not self.buffered_unsent_retry_scope():
+            return False
+        attempt = self.provider_attempt
+
+        def observe():
+            with self.journal.transaction() as db:
+                return self.buffered_unsent_scope_in(db)
+
+        if (scope := await asyncio.to_thread(observe)) is None:
+            return False
+
+        def fence(db):
+            if self.buffered_unsent_scope_in(db) != scope:
+                raise JournalConflict("The original unsent provider observation changed before retry")
+
+        await self.add(
+            "attempt.buffered_unsent_retry", str(observed_sequence), step=attempt["step"],
+            attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
+            observed_sequence=observed_sequence, transport_scope=scope, certified=True, before_insert=fence,
+        )
+        return True
+
     def pending_openrouter_reply_in(self, db) -> str | None:
         if self.category == "coding" and self.managed_budget_route and (attempt := self.recoverable_provider_attempt):
             from wairu.sessions.spending import BudgetLedger
@@ -6029,7 +6107,7 @@ class CodingReceipts(JournalWriter):
             return None
         completion = attempt.get("completion") or {}
         budget = self.budget_id if completion.get("spend") else None
-        if not (budget or attempt.get("capacity_queue")):
+        if not (budget or attempt.get("capacity_queue") or self.buffered_unsent_retry_scope()):
             return None
 
         def check(reader):
@@ -6047,8 +6125,10 @@ class CodingReceipts(JournalWriter):
                 return None if admitted else "spend_ledger"
             from wairu.sessions.swarm_scheduling import queued_before_dispatch
 
-            if queued_before_dispatch(reader, self.workspace, self.id, attempt["sequence"]):
+            if attempt.get("capacity_queue") and queued_before_dispatch(reader, self.workspace, self.id, attempt["sequence"]):
                 return "capacity_queue"
+            if self.buffered_unsent_scope_in(reader):
+                return "buffered_unsent"
             return None
 
         if db is not None:
@@ -6061,6 +6141,8 @@ class CodingReceipts(JournalWriter):
         """Retire a proved no-send under the recovered turn's coordinator lease."""
         if not self.provider_retry_eligible or not (source := await asyncio.to_thread(self.provider_no_send_source)):
             return False
+        if source == "buffered_unsent":
+            return await self.authorize_buffered_unsent_retry(self.tail)
         attempt = self.provider_attempt
 
         def verify_no_send(db):
@@ -6089,10 +6171,12 @@ class CodingReceipts(JournalWriter):
                             **({"retry_at_ms": retry["retry_at_ms"]} if retry.get("source") == "rate_limit" else {})}
             elif self.inflight is not None and self.provider_attempt is not None:
                 source = self.provider_no_send_source(db) if self.provider_retry_eligible else None
-                state = {"capacity_queue": "capacity_queued", "spend_ledger": "unadmitted"}.get(source, "unsettled")
+                state = {"capacity_queue": "capacity_queued", "spend_ledger": "unadmitted",
+                         "buffered_unsent": "not_sent"}.get(source, "unsettled")
                 recovery = {"state": state, "step": self.inflight,
                             "attempt_sequence": self.provider_attempt["sequence"],
                             "retry_eligible": self.provider_retry_eligible and source is None,
+                            **({"source": source} if source == "buffered_unsent" else {}),
                             **({"http_read_timeout": self.provider_attempt["http_read_timeout"]}
                                if "http_read_timeout" in self.provider_attempt else {})}
         if recovery and self.lite_pool_input_refusals:

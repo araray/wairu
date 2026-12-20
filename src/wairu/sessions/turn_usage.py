@@ -34,6 +34,7 @@ _REQUEST_BOUNDARIES = {
     "attempt.feedback_input_changed": "not sent",
     "attempt.capacity_retry": "not sent",
     "attempt.undispatched_retry": "not sent",
+    "attempt.buffered_unsent_retry": "not sent",
     "attempt.throttled_retry": "rate limited",
     "attempt.context_rejected": "context rejected",
     "context.retry.stopped": "not sent",
@@ -197,7 +198,9 @@ def model_request_records(db, turn, snapshot, *, include_timing=False):
         request = requests.get(sequence)
         if request and request["state"] == "unconfirmed":
             live = snapshot["coordinator_active"]
-            if recovery["state"] in {"capacity_queued", "unadmitted"}:
+            if recovery["state"] == "not_sent":
+                request["state"] = "not sent"
+            elif recovery["state"] in {"capacity_queued", "unadmitted"}:
                 request["state"] = "waiting to send" if live else "not sent"
             elif live:
                 request["state"] = "in progress"

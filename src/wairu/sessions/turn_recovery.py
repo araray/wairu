@@ -307,6 +307,8 @@ def describe_recovery_phase(snapshot):
         state, source = recovery["state"], recovery.get("source")
         if source == "rate_limit":
             return throttle_retry_status(recovery["retry_at_ms"], recovery=recovery)
+        if source == "buffered_unsent":
+            return "Request never sent · ready to retry"
         if state == "capacity_queued" or source == "capacity_queue":
             return "Waiting for provider capacity"
         if state == "unadmitted" or source == "spend_ledger":
@@ -589,7 +591,9 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         elif source == "rate_limit":
             lines.append(throttle_retry_status(recovery["retry_at_ms"], recovery=recovery))
         elif not live:
-            if state == "capacity_queued" or source == "capacity_queue":
+            if source == "buffered_unsent":
+                lines.append("The request never left the client. Resume to retry the saved input.")
+            elif state == "capacity_queued" or source == "capacity_queue":
                 lines.append("The request waited for capacity before sending.")
             elif state == "unadmitted" or source == "spend_ledger":
                 lines.append("The request has no spending admission.")

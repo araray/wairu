@@ -6851,6 +6851,12 @@ class ToolDispatcher:
                 if changes:
                     detail = "The authorized resend differs in " + replay_change_labels(changes)
                 raise UnsettledTurn("provider_retry_changed", detail, replay_changes=changes)
+            buffered_route = None
+            if (receipts.opened.get("coding_retry_unsent_once") and completion and replay_pin and not completion.get("stream")
+                    and (owner_retry is None or previous.get("buffered_retry_route"))):
+                buffered_route = self._buffered_retry_destination(prepared_options)
+                if owner_retry and (buffered_route.record() if buffered_route else None) != previous["buffered_retry_route"]:
+                    raise UnsettledTurn("provider_retry_changed", "The saved buffered destination has changed")
             read_timeout = (owner_retry or {}).get("http_read_timeout")
             timeout_route = None
             if read_timeout is not None:
@@ -6997,6 +7003,7 @@ class ToolDispatcher:
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
+                    **({"buffered_retry_route": buffered_route.record()} if buffered_route else {}),
                     **({"capacity_queue": True} if capacity is not None or worker_capacity is not None else {}),
                     **({"tool_inventory": inventory_receipt} if inventory_receipt is not None else {}),
                     **({"mcp_catalog_sha256": mcp_catalog_sha256} if mcp_catalog_sha256 is not None else {}),
@@ -7091,7 +7098,7 @@ class ToolDispatcher:
                         async with live, record_provider_outcomes(
                             receipts, step, receipts.tail, on_stream_drain=cutoff.received if cutoff is not None else None,
                             feedback_probe=foreground_feedback if require_findings else None,
-                            certify_buffered_no_send=bool(worker_turn and worker_turn.buffered_unsent_retry_scope()),
+                            certify_buffered_no_send=receipts.buffered_unsent_retry_scope(),
                         ):
                             dispatch_options = prepared_options
                             if verifier_cache:
@@ -7104,6 +7111,11 @@ class ToolDispatcher:
                             if timeout_route is not None:
                                 dispatch_options = {**dispatch_options, **timeout_route, "route_options": {
                                     **(dispatch_options.get("route_options") or {}), "http_read_timeout": read_timeout,
+                                }}
+                            if buffered_route:
+                                dispatch_options = {**dispatch_options, "route_options": {
+                                    **(dispatch_options.get("route_options") or {}), "target": buffered_route.target,
+                                    "expected_destinations": buffered_route.destination_bindings(),
                                 }}
                             if pool_walk:
                                 from wairu.sessions.pool_input import pool_input_recovery
@@ -7137,7 +7149,7 @@ class ToolDispatcher:
                                     **({"recorded_transport": transport} if transport is not None else {}),
                                     **({"single_attempt": True} if (
                                         owner_retry or streaming or throttle or receipts.opened.get("worker_retry_buffered_once")
-                                        or receipts.opened.get("worker_retry_unsent_once")
+                                        or receipts.opened.get("worker_retry_unsent_once") or buffered_route
                                     ) else {}),
                                 )
                             finally:
@@ -7317,12 +7329,12 @@ class ToolDispatcher:
                         continue
                 owner_retry_scope = receipts.interactive and receipts.allows_owner_retry_timeout
                 if (completion and receipts.recoverable_provider_attempt and (
-                    (worker_turn and not completion.get("stream"))
+                    ((worker_turn or buffered_route) and not completion.get("stream"))
                     or (owner_retry_scope and not isinstance(exc, UnsettledTurn))
                 )):
                     failure = provider_failure_metadata(exc) or {}
                     if failure.get("kind") in {"transport_timeout", "transport_connection"}:
-                        if (worker_turn and not (completion.get("stream") or completion.get("spend"))
+                        if ((worker_turn or buffered_route) and not (completion.get("stream") or completion.get("spend"))
                                 and unconfirmed_buffered_failure(failure)):
                             cursor = receipts.tail
                             try:
@@ -7335,7 +7347,7 @@ class ToolDispatcher:
                                     return None, recovered
                                 if await receipts.authorize_buffered_unsent_retry(cursor):
                                     continue
-                                if receipts.buffered_retry_scope(failure):
+                                if worker_turn and receipts.buffered_retry_scope(failure):
                                     await receipts.authorize_buffered_retry(cursor, failure)
                                     continue
                         diagnostic = None
@@ -7665,6 +7677,26 @@ class ToolDispatcher:
             route.get("effort") is None and route.get("reasoning_effort") is None
             and preview(provider, **model_option) is True
         )
+
+    def _buffered_retry_destination(self, options):
+        from llmcore.exceptions import ConfigError
+
+        from wairu.sessions.swarm_routes import MemberRoute, worker_grant
+
+        preview = getattr(self._llmcore, "preview_buffered_retry_destination", None)
+        route = options.get("route_options") or {}
+        if (not callable(preview) or getattr(options.get("context_recovery"), "target", None) is not None
+                or any(route.get(key) is not None for key in ("pool", "lane", "profile", "complexity", "routing"))):
+            return None
+        try:
+            selected = preview(options.get("provider") or self._provider, target=route.get("target"),
+                               model_name=options.get("model") or self._model)
+        except (ConfigError, ValueError):
+            return None
+        if selected:
+            return MemberRoute(worker_grant(selected.instance, selected.model, None), selected.provider,
+                               selected.instance, selected.revision)
+        return None
 
     async def _initial_provider_input(self, receipts):
         recorded = receipts.initial_input

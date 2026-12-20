@@ -410,6 +410,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         value = {
             "capacity_queued": "Request never sent · /resume-turn rejoins the queue",
             "unadmitted": "No spending admission · /resume-turn",
+            "not_sent": "Request never sent · /resume-turn",
             "unsettled": "Reply unconfirmed · /recovery",
             "authorized": "Resend authorized · /resume-turn",
             "reply_saved": "Reply saved · /resume-turn",

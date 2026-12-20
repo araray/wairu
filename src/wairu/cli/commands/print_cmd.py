@@ -1425,6 +1425,7 @@ def print_command(
                     attachments = receipts.opened["attachments"]
                 else:
                     from wairu.sessions.numbered_read_guidance import numbered_read_guidance_options
+                    from wairu.sessions.provider_replay import buffered_retry_opening
 
                     pool_cap = configured_pool_input_limit(protocol_section or {}) if pool is not None else 0
                     version = CODING_RECEIPT_VERSION
@@ -1514,6 +1515,7 @@ def print_command(
                         **(numbered_read_guidance_options(protocol_section or {}) if run_engine == "lite" else {}),
                         **source_history,
                         **({"headless_retry_idle_once": True} if headless_retry_idle_once else {}),
+                        **(buffered_retry_opening(protocol_section or {}) if new_direct_turn and pool is None else {}),
                         **({"output_reader": FLAT_SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}

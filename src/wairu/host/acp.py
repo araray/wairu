@@ -168,6 +168,8 @@ def _provider_recovery_hint(snapshot, *, blocked=False):
         return f"Model step {step}, request #{attempt}, waited for capacity before sending. Enter `resume` to continue."
     if recovery["state"] == "unadmitted" or recovery.get("source") == "spend_ledger":
         return f"Model step {step}, request #{attempt}, has no spending admission. Enter `resume` to continue."
+    if recovery.get("source") == "buffered_unsent":
+        return f"Model step {step}, request #{attempt}, never left the client. Enter `resume` to retry the saved input."
     if recovery.get("source") == "rate_limit":
         from wairu.sessions.recorded_throttle import throttle_retry_status
 
