@@ -111,6 +111,7 @@ from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
 _RECEIPT_TARGETS = {
     "attempt.reconciled": "attempt.reconciled",
+    "worker.edit_reminder": "worker.edit_reminder",
     "feedback.compacted": "feedback.compacted",
     "feedback.offloaded": "feedback.offloaded",
     **{kind: kind for kind in TOOL_COMPACTION_EVENTS},
@@ -123,6 +124,7 @@ _RECEIPT_TARGETS = {
 }
 _CODING_LABELS = {
     "turn.opened": "Turn admitted",
+    "worker.edit_reminder": "Requested a native edit after a reply without one",
     HEADLESS_PROMPT_EVENT: "Headless prompt saved",
     "attempt.started": "Model request started",
     "attempt.not_sent": "Model request refused before send",
@@ -604,6 +606,12 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             ):
                 entry["original_attempt_sequence"] = source
                 entry["provider_failure"] = failure
+        elif kind == "worker.edit_reminder" and "step" in entry:
+            source = body.get("reply_sequence")
+            if type(source) is int and (reply := entries.get(source)) and (
+                reply.get("kind") in ("attempt.settled", "attempt.reconciled") and reply.get("step") == step - 1
+            ):
+                entry["reply_sequence"] = source
         elif kind == "turn.opened":
             if type(opening_reads := body.get("required_edit_opening_read_rounds")) is int and opening_reads >= 0:
                 entry["required_edit_opening_read_rounds"] = opening_reads

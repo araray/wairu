@@ -39,12 +39,14 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_SCHEMA_FIELDS, member_tool_schema
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest, drain_write
 from wairu.sessions.pool_input import (
+    FOCUSED_EDIT_WORKER_TURN_VERSION,
     VERIFIED_DRAFT_WORKER_TURN_VERSION,
     coding_opening_profile_version,
+    coding_schema_profile_version,
     coding_wire_profile_version,
 )
 from wairu.sessions.provider_failure import buffered_retry_failure
-from wairu.sessions.signals import worker_escalation
+from wairu.sessions.signals import NEEDS_CLARIFICATION, token_regex, worker_escalation
 from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in
 from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
@@ -114,6 +116,12 @@ if TYPE_CHECKING:
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
 OPERATOR_WORKER_STREAM = "native-stream-v1"
 REVIEW_SOURCE_INVALIDATED = "review.source_invalidated"
+FOCUSED_EDIT_REMINDER = "worker.edit_reminder"
+FOCUSED_EDIT_REMINDER_PROMPT = (
+    "The last reply did not perform the required edit. Make one small authorized change with the available native "
+    "file tools now, using the source and revision evidence already in this turn. If a specific prerequisite "
+    "prevents the edit, say what is missing with NEEDS_ESCALATION."
+)
 BUFFERED_WORKER_CHECKPOINT = 1
 GUARDED_WORKER_INPUTS = 1
 GUARDED_PEER_EFFECTS = 1
@@ -526,6 +534,16 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("A review invalidation requires its exact settled numbered read")
             self.review_invalidation = latest[1]
             return
+        if kind == FOCUSED_EDIT_REMINDER:
+            step = body.get("step")
+            previous = max(self.steps, default=-1)
+            if (type(step) is not int or step != previous + 1 or self.edit_reminder_step is not None
+                    or self.inflight is not None or self.closed or self.cancelled
+                    or not self.may_remind_focused_edit(step, self.steps[previous])
+                    or body != {"step": step, "reply_sequence": self.step_sequences[previous]}):
+                raise ValueError("The focused edit reminder does not match its settled worker reply")
+            self.edit_reminder_step = step
+            return
         if kind == "attempt.started" and self.review_invalidation is not None:
             raise ValueError("A reviewer cannot dispatch after its approved read was invalidated")
         route = self.worker.route
@@ -566,7 +584,7 @@ class RecordedWorkerTurn(CodingReceipts):
             self._validate_review_reread(body)
         if kind == "tool.result" and "deferred_tool_search" in body:
             result = body["result"]
-            if (self.opened.get("version") != SWARM_TOOL_SCHEMA_TURN_VERSION
+            if (coding_schema_profile_version(self.opened) != SWARM_TOOL_SCHEMA_TURN_VERSION
                     or body["deferred_tool_search"] is not True or body.get("executed") is not True
                     or body.get("pending") is not None or result.get("tool_name") != FIND_TOOLS
                     or result.get("success") is not True or not isinstance(result.get("result"), dict)
@@ -575,6 +593,13 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
+            if body.get("version") == FOCUSED_EDIT_WORKER_TURN_VERSION:
+                if (type(body.get("focused_edit_profile_version")) is not int or self.worker.engine is not None
+                        or self.worker.checkout is None or body["rounds"] < 2
+                        or body.get("edit_focus_read_rounds", body.get("required_edit_opening_read_rounds")) is None):
+                    raise ValueError("A focused edit reminder requires a recorded Lite writer and an ordinary edit round")
+            elif "focused_edit_profile_version" in body:
+                raise ValueError("Unsupported focused edit reminder policy")
             if body.get("host_tool_validation") in WORKER_FILE_PUBLICATION_POLICIES and (
                 self.worker.engine is not None or self.worker.checkout is None
             ):
@@ -667,7 +692,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 if (
                     type(opening_reads) is not int or not 0 <= opening_reads < body["rounds"]
                     or self.iteration != 0 or self.worker.engine is not None or self.worker.checkout is None
-                    or "checkpoint" in self.worker.checkout.binding or not self.worker.required_edit_retry_turns
+                    or "checkpoint" in self.worker.checkout.binding
+                    or not (self.worker.checkout.edit_baseline or self.worker.required_edit_retry_turns)
                     or "edit_focus_read_rounds" in body
                 ):
                     raise ValueError("The focused opening requires a fresh Lite writer with a required edit")
@@ -1233,6 +1259,24 @@ class RecordedWorkerTurn(CodingReceipts):
     def focused_edit_read_rounds(self) -> int | None:
         return self.opened.get("edit_focus_read_rounds", self.opened.get("required_edit_opening_read_rounds"))
 
+    def may_remind_focused_edit(self, step: int, previous=None) -> bool:
+        if (self.opened.get("version") != FOCUSED_EDIT_WORKER_TURN_VERSION
+                or not self.focused_edit_read_rounds < step < self.ordinary_tool_round_limit
+                or self.edit_reminder_step not in (None, step) or self.tool_stall
+                or self.focused_edit_read_paths(step - 1)):
+            return False
+        if previous is not None:
+            text = previous["text"] or ""
+            if (previous["calls"] or previous.get("tool_round_rejected") or previous.get("tool_rejection")
+                    or (previous.get("stream_finish_reason") or previous.get("buffered_finish_reason")) != "stop"
+                    or worker_escalation(text) is not None or token_regex(NEEDS_CLARIFICATION).search(text)):
+                return False
+        return not any(
+            result["step"] < step and result["executed"] and (tool := result["result"].get("tool_name"))
+            in WORKTREE_EDITS | {PATCH_FILES} and tool_outcome_ok(tool, result["result"])
+            for result in self.results.values()
+        )
+
     def may_offer_focused_edit_read(self, step: int, *, reason: str) -> bool:
         """Reserve the next ordinary slot for a reread, leaving one for the edit."""
         focus_reads = self.focused_edit_read_rounds
@@ -1563,7 +1607,8 @@ class RecordedWorkerTurn(CodingReceipts):
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
                    required_read_tool_repair=False, required_read_tool_opening=False,
-                   required_read_tool_opening_batch=False, required_read_page_defaults=False, finding_carry=None) -> None:
+                   required_read_tool_opening_batch=False, required_read_page_defaults=False, finding_carry=None,
+                   focused_edit_reminder=True) -> None:
         from wairu.sessions.stored_response import stored_response_worker, worker_stored_response_opening
 
         stored_response_policy = (await asyncio.to_thread(worker_stored_response_opening, self.worker)
@@ -1574,6 +1619,8 @@ class RecordedWorkerTurn(CodingReceipts):
         if require_guarded_feedback_input and retain_delivered_worker_steering and self.worker.steering:
             version = GUARDED_WORKER_STEERING_TURN_VERSION
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
+        if type(focused_edit_reminder) is not bool:
+            raise ValueError("wairu.protocol.worker_focused_edit_reminder must be a boolean")
         if type(feedback_assignment_bytes) is not int or not 0 <= feedback_assignment_bytes <= MAX_GUIDANCE_BYTES:
             raise ValueError(f"wairu.protocol.worker_feedback_assignment_bytes must be an integer from 0 to {MAX_GUIDANCE_BYTES}")
         if type(feedback_guidance_after_bytes) is not int or not 0 <= feedback_guidance_after_bytes <= MAX_GUIDANCE_BYTES:
@@ -1672,6 +1719,9 @@ class RecordedWorkerTurn(CodingReceipts):
         if self.worker.tool_schema:
             context.update(self.worker.tool_schema, tool_schema_profile_version=version)
             version = SWARM_TOOL_SCHEMA_TURN_VERSION
+        if focused_edit_reminder and focused_edits and rounds > 1:
+            context["focused_edit_profile_version"] = version
+            version = FOCUSED_EDIT_WORKER_TURN_VERSION
         if register_capture is not None:
             admit_context = context.get("before_insert")
 

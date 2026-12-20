@@ -35,7 +35,7 @@ from wairu.sessions.swarm_streams import (
 )
 from wairu.sessions.swarm_findings import finding_counts, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_submissions import admitted_draft_check, operator_admission
-from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees, required_edit_members
+from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees, required_edit_baseline, required_edit_members
 from wairu.sessions.tool_inventory_receipts import (
     TOOL_OUTPUT_PAGE,
     ToolReceiptNotFound,
@@ -320,8 +320,11 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     role = roles[worker.member - 1] if roles else None
     parent = manifest.get("parent_effect") or {}
     edit_required = worker.member in required_edit_members(manifest)
+    checkout = WorkerCheckout(
+        None, binding, edit_baseline=required_edit_baseline(manifest, worker.member, binding),
+    ) if binding else None
     return replace(
-        worker, generation=generation, checkout=WorkerCheckout(None, binding) if binding else None,
+        worker, generation=generation, checkout=checkout,
         draft_check=admitted_draft_check(manifest, worker.member),
         continued_draft_check=str(worker.member) in manifest.get("continued_draft_checks", {}),
         required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0) if edit_required else 0,

@@ -236,10 +236,12 @@ from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
 from wairu.sessions.pool_input import (
     CAPPED_CODING_POOL_TURN_VERSION,
     DIRECT_INPUT_WINDOW_TURN_VERSION,
+    FOCUSED_EDIT_WORKER_TURN_VERSION,
     MODEL_WINDOW_INPUT_LIMIT,
     VERIFIED_DRAFT_WORKER_TURN_VERSION,
     coding_opening_profile_version,
     coding_opening_version,
+    coding_schema_profile_version,
     coding_wire_profile_version,
     local_input_proof,
     valid_pool_input_limit,
@@ -900,6 +902,8 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if self.stream_category != "swarm-turn" and body.get("version") == FOCUSED_EDIT_WORKER_TURN_VERSION:
+                raise ValueError("Focused edit reminders require a recorded Swarm writer")
             if (self.stream_category != "swarm-turn"
                     and coding_wire_profile_version(body) == VERIFIED_DRAFT_WORKER_TURN_VERSION):
                 raise ValueError("Verified draft completion is a Swarm worker profile")
@@ -1619,7 +1623,7 @@ class CodingReceipts(JournalWriter):
                 or self.stream_category != "coding"
             ):
                 raise ValueError("Invalid recorded local skill profile")
-            schema_version = body.get("version")
+            schema_version = coding_schema_profile_version(body)
             worker_schema = schema_version == SWARM_TOOL_SCHEMA_TURN_VERSION
             if worker_schema:
                 if self.stream_category != "swarm-turn" or "engine" in body.get("worker", {}):

@@ -27,6 +27,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_DRAFT_FEEDBACK,
     SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
+    SAVED_FOCUSED_EDIT_REMINDER,
     SAVED_OPENAI_RESPONSE,
     SAVED_PROVIDER_RETRY,
     SAVED_READ_CHECK,
@@ -259,6 +260,9 @@ def _worker_action(roster, member, *, findings_required=False):
     elif member.get("dispatch_state") == SAVED_ARGUMENT_REPAIR:
         action = "resume"
         reason = "The previous proposal was rejected without effects. Resume for its saved argument correction."
+    elif member.get("dispatch_state") == SAVED_FOCUSED_EDIT_REMINDER:
+        action = "resume"
+        reason = "The reply contained no edit. Resume with the original writer's remaining tool rounds."
     elif member.get("result_settlement_pending"):
         action = "resume"
         reason = "The coordinator could not record this worker's final result. Recover from its saved receipts."

@@ -1298,7 +1298,8 @@ class SubagentRunner:
             if exists:
                 opening_reads = receipts.opened.get("required_edit_opening_read_rounds")
             elif (iteration == 0 and self._recorded_worker.engine is None and self._checkout
-                  and "checkpoint" not in self._checkout.binding and self._recorded_worker.required_edit_retry_turns):
+                  and "checkpoint" not in self._checkout.binding
+                  and (self._checkout.edit_baseline or self._recorded_worker.required_edit_retry_turns)):
                 configured = (protocol or {}).get("required_edit_opening_read_rounds", False)
                 if configured is not False:
                     if type(configured) is not int or configured < 0:
@@ -1457,6 +1458,7 @@ class SubagentRunner:
                     feedback_assignment=assignment.strip() if prompt else "",
                     output_limit=output_limit, response_token_reserve=reserve,
                     edit_focus_read_rounds=edit_focus_read_rounds,
+                    focused_edit_reminder=(protocol or {}).get("worker_focused_edit_reminder", True),
                     darwin_limit_edit_focus=scope_darwin_edit,
                     darwin_opening_sources=darwin_opening_sources,
                     required_edit_opening_read_rounds=opening_reads,

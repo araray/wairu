@@ -25,6 +25,7 @@ from wairu.sessions.journal import (
     drain_write,
 )
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, worker_saved_text_enabled
+from wairu.sessions.pool_input import FOCUSED_EDIT_WORKER_TURN_VERSION
 from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, BudgetLedger, valid_budget_denial
 from wairu.sessions.swarm_completed_members import (
     close_member_completions_in,
@@ -82,6 +83,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_DRAFT_FEEDBACK,
     SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
+    SAVED_FOCUSED_EDIT_REMINDER,
     SAVED_READ_CHECK,
     SAVED_READ_FEEDBACK,
     SAVED_SYNTHESIS,
@@ -119,6 +121,7 @@ from wairu.sessions.swarm_worktrees import (
     WorkerCheckout,
     deferred_worktree_members,
     member_worktrees,
+    required_edit_baseline,
     required_edit_members,
     reserve_worktrees,
     validate_required_edit_result,
@@ -935,6 +938,7 @@ def _settled_read_feedback(turn):
 def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, preflight_only=False):
     from wairu.sessions.signals import worker_can_continue_after_hosted_limit
     from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
+    from wairu.sessions.swarm_streams import FOCUSED_EDIT_REMINDER
 
     pending = None
     closed_turn = None
@@ -946,8 +950,10 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                       json_extract(e.body,'$.tool_stop') AS tool_stop,
                       json_extract(e.body,'$.result.tool_name') AS tool_name,
                       json_type(e.body,'$.draft_repair') AS draft_repair,
-                      json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason
+                      json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason,
+                      json_extract(o.body,'$.version') AS opening_version
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+               JOIN events o ON o.stream=s.id AND o.seq=1
                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
             (turn.id, worker.workspace, worker.parent),
         ).fetchone()
@@ -989,7 +995,12 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         read_feedback = last["kind"] == "tool.result" and (
             last["tool_name"] in _SETTLED_READ_TOOLS or last["tool_name"] == FIND_TOOLS
         )
-        if preflight_only and not read_feedback and (worker.engine is not None or last["kind"] != "context.retry.stopped"):
+        focused_reply = last["opening_version"] == FOCUSED_EDIT_WORKER_TURN_VERSION and last["kind"] in {
+            "attempt.settled", "attempt.reconciled", FOCUSED_EDIT_REMINDER,
+        }
+        if preflight_only and not (read_feedback or focused_reply) and (
+            worker.engine is not None or last["kind"] != "context.retry.stopped"
+        ):
             # Check the request boundary before replaying a guarded worker's journal.
             latest = db.execute(
                 """SELECT kind,seq,json_extract(body,'$.worker_generation') AS generation,
@@ -1013,6 +1024,12 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
             return None
+        if (focused_reply and turn.inflight is None and turn.steps
+                and not (turn.closed or turn.cancelled or turn.archive_request or turn.pending_provider_retry)
+                and not (turn.effects.keys() - turn.results.keys())):
+            previous = max(turn.steps)
+            if turn.may_remind_focused_edit(previous + 1, turn.steps[previous]):
+                return {"dispatch_state": SAVED_FOCUSED_EDIT_REMINDER}
         if (worker.engine is None and turn.inflight is None and not (turn.cancelled or turn.closed or turn.archive_request)
                 and not (turn.effects.keys() - turn.results.keys())
                 and (stop := saved_context_stop(turn))):
@@ -1143,6 +1160,7 @@ def recorded_worker_for_inspection(journal, workspace, batch, opened, member, ro
     ordinal = member["ordinal"]
     engine = member_engine(opened, ordinal)
     required_edit = member.get("required_edit") is True
+    checkout = WorkerCheckout(None, binding, edit_baseline=required_edit_baseline(opened, ordinal, binding)) if binding else None
     return RecordedWorker(
         journal, workspace, opened["session_id"], batch, ordinal,
         member.get("generation", 1), member["stream_origin"], opened.get("budget_id"), route,
@@ -1153,7 +1171,7 @@ def recorded_worker_for_inspection(journal, workspace, batch, opened, member, ro
         required_reads=tuple(member.get("required_reads", ())),
         finding_policy=member_finding_policy(opened, ordinal),
         native_stream=opened.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
-        checkout=WorkerCheckout(None, binding) if binding else None,
+        checkout=checkout,
         task_board=opened.get("task_board"),
         tower_context=worker_context(opened.get("operator_submission", {}).get("tower"), ordinal),
         draft_check=admitted_draft_check(opened, ordinal),
@@ -1209,6 +1227,7 @@ def _mark_saved_worker_requests(
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
+                    SAVED_FOCUSED_EDIT_REMINDER,
                 } and "pool_input_preflight" not in projection:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
@@ -1217,6 +1236,7 @@ def _mark_saved_worker_requests(
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
+                    SAVED_FOCUSED_EDIT_REMINDER,
                 } or settled_at_cutoff:
                     member.update(projection)
 

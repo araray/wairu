@@ -232,6 +232,8 @@ from wairu.sessions.swarm_reads import (
     verify_worktree_feedback,
 )
 from wairu.sessions.swarm_streams import (
+    FOCUSED_EDIT_REMINDER,
+    FOCUSED_EDIT_REMINDER_PROMPT,
     PEER_GUIDANCE,
     STEERING_GUIDANCE,
     RecordedWorkerTurn,
@@ -4348,10 +4350,12 @@ class ToolDispatcher:
         focused_read_recovery = worker_turn is not None and (
             worker_turn.opened.get("focused_anchor_read_retry") or worker_turn.opened.get("focused_revision_read_retry")
         )
+        worker_editors = frozenset()
         if focus_reads is not None:
             from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
-            focused_tools = WORKTREE_EDITS | {PATCH_FILES}
+            worker_editors = WORKTREE_EDITS | {PATCH_FILES}
+            focused_tools = worker_editors
             if focus_reads or focused_read_recovery:
                 focused_tools |= {"read_file_lines"}
             if host_validation_policy in BATCH_PATCH_REVISION_POLICIES:
@@ -5000,6 +5004,10 @@ class ToolDispatcher:
                 if peer_input is None:
                     peer_input = {"tools": names, "generation": worker_turn.worker.generation}
             cached = receipts.steps.get(_round) if receipts else None
+            may_refocus_worker = bool(
+                worker_editors and any(tool.name in worker_editors for tool in llmcore_tools or ())
+                and worker_turn.may_remind_focused_edit(_round + 1)
+            )
             if cached and "swarm_service" in cached:
                 self.last_service = cached["swarm_service"]
             saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
@@ -5065,7 +5073,9 @@ class ToolDispatcher:
                 hidden_preview = (tool_stall is not None or response_schema is not None or _round == redraft_step
                                   or findings_limit > 0)
                 # A verifier can supersede early answers. Release tool text after the group settles.
-                deferred_check_text = (checkpoint_round or provisional_check or provisional_edit or allow_local_verifier) and not hidden_preview
+                deferred_check_text = (
+                    checkpoint_round or provisional_check or provisional_edit or allow_local_verifier or may_refocus_worker
+                ) and not hidden_preview
                 self._suppress_model_text = hidden_preview or deferred_check_text
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
@@ -5410,6 +5420,8 @@ class ToolDispatcher:
             edit_repair = edit_reminder_paths(receipts, _round + 1, candidate) if (
                 missing_edits and llmcore_tools and not verifier_round and not redraft and not retry_cutoff
             ) else []
+            refocus_worker = (may_refocus_worker and not redraft and not retry_cutoff
+                              and worker_turn.may_remind_focused_edit(_round + 1, candidate))
             needs_check = (check_tool is not None and not checkpoint_round and not missing_edits
                            and check_step in (None, _round + 1) and not tool_calls
                            and not rejected_round and not tool_stall and not redraft and not tool_rejection and not retry_cutoff
@@ -5421,7 +5433,7 @@ class ToolDispatcher:
                 # Keep its answer and the unsuccessful verdict instead of forcing another shell pass.
                 needs_check = False
             if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft or retry_cutoff
-                                      or edit_repair or needs_check or checkpoint_round):
+                                      or edit_repair or refocus_worker or needs_check or checkpoint_round):
                 raise SavedAnswerNeedsReview
             tool_route = None
             if tool_calls:
@@ -5610,6 +5622,14 @@ class ToolDispatcher:
                     if receipts.edit_reminder_step is None:
                         await receipts.add("edit.reminder", str(_round + 1), step=_round + 1, paths=edit_repair)
                     request_text, request_options = edit_reminder(edit_repair), {}
+                    continue
+                if refocus_worker:
+                    if receipts.edit_reminder_step is None:
+                        await receipts.add(FOCUSED_EDIT_REMINDER, str(_round + 1), step=_round + 1,
+                                           reply_sequence=receipts.step_sequences[_round])
+                        if self._recorder:
+                            self._recorder.receipt(FOCUSED_EDIT_REMINDER, receipts.tail)
+                    request_text, request_options = FOCUSED_EDIT_REMINDER_PROMPT, {}
                     continue
                 if needs_check:
                     if check_step is None:

@@ -12562,6 +12562,15 @@ worker transcript. Preview the exact checkout with `wairu swarm commit BATCH 2`.
 Add `--draft-check 2=CHECK` to require the assignment's named verifier before
 delivery. Use `--check-base` to include a check of the starting revision.
 
+Use `--require-edit 2` when the second worker must make a native file edit.
+For a scoped Lite assignment with source evidence already in the brief,
+set `required_edit_opening_read_rounds = 0` under `[wairu.protocol]` to
+start with editors. A focused writer that replies without editing gets
+one reminder within the same turn when a tool round remains. An explicit
+blocker is preserved. `worker_focused_edit_reminder = false` disables
+the reminder for new turns. Use `swarm timeline` to inspect it after a
+restart.
+
 When a Darwin writer needs another turn, it keeps the original assignment
 and reuses bounded evidence from the last three settled turns by default.
 That evidence can include numbered reads, tool results and attributed

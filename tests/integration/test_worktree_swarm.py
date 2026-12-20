@@ -84,6 +84,11 @@ async def add(self, kind, key, **body):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_FOCUSED_OPENING") and kind == "turn.opened" and "required_edit_opening_read_rounds" in body:
         os.killpg(os.getpid(), signal.SIGKILL)
+    if os.getenv("CUT_FOCUSED_EDIT_REMINDER") and kind == "worker.edit_reminder":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    if (os.getenv("CUT_FOCUSED_EDIT_REPLY") and kind == "attempt.settled"
+        and body.get("text") == "I have read the source and will edit it next."):
+        os.killpg(os.getpid(), signal.SIGKILL)
 
 RecordedWorkerTurn.add = add
 
@@ -1324,6 +1329,107 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
         _, saved, _ = cli("swarm", "assignment", report["batch_id"], "1", "--json")
         assert "> 1|Existing evidence." in saved["text"]
         assert "Adjacent private text." not in saved["text"]
+
+
+@pytest.mark.parametrize("case", ["edit", "restart", "restart-before-reminder", "disabled", "blocked", "still-prose"])
+def test_focused_lite_writer_corrects_a_progress_only_reply_in_the_same_turn(tmp_path, case):
+    import wairu
+
+    from benchmarks import replacement as fixture
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "note.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", "note.txt")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    checker = "from pathlib import Path; assert Path('note.txt').read_text() == 'verified\\n'"
+    checks = tmp_path / "checks.toml"
+    checks.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\n'
+                      f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n')
+
+    class Writer:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            tools = {row["function"]["name"] for row in body.get("tools", [])}
+            if step == 0:
+                assert "read_file_lines" in tools
+                return "source", "read_file_lines", {"path": "note.txt", "limit": 1}
+            if step in (1, 2):
+                _, reply = fixture.native_feedback(messages, "source")
+                page = json.loads(reply[1])
+                assert page["lines"] == ["1|original"]
+            if step == 1:
+                return ("NEEDS_ESCALATION: The owner has to confirm the new value." if case == "blocked"
+                        else "I have read the source and will edit it next.")
+            if step == 2:
+                assert messages[-1]["content"].startswith("The last reply did not perform the required edit.")
+                assert "patch_file" in tools and "read_file_lines" not in tools
+                if case == "still-prose":
+                    return "I still intend to edit the file."
+                return "scoped-edit", "patch_file", {
+                    "path": "note.txt", "old_string": "original", "new_string": "verified",
+                    "expected_revision": page["revision"],
+                }
+            assert step == 3 and fixture.native_feedback(messages, "scoped-edit")
+            return "The file now has the verified marker. GOAL_COMPLETE"
+
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    with fixture.serve(script := Writer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        profile = Path(flags[1])
+        setting = f"worker_focused_edit_reminder={'false' if case == 'disabled' else 'true'}"
+        with profile.open("a") as stream:
+            stream.write("required_edit_opening_read_rounds=1\n" + setting
+                         + "\n[wairu.subagents]\nmax_iterations_per_child=1\nmax_tool_rounds_per_iteration=4\n")
+
+        def cli(*args, expected=0, **stage):
+            code, expired, out, err = fixture.invoke(host, [*flags[:2], *args], {**env, **stage}, origin, 50)
+            assert not expired and code == expected and not script.failures, (out.decode(), err.decode(), script.failures)
+            return json.loads(out) if out else None
+
+        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "note.txt",
+                         "--require-verification", "--verifier-profile", str(checks))
+        launch = ("swarm", "run", "--task", "Replace the original marker with verified.",
+                  "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
+                  "--require-edit", "1", "--draft-check", "1=candidate")
+        if case.startswith("restart"):
+            cut = "CUT_FOCUSED_EDIT_REMINDER" if case == "restart" else "CUT_FOCUSED_EDIT_REPLY"
+            cli(*launch, expected=-signal.SIGKILL, **{cut: "1"})
+            assert len(script.requests) == 2 and (checkout / "note.txt").read_text() == "original\n"
+            [batch] = cli("swarm", "list")
+            [worker] = cli("swarm", "recovery", batch["id"])["workers"]
+            assert worker["retry_unknown"] is False
+            profile.write_text(profile.read_text().replace(setting, "worker_focused_edit_reminder=false"))
+            result = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        else:
+            result = cli(*launch)
+        [member] = result["members"]
+        timeline = cli("swarm", "timeline", result["batch_id"])["worker_events"]
+        reminders = [entry for entry in timeline if entry["kind"] == "worker.edit_reminder"]
+        if case in {"disabled", "blocked"}:
+            assert not reminders and member["state"] == "failed" and len(script.requests) == 2
+        else:
+            [reminder] = reminders
+            assert reminder["iteration"] == 0 and reminder["step"] == 2
+            [source_reply] = [entry for entry in timeline if entry.get("step") == 1 and entry["kind"] == "attempt.settled"]
+            assert reminder["reply_sequence"] == source_reply["sequence"]
+        if case == "edit" or case.startswith("restart"):
+            assert member["state"] == "completed" and len(script.requests) == 4
+            assert member["result"]["verified_draft"]["state"] == "passed"
+            assert (checkout / "note.txt").read_text() == "verified\n"
+        else:
+            assert (checkout / "note.txt").read_text() == "original\n"
+            if case == "still-prose":
+                assert member["state"] == "failed" and len(script.requests) == 3
+        assert member["result"]["iterations"] == 1
 
 
 @pytest.mark.parametrize("case", [

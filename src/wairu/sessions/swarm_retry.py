@@ -31,6 +31,7 @@ SAVED_OPENAI_RESPONSE = "saved_openai_response"
 SAVED_PROVIDER_RETRY = "saved_provider_retry"
 SAVED_SYNTHESIS = "saved_synthesis"
 SAVED_ARGUMENT_REPAIR = "saved_argument_repair"
+SAVED_FOCUSED_EDIT_REMINDER = "saved_focused_edit_reminder"
 SAVED_READ_CHECK = "saved_read_check"
 SAVED_FINDING_CHECK = "saved_finding_check"
 SAVED_DRAFT_CHECK = "saved_draft_check"
@@ -187,7 +188,8 @@ def needs_replay_authority(member):
         return True
     boundary = member.get("dispatch_state")
     if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
-                    SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK}:
+                    SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
+                    SAVED_FOCUSED_EDIT_REMINDER}:
         return False
     if (member.get("result") or {}).get("timed_out") is True and boundary not in {
         SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
