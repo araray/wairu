@@ -13,7 +13,7 @@ _EDITORS = ("patch_file", "edit_file")
 
 
 def repair_focus_enabled(protocol):
-    value = (protocol or {}).get("repair_focus_unchanged_failure", True)
+    value = (protocol or {}).get("repair_focus_unchanged_failure", False)
     if type(value) is not bool:
         raise ValueError("[wairu.protocol].repair_focus_unchanged_failure must be a boolean.")
     return value

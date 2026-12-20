@@ -317,7 +317,7 @@ def _excerpt(turn, stream, payload, artifact, limit):
 
 
 def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
-                         instruction="", regression_feedback=True, focus_unchanged_failure=True, max_tool_rounds=None):
+                         instruction="", regression_feedback=True, focus_unchanged_failure=False, max_tool_rounds=None):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.compiler_feedback import valid_compiler_locations
     from wairu.sessions.python_failure_sites import valid_python_failure_sites

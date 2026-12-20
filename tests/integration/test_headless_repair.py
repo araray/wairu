@@ -374,13 +374,19 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
         first = run(["turn", "repair", original["turn_id"], "--output-format", "json"], 9)
         assert target.read_text() == "old  \n"
         base = ["turn", "repair", first["turn_id"]]
-        plan = run([*base, "--plan"], 0)
+        assert "headless_repair_focus" not in run([*base, "--plan"], 0)
+        plan = run([*base, "--focus", "--plan"], 0)
         focused = plan["headless_repair_focus"]
         assert focused["path"] == "answer.txt" and focused["editor"] == "edit_file" and focused["read_first"] is True
         assert plan["task_turn_id"] == original["turn_id"] and plan["focused_tools"] == [
             "edit_file", "read_file_lines", "run_command",
         ]
+        config = profile.read_text()
+        profile.write_text(config + "\nrepair_focus_unchanged_failure=true\n")
+        assert run([*base, "--plan"], 0)["headless_repair_focus"] == focused
         assert "headless_repair_focus" not in run([*base, "--plan", "--full-scope"], 0)
+        profile.write_text(config)
+        base.append("--focus")
         assert "headless_repair_focus" not in run([*base, "--plan", "--max-tool-rounds", "2"], 0)
         target.write_text("external change\n")
         assert "headless_repair_focus" not in run([*base, "--plan"], 0)

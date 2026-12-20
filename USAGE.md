@@ -16003,9 +16003,9 @@ reads source and requirements within the usual workspace access. Later
 edits are scoped to the identified file. The repair needs at least three
 tool rounds to leave time for the read, edit, and verifier. `--plan` shows
 `headless_repair_focus` and `focused_tools` when that policy applies.
-Use `--full-scope` to use the original catalog, or set
-`[wairu.protocol].repair_focus_unchanged_failure = false` for the profile.
-`--focus` enables the policy for one repair with eligible evidence.
+Use `--focus` to opt in for one repair with eligible evidence or set
+`[wairu.protocol].repair_focus_unchanged_failure = true` for the profile.
+`--full-scope` selects the original catalog for that repair.
 
 Recorded Python verifier failures can include workspace-relative source
 locations, exception types, and an identifier such as a missing
