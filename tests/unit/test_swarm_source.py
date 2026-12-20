@@ -14,7 +14,7 @@ from benchmarks.replacement import git
 from wairu.sessions.coding_handoff import HandoffSizeExceeded
 from wairu.sessions.coding_receipts import CODING_RECEIPT_VERSION, UnsettledTurn
 from wairu.sessions.journal import JournalWriter, SessionJournal
-from wairu.sessions.swarm_evidence import check_required_reads, parse_workspace_read_ranges
+from wairu.sessions.swarm_evidence import assigned_read_page, check_required_reads, parse_workspace_read_ranges
 from wairu.sessions.swarm_reads import _read_page_receipt, required_read_excerpts
 from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING
 from wairu.sessions.swarm_source import ReviewFileReader
@@ -102,6 +102,32 @@ def test_workspace_range_parsing_accepts_canonical_relative_paths_only():
     for invalid in ("../outside.py:8-11", "/work/x.py:8-11", "src/x.py:11-8", "src/x.py:0-1"):
         with pytest.raises(ValueError):
             parse_workspace_read_ranges([invalid])
+
+
+def test_assigned_page_defaults_preserve_explicit_reads_and_pagination(tmp_path):
+    revision = "sha256:" + "1" * 64
+    ranges = [
+        {"path": "sample.py", "start": 18, "end": 23, "revision": revision},
+        {"path": "sample.py", "start": 6, "end": 8, "revision": revision},
+    ]
+    implicit = {"path": "sample.py"}
+    assert assigned_read_page(str(tmp_path), ranges, implicit) == {
+        "path": "sample.py", "offset": 6, "limit": 3, "expected_revision": revision,
+    }
+    assert implicit == {"path": "sample.py"}
+    cursor = {"path": str(tmp_path / "sample.py"), "offset": 21, "column_offset": 17, "max_chars": 256}
+    assert assigned_read_page(str(tmp_path), ranges, cursor) == {
+        **cursor, "limit": 3, "expected_revision": revision,
+    }
+    for explicit in (
+        {"path": "sample.py", "limit": 500},
+        {"path": "sample.py", "offset": 10},
+        {"path": "sample.py", "tail_lines": 5},
+        {"path": "sample.py", "symbol": "helper"},
+        {"path": "sample.py", "anchor": "marker"},
+        {"path": "another.py", "offset": 6},
+    ):
+        assert assigned_read_page(str(tmp_path), ranges, explicit) == explicit
 
 
 async def test_scoped_worker_page_read_rolls_back_both_receipts_and_retries(tmp_path, monkeypatch):

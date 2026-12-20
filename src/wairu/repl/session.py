@@ -1793,6 +1793,7 @@ class REPLSession:
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
                            "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "compact_numbered_feedback", "interactive_native_response_repair",
+                           "required_read_page_defaults",
                            "tool_schema_eager",
                            "tool_search_exact_names",
                            *RESERVED_CHECK_FIELDS}

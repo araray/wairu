@@ -1378,6 +1378,11 @@ class SubagentRunner:
                     instance = route.instance or route.provider
                     retry_buffered = isinstance(self._llmcore.get_provider(instance), VLLMProvider)
                 require_opening_read = receipts.allows_required_read_opening(self._max_tool_rounds)
+                page_defaults = False
+                if receipts.allows_required_read_page_defaults():
+                    page_defaults = (protocol or {}).get("required_read_page_defaults", True)
+                    if type(page_defaults) is not bool:
+                        raise ValueError("wairu.protocol.required_read_page_defaults must be a boolean")
                 require_repair_read = False
                 if repair_required_read and iteration > 0 and receipts.allows_required_read_tool(self._max_tool_rounds):
                     require_repair_read = (protocol or {}).get("required_read_tool_repair", True)
@@ -1451,6 +1456,7 @@ class SubagentRunner:
                     required_read_tool_repair=require_repair_read and required_reader == "read_file_lines",
                     required_read_tool_opening=require_opening_read and required_reader is not None,
                     required_read_tool_opening_batch=required_reader == "read_file_ranges",
+                    required_read_page_defaults=page_defaults,
                     finding_carry=finding_carry,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)

@@ -752,6 +752,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 or not self.allows_required_read_batch_opening(body["rounds"])
             ):
                 raise ValueError("A batch read opening needs multiple admitted local ranges")
+            if "required_read_page_defaults" in body and (
+                body["required_read_page_defaults"] is not True or not self.allows_required_read_page_defaults()
+            ):
+                raise ValueError("Required page defaults need a recorded Lite review with pinned workspace ranges")
             if "compact_tool_annotations" in body and self.worker.engine is not None:
                 raise ValueError("Tool annotation recovery requires a recorded Lite worker")
             if "compact_numbered_feedback" in body and self.worker.engine is not None:
@@ -1528,7 +1532,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
                    required_read_tool_repair=False, required_read_tool_opening=False,
-                   required_read_tool_opening_batch=False, finding_carry=None) -> None:
+                   required_read_tool_opening_batch=False, required_read_page_defaults=False, finding_carry=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
@@ -1688,6 +1692,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"required_read_tool_repair": True} if required_read_tool_repair else {}),
             **({"required_read_tool_opening": True} if required_read_tool_opening else {}),
             **({"required_read_tool_opening_batch": True} if required_read_tool_opening_batch else {}),
+            **({"required_read_page_defaults": True} if required_read_page_defaults else {}),
             **({"finding_carry": finding_carry} if finding_carry is not None else {}),
             **({"compact_tool_annotations": compact_tool_annotations}
                if compact_tool_annotations is not None and self.worker.engine is None else {}),
@@ -2272,6 +2277,11 @@ class RecordedWorkerTurn(CodingReceipts):
             and worker.checkout is None and not worker.tool_schema and bool(worker.required_reads)
             and all("committed_source" not in row for row in worker.required_reads)
         )
+
+    def allows_required_read_page_defaults(self) -> bool:
+        worker = self.worker
+        return (worker.engine is None and worker.checkout is None and bool(worker.required_reads)
+                and all("committed_source" not in row for row in worker.required_reads))
 
     def allows_required_read_opening(self, rounds: int) -> bool:
         return (

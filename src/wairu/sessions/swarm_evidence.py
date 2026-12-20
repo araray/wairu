@@ -80,6 +80,31 @@ def required_read_schema(max_members):
     }
 
 
+def assigned_read_page(workspace: str, rows, arguments: dict) -> dict:
+    """Fill omitted numbered-page coordinates from an admitted source range."""
+    path = arguments.get("path")
+    if (not isinstance(path, str) or not path or "limit" in arguments
+            or any(arguments.get(key) for key in ("tail_lines", "anchor", "symbol", "before", "after"))):
+        return arguments
+    start = arguments.get("offset")
+    if "offset" in arguments and (type(start) is not int or start < 1):
+        return arguments
+    workspace_path = Path(workspace)
+    target = workspace_path / path
+    matches = [
+        row for row in rows
+        if workspace_path / row["path"] == target
+        and (start is None or row["start"] <= start <= row["end"])
+    ]
+    if not matches:
+        return arguments
+    if start is None:
+        start = min(row["start"] for row in matches)
+    end = max(row["end"] for row in matches if row["start"] <= start)
+    defaults = {"offset": start, "limit": end - start + 1, "expected_revision": matches[0]["revision"]}
+    return {**defaults, **arguments}
+
+
 def parse_committed_read_ranges(specs):
     ranges = []
     for spec in specs:

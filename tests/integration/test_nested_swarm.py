@@ -36,6 +36,7 @@ from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_peer_authority import preview_peer_authority
 from wairu.sessions.swarm_peer_groups import link_peer_workers, read_peer_group
 from wairu.sessions.swarm_peer_wakes import grant_peer_wake
+from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
 
@@ -131,6 +132,7 @@ CONTROL = "Review the control group."
 CONTROL_END = "CONTROL_REVIEW_DONE"
 WAKE_NOTES = ("Check the original read against the follow-up.", "Use the same calibration terms.")
 WAKE_END = "NESTED_WAKE_PROVED"
+EXTRA_READ_LINE = "This line is outside the assigned review range."
 
 
 async def _stop_via_host(command, env, workspace, root, leaf):
@@ -307,7 +309,8 @@ class NestedScript:
         assignment = query.split("\n\nRequired evidence.", 1)[0]
         if assignment.endswith("Inspect verified sibling"):
             assert self.cut == "missing-source" and "sample.txt:1-1" in query
-            return "read-leaf", "read_file_lines", {"path": "sample.txt", "offset": 1, "limit": 1}
+            assert "read_file_ranges" in tools
+            return "read-leaf", "read_file_ranges", {"ranges": [{"path": "sample.txt"}]}
         if assignment.endswith("Inspect leaf"):
             self.child_sends += 1
             assert "read_file_lines" in tools and not {"delegate_review", "agent_swarm", "run_command"} & tools
@@ -387,6 +390,8 @@ class NestedScript:
         if last["tool_call_id"] == "read-leaf":
             self.child_sends += 1
             assert ORIGINAL in last["content"]
+            if self.checked:
+                assert EXTRA_READ_LINE not in last["content"]
             if self.compacts:
                 self.correction = json.loads(query.split(self.inbox_header, 1)[1])
                 return "Retain this evidence and check the assignment again."
@@ -435,12 +440,13 @@ def test_nested_review_withholds_a_claim_without_its_required_read(tmp_path, mon
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "sample.txt").write_text(ORIGINAL + "\n")
+    (workspace / "sample.txt").write_text(ORIGINAL + "\n" + EXTRA_READ_LINE + "\n")
     script = NestedScript("missing-source", 1, None)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         with (tmp_path / "wairu.toml").open("a") as config:
-            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+            config.write('\n[wairu.subagents]\nmax_iterations_per_child=1\n'
+                         'allow_tools=["read_file_lines","read_file_ranges"]\n[wairu.plugins.files]\nbatch_reads=true\n')
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml")]
         code, expired, output, error = fixture.invoke(
@@ -472,6 +478,8 @@ def test_nested_review_withholds_a_claim_without_its_required_read(tmp_path, mon
     assert not result["ok"] and not result["read_evidence"]["verified"]
     assert result["summary"] == "Required source lines were not verified."
     assert sibling["result"]["ok"] and sibling["result"]["read_evidence"]["verified"]
+    [receipt] = read_receipts(journal, str(workspace), child["id"])
+    assert (receipt["member"], receipt["first"], receipt["last"]) == (2, 1, 1)
 
 
 @pytest.mark.parametrize(
@@ -498,6 +506,9 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
     script = NestedScript(cut, depth or 1, retry_cut)
     charged_leaf = cut in {"charged-leaf", "charged-leaf-stopped"}
     sample.write_text(ORIGINAL + "\n" + ("Archived leaf evidence. " * 120 if script.compacts else ""))
+    if script.checked:
+        with sample.open("a") as stream:
+            stream.write(EXTRA_READ_LINE + "\n")
     limit = (depth or 1) + int(script.peer_compaction)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
@@ -714,7 +725,6 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         original = cli("swarm", "status", nested["id"])
         assert original["budget_id"] == budget and report["parent"]["root_batch"] == root["id"]
         if charged_leaf:
-            from wairu.sessions.swarm_reads import read_receipts
 
             [member] = original["members"]
             assert original["state"] == "open" and member["state"] == "started" and script.child_sends == 2
@@ -885,8 +895,10 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             if depth is None:
                 [opening] = journal.events(str(workspace), "coding", turn["id"], limit=1)
                 assert opening["body"]["swarm_scope"]["nested_worker_system"] == script.lead_system
-                with (tmp_path / "wairu.toml").open("a") as config:
-                    config.write('\n[wairu.subagents]\nnested_worker_guidance=false\nnested_read_policy="off"\n')
+                config = tmp_path / "wairu.toml"
+                profile = config.read_text().replace("[wairu.protocol]\n",
+                                                     "[wairu.protocol]\nrequired_read_page_defaults=false\n")
+                config.write_text(profile + '\n[wairu.subagents]\nnested_worker_guidance=false\nnested_read_policy="off"\n')
             with Peer([*command[:3], *launch, "--resume-turn", turn["id"]],
                       env, workspace, 35, tmp_path / "declined.log") as peer:
                 peer.terminal(b"swarm_pending")
@@ -961,6 +973,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             [admitted] = child["members"][0]["required_reads"]
             assert {key: admitted[key] for key in ("path", "start", "end")} == script.required[0][0]
             assert child["members"][0]["result"]["read_evidence"]["verified"]
+            [confirmed] = read_receipts(journal, str(workspace), nested["id"])
+            assert (confirmed["first"], confirmed["last"]) == (1, 1)
         if cut == "sealed":
             assert child == original and settled == report
         elif cut == "retained":

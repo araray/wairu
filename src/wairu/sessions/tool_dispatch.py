@@ -10357,6 +10357,18 @@ class ToolDispatcher:
                 )
                 exec_result = await _run_tool_invocation(send_peer, call["name"])
             else:
+                if (repeatable_file_read and isinstance(receipts, RecordedWorkerTurn)
+                        and receipts.opened.get("required_read_page_defaults") is True
+                        and call["name"] in {"read_file_lines", "read_file_ranges"}):
+                    from wairu.sessions.swarm_evidence import assigned_read_page
+
+                    apply_page_defaults = partial(assigned_read_page, receipts.workspace, receipts.worker.required_reads)
+                    if call["name"] == "read_file_lines":
+                        proposed_arguments = apply_page_defaults(proposed_arguments)
+                    elif isinstance(ranges := proposed_arguments.get("ranges"), list):
+                        proposed_arguments = {**proposed_arguments, "ranges": [
+                            apply_page_defaults(item) if isinstance(item, dict) else item for item in ranges
+                        ]}
                 exec_result = await execute_source_tool(
                     tool_source,
                     call["name"],
