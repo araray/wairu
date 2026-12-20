@@ -753,7 +753,8 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
         with pytest.raises(acp.RequestError) as outside:
             await connection.new_session(cwd=str(workspace.parent), mcp_servers=[])
         assert outside.value.code == -32602
-        result = await _prompt(connection, session_id, PROMPT)
+        # The missing-check case includes a fifth provider exchange and its journal writes.
+        result = await _prompt(connection, session_id, PROMPT, timeout=60)
         assert result.stop_reason == "end_turn"
         assert "wairu.dev/trace" not in result.field_meta
     turn = _turn(workspace, session_id)
