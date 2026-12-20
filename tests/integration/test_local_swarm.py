@@ -62,7 +62,9 @@ async def test_required_swarm_reads_allow_one_item_at_route_review(tmp_path, mon
     await plugin.initialize()
     plugin.configure_parent(dispatcher=parent)
     swarm = LocalSwarm(parent, plugin)
-    repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite", _record_coding_turns=True))
+    repl = REPLCommandHandler(SimpleNamespace(
+        _swarm=swarm, active_engine="lite", _record_coding_turns=True, _wairu_config_section=lambda _name: {},
+    ))
     await repl.handle("/swarm on --require-reads")
     arguments = {"description": "Review one file", "items": ["source.txt"], "prompt_template": "Read {{item}}."}
     with pytest.raises(ValueError, match="member_required_reads"):
