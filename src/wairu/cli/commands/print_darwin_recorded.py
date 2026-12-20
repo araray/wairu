@@ -51,6 +51,7 @@ def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
     policy, authority_fields, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision, provider_config=None,
     worker_trace=None, council_trace=None, question_policy=None, pause_policy=None, verify_after_edits=None,
+    swarm_reader_assertion=None,
 ):
     from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
     from wairu.repl.route_picker import RouteChoice
@@ -121,6 +122,10 @@ def run_recorded_darwin(
                 if options.get("tool_scope") is not None and options["tool_scope"] != saved_tool_scope:
                     raise ValueError("Resume with the originally recorded Darwin tool scope.")
                 options["tool_scope"] = saved_tool_scope
+                if swarm_reader_assertion is not None and swarm_reader_assertion != (
+                    recording.opening.get("swarm_scope") or {}
+                ).get("review_readers"):
+                    raise ValueError("Resume with the originally recorded --swarm-readers.")
                 if options.get("swarm_retry") is not None:
                     effect = recording.extra.get("darwin_effect") or {}
                     if (not recording.pending or effect.get("state") not in {"started", "unknown"}

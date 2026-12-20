@@ -317,11 +317,24 @@ wairu --engine darwin --swarm --tool-scope agent_swarm --allowed-tools agent_swa
 
 `--tool-scope` limits the model's catalog. `--allowed-tools` controls
 automatic approval. The persona still limits the tools the parent can use.
-For Lite Swarm, also name the readers the workers need, for example
-`--tool-scope agent_swarm,read_file_lines`. A Lite Swarm with an explicit
-scope and no eligible reader fails before the model is called unless it
-has a separately granted worktree. `wairu turn show TURN_ID` displays the
-scope. Reopening a turn restores its saved selection.
+Use `--swarm-readers` to give independent Lite or Darwin reviewers an exact
+set of built-in readers within the current workspace.
+
+```sh
+wairu --engine lite --swarm --tool-scope agent_swarm --allowed-tools agent_swarm \
+  --swarm-readers read_file_lines,grep \
+  -p 'Review the CLI and API error paths in parallel and cite the relevant lines.'
+```
+
+The grant still uses the active persona, workflow policy, file roots and
+`[wairu.subagents].allow_tools`. Lite inherits the parent readers when you
+omit `--swarm-readers`. For that mode, include the readers in `--tool-scope`,
+for example `--tool-scope agent_swarm,read_file_lines`. A Lite Swarm with an
+explicit scope and no eligible reader fails before the model is called
+unless it has a separately granted worktree. `wairu turn show TURN_ID`
+displays the parent scope and any separate reader grant. Reopening restores
+the saved lists. If you supply `--swarm-readers` on resume, the list must
+match the original grant.
 
 #### Recover an interactive coding turn
 

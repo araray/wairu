@@ -321,6 +321,10 @@ def main_callback(
     ),
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose an independent Swarm to a new recorded prompt."),
+    swarm_readers: str | None = typer.Option(
+        None, "--swarm-readers", metavar="TOOL[,TOOL...]",
+        help="Grant exact workspace readers to Swarm workers independently of the parent tool scope.",
+    ),
     swarm_worktree: list[str] = typer.Option(
         [], "--swarm-worktree", metavar="ASSIGNMENT", help="Grant a managed checkout to the headless Swarm. Repeat for more workers.",
     ),
@@ -605,6 +609,8 @@ def main_callback(
             raise typer.BadParameter("--review-only requires nonblank comma-separated tool names.")
     if tool_scope is not None and print_prompt is None and resume_turn is None:
         raise typer.BadParameter("--tool-scope requires --print or --resume-turn.")
+    if swarm_readers is not None and resume_turn is None and (print_prompt is None or not swarm):
+        raise typer.BadParameter("--swarm-readers requires --swarm on a new --print prompt or --resume-turn.")
     if allow_questions and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-questions requires a new headless turn with -p")
     if trace_draft and (print_prompt is None or resume_turn is not None or preview_context or trace_file is None):
@@ -663,6 +669,7 @@ def main_callback(
                 **({"tool_scope": tool_scope} if tool_scope is not None else {}),
                 **({"allow_questions": True} if allow_questions else {}),
                 **({"swarm": True} if swarm else {}),
+                **({"swarm_readers": swarm_readers} if swarm_readers is not None else {}),
                 **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),
                 **({"swarm_worker_engine": swarm_worker_engine} if swarm_worker_engine is not None else {}),
                 **({"swarm_required_edits": swarm_require_edit} if swarm_require_edit else {}),

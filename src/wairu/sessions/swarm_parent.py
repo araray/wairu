@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
 from wairu.sessions.coding_pool import CodingPool
-from wairu.sessions.deferred_tools import normalize_member_eager_tools, validate_worker_tool_schema
+from wairu.sessions.deferred_tools import normalize_member_eager_tools, valid_tool_names, validate_worker_tool_schema
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_index import parse_review_index, reviewed_index
 from wairu.sessions.swarm_member_limits import check_member_timeout
@@ -35,7 +36,16 @@ from wairu.sessions.workflow_parent import (
 )
 
 
-def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None, worktrees=None, required_edits=None):
+SWARM_READERS = frozenset({"list_dir", "glob", "grep", "read_file", "read_file_lines", "read_file_ranges"})
+
+
+def validate_review_readers(names):
+    if not names or not valid_tool_names(names) or names != sorted(names) or not set(names) <= SWARM_READERS:
+        raise ValueError("Swarm readers must be distinct built-in read tools: " + ", ".join(sorted(SWARM_READERS)))
+
+
+def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None, worktrees=None,
+                         required_edits=None, review_readers=None):
     return {
         "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
         "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
@@ -43,6 +53,7 @@ def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_sch
         **({"worker_tool_schema": worker_tool_schema} if worker_tool_schema else {}),
         **({"worktree_grants": worktrees} if worktrees else {}),
         **({"required_edit_worktrees": required_edits} if required_edits else {}),
+        **({"review_readers": review_readers} if review_readers is not None else {}),
     }
 
 
@@ -54,7 +65,7 @@ def _headless_base_scope(scope, route):
         **headless_swarm_scope(
             scope["budget_id"], route, compaction=scope.get("worker_compaction"),
             worker_tool_schema=scope.get("worker_tool_schema"), worktrees=scope.get("worktree_grants"),
-            required_edits=scope.get("required_edit_worktrees"),
+            required_edits=scope.get("required_edit_worktrees"), review_readers=scope.get("review_readers"),
         ),
         **roles,
         **({"darwin_worker_policy": scope["darwin_worker_policy"]} if "darwin_worker_policy" in scope else {}),
@@ -116,13 +127,15 @@ def validate_swarm_scope(scope, session):
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
                 "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
-                "darwin_worker_policy", "worker_role_bindings"}
+                "darwin_worker_policy", "worker_role_bindings", "review_readers"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
         check_member_timeout(scope["member_timeout_seconds"])
     if "worker_tool_schema" in scope:
         validate_worker_tool_schema(scope["worker_tool_schema"])
+    if "review_readers" in scope:
+        validate_review_readers(scope["review_readers"])
     if "darwin_worker_policy" in scope:
         from wairu.sessions.swarm_darwin import read_darwin_binding
 
@@ -577,6 +590,15 @@ def _require_worker_engines(scope, opened, arguments):
 def _require_scope_manifest(scope, receipt, effect, opened):
     if opened.get("member_timeout_seconds") != scope.get("member_timeout_seconds"):
         raise ValueError("Reviewer time limit differs from the recorded parent grant")
+    if names := scope.get("review_readers"):
+        readers = (opened.get("policy") or {}).get("readers", {})
+        workspace = Path(receipt.workspace)
+        if not isinstance(readers, dict) or sorted(readers) != names or any(
+            not isinstance(roots, list) or not roots
+            or any(not isinstance(root, str) or not Path(root).resolve().is_relative_to(workspace) for root in roots)
+            for roots in readers.values()
+        ):
+            raise ValueError("Worker readers differ from the recorded workspace grant")
     if "required_edit_worktrees" in scope or "foreground_required_edits" in opened:
         positions = required_worktree_positions(
             (binding["assignment"] if binding else None for binding in member_worktrees(opened)),

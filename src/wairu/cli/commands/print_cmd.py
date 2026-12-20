@@ -282,6 +282,7 @@ def print_command(
     scoped_instructions_default: bool = False,
     batch_reads_default: bool = False,
     swarm: bool = False,
+    swarm_readers: str | None = None,
     swarm_route: str | None = None,
     swarm_budget: str | None = None,
     swarm_worktrees: list[str] | None = None,
@@ -560,6 +561,14 @@ def print_command(
                           if swarm_retry is not None else None)
         swarm_scope = None
         swarm_darwin_config = None
+        reader_grant = None
+        if swarm_readers is not None:
+            from wairu.sessions.swarm_parent import validate_review_readers
+
+            reader_grant = sorted(name.strip() for name in swarm_readers.split(","))
+            validate_review_readers(reader_grant)
+            if resume_turn is None and (not swarm or (headless_tool_scope is not None and "agent_swarm" not in headless_tool_scope)):
+                raise ValueError("Grant --swarm and allow agent_swarm in the parent tool scope to use --swarm-readers.")
         if swarm_worktrees or swarm_required_edits or swarm_worker_engine is not None or swarm_roles:
             if not swarm or resume_turn is not None:
                 raise ValueError("Use Swarm grants with --swarm on a new --print prompt.")
@@ -586,7 +595,7 @@ def print_command(
             worker_tool_schema = worker_tool_schema_from_config(wairu_config.get("subagents", {}))
             swarm_scope = headless_swarm_scope(budget, worker_route, compaction=compaction,
                                                worker_tool_schema=worker_tool_schema, worktrees=swarm_worktrees,
-                                               required_edits=swarm_required_edits)
+                                               required_edits=swarm_required_edits, review_readers=reader_grant)
             validate_headless_swarm_scope(swarm_scope, budget, pool)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -969,6 +978,7 @@ def print_command(
             darwin_recording, output_format=output_format, stream=stream, trace_file=trace_file,
             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             policy=(permission_mode, policy_tools), authority_fields=authority_fields, route_hint=(provider, model),
+            swarm_reader_assertion=reader_grant,
             verifier_supervision=verifier_supervision,
             verify_after_edits=darwin_edit_paths,
             question_policy=question_policy,
@@ -1040,6 +1050,8 @@ def print_command(
                 if headless_tool_scope is not None and headless_tool_scope != pinned_tool_scope:
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded --tool-scope")
                 headless_tool_scope = pinned_tool_scope
+                if reader_grant is not None and reader_grant != (receipts.opened.get("swarm_scope") or {}).get("review_readers"):
+                    raise UnsettledTurn("contract_changed", "Resume with the originally recorded --swarm-readers")
                 pinned_findings = receipts.opened.get("required_findings")
                 if required_findings is not None and contract_digest(required_findings) != contract_digest(pinned_findings):
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded findings manifest")
@@ -2332,6 +2344,8 @@ async def _run_headless(
             runtime, grimoire_config or {}, tools,
             plugin_names=bool(swarm_scope and swarm_scope.get("worker_role_bindings")),
         )
+        if darwin_swarm is not None and darwin_swarm.source.review_readers:
+            await asyncio.to_thread(darwin_swarm.source.review_scope)
 
         # A Darwin setup failure can fall through to Lite. Once the cycle
         # runs, its outcome ends the turn because tools may have executed.
@@ -2470,12 +2484,15 @@ async def _run_headless(
                     registry, dispatcher, provider, model, swarm_scope,
                     receipts.journal if receipts else default_journal(), runtime, worker_capture, stream,
                 )
-                if tool_scope is not None and "agent_swarm" in tool_scope and not swarm_scope.get("worktree_grants"):
-                    readers, _ = await asyncio.to_thread(swarm_source.plugin.review_scope)
+                if swarm_source.review_readers or (
+                    tool_scope is not None and "agent_swarm" in tool_scope and not swarm_scope.get("worktree_grants")
+                ):
+                    readers, _ = await asyncio.to_thread(swarm_source.review_scope)
                     if not readers:
                         raise UnsettledTurn(
                             "contract_changed", "A headless Lite Swarm needs a workspace reader allowed by "
-                                                "--tool-scope, the persona and [wairu.subagents].allow_tools.",
+                                                "--tool-scope, the persona and [wairu.subagents].allow_tools, "
+                                                "or granted independently with --swarm-readers.",
                         )
                 dispatcher.add_source(swarm_source)
             admit_tasks = receipts is not None and receipts.headless_task_profile and receipts.headless_prompt is None

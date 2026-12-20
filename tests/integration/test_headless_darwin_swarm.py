@@ -54,6 +54,7 @@ def test_headless_darwin_scope_blocks_unadvertised_native_proposal(tmp_path):
 def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path, engine):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    (workspace / "source.txt").write_text("WORKER-READ-VERIFIED\n")
     prompt = "Ask the two workers for their saved findings and report both."
     parent_answer = "Both findings reached the original parent."
     worker_calls = []
@@ -63,7 +64,7 @@ def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path,
         messages = body["messages"]
         wire = json.dumps(messages)
         if any(message["role"] == "user" and prompt in message["content"] for message in messages):
-            if engine == "darwin" and body.get("tools"):
+            if body.get("tools"):
                 assert {tool["function"]["name"] for tool in body["tools"]} == {"agent_swarm"}
             if "strategic planning agent" in wire:
                 return "1. Run the two reviewers.\n2. Report their findings."
@@ -75,12 +76,13 @@ def test_headless_swarm_keeps_scoped_resend_after_a_second_process_cut(tmp_path,
                 "description": "Recover both workers", "items": ["originally-saved", "unknown-at-cut"],
                 "prompt_template": "Review the assignment {{item}}.",
             }
-        if "Review the assignment originally-saved." in wire:
-            worker_calls.append(1)
-            return "Saved worker evidence. GOAL_COMPLETE"
-        assert "Review the assignment unknown-at-cut." in wire
-        worker_calls.append(2)
-        return "Recovered worker evidence. GOAL_COMPLETE"
+        ordinal = 1 if "Review the assignment originally-saved." in wire else 2
+        worker_calls.append(ordinal)
+        assert {tool["function"]["name"] for tool in body["tools"]} == {"read_file_lines"}
+        if not any(message["role"] == "tool" for message in messages):
+            return f"read-{ordinal}", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+        assert "WORKER-READ-VERIFIED" in wire
+        return ("Saved worker evidence." if ordinal == 1 else "Recovered worker evidence.") + " GOAL_COMPLETE"
 
     provider.answer = respond
     host = """
@@ -119,7 +121,8 @@ main()
         env, profile = profile_for(tmp_path, endpoint)
         if path := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = path
-        profile.write_text(profile.read_text() + '\n[wairu.subagents]\nmax_parallel=2\n')
+        profile.write_text(profile.read_text() + '\n[wairu.subagents]\nmax_parallel=2\nallow_tools=["grep", "read_file_lines"]\n'
+                           f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
 
         def crash(boundary, *args):
             status, expired, out, err = replacement.invoke(
@@ -133,11 +136,14 @@ main()
             refused = invoke(workspace, env, profile, "--engine", "lite", "--swarm", "--tool-scope", "agent_swarm",
                              "-p", prompt, "--allowed-tools", "agent_swarm")
             assert refused.returncode != 0 and "headless Lite Swarm needs a workspace reader" in refused.stderr
+            refused = invoke(workspace, env, profile, "--engine", "lite", "--swarm", "--tool-scope", "agent_swarm",
+                             "--swarm-readers", "glob", "-p", prompt, "--allowed-tools", "agent_swarm")
+            assert refused.returncode != 0 and "Swarm readers unavailable" in refused.stderr
             assert not provider.requests
-        scope = ("--tool-scope", "agent_swarm") if engine == "darwin" else ()
+        scope = ("--tool-scope", "agent_swarm", "--swarm-readers", "read_file_lines")
         code, out, err = crash("before-recovery", "--engine", engine, "--record-turn", "--swarm", *scope, "-p", prompt,
                                "--allowed-tools", "agent_swarm", "--output-format", "jsonl")
-        assert code == 74 and worker_calls == [1], (out, err, provider.failures)
+        assert code == 74 and worker_calls == [1, 1], (out, err, provider.failures)
         opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
         turn = opened["turn_id"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -146,8 +152,15 @@ main()
         replay = ["--resume-turn", turn, "--output-format", "json"]
         cmd = f"{batch} --generation 1 --member 1 --member 2"
         sent = len(provider.requests)
+        status = invoke(workspace, env, profile, "turn", "show", turn)
+        assert status.returncode == 0
+        assert json.loads(status.stdout)["swarm_readers"] == ["read_file_lines"]
+        refused = invoke(workspace, env, profile, *replay, "--swarm-readers", "grep,read_file_lines")
+        assert refused.returncode != 0 and "originally recorded --swarm-readers" in (refused.stdout + refused.stderr)
+        assert len(provider.requests) == sent
+        [opening] = journal.events(str(workspace), "swarm", batch, limit=1)
+        assert opening["body"]["policy"]["readers"] == {"read_file_lines": [str(workspace)]}
         if engine == "darwin":
-            status = invoke(workspace, env, profile, "turn", "show", turn)
             assert status.returncode == 0 and json.loads(status.stdout)["headless_tool_scope"] == ["agent_swarm"]
             refused = invoke(workspace, env, profile, *replay, "--tool-scope", "agent_swarm,read_file_lines")
             assert "originally recorded Darwin tool scope" in refused.stderr and len(provider.requests) == sent
@@ -170,7 +183,7 @@ main()
         assert final["response"] == parent_answer
         roster = read_swarm(journal, str(workspace), batch)
         assert roster["state"] == "completed" and roster["generation"] == 2
-        assert worker_calls == [1, 2]
+        assert worker_calls == [1, 1, 2, 2]
         assert [row["agent_id"] for row in roster["members"]] == [row["agent_id"] for row in before["members"]]
 
 

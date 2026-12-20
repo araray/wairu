@@ -1741,6 +1741,7 @@ class DarwinRecording:
             **parent_pool_operator_status(self),
             **({"native_decision_stream_bytes": stream_bytes} if stream_bytes else {}),
             **({"headless_tool_scope": self.opening["headless_tool_scope"]} if "headless_tool_scope" in self.opening else {}),
+            **({"swarm_readers": readers} if (readers := worker_scope.get("review_readers")) else {}),
             **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
                                    "guarded": worker_scope["guarded_streams"]}}
                if (worker := worker_scope.get("worker_default")) else {}),

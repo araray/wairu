@@ -2907,19 +2907,19 @@ class ToolDispatcher:
 
     @property
     def tool_allowlist(self) -> Optional[set[str]]:
-        """The effective tool allowlist for this dispatcher and its delegates."""
+        """The effective tool allowlist for this dispatcher and inherited delegation."""
         if self._tool_scope is None:
             return self._tool_allowlist
         if self._tool_allowlist is None:
             return set(self._tool_scope)
         return self._tool_allowlist & self._tool_scope
 
+    def permits_tool_before_scope(self, tool_name: str) -> bool:
+        """Check the persona and workflow ceilings before applying a task's tool list."""
+        return spec_tool_allowed(tool_name) and (self._tool_allowlist is None or tool_name in self._tool_allowlist)
+
     def _is_tool_allowed(self, tool_name: str) -> bool:
-        return (
-            spec_tool_allowed(tool_name)
-            and (self._tool_allowlist is None or tool_name in self._tool_allowlist)
-            and (self._tool_scope is None or tool_name in self._tool_scope)
-        )
+        return self.permits_tool_before_scope(tool_name) and (self._tool_scope is None or tool_name in self._tool_scope)
 
     def _tool_is_advertisable(self, definition) -> bool:
         return self._is_tool_allowed(definition.name) and (

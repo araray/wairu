@@ -60,6 +60,7 @@ from wairu.sessions.swarm_parent import (
     require_parent_effect,
     validate_board_draft_grants,
     validate_foreground_draft_grants,
+    validate_review_readers,
     validate_swarm_scope,
 )
 from wairu.sessions.swarm_nested import (
@@ -329,6 +330,7 @@ class LocalSwarm:
         self._preset_routes: dict[str, WorkerRoute] = {}
         self.worktree_grants: tuple[str, ...] = ()
         self.required_edit_worktrees: tuple[str, ...] = ()
+        self.review_readers: tuple[str, ...] = ()
         self._worker_tool_schema: dict = {}
         self.darwin_worker_policy: dict | None = None
         self.board_draft_checks: dict = {}
@@ -419,6 +421,7 @@ class LocalSwarm:
         guarded_streams: bool = False,
         worktree_grants: list[str] | None = None,
         required_edit_worktrees: list[str] | None = None,
+        review_readers: list[str] | None = None,
         board_draft_checks: dict | None = None,
         foreground_draft_checks: dict | None = None,
         nested_reviewers: int | None = None,
@@ -437,6 +440,8 @@ class LocalSwarm:
 
         if member_timeout_seconds is not None:
             check_member_timeout(member_timeout_seconds)
+        if review_readers is not None:
+            validate_review_readers(review_readers)
         schema_policy = {}
         if enabled and (guarded_streams or not (allow_peers or peer_group)):
             if worker_tool_schema is not None:
@@ -612,6 +617,7 @@ class LocalSwarm:
         self.guarded_streams = enabled and guarded_streams
         self.worktree_grants = tuple(dict.fromkeys(worktree_grants or [])) if enabled else ()
         self.required_edit_worktrees = tuple(required_edit_worktrees or ()) if enabled else ()
+        self.review_readers = tuple(review_readers or ()) if enabled else ()
         self.board_draft_checks = deepcopy(board_draft_checks or {}) if enabled else {}
         self.foreground_draft_checks = deepcopy(foreground_draft_checks or {}) if enabled else {}
         self.code_index = code_index if enabled else None
@@ -643,6 +649,8 @@ class LocalSwarm:
         else:
             properties.pop("member_tool_schema_eager", None)
         description = _SWARM_DESCRIPTION
+        if self.review_readers:
+            description += " Independent reviewers can use these workspace readers: " + ", ".join(self.review_readers) + "."
         if any("memory" in profile for profile in profiles.values()):
             description += (
                 " Assignments using an owner-memory profile return an owner_review receipt. "
@@ -754,14 +762,20 @@ class LocalSwarm:
         else:
             properties.pop("fork", None)
 
+    def review_scope(self, *, workspace_only: str | None = None):
+        return self.plugin.review_scope(
+            **({"workspace_only": workspace_only} if workspace_only is not None else {}),
+            **({"granted_readers": self.review_readers} if self.review_readers else {}),
+        )
+
     def preview_code_index(self, reference):
         if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
             raise ValueError("The active persona does not grant code search")
-        scoped, _ = self.plugin.review_scope()
+        scoped, _ = self.review_scope()
         return preview_review_index(self.journal, str(Path.cwd().resolve()), scoped, reference)
 
     def inspect_roles(self, selector=None, *, index_reader=_OMITTED):
-        scoped, _ = self.plugin.review_scope()
+        scoped, _ = self.review_scope()
         problem = None
         if index_reader is _OMITTED:
             index_reader = None
@@ -1099,6 +1113,7 @@ class LocalSwarm:
             **({"worker_default": self.worker_default.record()} if self.worker_default else {}),
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
             **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {}),
+            **({"review_readers": list(self.review_readers)} if self.review_readers else {}),
             **({"board_draft_checks": deepcopy(self.board_draft_checks)} if self.board_draft_checks else {}),
             **({"foreground_draft_checks": deepcopy(self.foreground_draft_checks)} if self.foreground_draft_checks else {}),
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
@@ -2035,7 +2050,7 @@ class LocalSwarm:
                 ):
                     return {"ok": True, "batch_id": receipt.id, "reused": True}
                 scoped, policy = await asyncio.to_thread(
-                    self.plugin.review_scope, **({"workspace_only": receipt.workspace} if memory_requested else {}),
+                    self.review_scope, workspace_only=receipt.workspace if memory_requested else None,
                 )
                 if (_operator_submission and _operator_submission.readers is not None
                         and policy["readers"] != _operator_submission.readers):
@@ -2894,8 +2909,7 @@ class LocalSwarm:
 
                     require_separate_worker_storage(self.journal, receipt.workspace, self.dispatcher._llmcore)
                 scoped, policy = await asyncio.to_thread(
-                    self.plugin.review_scope,
-                    **({"workspace_only": receipt.workspace} if manifest.get("member_memory") else {}),
+                    self.review_scope, workspace_only=receipt.workspace if manifest.get("member_memory") else None,
                 )
                 if index_grant := reviewed_index(manifest):
                     if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
@@ -3521,7 +3535,7 @@ class LocalSwarm:
         ).parameters
 
     def _steering_route(self, policy, authority, requested, budget_id, active_budget, service) -> MemberRoute:
-        if not self.enabled or self.plugin.review_scope()[1] != policy:
+        if not self.enabled or self.review_scope()[1] != policy:
             raise ValueError("The worker's current reader or route policy changed")
         if self.budget_id != active_budget:
             raise ValueError("The worker's active budget changed")

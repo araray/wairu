@@ -619,26 +619,38 @@ class SubagentsPlugin(WairuPlugin):
             and getattr(self._llmcore, "supports_guarded_chat_pools", False) is True
         )
 
-    def review_scope(self, *, workspace_only: str | None = None) -> tuple[list, dict[str, Any]]:
+    def review_scope(
+        self, *, workspace_only: str | None = None, granted_readers: tuple[str, ...] = (),
+    ) -> tuple[list, dict[str, Any]]:
         """Capture the concrete readers, roots and budgets for this admission."""
         from wairu.plugins.builtin.files import FilesPlugin
         from wairu.plugins.builtin.shell import ShellPlugin
+        from wairu.sessions.swarm_parent import SWARM_READERS
 
         parent = self._parent_dispatcher
         entries = parent.list_tool_entries()
-        readers = {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
-        if self._allow_tools and "read_file_ranges" in self._allow_tools:
-            readers.add("read_file_ranges")
+        if granted_readers:
+            readers = {name for name in granted_readers if parent.permits_tool_before_scope(name)} & SWARM_READERS
+            persona_allow = None  # The separately granted names were checked against the persona above.
+        else:
+            readers = SWARM_READERS if self._allow_tools and "read_file_ranges" in self._allow_tools else (
+                SWARM_READERS - {"read_file_ranges"}
+            )
+            persona_allow = parent.tool_allowlist
         scoped = scope_tool_entries(
             [
                 (td, source)
                 for td, source in entries
                 if source is None
                 and td.name in readers
-                and isinstance(getattr(td.handler, "__self__", None), (FilesPlugin, ShellPlugin))
+                and isinstance(owner := getattr(td.handler, "__self__", None), (FilesPlugin, ShellPlugin))
+                and (
+                    not granted_readers or (type(owner) in (FilesPlugin, ShellPlugin)
+                    and getattr(td.handler, "__func__", None) is getattr(type(owner), td.name, None))
+                )
             ],
             allow_default=self._allow_tools,
-            persona_allow=parent.tool_allowlist,
+            persona_allow=persona_allow,
         )
         if self._review_reader_roots is not None:
             bounded = []
@@ -648,8 +660,8 @@ class SubagentsPlugin(WairuPlugin):
                     reader.allowed_dirs = list(roots)
                     bounded.append((replace(definition, handler=getattr(reader, definition.name)), source))
             scoped = bounded
-        if workspace_only is not None:
-            workspace = Path(workspace_only).resolve()
+        if workspace_only is not None or granted_readers:
+            workspace = Path(workspace_only or Path.cwd()).resolve()
             bounded = []
             for definition, source in scoped:
                 if definition.execution_target == "remote":
@@ -665,6 +677,9 @@ class SubagentsPlugin(WairuPlugin):
                     reader.allowed_dirs = sorted(set(roots))
                     bounded.append((replace(definition, handler=getattr(reader, definition.name)), source))
             scoped = bounded
+        if granted_readers and (missing := set(granted_readers) - {tool.name for tool, _ in scoped}):
+            raise ValueError("Swarm readers unavailable under the workspace, persona or worker policy: "
+                             + ", ".join(sorted(missing)))
         policy = {
             "readers": {
                 td.name: sorted(
@@ -681,7 +696,7 @@ class SubagentsPlugin(WairuPlugin):
         }
         if workspace_only is not None:
             policy["memory_workspace"] = str(workspace)
-        elif self._research_tools:
+        elif self._research_tools and not granted_readers:
             from wairu.plugins.builtin.web import WebPlugin
             from wairu.sessions.journal import contract_digest
 

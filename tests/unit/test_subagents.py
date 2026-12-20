@@ -41,6 +41,35 @@ from wairu.subagents import (
 )
 
 
+async def test_explicit_review_readers_respect_persona_and_workspace(tmp_path, monkeypatch):
+    from wairu.plugins.builtin.files import FilesPlugin
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    (workspace / "evidence.txt").write_text("workspace evidence\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside the grant\n")
+    files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+    await files.initialize()
+    tools = files.get_tools()
+    parent = ToolDispatcher(MockLLMCore(), "review", tools=tools, tool_scope=["agent_swarm"],
+                            tool_allow=["agent_swarm", "read_file_lines"])
+    plugin = SubagentsPlugin({"allow_tools": ["read_file_lines", "grep"]})
+    await plugin.initialize()
+    plugin.configure_parent(dispatcher=parent)
+
+    [(reader, _)], policy = plugin.review_scope(granted_readers=("read_file_lines",))
+    assert policy["readers"] == {"read_file_lines": [str(workspace)]}
+    assert parent.tool_allowlist == {"agent_swarm"}
+    assert (await reader.handler(path="evidence.txt", limit=1))["lines"] == ["1|workspace evidence"]
+    assert "error" in await reader.handler(path=str(outside), limit=1)
+
+    parent.set_tool_allowlist(["agent_swarm"])
+    with pytest.raises(ValueError, match="unavailable.*read_file_lines"):
+        plugin.review_scope(granted_readers=("read_file_lines",))
+
+
 async def test_member_deadline_allows_bounded_settlement_of_a_received_reply():
     scheduled = []
     cutoff = _MemberCutoff(SimpleNamespace(when=lambda: 10.0, reschedule=scheduled.append), 4.0)
