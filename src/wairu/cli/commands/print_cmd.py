@@ -276,6 +276,7 @@ def print_command(
     require_edit: list[str] | None = None,
     require_findings_path: Path | None = None,
     findings_repairs: int | None = None,
+    findings_from_swarm: bool | None = None,
     reserve_check_round: bool = False,
     check_tail_lines: int | None = None,
     check_timeout: int | None = None,
@@ -608,6 +609,9 @@ def print_command(
         round_settings = {"max_tool_rounds": tool_round_limit}
     check_fields = {}
     try:
+        if findings_from_swarm is not None and (required_findings is None or engine != "darwin" or resume_turn is not None):
+            raise ValueError("--findings-from-swarm requires a new recorded Darwin --require-findings turn.")
+        use_swarm_findings = False
         findings_repair_limit = None
         findings_repair_excerpt_bytes = None
         findings_synthesis_excerpt_bytes = None
@@ -618,6 +622,13 @@ def print_command(
             )
 
             configured = protocol_section if isinstance(protocol_section, dict) else {}
+            if engine == "darwin":
+                use_swarm_findings = (configured.get("headless_findings_from_swarm", False)
+                                      if findings_from_swarm is None else findings_from_swarm)
+                if type(use_swarm_findings) is not bool:
+                    raise ValueError("headless_findings_from_swarm must be a boolean.")
+                if use_swarm_findings and not (swarm and swarm_require_reads):
+                    raise ValueError("Worker findings require --swarm and --swarm-require-reads.")
             findings_repair_limit = (configured.get("headless_findings_repairs", 1)
                                      if findings_repairs is None else findings_repairs)
             if type(findings_repair_limit) is not int or not 0 <= findings_repair_limit < 2**63:
@@ -627,12 +638,14 @@ def print_command(
             )
             if not valid_findings_excerpt_bytes(findings_repair_excerpt_bytes):
                 raise ValueError("headless_findings_repair_excerpt_bytes must be a bounded nonnegative byte count")
-            if required_findings.get("join_numbered_fragments", True):
+            if use_swarm_findings or required_findings.get("join_numbered_fragments", True):
                 findings_synthesis_excerpt_bytes = configured.get(
                     "headless_findings_synthesis_excerpt_bytes", DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES,
                 )
                 if not valid_findings_excerpt_bytes(findings_synthesis_excerpt_bytes):
                     raise ValueError("headless_findings_synthesis_excerpt_bytes must be a bounded nonnegative byte count")
+                if use_swarm_findings and not findings_synthesis_excerpt_bytes:
+                    raise ValueError("Worker findings require a positive headless_findings_synthesis_excerpt_bytes.")
         keep_coding_journal_open = keep_coding_journal_open_from_config(protocol_section)
         stream_text = stream_text_from_config(protocol_section)
         offload_policy = offload_shell_feedback_from_config(protocol_section)
@@ -1025,7 +1038,8 @@ def print_command(
                 "darwin_parent_pool": pool,
                 **({"darwin_findings": {"manifest": required_findings, "repairs": findings_repair_limit,
                                        "excerpt_bytes": findings_repair_excerpt_bytes,
-                                       "synthesis_bytes": findings_synthesis_excerpt_bytes or 0}}
+                                       "synthesis_bytes": findings_synthesis_excerpt_bytes or 0,
+                                       **({"from_swarm": True} if use_swarm_findings else {})}}
                    if required_findings is not None and resume_turn is None else {}),
                 "council_preset": council_preset, "council_budget": council_budget,
                 "council_settings": wairu_config.get("council", {}),

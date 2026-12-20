@@ -398,6 +398,7 @@ tool_loop = "coding"
 
 # Show revision-bound continuations after a numbered result clips at a line boundary.
 # numbered_page_guidance = true
+# headless_findings_from_swarm = false  # allow checked worker source in headless Darwin findings
 # python_verifier_sites = true  # retain workspace locations from failed Python verifiers
 # pytest_verifier_cases = true  # retain complete pytest failure identities when available
 # repair_regression_feedback = true  # compare completed pytest summaries during turn repair

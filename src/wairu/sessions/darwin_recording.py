@@ -760,6 +760,8 @@ class DarwinRecording:
                 if interactive or not read_limit:
                     raise ValueError("Darwin findings require recorded headless numbered read observations.")
                 self.findings = DarwinFindings(self, body[DARWIN_FINDINGS], read_limit)
+                if self.findings.from_swarm and not (body.get("swarm_scope") or {}).get("require_reads"):
+                    raise ValueError("Worker findings require checked Swarm reads in the recorded opening.")
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
@@ -1202,6 +1204,8 @@ class DarwinRecording:
                 if images:
                     self.file_edit_receipts[effect["id"]] = (images, "succeeded")
                     self.file_edit_sequences[effect["id"]] = sequence
+        if self.findings is not None:
+            self.findings.settled_swarm(effect)
         self.native_effects[effect["id"]] = {
             **{key: effect[key] for key in ("id", "tool", "state")},
             **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),

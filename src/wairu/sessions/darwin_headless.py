@@ -346,6 +346,12 @@ async def run_headless_darwin_turn(
         from wairu.sessions.turn_findings import required_findings_prompt
 
         initial_context = "\n\n".join(filter(None, (initial_context, required_findings_prompt(findings.manifest))))
+        if findings.from_swarm:
+            initial_context += (
+                "\n\nWhen delegating these findings through agent_swarm, include the needed paths and line ranges "
+                "in member_required_reads. Cite exact lines from required_findings_swarm_source_excerpts by range "
+                "and line, as you would cite a numbered read. Once those lines cover the checks, report the findings."
+            )
     saved_verifier_guard = earlier.get(VERIFIER_PRE_HOOK)
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
@@ -692,7 +698,7 @@ async def run_headless_darwin_turn(
         if on_tool_outcome is not None:
             on_tool_outcome(outcome)
 
-    finding_excerpts = None
+    finding_excerpts = {}
     finding_excerpt_iteration = None
 
     async def prepare_history(agent_state, iterations):
@@ -702,17 +708,18 @@ async def run_headless_darwin_turn(
             await source_history.prepare(agent_state, iterations)
         if swarm_reports is not None:
             await swarm_reports.prepare(agent_state, iterations)
-        if findings is not None and iterations:
-            finding_excerpts = findings.synthesis_excerpts()
-            finding_excerpt_iteration = iterations[-1]
+        if findings is not None:
+            if findings.from_swarm:
+                finding_excerpts = await asyncio.to_thread(findings.prepare_history, bool(iterations))
+            else:
+                finding_excerpts = findings.prepare_history(bool(iterations))
+            finding_excerpt_iteration = iterations[-1] if iterations else None
 
     def project_history(summary, bound):
         if source_history is not None:
             summary = source_history.project(summary, bound)
-        if finding_excerpts is not None and summary["iteration_number"] == finding_excerpt_iteration:
-            from wairu.sessions.darwin_findings import FINDINGS_SOURCE_EXCERPTS
-
-            summary = {**summary, FINDINGS_SOURCE_EXCERPTS: finding_excerpts}
+        if finding_excerpts and summary["iteration_number"] == finding_excerpt_iteration:
+            summary = {**summary, **finding_excerpts}
         return swarm_reports.project(summary, bound) if swarm_reports is not None else summary
 
     def admit_focused_correction(name):

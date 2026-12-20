@@ -196,11 +196,24 @@ file. Resume with `--resume-turn TURN_ID` to use the pinned policy. Passing
 
 Add `--engine darwin` to use the recorded Darwin engine. Darwin credits a
 successful native numbered read when the exact saved result reaches the
-assembled input of a successful decision. A Swarm summary can guide the
-review. The parent needs its own `read_file_lines` or `read_file_ranges`
-feedback for a required citation. If the draft fails verification,
+assembled input of a successful decision. By default, required citations
+use the parent's numbered `read_file_lines` or `read_file_ranges` feedback.
+If the draft fails verification,
 Darwin can use a bounded correction iteration with the admitted readers
 still available. Forced or exhausted turns still get a final verdict.
+
+With `--findings-from-swarm --swarm --swarm-require-reads`, Darwin can also
+cite exact archived lines from completed checked workers. A line must
+match the parent manifest and the worker's approved range at the same file
+revision. Wairu credits the line once it appears in the input of a
+successful parent decision. The decision's `findings_feedback.swarm_reads`
+store the worker read IDs for replay. A parent scoped to `agent_swarm`
+can verify findings using this path with only worker-side read grants.
+
+Set `[wairu.protocol].headless_findings_from_swarm = true` to enable it
+in a profile or use `--no-findings-from-swarm` to override the profile.
+It requires a positive `headless_findings_synthesis_excerpt_bytes`.
+New worker excerpts and previously delivered excerpts share that allowance.
 
 In Lite, when a numbered read stops mid-line and the reader is available on the
 next request, Wairu gives the model the continuation's exact arguments.

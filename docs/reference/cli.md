@@ -61,6 +61,7 @@ subcommand; put them after `run` instead.
 | `--require-edit PATH` | Require a confirmed native file edit on a recorded Lite turn. Repeat for each path. A missing edit yields exit 11. |
 | `--require-findings MANIFEST` | Require findings with citations to numbered source feedback in a recorded headless Lite or Darwin turn. An incomplete findings report yields exit 12. |
 | `--findings-repairs N` | Set the maximum number of answer-only corrections for required findings. Defaults to the profile's `headless_findings_repairs`, normally 1. Zero grades the first draft. On resume, asserts the saved limit. |
+| `--findings-from-swarm` / `--no-findings-from-swarm` | Allow exact verified worker reads to support required findings in a new headless Darwin turn. Enabling requires `--swarm --swarm-require-reads`. The opening pins the choice for resume. |
 | `--require-check COMMAND` | Require a successful recorded shell exit for this exact command. |
 | `--reserve-check-round`, `--check-tail-lines N`, `--check-timeout SECONDS` | Tune the required check. |
 | `--response-schema PATH` | Validate the answer against a JSON Schema (Draft 2020-12). |

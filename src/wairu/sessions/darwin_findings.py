@@ -7,6 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
+from wairu.sessions.darwin_findings_swarm import verified_swarm_finding_rows
 from wairu.sessions.darwin_read_observation import DarwinReadObservation, SOURCE_READERS
 from wairu.sessions.findings_source_guidance import joined_finding_line
 from wairu.sessions.journal import contract_bytes
@@ -18,15 +19,18 @@ REQUIRED_FINDINGS = "required_findings"
 FINDINGS_FEEDBACK = "findings_feedback"
 FINDINGS_DEFERRAL = "findings_deferral"
 FINDINGS_SOURCE_EXCERPTS = "required_findings_source_excerpts"
+FINDINGS_SWARM_EXCERPTS = "required_findings_swarm_source_excerpts"
 FINDINGS_DECISION_PHASES = frozenset({"think", "think.activity", "think_activity", "finalize"})
 DEFAULT_FINDINGS_READ_BYTES = 16_384
 
 
 def check_darwin_findings_contract(contract):
-    if (not isinstance(contract, dict) or contract.keys() != {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
+    required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
+    if (not isinstance(contract, dict) or contract.keys() - {"from_swarm"} != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
-            or not valid_findings_excerpt_bytes(contract["synthesis_bytes"])):
+            or not valid_findings_excerpt_bytes(contract["synthesis_bytes"])
+            or ("from_swarm" in contract and (contract["from_swarm"] is not True or not contract["synthesis_bytes"]))):
         raise ValueError("Invalid recorded Darwin findings policy.")
     return finding_contract(contract["manifest"])
 
@@ -66,12 +70,72 @@ class DarwinFindings:
         self.policy = {**policy, "correction_excerpt_bytes": contract["excerpt_bytes"]}
         self.repair_limit = contract["repairs"]
         self.synthesis_bytes = contract["synthesis_bytes"]
+        self.from_swarm = contract.get("from_swarm", False)
+        self.relevant_ranges = {index for check in self.policy["checks"] for index in check["ranges"]}
         self.deferrals = set()
         self.join_fragments = self.manifest.get("join_numbered_fragments", True)
         self._observation = DarwinReadObservation(recording, read_limit, {}, None)
         self._reads = {}
         self._parts = {}
         self._delivered = set()
+        self._swarm_effects = {}
+        self._swarm_cache = {}
+        self._swarm_projection = None
+        self._swarm_rows = []
+
+    def settled_swarm(self, effect):
+        if self.from_swarm and effect["state"] == "succeeded" and effect.get("swarm"):
+            self._swarm_effects[effect["swarm"]["batch"]] = effect
+
+    def _swarm_sources(self, batch):
+        if batch not in self._swarm_effects:
+            return {}
+        if batch not in self._swarm_cache:
+            self._swarm_cache[batch] = verified_swarm_finding_rows(
+                self.recording, self._swarm_effects[batch], self.ranges, join_fragments=self.join_fragments,
+            )
+        return self._swarm_cache[batch]
+
+    def prepare_history(self, visible):
+        self._swarm_projection = None
+        self._swarm_rows = []
+        if not visible:
+            return {}
+        budget = self.synthesis_bytes
+        fields = {}
+        if self._swarm_effects:
+            projected = {
+                "guidance": "Checked Swarm workers read these exact source lines. Cite the matching range and line.",
+                "rows": [],
+            }
+            available = self.available_rows()
+            candidates = {}
+            conflicts = set()
+            for batch in self._swarm_effects:
+                for key, source in self._swarm_sources(batch).items():
+                    if key in available or key[0] not in self.relevant_ranges:
+                        continue
+                    prior = candidates.setdefault(key, source)
+                    if source["text"] != prior["text"]:
+                        conflicts.add(key)
+            for key, source in sorted(candidates.items()):
+                if key in conflicts:
+                    continue
+                rows = [*self._swarm_rows, source]
+                if len(contract_bytes(rows)) > budget:
+                    continue
+                projected["rows"].append({key: source[key] for key in ("range", "line", "text")})
+                if len(contract_bytes(projected)) > budget:
+                    projected["rows"].pop()
+                    continue
+                self._swarm_rows = rows
+            if self._swarm_rows:
+                self._swarm_projection = projected
+                fields[FINDINGS_SWARM_EXCERPTS] = projected
+                budget -= len(contract_bytes(projected))
+        if excerpts := self.synthesis_excerpts(budget):
+            fields[FINDINGS_SOURCE_EXCERPTS] = excerpts
+        return fields
 
     def source_read(self, sequence, observation):
         action = observation.get("act", {}).get("action", {})
@@ -108,10 +172,13 @@ class DarwinFindings:
             self._parts[sequence] = parts
 
     def delivery_checkpoint(self, number, phase, messages):
-        if phase not in FINDINGS_DECISION_PHASES or not self._reads:
+        if phase not in FINDINGS_DECISION_PHASES or not (self._reads or self._swarm_projection):
             return {}
         delivered = set()
+        swarm_delivered = False
         for row in darwin_history_rows(messages):
+            if self._swarm_projection is not None and row.get(FINDINGS_SWARM_EXCERPTS) == self._swarm_projection:
+                swarm_delivered = True
             action, result = row.get("action"), row.get("tool_result")
             if not (isinstance(action, dict) and isinstance(result, dict)):
                 continue
@@ -122,20 +189,44 @@ class DarwinFindings:
                 continue
             if receipt := self._reads.get((iteration, call, name, content)):
                 delivered.add(receipt)
-        if new := delivered - self._delivered:
-            return {FINDINGS_FEEDBACK: {"attempt": number, "reads": sorted(new)}}
+        new = delivered - self._delivered
+        if new or swarm_delivered:
+            return {FINDINGS_FEEDBACK: {"attempt": number, "reads": sorted(new),
+                                        **({"swarm_reads": self._swarm_rows} if swarm_delivered else {})}}
         return {}
 
     def confirm_delivery(self, receipt, attempt, sequence):
-        if (not isinstance(receipt, dict) or receipt.keys() != {"attempt", "reads"}
+        if (not isinstance(receipt, dict) or receipt.keys() - {"swarm_reads"} != {"attempt", "reads"}
                 or type(receipt["attempt"]) is not int or receipt["attempt"] != attempt.get("number")
                 or attempt.get("outcome") != "completed" or attempt.get("phase") not in FINDINGS_DECISION_PHASES
-                or not isinstance(reads := receipt["reads"], list) or not reads
+                or not isinstance(reads := receipt["reads"], list) or (not reads and "swarm_reads" not in receipt)
                 or any(type(read) is not int or read >= sequence or read not in self._parts or read in self._delivered
                        for read in reads)
                 or reads != sorted(set(reads))):
             raise ValueError("Darwin findings feedback must bind exact source reads to a settled decision.")
+        if "swarm_reads" in receipt:
+            self._confirm_swarm_delivery(receipt["swarm_reads"], sequence)
         self._delivered.update(reads)
+
+    def _confirm_swarm_delivery(self, rows, sequence):
+        message = "Darwin findings feedback does not match the admitted Swarm source receipts."
+        if (not self.from_swarm or not isinstance(rows, list) or not rows
+                or len(contract_bytes(rows)) > self.synthesis_bytes):
+            raise ValueError(message)
+        parts = {}
+        for row in rows:
+            if (not isinstance(row, dict) or not isinstance(batch := row.get("batch_id"), str)
+                    or type(index := row.get("range")) is not int or index not in self.relevant_ranges
+                    or type(line := row.get("line")) is not int or (index, line) in parts):
+                raise ValueError(message)
+            source = self._swarm_sources(batch).get((index, line))
+            if source is None or contract_bytes(source) != contract_bytes(row):
+                raise ValueError(message)
+            parts[index, line] = (0, source["text"], True, sequence)
+        self._parts[sequence] = list(parts.items())
+        self._delivered.add(sequence)
+        self._swarm_projection = None
+        self._swarm_rows = []
 
     def available_rows(self):
         parts = defaultdict(list)
@@ -148,21 +239,20 @@ class DarwinFindings:
     def verdict(self, payload, through):
         return findings_verdict(self.recording.writer.id, self.manifest, self.available_rows(), payload, through)
 
-    def synthesis_excerpts(self):
-        if not self.synthesis_bytes:
+    def synthesis_excerpts(self, budget):
+        if not budget:
             return None
-        relevant = {index for check in self.policy["checks"] for index in check["ranges"]}
         view = {
             "guidance": "These numbered excerpts have already reached a successful decision. "
                         "Cite the matching range and line. Use the final findings format when the evidence is sufficient.",
             "rows": [],
         }
         for (index, line), (_, text) in sorted(self.available_rows().items()):
-            if index not in relevant:
+            if index not in self.relevant_ranges:
                 continue
             view["rows"].append({"range": index, "line": line, "text": text[:MAX_QUOTE],
                                  "complete_line": len(text) <= MAX_QUOTE})
-            if len(contract_bytes(view)) > self.synthesis_bytes:
+            if len(contract_bytes(view)) > budget:
                 view["rows"].pop()
         return view if view["rows"] else None
 

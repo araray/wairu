@@ -123,6 +123,128 @@ main()
         assert json.loads(verified.stdout) == payload["required_findings"]
 
 
+@pytest.mark.parametrize("borrow_reads", [True, False])
+def test_darwin_can_verify_findings_from_exact_swarm_reads(tmp_path, borrow_reads):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_recorded_darwin import invoke, profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_findings import FINDINGS_SWARM_EXCERPTS, darwin_history_rows
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_reads import inspect_read_evidence
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    content = b"answer = 42\nWORKER_SCOPE_ONLY\n"
+    (workspace / "source.py").write_bytes(content)
+    manifest = tmp_path / "findings.json"
+    manifest.write_text(json.dumps({
+        "ranges": [{"path": "source.py", "revision": "sha256:" + sha256(content).hexdigest(), "start": 1, "end": 1}],
+        "checks": [{"id": "value", "question": "Which integer is assigned?", "ranges": [1], "expected_value": 42}],
+        "join_numbered_fragments": False,
+    }))
+    prompt = "Audit one assignment with a checked reviewer."
+    observed = []
+    provider = Script()
+
+    def respond(body):
+        messages = body["messages"]
+        history = "\n".join(str(message["content"]) for message in messages)
+        if "Review assignment answer." in history and prompt not in history:
+            if any(message["role"] == "tool" for message in messages):
+                assert "WORKER_SCOPE_ONLY" in history
+                return "The source was checked. GOAL_COMPLETE"
+            return "numbered", "read_file_lines", {"path": "source.py", "offset": 1, "limit": 2}
+        assert prompt in history
+        assert all(tool["function"]["name"] == "agent_swarm" for tool in body.get("tools", []))
+        assert "WORKER_SCOPE_ONLY" not in history
+        if "strategic planning agent" in history:
+            return "1. Assign a source review. 2. Report the finding."
+        if "You are a reflective AI agent" in history:
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+        if "The source was checked." not in history:
+            return "review", "agent_swarm", {
+                "description": "Read the numbered assignment", "items": ["answer"],
+                "prompt_template": "Review assignment {{item}}.",
+                "member_required_reads": [[{"path": "source.py", "start": 1, "end": 2}]],
+            }
+        excerpts = [row[FINDINGS_SWARM_EXCERPTS]["rows"] for row in darwin_history_rows(messages)
+                    if FINDINGS_SWARM_EXCERPTS in row]
+        assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if borrow_reads else [])
+        observed.extend(excerpts)
+        return "Final Answer: " + json.dumps({
+            "findings": [{"id": "value", "claim": "The source assigns an integer.", "value": 42,
+                          "citation": {"range": 1, "line": 1, "quote": "answer = 42"}}],
+        })
+
+    provider.answer = respond
+    host = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+cut = os.environ.get("CUT_SWARM_FINDINGS") == "1"
+save = DarwinRecording.checkpoint
+async def stop(self, **kwargs):
+    await save(self, **kwargs)
+    if cut and kwargs["extra"].get("final_ready"):
+        os._exit(74)
+DarwinRecording.checkpoint = stop
+main()
+"""
+    with fixture.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        profile.write_text(profile.read_text().replace("[wairu.protocol]\n",
+                                                       "[wairu.protocol]\nheadless_findings_from_swarm=true\n"))
+        with profile.open("a") as file:
+            file.write('\n[wairu.subagents]\nmax_iterations_per_child=2\nallow_tools=["read_file_lines"]\n'
+                       f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(workspace))}]\n')
+        args = ["--engine", "darwin", "--swarm", "--swarm-require-reads", "--swarm-max-batches", "1",
+                "--tool-scope", "agent_swarm", "--allowed-tools", "agent_swarm", "--require-findings", str(manifest),
+                "--findings-repairs", "0", "--findings-from-swarm" if borrow_reads else "--no-findings-from-swarm",
+                "-p", prompt, "--output-format", "jsonl"]
+        if borrow_reads:
+            unchecked = [arg for arg in args if arg != "--swarm-require-reads"]
+            refused = invoke(workspace, env, profile, *unchecked)
+            assert refused.returncode and "require --swarm and --swarm-require-reads" in refused.stdout + refused.stderr
+            assert not provider.requests
+        code, expired, out, err = fixture.invoke(
+            sys.executable, ["-B", "-c", host, "--config", str(profile), *args],
+            {**env, "CUT_SWARM_FINDINGS": str(int(borrow_reads))}, workspace, 90,
+        )
+        assert code == (74 if borrow_reads else 12) and not expired and not provider.failures, (
+            out, err, provider.failures,
+        )
+        assert bool(observed) == borrow_reads
+        turn = next(row["turn_id"] for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        events = journal.events(str(workspace), "darwin-headless", turn)
+        receipts = [event for event in events if "findings_feedback" in event["body"]]
+        assert len(receipts) == int(borrow_reads)
+        if borrow_reads:
+            feedback = receipts[0]["body"]["findings_feedback"]
+            assert not feedback["reads"]
+            [row] = feedback["swarm_reads"]
+            assert (row["range"], row["line"], row["text"]) == (1, 1, "answer = 42")
+            [worker_read_id] = row["read_receipts"]
+            archive = inspect_read_evidence(journal, str(workspace), row["batch_id"], worker_read_id, member=row["member"])
+            assert archive["status"] == "verified" and archive["lines"] == ["1|answer = 42", "2|WORKER_SCOPE_ONLY"]
+            (workspace / "source.py").write_text("answer = 43\n")
+        before = len(provider.requests)
+        reopened = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=90)
+        assert reopened.returncode == (0 if borrow_reads else 12) and not provider.failures, (
+            reopened.stdout, reopened.stderr, provider.failures,
+        )
+        assert len(provider.requests) == before
+        verdict = json.loads(reopened.stdout)["required_findings"]
+        assert verdict["status"] == ("verified" if borrow_reads else "incomplete")
+        assert verdict["observed_lines"] == int(borrow_reads)
+        verified = invoke(workspace, env, profile, "turn", "verify-findings", turn, str(manifest), "--json")
+        assert verified.returncode == int(not borrow_reads) and json.loads(verified.stdout) == verdict
+        assert len(provider.requests) == before
+
+
 @pytest.mark.parametrize(("output_format", "expected", "repairs", "blank", "structured", "exit_code"), [
     ("json", 2, 0, False, False, 0), ("jsonl", 3, 0, False, False, 12),
     ("jsonl", 2, 1, False, False, 0), ("jsonl", 2, 1, True, False, 0),

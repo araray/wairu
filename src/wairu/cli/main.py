@@ -431,6 +431,10 @@ def main_callback(
     findings_repairs: int | None = typer.Option(
         None, "--findings-repairs", min=0, help="Maximum answer corrections for --require-findings. Use 0 to grade once.",
     ),
+    findings_from_swarm: bool | None = typer.Option(
+        None, "--findings-from-swarm/--no-findings-from-swarm",
+        help="Use checked Swarm source reads as evidence for new recorded headless Darwin findings.",
+    ),
     reserve_check_round: bool = typer.Option(
         False, "--reserve-check-round", help="Keep the final tool round for --require-check in a new Lite turn.",
     ),
@@ -550,6 +554,9 @@ def main_callback(
     if findings_repairs is not None and (ctx.invoked_subcommand is not None
             or (resume_turn is None and (require_findings is None or print_prompt is None))):
         raise typer.BadParameter("Use --findings-repairs with --require-findings or --resume-turn.")
+    if findings_from_swarm is not None and (ctx.invoked_subcommand is not None or print_prompt is None
+                                           or resume_turn is not None or require_findings is None):
+        raise typer.BadParameter("Set --findings-from-swarm on a new Darwin --print with --require-findings.")
     # On --resume-turn these three become assertions of the exact values saved
     # in the recorded turn opening; print_command compares them after load.
     if reserve_check_round and (preview_context or (resume_turn is None and require_check is None)):
@@ -712,6 +719,7 @@ def main_callback(
                 **({"require_edit": require_edit} if require_edit else {}),
                 **({"require_findings_path": require_findings} if require_findings is not None else {}),
                 **({"findings_repairs": findings_repairs} if findings_repairs is not None else {}),
+                **({"findings_from_swarm": findings_from_swarm} if findings_from_swarm is not None else {}),
                 **({"reserve_check_round": True} if reserve_check_round else {}),
                 **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
                 **({"check_timeout": check_timeout} if check_timeout is not None else {}),
