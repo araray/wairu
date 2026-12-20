@@ -2872,9 +2872,16 @@ def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(
     turn = interrupted(workspace, "edit.read_recovery" if reserved else "response-saved/2", launch_options=options)
     assert turn.opened.get("last_required_edit_source_bytes", 0) == limit
     if reserved:
+        from wairu.cli.turn_watch import format_watch_record, watch_turn
+
         target = turn.read_edit_recovery
         assert (target["step"], target["path"], target["reason"]) == (2, "answer.py", "last_edit_before_verifier")
         assert target["result_sequence"] == turn.result_sequences[turn.call_key(0, "read-focus-0")]
+        watched = []
+        watch_turn(turn.journal, str(workspace), turn.id, watched.append, once=True)
+        [record] = [row for row in watched if row.get("sequence") == target["sequence"]]
+        assert "last edit before verifier" in format_watch_record(record)
+        assert "value = 1" not in json.dumps(record)
     else:
         assert turn.read_edit_recovery is None
     profile.write_text(base + f"last_required_edit_source_bytes = {0 if limit else 256}\n")
