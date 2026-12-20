@@ -929,7 +929,7 @@ class CouncilReview:
         if resumable and action == "redirect":
             raise ValueError("Continue the paused Council to recover its accepted OpenAI replies before changing the brief")
         retryable = [item for item in pending if item["started_seq"] not in accepted]
-        if retryable and retry is None:
+        if retryable and retry is None and not resumable:
             raise ValueError("A council request is unconfirmed. Use --retry-unknown-at with the current journal cursor.")
         if retry is not None and not retryable and resumable:
             raise ValueError("Continue without --retry-unknown-at to recover the accepted OpenAI Council response")
@@ -939,7 +939,7 @@ class CouncilReview:
             if request["question"] == self.active_question():
                 raise ValueError("A redirect must change the question")
             boundary["brief_revision"] += 1
-        body = {**boundary, "request": request, "requests": retryable}
+        body = {**boundary, "request": request, "requests": retryable if retry is not None else []}
         if request.get("reuse_late_ballots"):
             if action != "continue" or self.knowledge == "latest":
                 raise ValueError("Reuse requires the same brief and independent or previous-round voting")

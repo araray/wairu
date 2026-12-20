@@ -501,24 +501,28 @@ def test_terminal_stages_the_saved_timeout_after_authorization():
 
 
 @pytest.mark.asyncio
-async def test_terminal_recovers_an_accepted_council_response_without_offering_a_retry(monkeypatch):
+@pytest.mark.parametrize("unknown_peer", [False, True])
+async def test_terminal_recovers_an_accepted_council_response_before_offering_a_retry(monkeypatch, unknown_peer):
     from wairu.cli.commands import council
 
     calls = []
+    unknown = [{"seat": "peer", "started_seq": 4, "attempt": 1}] if unknown_peer else []
 
     async def resume_options(*, review_unknown=False, **options):
         calls.append((options["council_id"], review_unknown))
         if review_unknown:
-            return {"status": "incomplete", "unconfirmed": [{"openai_response_accepted": True}]}
-        return {"status": "closed"}
+            return {"status": "incomplete", "unconfirmed": [{"openai_response_accepted": True}, *unknown]}
+        return {"status": "incomplete", "unconfirmed": unknown} if unknown_peer else {"status": "closed"}
 
-    def retry_review(_report):
-        pytest.fail("An accepted provider reply was offered for replacement")
+    def retry_review(report):
+        assert unknown_peer and report["unconfirmed"] == unknown
+        return "retry peer"
 
     monkeypatch.setattr(council, "resume_options", resume_options)
     monkeypatch.setattr(council, "format_memo", lambda report: report["status"])
     identifier = "a" * 32
-    assert await council.council_command(SimpleNamespace(), f"resume {identifier}", on_retry_review=retry_review) == "closed"
+    response = await council.council_command(SimpleNamespace(), f"resume {identifier}", on_retry_review=retry_review)
+    assert response == ("retry peer" if unknown_peer else "closed")
     assert calls == [(identifier, True), (identifier, False)]
 
 

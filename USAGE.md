@@ -8842,7 +8842,10 @@ routes, set `recover_openai_stored_responses = true` under `[wairu.protocol]`
 before opening it. This opts eligible requests into provider-side storage.
 If `wairu council show ID` says OpenAI accepted a request, use plain
 `wairu council resume ID` to retrieve the original ballot or facilitator
-reply. A paused Council also requires its `--pause-seq`.
+reply. A paused Council also requires its `--pause-seq`. Resume saves
+available original replies even when a peer's outcome stays unknown or
+another accepted reply is unavailable. In AVUI, `/council resume ID`
+checks those original replies before offering any explicit retries.
 
 For a request whose outcome remains unknown, use its `started_seq` and the
 report's `through_seq` to authorize a fresh attempt for that request.

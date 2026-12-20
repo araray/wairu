@@ -2421,6 +2421,16 @@ async def deliberate(
                 raise ValueError("Managed OpenRouter streams require a direct council opening")
             transport = MANAGED_OPENROUTER_STREAM_TRANSPORT
         sort_brief_keys = True
+    stored_requests = await asyncio.to_thread(stored_council_requests, previous) if previous and stored_policy else {}
+    pending_requests = previous.unconfirmed() if stored_requests else []
+    stored_requests = {item["started_seq"]: stored_requests[item["started_seq"]] for item in pending_requests
+                       if item["started_seq"] in stored_requests}
+    has_unknown_peer = len(pending_requests) > len(stored_requests)
+    plain_recovery = bool(stored_requests and retry_unknown_at is None and retry_request is None)
+    if stored_requests and retry_unknown_at is not None and (
+        retry_request is None or retry_request in stored_requests
+    ):
+        raise ValueError("Resume the accepted OpenAI Council response before retrying")
     replay_only = previous is not None and (
         previous.needs_no_provider() or (stop_after_current_round and previous.ready_to_seal())
     )
@@ -2448,9 +2458,16 @@ async def deliberate(
         role, name = previous.retry_participant(retry_request)
         retained_routes.update(seat.name for seat in seats if seat.name != name)
         live_facilitator = facilitator if role == "facilitator" else None
+    if stored_requests:
+        recovering = [item for item in pending_requests if item["started_seq"] in stored_requests]
+        retained_routes.update(item["seat"] for item in recovering if item["role"] == "seat")
+        if any(item["role"] == "facilitator" for item in recovering):
+            live_facilitator = None
+        if plain_recovery and has_unknown_peer:
+            retained_routes.update(seat.name for seat in seats)
+            live_facilitator = None
     route_checks = review_seats - retained_routes
     scheduler = None
-    stored_requests = await asyncio.to_thread(stored_council_requests, previous) if previous and stored_policy else {}
     configured_only = not (scheduled or managed)
     has_effort = any(seat.effort is not None for seat in seats) or (facilitator is not None and facilitator.effort is not None)
     if not replay_only and review_seats:
@@ -2607,6 +2624,7 @@ async def deliberate(
     attempts = {}
     retry_target = None
     retry_timeout = None
+    lookup_only = False
     previous_records = []
     if previous and intent:
         seal = previous.seals[-1]["body"]
@@ -2667,13 +2685,13 @@ async def deliberate(
         if active := previous.active_boundary():
             first_round, revision = active["round"], active["brief_revision"]
         if stored_requests:
-            pending = {item["started_seq"] for item in previous.unconfirmed()}
-            if retry_unknown_at is not None and stored_requests.keys() & (pending if retry_request is None else {retry_request}):
-                raise ValueError("Resume the accepted OpenAI Council response before retrying")
-            if pending & stored_requests.keys():
-                await start_scheduler()
-                await recover_council_openai(llm, previous, seats, facilitator, schedule_retrieval,
-                                             generation_policy, _complete_recovered_openai, stored_requests)
+            await start_scheduler()
+            failures = await recover_council_openai(llm, previous, seats, facilitator, schedule_retrieval,
+                                                    generation_policy, _complete_recovered_openai, stored_requests,
+                                                    parallel=max_parallel)
+            if plain_recovery and failures and not has_unknown_peer and len(failures) == len(stored_requests):
+                raise ValueError(next(iter(failures.values())))
+            lookup_only = plain_recovery and bool(previous.unconfirmed())
         if trace and previous.events[-1]["kind"] == "owner.pause_resolved":
             trace.council_event(
                 "owner.pause_resolved", number=first_round, revision=revision, journal_seq=writer.tail,
@@ -2691,7 +2709,7 @@ async def deliberate(
             selected = next((seat for seat in seats if pending and seat.name == pending["seat"]), None)
             if not hold_read_timeouts or selected is None or not _supports_read_timeout_retry(llm, selected):
                 raise ValueError("A retry read timeout requires a pinned direct seat with HTTP read-timeout support")
-        if not parked_workflow_seats:
+        if not parked_workflow_seats and not lookup_only:
             retry_target = await previous.authorize_retry(
                 writer, intent, retry_unknown_at, retry_request, http_read_timeout=retry_read_timeout,
             )
@@ -3194,13 +3212,15 @@ async def deliberate(
             check_voter_brief(seat.name, brief_digest, peer_ballots, voting_order_sequence)
         if seat.name in returned:
             return returned[seat.name]
+        recovered = previous.recovered.get(("seat", seat.name)) if previous and number == first_round else None
+        if lookup_only and recovered is None:
+            return None
         if seat.name in carried:
             record = carried[seat.name]
             accepted = await publish(
                 f"carry:{number}:{seat.name}", "seat.carried", {"round": number, "record": record}
             )
             return record if accepted else None
-        recovered = previous.recovered.get(("seat", seat.name)) if previous and number == first_round else None
         if recovered is None and retry_target is not None and retry_target != ("seat", seat.name):
             return None
         async with limit:
@@ -3694,7 +3714,9 @@ async def deliberate(
         voting_order = _voting_order(ordinals, "source_refresh" if source_refresh else "opening_round") if choose_order else None
         if number > 1 and facilitator and not source_refresh:
             recovered_agenda = previous.recovered.get(("facilitator", None)) if previous and number == first_round else None
-            if retry_target is not None and retry_target[0] != "facilitator" and prior_agenda is None and recovered_agenda is None:
+            if (lookup_only or (retry_target is not None and retry_target[0] != "facilitator")) and (
+                prior_agenda is None and recovered_agenda is None
+            ):
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
             moderator_attempt = attempts.get(("facilitator", None), 1)
             moderator_material = blind_material(material, blind_swarm, "facilitator")
@@ -3833,7 +3855,7 @@ async def deliberate(
             except* (CouncilChargeChanged, AdviceReplayConflict) as errors:
                 raise errors.exceptions[0] from None
             records = [task.result() for task in tasks]
-        if pause_seq is not None or any(record is None for record in records):
+        if lookup_only or pause_seq is not None or any(record is None for record in records):
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
         decision = (consultation_round(question, consultation, records) if consultation else
                     summarize_round(question, options, current_seats, records, quorum=quorum))

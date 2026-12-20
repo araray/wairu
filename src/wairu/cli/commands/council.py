@@ -52,6 +52,7 @@ from wairu.sessions.council_findings import (
     has_checked_grants,
 )
 from wairu.sessions.council_history import read_council_history
+from wairu.sessions.council_openai_response import stored_council_requests
 from wairu.sessions.council_memo import (
     COMPLETION_ISSUES, context_refit_line, context_rejection_lines, format_citation_entry_corrections,
     format_citation_offset_corrections, format_citation_rejection,
@@ -1909,6 +1910,10 @@ async def _drive(
         and retry_request is None and round_options.get("retry_unknown_at") is None and round_options.get("intent") is None
         and needed and all(seat.provider and not seat.pool_name and seat.destination_bindings() for seat in needed)
     )
+    open_recovery_client = False
+    if continuing and not replay_only and retry_request is None and round_options.get("retry_unknown_at") is None:
+        accepted = await asyncio.to_thread(stored_council_requests, previous)
+        open_recovery_client = any(request["started_seq"] in accepted for request in previous.unconfirmed())
     if replay_only:
         runtime = llm = None
     elif session is None:
@@ -1916,13 +1921,13 @@ async def _drive(
         first = needed[0] if needed else None
         if continuing:
             first = next((seat for seat in needed if seat.provider), first)
-        if independent:
+        if independent or open_recovery_client:
             llm = await _create_seat_client(config, None, runtime, independent=True)
         else:
             llm = await _create_seat_client(config, first, runtime)
     else:
         runtime = None if continuing else (role_runtime or session._require_grimoire_runtime())
-        if independent:
+        if independent or open_recovery_client:
             llm = await interactive_council_client(session, needed, independent=True)
         else:
             llm = await interactive_council_client(session, needed)
@@ -2336,8 +2341,6 @@ async def _continue_council(
             if review_unknown and (unconfirmed or saved.undispatched_retry):
                 return saved.inspect()
             if unconfirmed and retry_unknown_at is None:
-                from wairu.sessions.council_openai_response import stored_council_requests
-
                 accepted = await asyncio.to_thread(stored_council_requests, saved)
                 if not any(item["started_seq"] in accepted for item in unconfirmed):
                     detail = (
@@ -3284,7 +3287,7 @@ def format_memo(report: dict) -> str:
         if paused := report.get("pause"):
             lines.append(f"Round {paused['round']} paused at #{paused['pause_seq']}")
             resume = f"/council resume {report['council_id']} --pause-seq {paused['pause_seq']}"
-            if retryable and not saved_replies:
+            if retryable and not saved_replies and not accepted_openai:
                 resume += f" --retry-unknown-at {report['through_seq']}"
             lines.append(resume)
         elif active := report.get("active"):
@@ -3308,8 +3311,7 @@ def format_memo(report: dict) -> str:
                     lines.append(f"Retry HTTP read timeout · {timeout}s")
                     command.extend(("--retry-read-timeout", str(timeout)))
             elif accepted_openai and retryable:
-                lines.append("Resume retrieves accepted OpenAI replies. Select an unconfirmed request to retry by its number.")
-                command.extend(("--retry-unknown-at", str(report["through_seq"]), "--retry-request", "STARTED_SEQ"))
+                lines.append("Resume checks accepted OpenAI replies and leaves other unconfirmed requests for review.")
             elif retryable and not saved_replies:
                 pending = retryable
                 phase = pending[0].get("phase") if len(pending) == 1 else None
@@ -3856,12 +3858,15 @@ async def council_command(
         if verb == "resume":
             review = on_retry_review is not None and tokens == ["resume", context.params["council_id"]]
             report = await resume_options(session=session, review_unknown=review, **context.params)
-            if review and report["status"] == "incomplete" and (report.get("unconfirmed") or report.get("authorized_retry")):
-                if report.get("authorized_retry") or not all(
-                    request.get("openai_response_accepted") for request in report["unconfirmed"]
+            if review and report["status"] == "incomplete":
+                if not report.get("authorized_retry") and any(
+                    request.get("openai_response_accepted") for request in report.get("unconfirmed", ())
                 ):
+                    report = await resume_options(session=session, **context.params)
+                if report["status"] == "incomplete" and (report.get("authorized_retry") or any(
+                    not request.get("openai_response_accepted") for request in report.get("unconfirmed", ())
+                )):
                     return on_retry_review(report)
-                report = await resume_options(session=session, **context.params)
             return format_memo(report)
         if verb == "review":
             return format_memo(await review_options(session=session, **context.params))

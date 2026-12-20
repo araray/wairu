@@ -287,26 +287,40 @@ from wairu.sessions.journal import JournalWriter
 
 root = Path(os.environ['FIXTURE_ROOT'])
 interrupted = os.environ['COUNCIL_INTERRUPTED']
+peer = os.environ.get('FIXTURE_PEER')
+peer_mode = os.environ.get('FIXTURE_PEER_MODE')
 http = importlib.import_module('httpx2' if importlib.util.find_spec('httpx2') else 'httpx')
 sibling_done = asyncio.Event()
+joined_lookups = asyncio.Event()
+observed_lookups = set()
 
 async def transport(_self, request):
     assert request.url.host == 'api.openai.com'
     if request.url.path == '/v1/models':
         return http.Response(200, json={'object': 'list', 'data': []})
     if request.method == 'GET':
-        assert request.url.path == '/v1/responses/resp_' + interrupted
+        model = request.url.path.removeprefix('/v1/responses/resp_')
+        assert model == interrupted or (peer_mode == 'accepted' and model == peer)
         assert dict(request.url.params) == {'stream': 'true', 'starting_after': '0'}
-        model, fixture = interrupted, 'replay.sse'
+        fixture = model + '-replay.sse'
     else:
         assert request.method == 'POST' and request.url.path == '/v1/responses'
         body = json.loads(request.content)
         model = body['model']
         assert body['stream'] is body['background'] is body['store'] is True and not body.get('tools')
-        fixture = 'created.sse' if model == interrupted and os.getenv('FIXTURE_CUT') else model + '.sse'
+        cut_model = model == interrupted or (peer_mode == 'accepted' and model == peer)
+        fixture = model + ('-created.sse' if cut_model and os.getenv('FIXTURE_CUT') else '.sse')
     with (root / 'requests.jsonl').open('a') as file:
         file.write(json.dumps([request.method, model]) + '\\n')
-    if request.method == 'GET' and os.getenv('FIXTURE_UNAVAILABLE'):
+    if request.method == 'GET' and os.getenv('FIXTURE_CONCURRENT_LOOKUPS'):
+        observed_lookups.add(model)
+        if len(observed_lookups) == 2:
+            joined_lookups.set()
+        await asyncio.wait_for(joined_lookups.wait(), timeout=8)
+    if request.method == 'POST' and os.getenv('FIXTURE_CUT') and peer_mode == 'unknown' and model == peer:
+        sibling_done.set()
+        await asyncio.Event().wait()
+    if request.method == 'GET' and os.getenv('FIXTURE_UNAVAILABLE') in ('1', model):
         return http.Response(404, json={'error': {'message': 'Fixture operation unavailable'}})
     return http.Response(200, headers={'Content-Type': 'text/event-stream'}, text=(root / fixture).read_text())
 
@@ -315,7 +329,10 @@ if os.getenv('FIXTURE_CUT'):
     record_checkpoint = council_openai_response.CouncilOpenAIResponse.record
     async def cut(self, record, checkpoint):
         await record_checkpoint(self, record, checkpoint)
-        if checkpoint['operation']['response_id'] == 'resp_' + interrupted:
+        operation = checkpoint['operation']['response_id']
+        if peer_mode == 'accepted' and operation == 'resp_' + peer:
+            sibling_done.set()
+        if operation == 'resp_' + interrupted:
             try:
                 await asyncio.wait_for(sibling_done.wait(), timeout=20)
             except TimeoutError:
@@ -341,15 +358,10 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
 
 
-@pytest.mark.parametrize("scenario", ["voter", "facilitator", "paused-voter"])
-def test_council_resumes_an_accepted_openai_text_reply(tmp_path, scenario):
+def _council_responses_cli(tmp_path, interrupted, replies):
     import llmcore
     import wairu
 
-    from wairu.cli.commands.council import format_memo
-    from wairu.sessions.swarm_scheduling import RouteScheduler
-
-    moderated = scenario == "facilitator"
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     env, profile = configure_responses(tmp_path, "https://api.openai.com")
@@ -357,19 +369,14 @@ def test_council_resumes_an_accepted_openai_text_reply(tmp_path, scenario):
         "[wairu.protocol]", "[wairu.protocol]\nrecover_openai_stored_responses=true",
     ))
     env["PYTHONPATH"] = os.pathsep.join(str(Path(package.__file__).resolve().parents[1]) for package in (wairu, llmcore))
-    lead, peer, moderator = MODEL, "gpt-6-sol", "gpt-5"
-    interrupted = moderator if moderated else lead
     env.update(FIXTURE_ROOT=str(tmp_path), COUNCIL_INTERRUPTED=interrupted)
-    ballot = {"choice": "A", "rationale": "Original ballot", "strongest_objection": "Check the scope",
-              "verification": "Run the original check"}
-    for model, answer in ((lead, ballot), (peer, {**ballot, "choice": "B"}), (moderator, {"challenges": []})):
+    for model, answer in replies.items():
         _, wire = responses_completion({"stream": True, "model": model}, json.dumps(answer))
         wire = wire.replace("resp_fixture", f"resp_{model}")
         (tmp_path / f"{model}.sse").write_text(wire)
-        if model == interrupted:
-            opening, remainder = wire.split("\n\n", 1)
-            (tmp_path / "created.sse").write_text(opening + "\n\n")
-            (tmp_path / "replay.sse").write_text(remainder)
+        opening, remainder = wire.split("\n\n", 1)
+        (tmp_path / f"{model}-created.sse").write_text(opening + "\n\n")
+        (tmp_path / f"{model}-replay.sse").write_text(remainder)
     entry = Path(sys.executable).with_name("wairu")
     base = ["-B", "-c", COUNCIL_STORED_RESPONSE_ENTRY, str(entry), "--config", str(profile), "council"]
 
@@ -380,7 +387,22 @@ def test_council_resumes_an_accepted_openai_text_reply(tmp_path, scenario):
         )
         return output, error
 
-    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    return cli, workspace, profile, SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+
+
+@pytest.mark.parametrize("scenario", ["voter", "facilitator", "paused-voter"])
+def test_council_resumes_an_accepted_openai_text_reply(tmp_path, scenario):
+    from wairu.cli.commands.council import format_memo
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    moderated = scenario == "facilitator"
+    lead, peer, moderator = MODEL, "gpt-6-sol", "gpt-5"
+    interrupted = moderator if moderated else lead
+    ballot = {"choice": "A", "rationale": "Original ballot", "strongest_objection": "Check the scope",
+              "verification": "Run the original check"}
+    cli, workspace, profile, journal = _council_responses_cli(tmp_path, interrupted, {
+        lead: ballot, peer: {**ballot, "choice": "B"}, moderator: {"challenges": []},
+    })
     if not moderated:
         RouteScheduler(journal, str(workspace)).set_route_limit("openai", lead, 1)
     options = ["--facilitator", f"openai:{moderator}", "--max-rounds", "2"] if moderated else ["--max-rounds", "1"]
@@ -437,6 +459,65 @@ def test_council_resumes_an_accepted_openai_text_reply(tmp_path, scenario):
     with journal.transaction() as db:
         assert db.execute("SELECT count(*) FROM council_openai_response_checkpoints").fetchone()[0] == 0
     assert not list((tmp_path / "sessions").rglob("*.json"))
+
+
+@pytest.mark.parametrize("scenario", ["unknown", "paused-unknown", "accepted"])
+def test_council_settles_a_recoverable_seat_while_a_peer_stays_pending(tmp_path, scenario):
+    from wairu.cli.commands.council import format_memo
+
+    lead, peer, queued = MODEL, "gpt-6-sol", "gpt-5"
+    ballot = {"choice": "A", "rationale": "Original ballot", "strongest_objection": "Check the scope",
+              "verification": "Run the original check"}
+    cli, workspace, _, journal = _council_responses_cli(tmp_path, lead, {
+        lead: ballot, peer: {**ballot, "choice": "B"}, queued: ballot,
+    })
+    peer_mode = "accepted" if scenario == "accepted" else "unknown"
+    fixture = {"FIXTURE_PEER": peer, "FIXTURE_PEER_MODE": peer_mode}
+    cli("run", "--question", "Which change should ship?", "--option", "A", "--option", "B",
+        "--seat", f"lead=openai:{lead}", "--seat", f"peer=openai:{peer}", "--seat", f"queued=openai:{queued}",
+        "--record", "--prompt-ballots", "--max-rounds", "1", "--max-parallel", "2",
+        expected=76, FIXTURE_CUT="1", **fixture)
+    [council] = journal.streams(str(workspace), "council")
+    council_id = council["id"]
+    before = json.loads(cli("show", council_id)[0])
+    pending = {request["seat"]: request for request in before["unconfirmed"]}
+    assert set(pending) == {"lead", "peer"} and pending["lead"]["openai_response_accepted"]
+    assert bool(pending["peer"].get("openai_response_accepted")) is (peer_mode == "accepted")
+    resume = ("resume", council_id)
+    if scenario == "paused-unknown":
+        active = before["active"]
+        cli("pause", council_id, "--round", str(active["round"]), "--revision", str(active["brief_revision"]),
+            "--seal", str(active["seal_seq"]))
+        paused = json.loads(cli("show", council_id)[0])
+        assert "--retry-unknown-at" not in format_memo(paused)
+        partial_resume = (*resume, "--pause-seq", str(paused["pause"]["pause_seq"]))
+    else:
+        partial_resume = resume
+    concurrent = {"FIXTURE_CONCURRENT_LOOKUPS": "1"} if peer_mode == "accepted" else {}
+    result = json.loads(cli(*partial_resume, expected=1, FIXTURE_UNAVAILABLE=peer, **fixture, **concurrent)[0])
+    assert result["status"] == "incomplete" and result["unconfirmed"] == [pending["peer"]]
+    [settled] = [row for row in result["events"] if row["kind"] == "seat.returned"]
+    assert settled["body"]["record"]["seat"] == "lead" and settled["body"]["record"]["attempt"] == 1
+    assert settled["body"]["record"]["completion_recovered"] is True
+    assert settled["body"]["record"]["ballot"] == ballot
+    assert not any(row["kind"] in {"owner.retry_authorized", "round.sealed"} for row in result["events"])
+    assert json.loads(cli("show", council_id)[0]) == result
+
+    def calls():
+        return [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+
+    gathered = [["GET", lead]] + ([["GET", peer]] if peer_mode == "accepted" else [])
+    assert sorted(calls()) == sorted([["POST", lead], ["POST", peer], *gathered])
+    if peer_mode == "unknown":
+        cli(*resume, "--retry-unknown-at", str(result["through_seq"]), "--retry-request",
+            str(pending["peer"]["started_seq"]), expected=1, **fixture)
+    result = json.loads(cli(*resume, **fixture)[0])
+    peer_attempt = 2 if peer_mode == "unknown" else 1
+    assert {row["seat"]: row["attempt"] for row in result["seats"]} == {"lead": 1, "peer": peer_attempt, "queued": 1}
+    assert [method for method, model in calls() if model == lead] == ["POST", "GET"]
+    assert [method for method, model in calls() if model == peer] == (
+        ["POST", "POST"] if peer_mode == "unknown" else ["POST", "GET", "GET"]
+    )
 
 
 @pytest.mark.parametrize("step", [0, 1])

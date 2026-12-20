@@ -145,34 +145,56 @@ def _read(review, start):
     return payload
 
 
-async def recover_council_openai(llm, review, seats, facilitator, schedule_for, policy, complete_reply, recorded):
+async def _recover_reply(llm, review, start, seat, role, schedule_for, policy, complete_reply) -> RecoveredCouncilReply | str:
     from llmcore.exceptions import LLMCoreError
 
-    pending = review.unconfirmed()
+    recover = getattr(llm, "recover_openai_text_response", None)
+    if not callable(recover):
+        return "The accepted Council response needs llmcore OpenAI text recovery support"
+    try:
+        payload = await asyncio.to_thread(_read, review, start)
+    except (JournalConflict, KeyError, TypeError, ValueError):
+        return "The accepted OpenAI Council receipt could not be verified"
+    checkpoint = payload["response"]
+    schedule = schedule_for(seat.name, role) if checkpoint["scheduled"] else None
+    if checkpoint["scheduled"] and schedule is None:
+        return "Resume needs the original Council route scheduler"
+    try:
+        async with asyncio.timeout(review.opened["seat_seconds"]):
+            text, usage = await recover(checkpoint["target"], checkpoint, request_schedule=schedule)
+    except (LLMCoreError, TimeoutError):
+        return "OpenAI accepted the Council request. Resume to check its original reply again."
+    reply = await complete_reply(llm, seat, text, usage, payload["evidence"], policy)
+    if reply["status"] != "returned":
+        return "The original OpenAI reply could not confirm its admitted Council route"
+    return RecoveredCouncilReply(start, reply)
+
+
+async def recover_council_openai(
+    llm, review, seats, facilitator, schedule_for, policy, complete_reply, recorded, *, parallel,
+) -> dict[int, str]:
     eligible = {event["seq"]: event for event in review.eligible_events()}
     roster = {seat.name: seat for seat in seats}
-    recover = getattr(llm, "recover_openai_text_response", None)
-    for request in pending:
-        sequence = request["started_seq"]
-        if sequence not in recorded or sequence not in eligible:
-            continue
-        if not callable(recover):
-            raise ValueError("The accepted Council response needs llmcore OpenAI text recovery support")
-        name = request["seat"]
-        seat = facilitator if request["role"] == "facilitator" else roster[name]
-        start = eligible[sequence]
-        payload = await asyncio.to_thread(_read, review, start)
-        checkpoint = payload["response"]
-        if checkpoint.get("scheduled") and (schedule := schedule_for(name, request["role"])) is None:
-            raise ValueError("Resume needs the original Council route scheduler")
-        if not checkpoint.get("scheduled"):
-            schedule = None
-        try:
-            async with asyncio.timeout(review.opened["seat_seconds"]):
-                text, usage = await recover(checkpoint["target"], checkpoint, request_schedule=schedule)
-        except (LLMCoreError, TimeoutError):
-            raise ValueError("OpenAI accepted the Council request. Resume to check its original reply again.") from None
-        reply = await complete_reply(llm, seat, text, usage, payload["evidence"], policy)
-        if reply["status"] != "returned":
-            raise ValueError("The original OpenAI reply could not confirm its admitted Council route")
-        review.recovered[(request["role"], name)] = RecoveredCouncilReply(start, reply)
+    limit = asyncio.Semaphore(parallel)
+
+    async def recover_one(request):
+        role, name = request["role"], request["seat"]
+        seat = facilitator if role == "facilitator" else roster[name]
+        async with limit:
+            return await _recover_reply(llm, review, eligible[request["started_seq"]], seat, role,
+                                        schedule_for, policy, complete_reply)
+
+    pending = [request for request in review.unconfirmed() if request["started_seq"] in recorded]
+    tasks = []
+    async with asyncio.TaskGroup() as group:
+        for request in pending:
+            if request["started_seq"] in eligible:
+                tasks.append((request, group.create_task(recover_one(request))))
+    failures = {}
+    for request, task in tasks:
+        result = task.result()
+        if isinstance(result, RecoveredCouncilReply):
+            review.recovered[(request["role"], request["seat"])] = result
+        else:
+            failures[request["started_seq"]] = result
+    return failures
