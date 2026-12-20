@@ -16000,20 +16000,24 @@ alongside any outstanding paths from the original turn. Repeat the option
 for multiple paths. The inherited editor and approval rules still apply.
 Set `[wairu.protocol].last_required_edit_source_bytes = 4096` to reserve
 the last ordinary action when exactly one named edit is missing and the
-turn already read complete numbered lines from that file. Wairu offers
+turn already read complete numbered lines or a revision-bearing whole
+file from that path. Wairu offers
 one revision-bound `patch_file` and keeps the reserved verifier. Zero
 keeps normal tool selection. `--plan` shows the admitted setting.
 
 Set `[wairu.protocol].last_required_edit_group_limit = 2` to extend
 that reservation to two missing paths. The limit accepts 1 to 16 and
 defaults to one. All missing paths must have usable saved numbered
-source, and the active tool scope must already admit `patch_files`.
+source or complete revision-bearing reads. The active tool scope must
+already admit `patch_files`.
 In a scoped headless launch, include `edit_file` to supply the native
 editor that backs `patch_files`. The source budget is shared across the
 files. The group receives one approval and the original verifier.
 The copied rows are sent only with the grouped edit request by default.
 Set `[wairu.protocol].last_required_edit_group_request_local = false`
 to include those excerpts in subsequent requests as conversation history.
+Set `[wairu.protocol].last_required_edit_whole_file_reads = false` to
+use numbered reads alone as evidence for the reservation.
 
 Use `--focus` after a repeated failure to narrow the repair to one
 previously edited file. For complete pytest reports with the same

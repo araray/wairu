@@ -205,7 +205,7 @@ from wairu.sessions.process_jobs import (
     valid_job_wait_seconds,
 )
 from wairu.sessions.provider_replay import differing_replay_parts, replay_change_labels, replay_parts
-from wairu.sessions.required_edits import observes_verifier_edits, verifier_edit_plan
+from wairu.sessions.required_edits import LAST_EDIT_WHOLE_FILE_READS, observes_verifier_edits, verifier_edit_plan
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import OUTPUT_LIMIT_REASON, OUTPUT_LIMIT_REPAIR_GUIDANCE, AnswerCheck, ResponseSchema
 from wairu.sessions.spending import (
@@ -10363,6 +10363,13 @@ class ToolDispatcher:
                 receipts is not None and receipts.opened.get("whole_file_source_history") is True
                 and not (has_tool_hooks or planning_read) and _is_repeatable_whole_file_reader(tool_def, tool_source)
             )
+            whole_file_edit_path = None
+            if revisioned_read and whole_file and receipts.opened.get(LAST_EDIT_WHOLE_FILE_READS) and not planning_read:
+                target = whole_file[0]
+                if target.is_relative_to(receipts.workspace):
+                    relative = target.relative_to(receipts.workspace).as_posix()
+                    if relative in receipts.opened.get("required_edit_paths", ()):
+                        whole_file_edit_path = relative
             if planning_read:
                 from wairu.sessions.session_plans import trusted_plan_read
 
@@ -10721,7 +10728,8 @@ class ToolDispatcher:
 
                 bound_token = bound_whole_file_read.set(whole_file)
                 try:
-                    with track_text_read(source=track_whole_file_revision or retains_whole_file_source(receipts),
+                    with track_text_read(source=bool(whole_file_edit_path) or track_whole_file_revision
+                                         or retains_whole_file_source(receipts),
                                          revision=track_whole_file_revision, return_revision=revisioned_read):
                         exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
                 finally:
@@ -10821,7 +10829,7 @@ class ToolDispatcher:
             ):
                 exec_result["local_text_read"] = True
                 saved_text = retains_whole_file_source(receipts)
-                if saved_text or track_whole_file_revision:
+                if saved_text or track_whole_file_revision or whole_file_edit_path:
                     from wairu.plugins.builtin.shell import LocalTextRead
 
                     result = exec_result["result"]
@@ -10831,6 +10839,8 @@ class ToolDispatcher:
                             exec_result["local_text_source"] = relative_source
                         if track_whole_file_revision:
                             exec_result["local_text_observation"] = {"path": relative_source, "revision": result.revision}
+                        if relative_source == whole_file_edit_path and result.get("revision_status") == "complete":
+                            exec_result["local_text_edit_source"] = relative_source
             if undo_snapshot is not None and not _mutation_succeeded(exec_result):
                 # The tool failed (or reported an error): usually nothing
                 # was mutated and the snapshot would make /undo a no-op

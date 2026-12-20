@@ -791,16 +791,19 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if path == "sibling.txt" and repeat_read_case == "last-edit-group-unread":
                     path = "verify.py"
                 name, call_id, args = "read_file_lines", f"read-group-{len(ids)}", {"path": path, "limit": 1}
+                if len(ids) < 2 and repeat_read_case.startswith("last-edit-group-whole-"):
+                    if repeat_read_case != "last-edit-group-whole-mixed" or not ids:
+                        name, args = "read_file", {"path": "read-alias.txt" if ids else "./answer.py"}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
             }]}}
-        if repeat_read_case in {"focus-required-edit", "last-edit-before-verifier"}:
+        if repeat_read_case in {"focus-required-edit", "last-edit-before-verifier", "last-edit-before-verifier-whole"}:
             from wairu.plugins.text_edits import byte_revision
 
             if not tools:
                 response = "Verified the edit." if feedback[-1].tool_call_id == "verify-focus" else "The edit did not run."
                 return {"message": {"role": "assistant", "content": response}}
-            final_edit = repeat_read_case == "last-edit-before-verifier"
+            final_edit = repeat_read_case.startswith("last-edit-before-verifier")
             ids = {row.tool_call_id for row in feedback}
             pinned = byte_revision(b"value = 1\n")
             if [tool.name for tool in tools] == ["patch_file"]:
@@ -823,6 +826,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 name, call_id = "read_file_lines", f"read-focus-{len(feedback)}"
                 path = "verify.py" if final_edit and ids else "answer.py"
                 args = {"path": path, "limit": 1}
+                if repeat_read_case == "last-edit-before-verifier-whole" and not ids:
+                    name, args = "read_file", {"path": path}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
             }]}}
@@ -2011,8 +2016,11 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
     if (workspace / "patch-group.json").exists():
         allowed += ",patch_files"
     repeat_read = workspace / "repeat-read"
-    if repeat_read.exists() and repeat_read.read_text().startswith("last-edit-group-"):
+    repeat_mode = repeat_read.read_text() if repeat_read.exists() else ""
+    if repeat_mode.startswith("last-edit-group-"):
         allowed += ",patch_files,edit_file"
+    if "-whole" in repeat_mode:
+        allowed += ",read_file"
     if (workspace / "legacy-edit-batch").exists():
         allowed += ",edit_file"
     source_advice = workspace / "source-read-advice"
@@ -2907,16 +2915,17 @@ def test_repeated_reads_pin_one_exact_edit_on_a_recorded_turn(workspace, enabled
     assert (workspace / "requests").read_bytes() == requests
 
 
-@pytest.mark.parametrize("case", ["continued", "changed", "disabled", "insufficient_source_budget"])
+@pytest.mark.parametrize("case", ["continued", "changed", "disabled", "insufficient_source_budget", "whole"])
 def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(workspace, case):
-    (workspace / "repeat-read").write_text("last-edit-before-verifier")
+    mode = "last-edit-before-verifier-whole" if case == "whole" else "last-edit-before-verifier"
+    (workspace / "repeat-read").write_text(mode)
     profile = workspace / "fixture.toml"
     base = profile.read_text() + "\n[wairu.protocol]\n"
     limit = {"disabled": 0, "insufficient_source_budget": 1}.get(case, 256)
     profile.write_text(base + f"last_required_edit_source_bytes = {limit}\n")
     options = ("--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
                "--reserve-check-round", "--max-tool-rounds", "4")
-    reserved = case in {"continued", "changed"}
+    reserved = case in {"continued", "changed", "whole"}
     turn = interrupted(workspace, "edit.read_recovery" if reserved else "response-saved/2", launch_options=options)
     assert turn.opened.get("last_required_edit_source_bytes", 0) == limit
     if reserved:
@@ -2925,6 +2934,9 @@ def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(
         target = turn.read_edit_recovery
         assert (target["step"], target["path"], target["reason"]) == (2, "answer.py", "last_edit_before_verifier")
         assert target["result_sequence"] == turn.result_sequences[turn.call_key(0, "read-focus-0")]
+        if case == "whole":
+            saved = turn.results[turn.call_key(0, "read-focus-0")]["result"]
+            assert saved["local_text_edit_source"] == "answer.py" and saved["result"]["revision_status"] == "complete"
         watched = []
         watch_turn(turn.journal, str(workspace), turn.id, watched.append, once=True)
         [record] = [row for row in watched if row.get("sequence") == target["sequence"]]
@@ -2932,7 +2944,8 @@ def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(
         assert "value = 1" not in json.dumps(record)
     else:
         assert turn.read_edit_recovery is None
-    profile.write_text(base + f"last_required_edit_source_bytes = {0 if limit else 256}\n")
+    profile.write_text(base + f"last_required_edit_source_bytes = {0 if limit else 256}\n"
+                       "last_required_edit_whole_file_reads = false\n")
     resume = ["--resume-turn", turn.id]
     if case == "changed":
         (workspace / "answer.py").write_text("value = 3\n")
@@ -2948,7 +2961,8 @@ def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(
         assert code == 0 and result["required_edits"]["status"] == "passed", (result, error)
         assert result["required_check"]["status"] == "passed"
         assert (workspace / "checks").read_text() == "file checked\n"
-        assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 2 + ["patch_file", "run_command"]
+        first = "read_file" if case == "whole" else "read_file_lines"
+        assert (workspace / "handlers").read_text().splitlines() == [first, "read_file_lines", "patch_file", "run_command"]
     else:
         assert code and result["required_edits"]["missing"] == ["answer.py"], (result, error)
         assert result["required_check"]["status"] == "failed"
@@ -2960,6 +2974,7 @@ def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(
 
 @pytest.mark.parametrize("case", [
     "reservation", "approval", "changed", "crossed-revisions", "limit", "unread", "tool-scope", "history",
+    "whole-both", "whole-mixed", "whole-truncated", "whole-disabled", "whole-decoy",
 ])
 def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspace, case):
     from wairu.cli.turn_watch import format_watch_record, watch_turn
@@ -2967,24 +2982,48 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
     (workspace / "repeat-read").write_text(f"last-edit-group-{case}")
     sibling = workspace / "sibling.txt"
     sibling.write_bytes(b"old\r\n")
+    whole = case.startswith("whole-")
+    if whole and case != "whole-mixed":
+        alias = workspace / "read-alias.txt"
+        if case == "whole-decoy":
+            alias.write_bytes(sibling.read_bytes())
+        else:
+            try:
+                alias.symlink_to(sibling.name)
+            except OSError as exc:
+                pytest.skip(f"cannot create a file symlink in this fixture: {exc}")
     verifier = workspace / "verify.py"
     verifier.write_text(verifier.read_text().replace(
         'with Path("checks")', 'assert Path("sibling.txt").read_bytes() == b"new\\r\\n"\nwith Path("checks")',
     ))
     profile = workspace / "fixture.toml"
-    base = profile.read_text() + "\n[wairu.protocol]\nlast_required_edit_source_bytes = 512\n"
+    base = profile.read_text()
+    if case == "whole-truncated":
+        base = base.replace('[wairu.plugins.shell]', '[wairu.plugins.shell]\nmax_read_size=8')
+    base += "\n[wairu.protocol]\nlast_required_edit_source_bytes = 512\n"
     initial_context = "false" if case == "history" else "true"
     profile.write_text(base + f"last_required_edit_group_limit = {1 if case == 'limit' else 2}\n"
-                       f"last_required_edit_group_request_local = {initial_context}\n")
+                       f"last_required_edit_group_request_local = {initial_context}\n"
+                       f"last_required_edit_whole_file_reads = {str(case != 'whole-disabled').lower()}\n")
     options = ("--require-edit", "answer.py", "--require-edit", "sibling.txt", "--require-check",
                shlex.join([sys.executable, "verify.py"]), "--reserve-check-round", "--max-tool-rounds", "4")
     if case == "tool-scope":
         options += ("--tool-scope", "read_file_lines,patch_file,run_command")
-    ordinary = case in {"limit", "unread", "tool-scope"}
+    ordinary = case in {"limit", "unread", "tool-scope", "whole-truncated", "whole-disabled", "whole-decoy"}
     cut = "response-saved/2" if ordinary else "approval.decided" if case == "approval" else "edit.read_recovery"
     turn = interrupted(workspace, cut, launch_options=options)
     assert (workspace / "answer.py").read_text() == "value = 1\n" and sibling.read_bytes() == b"old\r\n"
     assert not (workspace / "checks").exists()
+    if whole:
+        first = turn.results[turn.call_key(0, "read-group-0")]["result"]
+        second = turn.results[turn.call_key(1, "read-group-1")]["result"]
+        assert first["tool_name"] == "read_file" and second["tool_name"] == (
+            "read_file_lines" if case == "whole-mixed" else "read_file"
+        )
+        status = "truncated" if case == "whole-truncated" else "complete"
+        assert first["result"]["revision_status"] == status
+        assert first.get("local_text_edit_source") == ("answer.py" if status == "complete" and case != "whole-disabled" else None)
+        assert second.get("local_text_edit_source") == ("sibling.txt" if case in {"whole-both", "whole-truncated"} else None)
     if ordinary:
         assert turn.read_edit_recovery is None
     else:
@@ -3006,7 +3045,8 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
         assert approval["approved"] is True and len(approval["files"]) == 2
     next_context = "true" if case == "history" else "false"
     profile.write_text(base + f"last_required_edit_group_limit = {2 if case == 'limit' else 1}\n"
-                       f"last_required_edit_group_request_local = {next_context}\n")
+                       f"last_required_edit_group_request_local = {next_context}\n"
+                       f"last_required_edit_whole_file_reads = {str(case == 'whole-disabled').lower()}\n")
     resume = ["--resume-turn", turn.id]
     if case == "changed":
         sibling.write_bytes(b"updated by the owner\r\n")

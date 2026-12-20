@@ -187,6 +187,7 @@ from wairu.sessions.required_edits import (
     LAST_EDIT_GROUP_LIMIT,
     LAST_EDIT_GROUP_REQUEST_LOCAL,
     LAST_EDIT_SOURCE_BYTES,
+    LAST_EDIT_WHOLE_FILE_READS,
     READ_EDIT_RECOVERY,
     REQUIRED_EDIT_VERIFIER_VERSIONS,
     REQUIRED_EDIT_VERSION,
@@ -991,6 +992,10 @@ class CodingReceipts(JournalWriter):
                 body[LAST_EDIT_GROUP_REQUEST_LOCAL] is not True or LAST_EDIT_GROUP_LIMIT not in body
             ):
                 raise ValueError("Request-local grouped source requires an admitted edit group")
+            if LAST_EDIT_WHOLE_FILE_READS in body and (
+                body[LAST_EDIT_WHOLE_FILE_READS] is not True or LAST_EDIT_SOURCE_BYTES not in body
+            ):
+                raise ValueError("Whole-file edit source requires an admitted final edit source budget")
             if "revisioned_file_reads" in body and (
                 body["revisioned_file_reads"] is not True or self.stream_category != "coding" or coding_opening_version(body) == 1
                 or {"plan_policy", "spec_workflow_scope", "participant_guidance", "editor_buffer_guard",
@@ -3491,6 +3496,13 @@ class CodingReceipts(JournalWriter):
                            for call in self.steps.get(body.get("step"), {}).get("calls", ()))
             ):
                 raise ValueError("Recorded text read does not match a settled local read_file invocation")
+            if "local_text_edit_source" in result and (
+                self.opened.get(LAST_EDIT_WHOLE_FILE_READS) is not True or not self.revisioned_file_reads
+                or result.get("local_text_read") is not True or set(proof) != {"local_whole_file_read"}
+                or result["result"].get("revision_status") != "complete"
+                or result["local_text_edit_source"] not in self.opened["required_edit_paths"]
+            ):
+                raise ValueError("Whole-file edit source requires a complete recorded read of a named edit path")
             if "local_text_source" in result:
                 source = result["local_text_source"]
                 policy = self.coding_rolling_policy

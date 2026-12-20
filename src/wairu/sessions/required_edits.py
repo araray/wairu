@@ -15,6 +15,7 @@ REQUIRED_EDIT_VERIFIER_VERSIONS = (REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_
 NATIVE_EDIT_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 READ_EDIT_RECOVERY = "edit.read_recovery"
 LAST_EDIT_SOURCE_BYTES = "last_required_edit_source_bytes"
+LAST_EDIT_WHOLE_FILE_READS = "last_required_edit_whole_file_reads"
 LAST_EDIT_GROUP_LIMIT = "last_required_edit_group_limit"
 LAST_EDIT_GROUP_REQUEST_LOCAL = "last_required_edit_group_request_local"
 LAST_EDIT_BEFORE_VERIFIER = "last_edit_before_verifier"
@@ -56,9 +57,14 @@ def last_edit_recovery_fields(protocol, *, reserves_check, rounds):
     group_request_local = settings.get(LAST_EDIT_GROUP_REQUEST_LOCAL, True)
     if type(group_request_local) is not bool:
         raise ValueError(f"[wairu.protocol].{LAST_EDIT_GROUP_REQUEST_LOCAL} must be a boolean.")
+    whole_file_reads = settings.get(LAST_EDIT_WHOLE_FILE_READS, True)
+    if type(whole_file_reads) is not bool:
+        raise ValueError(f"[wairu.protocol].{LAST_EDIT_WHOLE_FILE_READS} must be a boolean.")
     if not limit or not reserves_check or rounds < 3:
         return {}
     fields = {LAST_EDIT_SOURCE_BYTES: limit}
+    if whole_file_reads:
+        fields[LAST_EDIT_WHOLE_FILE_READS] = True
     if group_limit > 1:
         fields[LAST_EDIT_GROUP_LIMIT] = group_limit
         if group_request_local:
@@ -201,11 +207,17 @@ def last_edit_source(turn, step, path, limit, *, result_sequence=None):
         saved = turn.results[key]
         sequence = turn.result_sequences[key]
         if (saved["step"] >= step or (result_sequence is not None and sequence != result_sequence)
-                or saved.get("executed") is not True or turn.effects.get(key, {}).get("proof") != {"local_read": True}):
+                or saved.get("executed") is not True):
             continue
+        proof = turn.effects.get(key, {}).get("proof") or {}
         result = saved["result"]
         data = result.get("result")
         if result.get("success") is not True or not isinstance(data, dict):
+            continue
+        if (turn.opened.get(LAST_EDIT_WHOLE_FILE_READS) and "local_whole_file_read" in proof
+                and result.get("local_text_edit_source") == path):
+            return _last_edit_excerpt(path, data["revision"], sequence, data["content"].splitlines(), 1, limit)
+        if proof != {"local_read": True}:
             continue
         if result.get("tool_name") == "read_file_lines":
             pages = [data]
@@ -222,18 +234,21 @@ def last_edit_source(turn, step, path, limit, *, result_sequence=None):
             if (complete := complete_numbered_rows(page)) is None:
                 continue
             first, rows = complete
-            excerpt = []
-            for line, row in enumerate(rows, first):
-                item = json.dumps({"line": line, "text": row.partition("|")[2]}, ensure_ascii=False)
-                cost = len(item.encode("utf-8")) + 1
-                if cost > limit:
-                    break
-                excerpt.append(item)
-                limit -= cost
-            if excerpt:
-                target = {"path": path, "revision": revision, "result_sequence": sequence}
-                return target, "\n".join(excerpt)
-            return None
+            return _last_edit_excerpt(path, revision, sequence, (row.partition("|")[2] for row in rows), first, limit)
+    return None
+
+
+def _last_edit_excerpt(path, revision, sequence, rows, first, limit):
+    excerpt = []
+    for line, text in enumerate(rows, first):
+        item = json.dumps({"line": line, "text": text}, ensure_ascii=False)
+        cost = len(item.encode("utf-8")) + 1
+        if cost > limit:
+            break
+        excerpt.append(item)
+        limit -= cost
+    if excerpt:
+        return {"path": path, "revision": revision, "result_sequence": sequence}, "\n".join(excerpt)
     return None
 
 
