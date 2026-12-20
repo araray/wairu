@@ -951,7 +951,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                       json_extract(e.body,'$.result.tool_name') AS tool_name,
                       json_type(e.body,'$.draft_repair') AS draft_repair,
                       json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason,
-                      json_extract(o.body,'$.version') AS opening_version
+                      json_extract(o.body,'$.version') AS opening_version,
+                      json_extract(o.body,'$.finding_correction_answer_only') AS answer_only_findings
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
                JOIN events o ON o.stream=s.id AND o.seq=1
                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
@@ -998,7 +999,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         focused_reply = last["opening_version"] == FOCUSED_EDIT_WORKER_TURN_VERSION and last["kind"] in {
             "attempt.settled", "attempt.reconciled", FOCUSED_EDIT_REMINDER,
         }
-        if preflight_only and not (read_feedback or focused_reply) and (
+        finding_opening = bool(last["answer_only_findings"] and last["kind"] in {"turn.opened", "context.pressure"})
+        if preflight_only and not (read_feedback or focused_reply or finding_opening) and (
             worker.engine is not None or last["kind"] != "context.retry.stopped"
         ):
             # Check the request boundary before replaying a guarded worker's journal.
@@ -1022,6 +1024,12 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                     return None
         try:
             turn.load_in(db)
+            if (finding_opening and not turn.steps and turn.inflight is None and turn.provider_attempt is None
+                    and not (turn.closed or turn.cancelled or turn.archive_request or turn.pending_provider_retry)
+                    and not db.execute("SELECT 1 FROM events WHERE stream=? AND kind='attempt.started' LIMIT 1",
+                                       (turn.id,)).fetchone()
+                    and turn.finding_correction_in(db, allow_answer_only=True)[1]):
+                return {"dispatch_state": SAVED_FINDING_CHECK}
         except (KeyError, TypeError, ValueError):
             return None
         if (focused_reply and turn.inflight is None and turn.steps

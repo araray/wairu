@@ -59,6 +59,26 @@ def finding_source_ranges(checks):
     return {index for check in checks for index in check.get("evidence_ranges", check["ranges"])}
 
 
+def correction_has_complete_sources(policy, ranges, report, retained_ids=()):
+    """Test the actual bounded excerpts supplied for every pending check."""
+    if policy.get("prompt_version") != COMPACT_FINDING_PROMPT_VERSION:
+        return False
+    pending = {row["id"] for row in report["findings"] if "issue" in row}.difference(retained_ids)
+    checks = [check for check in policy["checks"] if check["id"] in pending]
+    if not checks or any("expected_value" in check and "evidence_ranges" not in check for check in checks):
+        return False
+    excerpts = defaultdict(set)
+    for excerpt in report["excerpts"]:
+        if excerpt["read_receipts"]:
+            excerpts[excerpt["range"]].add(excerpt["line"])
+    for index in finding_source_ranges(checks):
+        span = ranges[index - 1]
+        covered = excerpts[index]
+        if sum(span["start"] <= line <= span["end"] for line in covered) != span["end"] - span["start"] + 1:
+            return False
+    return True
+
+
 def validate_member_findings(value, reads, *, admitted=False):
     """Bind named checks to one member's ordered, admitted read ranges."""
     if (not isinstance(reads, list) or not isinstance(value, list)

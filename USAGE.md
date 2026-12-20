@@ -4572,6 +4572,11 @@ open `swarm recovery BATCH --member N` and use the displayed resume
 command. It gives that reviewer one correction turn on the original
 route and budget. Wairu supplies the failed checks and the saved source
 excerpts, so you can resume even after the local contract file changes.
+For recorded Lite reviewers, a correction with complete saved evidence
+runs with zero tool rounds. Computed checks qualify when they declare
+`evidence_ranges` and every required line fits in the saved excerpts.
+Set `worker_findings_answer_only = false` under `[wairu.protocol]` if
+new corrections should keep their normal reader catalog.
 For an owned background batch in AVUI, open `/swarm watch BATCH`, select
 the reviewer, and press **r**.
 

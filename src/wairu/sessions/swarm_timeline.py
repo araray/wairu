@@ -1213,6 +1213,8 @@ def format_swarm_worker_entry(entry):
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
     if inherited := entry.get("inherited_operator_instruction_count"):
         details += ("\n" if details else "") + f"  Inherited operator instructions · {inherited}"
+    if entry.get("finding_correction_answer_only") is True:
+        details += ("\n" if details else "") + "  Findings correction from saved excerpts · no tools"
     if generation := entry.get("retry_generation"):
         details += ("\n" if details else "") + f"  Resend authorized in generation {generation}"
     if phase := entry.get("darwin_phase"):

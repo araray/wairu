@@ -3387,6 +3387,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                     if cross_source:
                         line = next(line for line in query.splitlines() if line.startswith("Verified source excerpts"))
                         assert '"range":3,"text":"configured_adjustment = 8"' in line
+                        assert not body.get("tools")
                 else:
                     assert 'Verified literal corrections: [{"id":"default","line":1,"range":1,"value":"100"}]' in query
                 result = [finding("default", correct_value, 1, 1, ', 100)'), ceiling,
@@ -3405,6 +3406,11 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 record = RecordedWorkerTurn.add
 async def stop_after_check(self, kind, *args, **body):
     await record(self, kind, *args, **body)
+    if os.environ.get("CUT_SCOPED_CORRECTION_OPENING") == "1":
+        if kind == "turn.opened" and body.get("finding_correction_answer_only"):
+            assert body["rounds"] == 0
+            os._exit(75)
+        return
     if kind == "turn.closed" and "finding_evidence" in body:
         os._exit(74)
 RecordedWorkerTurn.add = stop_after_check
@@ -3413,6 +3419,7 @@ main()
     cli = Path(sys.executable).with_name("wairu")
     with replacement.serve(script := Review(False)) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         with Path(flags[1]).open("a") as profile:
             profile.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if initial_cut else 1}\n")
         common = [*flags[:2], "swarm"]
@@ -3474,11 +3481,25 @@ main()
             contract.unlink()
             resume = [*common, "resume", batch_id, "--generation", "1", "--member", "1"]
             if repair_cut:
+                if cross_source:
+                    code, expired, output, error = replacement.invoke(
+                        sys.executable, ["-B", "-c", crash, *resume],
+                        {**env, "CUT_SCOPED_CORRECTION_OPENING": "1"}, workspace, 45,
+                    )
+                    assert code == 75 and not expired and len(script.requests) == 2, (output, error, script.failures)
+                    opened = read_swarm(journal, str(workspace), batch_id)
+                    assert opened["members"][0]["dispatch_state"] == SAVED_FINDING_CHECK
+                    resume[-3] = str(opened["generation"])
+                    with Path(flags[1]).open() as profile:
+                        config = profile.read().replace(
+                            "[wairu.protocol]\n", "[wairu.protocol]\nworker_findings_answer_only=false\n",
+                        )
+                    Path(flags[1]).write_text(config)
                 code, expired, output, error = replacement.invoke(
                     sys.executable, ["-B", "-c", crash, *resume], env, workspace, 45,
                 )
                 assert code == 74 and not expired and len(script.requests) == 3, (output, error, script.failures)
-                resume = [*common, "resume", batch_id, "--generation", "2", "--member", "1"]
+                resume[-3] = str(read_swarm(journal, str(workspace), batch_id)["generation"])
             code, expired, output, error = replacement.invoke(
                 cli, resume, env, workspace, 45,
             )

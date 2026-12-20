@@ -668,6 +668,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 and 0 < size <= MAX_GUIDANCE_BYTES):
             entry["findings_guidance_bytes"] = size
         if kind == "turn.opened":
+            if body.get("finding_correction_answer_only") is True:
+                entry["finding_correction_answer_only"] = True
             if body.get("required_read_tool_opening") is True:
                 entry["required_read_tool_choice"] = "opening"
             elif body.get("required_read_tool_repair") is True:

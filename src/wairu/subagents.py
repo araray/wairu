@@ -1278,15 +1278,24 @@ class SubagentRunner:
                     historical = bool(receipts.steps or receipts.inflight is not None or receipts.closed is not None)
                     prompt = await asyncio.to_thread(base_check_prompt, receipts, prompt, historical=historical)
                 finding_carry = receipts.opened.get("finding_carry") if exists else None
+                answer_only = bool(exists and receipts.opened.get("finding_correction_answer_only"))
                 if not exists and iteration and self._recorded_worker.finding_policy is not None:
-                    finding_carry = await asyncio.to_thread(receipts.read_finding_carry)
+                    configured = (protocol or {}).get("worker_findings_answer_only", True)
+                    if type(configured) is not bool:
+                        raise ValueError("wairu.protocol.worker_findings_answer_only must be a boolean")
+                    finding_carry, answer_only = await asyncio.to_thread(
+                        receipts.read_finding_correction, allow_answer_only=configured,
+                    )
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
+            turn_rounds = 0 if answer_only else self._max_tool_rounds
             retention = (
                 "\n\nWairu retains the already verified findings from this assignment. "
                 "Return the corrected entries for the remaining findings and end with GOAL_COMPLETE."
                 if finding_carry else ""
             )
+            if answer_only:
+                retention += "\n\nComplete the correction from the verified excerpts. This request has no tools."
             if finding_guidance:
                 # Existing correction requests keep their admitted input. The
                 # refined prompt must reconstruct from the same verified report.
@@ -1312,7 +1321,7 @@ class SubagentRunner:
                 )
             if exists:
                 if (receipts.opened["prompt"], receipts.opened["system_prompt"], receipts.opened["rounds"]) != (
-                    prompt, system, self._max_tool_rounds,
+                    prompt, system, turn_rounds,
                 ) or receipts.opened.get("edit_focus_read_rounds") != edit_focus_read_rounds:
                     raise UnsettledTurn("contract_changed", "The recorded worker assignment or round limit changed")
                 if generation is not None and (
@@ -1387,7 +1396,7 @@ class SubagentRunner:
                     retry_buffered = isinstance(self._llmcore.get_provider(instance), VLLMProvider)
                 require_opening_read = receipts.allows_required_read_opening(self._max_tool_rounds)
                 page_defaults = False
-                if receipts.allows_required_read_page_defaults():
+                if not answer_only and receipts.allows_required_read_page_defaults():
                     page_defaults = (protocol or {}).get("required_read_page_defaults", True)
                     if type(page_defaults) is not bool:
                         raise ValueError("wairu.protocol.required_read_page_defaults must be a boolean")
@@ -1451,7 +1460,7 @@ class SubagentRunner:
                 register_capture = None
                 if isinstance(capture, WorkerCapture):
                     recorder, register_capture = await opening_capture.enter_async_context(capture.opening(receipts))
-                await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
+                await receipts.open(prompt, system, turn_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
                     register_capture=register_capture,
@@ -1467,6 +1476,7 @@ class SubagentRunner:
                     required_read_tool_opening_batch=required_reader == "read_file_ranges",
                     required_read_page_defaults=page_defaults,
                     finding_carry=finding_carry,
+                    finding_correction_answer_only=answer_only,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)
                                               if self._recorded_worker.engine is None else None),
@@ -1512,7 +1522,7 @@ class SubagentRunner:
                         elif receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
                             await receipts.retry_unanswered()
                         result = await dispatcher.run_turn(
-                            prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
+                            prompt, system, max_tool_rounds=turn_rounds, receipts=receipts, worker_inbox=self._inbox,
                         )
                     if receipts.context_retry:
                         from wairu.sessions.reactive_compaction import publish_recovered_handoff

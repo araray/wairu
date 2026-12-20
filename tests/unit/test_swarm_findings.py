@@ -17,6 +17,7 @@ from wairu.sessions.swarm_findings import (
     _report,
     accepted_findings,
     check_findings_from_rows,
+    correction_has_complete_sources,
     finding_completion,
     finding_counts,
     finding_prompt,
@@ -132,6 +133,16 @@ def test_computed_correction_keeps_inputs_separate_from_citation_scope():
 
     reviewed = check([partial, answer])
     assert [row.get("issue") for row in reviewed["findings"]] == [None, "expected_value_mismatch"]
+    assert correction_has_complete_sources(policy, ranges, reviewed)
+    without_order_line = {**reviewed, "excerpts": [
+        row for row in reviewed["excerpts"] if (row["range"], row["line"]) != (1, 2)
+    ]}
+    assert not correction_has_complete_sources(policy, ranges, without_order_line)
+    citational_only = {**policy, "checks": [
+        {key: value for key, value in entry.items() if key != "evidence_ranges"}
+        for entry in policy["checks"]
+    ]}
+    assert not correction_has_complete_sources(citational_only, ranges, reviewed)
     correction = finding_prompt(policy, ranges, reviewed)
     assert "Is a partial load needed?" not in correction
     assert "Allowed citation ranges are 2." in correction

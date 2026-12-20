@@ -70,6 +70,7 @@ from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evide
 from wairu.sessions.swarm_findings import (
     accepted_findings,
     check_findings,
+    correction_has_complete_sources,
     finding_completion,
     findings_pass,
     member_finding_policy,
@@ -593,6 +594,11 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
+            answer_only = body.get("finding_correction_answer_only") is True
+            if "finding_correction_answer_only" in body and (
+                not answer_only or not self._allows_finding_answer_only()
+            ):
+                raise ValueError("An answer-only correction requires a recorded Lite findings continuation")
             if body.get("version") == FOCUSED_EDIT_WORKER_TURN_VERSION:
                 if (type(body.get("focused_edit_profile_version")) is not int or self.worker.engine is not None
                         or self.worker.checkout is None or body["rounds"] < 2
@@ -665,7 +671,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("Unsupported inherited worker steering policy")
             if (
                 version != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
-                or type(body.get("rounds")) is not int or body["rounds"] <= 0
+                or type(body.get("rounds")) is not int or body["rounds"] < 0
+                or (body["rounds"] == 0) != answer_only
                 or body.get("budget_id") != self.worker.budget
                 or body.get("llmcore_session_id") != self.worker.session
                 or body.get("worker") != self._identity()
@@ -1104,12 +1111,15 @@ class RecordedWorkerTurn(CodingReceipts):
     def _read_evidence_in(self, db):
         return check_required_reads(self.worker.required_reads, required_read_proofs_in(db, self.worker))
 
-    def read_finding_carry(self):
-        if self.iteration == 0 or self.worker.finding_policy is None:
-            return None
+    def read_finding_correction(self, *, allow_answer_only):
         with self.journal.transaction() as db:
             db.execute("BEGIN")
-            return self._finding_carry_in(db)
+            return self.finding_correction_in(db, allow_answer_only=allow_answer_only)
+
+    def _allows_finding_answer_only(self):
+        worker = self.worker
+        return (self.iteration > 0 and worker.engine is None and worker.checkout is None
+                and worker.finding_policy is not None)
 
     def _valid_finding_carry(self, carry):
         return (self.worker.finding_policy is not None and self.iteration > 0
@@ -1118,10 +1128,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 and type(carry["sequence"]) is int and 0 < carry["sequence"] < 2**63
                 and valid_accepted_findings(carry["accepted"], self.worker.finding_policy, self.worker.required_reads))
 
-    def _finding_carry_in(self, db):
-        policy = self.worker.finding_policy
-        if policy is None or self.iteration == 0:
-            return None
+    def _previous_finding_turn_in(self, db):
         previous = self.worker.turn_id(self.iteration - 1)
         rows = {row["kind"]: row for row in db.execute(
             """SELECT e.kind, e.seq, e.body FROM events e JOIN streams s ON e.stream=s.id
@@ -1131,24 +1138,39 @@ class RecordedWorkerTurn(CodingReceipts):
         if "turn.closed" not in rows:
             return None
         close = rows["turn.closed"]
-        closing = json.loads(close["body"])
-        opening = json.loads(rows["turn.opened"]["body"])
+        return json.loads(rows["turn.opened"]["body"]), close["seq"], json.loads(close["body"])
+
+    def finding_correction_in(self, db, *, allow_answer_only):
+        policy = self.worker.finding_policy
+        if policy is None or self.iteration == 0:
+            return None, False
+        previous = self._previous_finding_turn_in(db)
+        if previous is None:
+            return None, False
+        opening, sequence, closing = previous
         report = closing.get("finding_evidence")
         retained = (opening.get("finding_carry") or {}).get("accepted", ())
         if report is not None and not valid_finding_report(report, policy, closing["response"]):
             raise ValueError("The prior worker turn has invalid findings")
         if report is not None and findings_pass(report):
-            return None
+            return None, False
+        answer_only = bool(
+            allow_answer_only and self._allows_finding_answer_only()
+            and report is not None and closing.get("read_evidence", {}).get("verified")
+            and correction_has_complete_sources(
+                policy, self.worker.required_reads, report, (row["id"] for row in retained),
+            )
+        )
         accepted = {row["id"]: row for row in retained}
         if report is not None:
             accepted.update((row["id"], row) for row in accepted_findings(report))
         if not accepted:
-            return None
-        carry = {"turn": previous, "sequence": close["seq"],
+            return None, answer_only
+        carry = {"turn": self.worker.turn_id(self.iteration - 1), "sequence": sequence,
                  "accepted": [accepted[check["id"]] for check in policy["checks"] if check["id"] in accepted]}
         if not self._valid_finding_carry(carry):
             raise ValueError("The prior worker turn did not supply usable verified findings")
-        return carry
+        return carry, answer_only
 
     def assemble_finding_answer(self, response):
         if not (carry := self.opened.get("finding_carry")):
@@ -1608,6 +1630,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    feedback_assignment="", pool_input_limit=0, pool_input_policy=None, register_capture=None,
                    required_read_tool_repair=False, required_read_tool_opening=False,
                    required_read_tool_opening_batch=False, required_read_page_defaults=False, finding_carry=None,
+                   finding_correction_answer_only=False,
                    focused_edit_reminder=True) -> None:
         from wairu.sessions.stored_response import stored_response_worker, worker_stored_response_opening
 
@@ -1783,6 +1806,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"required_read_tool_opening_batch": True} if required_read_tool_opening_batch else {}),
             **({"required_read_page_defaults": True} if required_read_page_defaults else {}),
             **({"finding_carry": finding_carry} if finding_carry is not None else {}),
+            **({"finding_correction_answer_only": True} if finding_correction_answer_only else {}),
             **({"compact_tool_annotations": compact_tool_annotations}
                if compact_tool_annotations is not None and self.worker.engine is None else {}),
             **({"compact_numbered_feedback": compact_numbered_feedback}
@@ -1920,8 +1944,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 before_insert(db)
             if kind == "turn.opened":
                 self._check_verified_draft_baseline(db, body)
-                if "finding_carry" in body and body["finding_carry"] != self._finding_carry_in(db):
-                    raise JournalConflict("The prior closed worker findings changed before correction")
+                answer_only = body.get("finding_correction_answer_only", False)
+                if "finding_carry" in body or answer_only:
+                    carry, covered = self.finding_correction_in(db, allow_answer_only=answer_only)
+                    if body.get("finding_carry") != carry or answer_only != covered:
+                        raise JournalConflict("The saved worker findings changed before correction")
             if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
                 attempt = self._budget_wait_attempt(body)
                 if self.worker.workflow_review_file is None or self._has_charge(db, attempt):
