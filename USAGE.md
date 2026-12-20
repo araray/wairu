@@ -16006,6 +16006,12 @@ tool rounds to leave time for the read, edit, and verifier. `--plan` shows
 Use `--focus` to opt in for one repair with eligible evidence or set
 `[wairu.protocol].repair_focus_unchanged_failure = true` for the profile.
 `--full-scope` selects the original catalog for that repair.
+Focused Python repairs can add revision-bound caller excerpts to their
+opening prompt when the saved scope explicitly permits `grep` and
+`read_file_lines`. `--plan` shows the excerpts and their source revisions.
+The notes distinguish generator expressions so the repair can preserve
+single-pass inputs. Set `[wairu.protocol].repair_caller_search_seconds`
+to change the local discovery budget, or to `0` to skip caller discovery.
 
 Recorded Python verifier failures can include workspace-relative source
 locations, exception types, and an identifier such as a missing

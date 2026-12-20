@@ -1161,6 +1161,7 @@ class CodingReceipts(JournalWriter):
                 focus = body["headless_repair_focus"]
                 if ("headless_repair_source" not in body or not valid_repair_focus(focus)
                         or not focus_tools(focus) <= set(body["headless_tool_scope"])
+                        or ("caller_revisions" in focus and "grep" not in body["headless_tool_scope"])
                         or (focus.get("read_first") and limit < 3)
                         or focus["edit_result_at"] >= body["headless_repair_source"]["check_result_at"]):
                     raise ValueError("A focused repair requires a verified edit inside the recorded scope")

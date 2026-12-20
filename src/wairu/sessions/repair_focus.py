@@ -24,9 +24,12 @@ def focus_tools(focus):
 
 
 def valid_repair_focus(focus):
+    from wairu.sessions.repair_callers import valid_caller_revisions
+
     fields = {"path", "editor", "edit_result_at"}
-    return (isinstance(focus, dict) and fields <= focus.keys() <= fields | {"read_first"}
+    return (isinstance(focus, dict) and fields <= focus.keys() <= fields | {"read_first", "caller_revisions"}
             and ("read_first" not in focus or focus["read_first"] is True)
+            and ("caller_revisions" not in focus or (focus.get("read_first") and valid_caller_revisions(focus["caller_revisions"])))
             and valid_edit_paths([focus["path"]]) and focus["editor"] in _EDITORS
             and type(focus["edit_result_at"]) is int and 0 < focus["edit_result_at"] < 2**63)
 

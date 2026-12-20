@@ -183,7 +183,7 @@ def _same_contract(child, opening, closing, authority):
             and child.get("required_edit_paths", []) == closing.get("required_edits", {}).get("missing", []))
 
 
-def require_repair_source_in(db, receipt, opening):
+def require_repair_source_in(db, receipt, opening, *, files=None):
     """Verify the predecessor at admission without adopting its effects or approvals."""
     from wairu.sessions.coding_receipts import CodingReceipts
 
@@ -200,8 +200,18 @@ def require_repair_source_in(db, receipt, opening):
                                                progress_version=policy["version"] if policy else REPAIR_PROGRESS_VERSION)
         if policy and policy["reference"] != best:
             raise ValueError("The repair comparison differs from its recorded verifier results.")
-        if focus and repair_focus(previous, source, envelope, comparison[1] if comparison else None, authority[2]) != focus:
-            raise ValueError("The focused repair file or its verifier evidence changed. Preview the repair again.")
+        if focus:
+            candidate = repair_focus(previous, source, envelope, comparison[1] if comparison else None, authority[2])
+            if candidate != {key: value for key, value in focus.items() if key != "caller_revisions"}:
+                raise ValueError("The focused repair file or its verifier evidence changed. Preview the repair again.")
+            if callers := focus.get("caller_revisions"):
+                from wairu.sessions.repair_callers import caller_discovery_admitted, caller_sources_current
+
+                settings = files or {}
+                if not caller_discovery_admitted(authority[2], previous.opened, settings):
+                    raise ValueError("The focused repair caller discovery is outside the current read scope.")
+                if not caller_sources_current(previous.workspace, callers, settings.get("allowed_dirs", ())):
+                    raise ValueError("The focused repair caller evidence changed. Preview the repair again.")
 
 
 def repair_source_in(db, turn):
@@ -317,7 +327,8 @@ def _excerpt(turn, stream, payload, artifact, limit):
 
 
 def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
-                         instruction="", regression_feedback=True, focus_unchanged_failure=False, max_tool_rounds=None):
+                         instruction="", regression_feedback=True, focus_unchanged_failure=False, max_tool_rounds=None,
+                         caller_seconds=0, files=None):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.compiler_feedback import valid_compiler_locations
     from wairu.sessions.python_failure_sites import valid_python_failure_sites
@@ -347,6 +358,19 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         raise ValueError("The original task and repair instruction must fit within 20 KiB.")
     payload = envelope["result"]
     diagnostics = {"source": source, "exit_code": check["exit_code"]}
+    approval = previous.opened["headless_approval_policy"]
+    generator_argument = False
+    if focus and caller_seconds:
+        from wairu.sessions.repair_callers import caller_discovery_admitted, repair_caller_context
+
+        settings = files or {}
+        if caller_discovery_admitted(scope, previous.opened, settings):
+            callers = repair_caller_context(workspace, focus["path"], settings.get("allowed_dirs", ()), caller_seconds,
+                                            clean=_clean)
+            if callers:
+                diagnostics["python_caller_candidates"] = callers
+                focus["caller_revisions"] = [{"path": row["path"], "revision": row["revision"]} for row in callers]
+                generator_argument = any(call["generator_argument"] for row in callers for call in row["calls"])
     timed_out = check["status"] == "timed_out"
     if timed_out:
         diagnostics["timed_out"] = True
@@ -400,6 +424,10 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
            "source and any requirements documents named in the original task. Identify the failing decision and the "
            "other documented cases that use it. Preserve those cases, apply a substantive replacement, and run the "
            "verifier." if focus else "")
+        + (" Use the recorded Python caller excerpts as source evidence and preserve the calling contract."
+           if "python_caller_candidates" in diagnostics else "")
+        + (" The recorded caller passes a generator expression. Preserve single-pass iteration or materialize "
+           "the input before consuming it twice." if generator_argument else "")
         + f"\n\nOriginal task\n{_clean(task)}"
         + (f"\n\nCurrent repair instructions\n{instruction}" if instruction else "")
         + "\n\nRecorded verifier diagnostics (JSON data)\n" + json.dumps(diagnostics, ensure_ascii=False)
@@ -410,7 +438,7 @@ def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAUL
         **({"headless_repair_focus": focus} if focus else {}),
         **({"headless_repair_progress": {"version": REPAIR_PROGRESS_VERSION, "reference": best}}
            if regression_feedback else {}),
-        "tool_scope": scope, "approval": previous.opened["headless_approval_policy"],
+        "tool_scope": scope, "approval": approval,
         "review_tools": previous.opened.get("headless_review", False),
         "review_only": previous.opened.get("headless_review_only", []),
         "max_tool_rounds": rounds,

@@ -121,6 +121,7 @@ def find_dependencies(
     budget: SearchBudget,
     *,
     python_only: bool = False,
+    include_python_import_lines: bool = False,
     cpp_include_roots: list | None = None,
     cpp_quote_include_roots: list | None = None,
     cpp_compilation_database: str = "",
@@ -470,6 +471,9 @@ def find_dependencies(
                     **({"excerpt_truncated": True} if end < site.end_line or excerpt != preview else {}),
                 }
             results[key]["relationships"].append(relationship)
+            if include_python_import_lines and language == "python":
+                rows = results[key].get("python_import_lines", ())
+                results[key]["python_import_lines"] = sorted(set(rows).union(site.start_line for site in sites))[:32]
             confirmed += 1
             if (other, direction) not in visited:
                 visited.add((other, direction))

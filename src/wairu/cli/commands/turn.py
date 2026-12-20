@@ -348,7 +348,10 @@ def repair_turn(
     """Open a scoped Lite turn after a recorded verifier failure or timeout."""
     from wairu.cli.commands.print_cmd import OUTPUT_FORMATS, print_command
     from wairu.cli.headless_jsonl import jsonl_stdout
+    from wairu.plugins.registry import workspace_plugin_config
     from wairu.sessions.headless_repair import read_headless_repair, repair_edit_checkpoint_fields
+    from wairu.sessions.hooks import build_hook_runner
+    from wairu.sessions.repair_callers import repair_caller_seconds
     from wairu.sessions.repair_focus import focus_tools, repair_focus_enabled
     from wairu.sessions.repair_progress import repair_progress_enabled
 
@@ -358,11 +361,14 @@ def repair_turn(
     wairu = (settings.get("early_config") or {}).get("wairu", {})
     try:
         protocol = wairu.get("protocol")
+        hooks = build_hook_runner(wairu.get("hooks"))
+        files = (workspace_plugin_config(wairu.get("plugins")).get("files")
+                 if not hooks or not (hooks.has_pre_tool or hooks.has_post_tool) else {"enabled": False})
         repair = read_headless_repair(default_journal(), str(Path.cwd().resolve()), turn_id,
                                      diagnostic_bytes=diagnostic_bytes, instruction=instruction,
                                      regression_feedback=repair_progress_enabled(protocol),
                                      focus_unchanged_failure=repair_focus_enabled(protocol) if focus is None else focus,
-                                     max_tool_rounds=max_tool_rounds)
+                                     max_tool_rounds=max_tool_rounds, caller_seconds=repair_caller_seconds(protocol), files=files)
         rounds = repair["max_tool_rounds"]
         repair.update(repair_edit_checkpoint_fields(wairu.get("protocol"), rounds))
         if plan:

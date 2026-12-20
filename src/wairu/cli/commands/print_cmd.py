@@ -1793,7 +1793,7 @@ async def _finish_headless_pause(receipts, recorder, stream, output_format):
     return EXIT_HEADLESS_PAUSED
 
 
-async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any]) -> None:
+async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any], *, files=None) -> None:
     from wairu.sessions.turn_steering import install_steering_inbox
 
     if "required_check" in opening:
@@ -1830,7 +1830,7 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
         from wairu.sessions.headless_repair import require_repair_source_in
 
         def validate_repair_source(db):
-            require_repair_source_in(db, receipts, opening)
+            require_repair_source_in(db, receipts, opening, files=files)
             if opening.get("headless_steering"):
                 install_steering_inbox(db, headless=True)
 
@@ -2137,7 +2137,13 @@ async def _run_headless(
         if opening_to_record is not None:
             if input_limit := opening_to_record.get("pool_input_limit"):
                 opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore, input_limit=input_limit)
-            await _open_headless_turn(receipts, opening_to_record)
+            if (opening_to_record.get("headless_repair_focus") or {}).get("caller_revisions"):
+                files = (plugin_config or {}).get("files")
+                if hooks and (hooks.has_pre_tool or hooks.has_post_tool):
+                    files = {"enabled": False}
+                await _open_headless_turn(receipts, opening_to_record, files=files)
+            else:
+                await _open_headless_turn(receipts, opening_to_record)
         if receipts and recorder and receipts.opened:
             from wairu.sessions.trace_catalog import index_capture
 
