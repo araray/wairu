@@ -307,10 +307,12 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         assert len(script.requests) == 6
 
 
-@pytest.mark.parametrize("after_restart", [False, pytest.param(
-    True, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"),
-)], ids=["uninterrupted", "restart-after-reads"])
-def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_restart):
+@pytest.mark.parametrize("cut_step", [None, pytest.param(
+    0, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"),
+), pytest.param(
+    3, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"),
+)], ids=["uninterrupted", "restart-after-reads", "restart-after-failed-check"])
+def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, cut_step):
     from benchmarks import replacement as fixture
 
     workspace = tmp_path / "work"
@@ -318,6 +320,7 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
     target = workspace / "answer.py"
     original_source = 'def answer(rows):\n    return "old"\n'
     ineffective_source = original_source.replace('"old"', '"old  "')
+    failed_source = original_source.replace('"old"', '"still broken"')
     repaired_source = original_source.replace('"old"', '"new"')
     target.write_text(original_source)
     (workspace / "other.txt").write_text("preserve this\n")
@@ -339,10 +342,14 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
 
         def answer(self, body):
             step = len(self.requests)
-            if step in (1, 4, 9):
+            if step in (9, 11):
+                assert [tool["function"]["name"] for tool in body["tools"]] == ["run_command"]
+                if step == 9:
+                    assert "Run the early verification checkpoint now" in json.dumps(body["messages"])
+            if step in (1, 4, 9, 11):
                 return f"verify-{step}", "run_command", {"command": command}
-            if step in (2, 5, 10):
-                return "The verifier passed." if step == 10 else "The verifier failed."
+            if step in (2, 5, 12):
+                return "The verifier passed." if step == 12 else "The verifier failed."
             if step == 3:
                 return "ineffective", "edit_file", {"path": "answer.py", "edits": [{"old": '"old"', "new": '"old  "'}]}
             if step == 6:
@@ -358,8 +365,15 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
                 messages = json.dumps(body["messages"])
                 assert "preserve this" in messages and "answer(item for item in records)" in messages
                 return "wrong", "edit_file", {"path": "other.txt", "edits": [{"old": "preserve", "new": "changed"}]}
-            assert step == 8
-            return "right", "edit_file", {"path": "answer.py", "edits": [{"old": '"old  "', "new": '"new"'}]}
+            if step == 8:
+                return "bad-first-patch", "edit_file", {
+                    "path": "answer.py", "edits": [{"old": '"old  "', "new": '"still broken"'}],
+                }
+            assert step == 10
+            messages = json.dumps(body["messages"])
+            assert "The required check failed on the current candidate" in messages
+            assert "One ordinary tool round remains" in messages and "expected a new answer" in messages
+            return "corrected", "edit_file", {"path": "answer.py", "edits": [{"old": '"still broken"', "new": '"new"'}]}
 
     with fixture.serve(script := Script()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -383,7 +397,9 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
         assert target.read_text() == ineffective_source
         base = ["turn", "repair", first["turn_id"]]
         assert "headless_repair_focus" not in run([*base, "--plan"], 0)
-        plan = run([*base, "--focus", "--plan"], 0)
+        rounds = ["--max-tool-rounds", "6"]
+        plan = run([*base, "--focus", *rounds, "--plan"], 0)
+        assert plan["repair_verify_after_edit"] is True and plan["check_after_rounds"] == 3
         focused = plan["headless_repair_focus"]
         assert focused["path"] == "answer.py" and focused["editor"] == "edit_file" and focused["read_first"] is True
         assert sorted(row["path"] for row in focused["caller_revisions"]) == ["caller.py", "verify.py"]
@@ -391,18 +407,21 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_r
             "edit_file", "read_file_lines", "run_command",
         ]
         config = profile.read_text()
-        profile.write_text(config + "\nrepair_focus_unchanged_failure=true\n")
-        assert run([*base, "--plan"], 0)["headless_repair_focus"] == focused
+        profile.write_text(config + "\nrepair_focus_unchanged_failure=true\nrepair_verify_after_edit=false\n")
+        opt_out = run([*base, *rounds, "--plan"], 0)
+        assert opt_out["headless_repair_focus"] == focused and "repair_verify_after_edit" not in opt_out
         assert "headless_repair_focus" not in run([*base, "--plan", "--full-scope"], 0)
         profile.write_text(config)
         base.append("--focus")
         assert "headless_repair_focus" not in run([*base, "--plan", "--max-tool-rounds", "2"], 0)
+        short_plan = run([*base, "--plan", "--max-tool-rounds", "4"], 0)
+        assert short_plan["headless_repair_focus"] == focused and "repair_verify_after_edit" not in short_plan
         target.write_text("external change\n")
         assert "headless_repair_focus" not in run([*base, "--plan"], 0)
         target.write_text(ineffective_source)
         assert len(script.requests) == 5
 
-        if not after_restart:
+        if cut_step is None:
             change_caller = """
 from pathlib import Path
 from wairu.cli.commands import print_cmd
@@ -425,8 +444,8 @@ next_main()
             assert len(script.requests) == 5
             caller.write_text(caller_source)
 
-        if after_restart:
-            cut = """
+        if cut_step is not None:
+            cut = f"CUT_STEP = {cut_step}\n" + """
 import os, signal
 from wairu.cli.main import next_main
 from wairu.sessions.coding_receipts import CodingReceipts
@@ -435,24 +454,25 @@ original = CodingReceipts.add
 
 async def add(self, kind, key, **body):
     await original(self, kind, key, **body)
-    if (kind == 'tool.result' and body['step'] == 0
-            and self.opened.get('headless_repair_focus') and len(self.results) == 2):
+    if (kind == 'tool.result' and body['step'] == CUT_STEP and self.opened.get('headless_repair_focus')
+            and (CUT_STEP != 0 or len(self.results) == 2)):
         os.kill(os.getpid(), signal.SIGKILL)
 
 CodingReceipts.add = add
 next_main()
 """
             code, expired, out, err = fixture.invoke(
-                sys.executable, ["-c", cut, *flags[:2], *base, "--max-tool-rounds", "5", "--output-format", "jsonl"],
+                sys.executable, ["-c", cut, *flags[:2], *base, *rounds, "--output-format", "jsonl"],
                 env, workspace, 60,
             )
             assert code == -signal.SIGKILL and not expired and not script.failures, (out, err, script.failures)
             opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
-            assert len(script.requests) == 6 and target.read_text() == ineffective_source
+            assert len(script.requests) == 6 + cut_step
+            assert target.read_text() == (failed_source if cut_step else ineffective_source)
             result = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
             assert result["turn_id"] == opened["turn_id"]
         else:
-            result = run([*base, "--max-tool-rounds", "5", "--output-format", "json"], 0)
+            result = run([*base, *rounds, "--output-format", "json"], 0)
         assert target.read_text() == repaired_source and (workspace / "other.txt").read_text() == "preserve this\n"
         assert result["required_check"]["status"] == "passed"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -461,9 +481,13 @@ next_main()
         assert saved[0]["body"]["headless_tool_scope"] == plan["tool_scope"]
         edits = [row["body"]["proof"]["path"] for row in saved
                  if row["kind"] == "effect.started" and row["body"].get("proof", {}).get("after")]
-        assert edits == [str(target)]
+        assert edits == [str(target), str(target)]
+        assert [row["body"]["step"] for row in saved if row["kind"] == "check.checkpoint"] == [3]
+        checks = [row["body"]["step"] for row in saved if row["kind"] == "tool.result"
+                  and row["body"]["result"]["tool_name"] == "run_command"]
+        assert checks == [3, 5]
         run(["--resume-turn", result["turn_id"], "--output-format", "json"], 0)
-        assert len(script.requests) == 10
+        assert len(script.requests) == 12
 
 
 def test_repair_checks_the_first_verified_edit_and_has_time_to_fix_a_timeout(tmp_path):
