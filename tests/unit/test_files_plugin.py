@@ -986,6 +986,29 @@ async def test_workspace_roots_apply_to_both_file_plugins(tmp_path):
     assert (await shell.write_file(str(root / "ok"), "in scope"))["written"]
 
 
+@pytest.mark.parametrize("tool", ["patch_file", "edit_file"])
+async def test_unpinned_replacement_preserves_a_save_after_the_read(initialized_plugin, tmp_path, monkeypatch, tool):
+    from wairu.plugins.builtin import files
+
+    target = tmp_path / "source.py"
+    target.write_bytes(b"value = 1\n")
+    saved = b"value = 1\n# operator save\n"
+    read = files.read_editable
+
+    def save_after_read(path, expected):
+        snapshot = read(path, expected)
+        path.write_bytes(saved)
+        return snapshot
+
+    monkeypatch.setattr(files, "read_editable", save_after_read)
+    if tool == "patch_file":
+        result = await initialized_plugin.patch_file(str(target), "value = 1", "value = 2")
+    else:
+        result = await initialized_plugin.edit_file(str(target), [{"old": "value = 1", "new": "value = 2"}])
+    assert result.get("error_code") == "stale_target"
+    assert target.read_bytes() == saved
+
+
 @pytest.mark.parametrize("name", ["patch_file", "edit_file"])
 @pytest.mark.parametrize("pinned", [False, True])
 async def test_edit_and_preview_preserve_mixed_newlines_and_bom(initialized_plugin, tmp_path, name, pinned):

@@ -408,16 +408,14 @@ async def wait_for_directory_retry(deadline: float) -> bool:
 
 
 async def write_revision_when_ready(path: Path, data: bytes, expected: str, *, create_parents: bool = False) -> str:
-    """Retry lock acquisition for the same bytes and original revision."""
+    """Publish off the session loop, retrying locks with the same bytes and revision."""
     deadline = None
+    stop = Event()
     while True:
         try:
-            if _FILE_STAGE_GATE.get() is not None:
-                stop = Event()
-                return await run_file_worker(
-                    write_revision, stop, path, data, expected, create_parents=create_parents, stop=stop,
-                )
-            return write_revision(path, data, expected, create_parents=create_parents)
+            return await run_file_worker(
+                write_revision, stop, path, data, expected, create_parents=create_parents, stop=stop,
+            )
         except PatchDirectoryBusy:
             if deadline is None:
                 deadline = monotonic() + DIRECTORY_WAIT_SECONDS
@@ -426,13 +424,16 @@ async def write_revision_when_ready(path: Path, data: bytes, expected: str, *, c
 
 
 def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False, stop: Event | None = None) -> str:
-    """Publish a complete image after rechecking the pinned file revision."""
+    """Write a file, staging and rechecking revision-bound updates before publication."""
     if not expected:
         if _FILE_STAGE_GATE.get() is not None or _FILE_PUBLICATION.get() is not None:
             raise ValueError("The approved file write requires its original revision")
-        if create_parents:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        with _PATCH_WRITER:
+            _check_file_stop(stop)
+            if create_parents:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            _check_file_stop(stop)
+            path.write_bytes(data)
         return byte_revision(data)
 
     expected = canonical_file_revision(expected)

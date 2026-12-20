@@ -1,6 +1,6 @@
 import errno
 import os
-from threading import Event
+from threading import Event, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -352,6 +352,40 @@ async def test_repeated_cancellation_drains_the_native_file_worker():
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_single_file_write_waits_off_loop_and_drains_on_cancel(tmp_path, monkeypatch, pinned):
+    import asyncio
+
+    target = tmp_path / "document"
+    target.write_bytes(b"original")
+    expected = byte_revision(b"original") if pinned else ""
+    loop = asyncio.get_running_loop()
+    owner = get_ident()
+    entered = loop.create_future()
+    release = Event()
+    write = patch_files.write_revision
+
+    def blocked_write(path, data, revision, *, create_parents=False, stop=None):
+        loop.call_soon_threadsafe(entered.set_result, (get_ident(), stop))
+        if get_ident() != owner:
+            assert release.wait(3)
+        return write(path, data, revision, create_parents=create_parents, stop=stop)
+
+    monkeypatch.setattr(patch_files, "write_revision", blocked_write)
+    task = asyncio.create_task(patch_files.write_revision_when_ready(target, b"replacement", expected))
+    try:
+        thread, stop = await asyncio.wait_for(entered, 2)
+        assert thread != owner and stop is not None
+        task.cancel()
+        assert await asyncio.to_thread(stop.wait, 2)
+        assert not task.done()
+        assert target.read_bytes() == b"original"
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled() and target.read_bytes() == b"original"
 
 
 def test_group_stages_existing_and_new_content_with_exact_bytes_and_modes(tmp_path, resolve):

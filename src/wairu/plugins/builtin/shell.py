@@ -397,8 +397,7 @@ class ShellPlugin(WairuPlugin):
             Dict with ``written`` (bool) and ``size`` (int), or ``error``.
         """
         try:
-            file_path = resolve_workspace_path(path, self.allowed_dirs)
-
+            file_path = await asyncio.to_thread(resolve_workspace_path, path, self.allowed_dirs)
             data = content.encode("utf-8")
             revision = await write_revision_when_ready(file_path, data, expected_revision, create_parents=True)
 

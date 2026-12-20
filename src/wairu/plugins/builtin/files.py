@@ -1286,8 +1286,9 @@ class FilesPlugin(WairuPlugin):
         # Create-new path
         if not old_string:
             try:
+                data = new_string.encode("utf-8")
                 revision = await write_revision_when_ready(
-                    resolved, new_string.encode("utf-8"), expected_revision, create_parents=True,
+                    resolved, data, expected_revision, create_parents=True,
                 )
             except (PatchDirectoryBusy, StalePatchTarget) as exc:
                 return exc.tool_result()
@@ -1298,20 +1299,19 @@ class FilesPlugin(WairuPlugin):
                 "created": True,
                 "revision": revision,
                 "replaced": 0,
-                "size": len(new_string.encode("utf-8")),
+                "size": len(data),
             }
 
-        if not resolved.exists():
-            return {"error": f"File not found: {path}"}
-        if not resolved.is_file():
-            return {"error": f"Not a file: {path}"}
-
         try:
-            content = read_editable(resolved, expected_revision)
+            content, observed_revision = await asyncio.to_thread(read_editable, resolved, expected_revision)
+        except FileNotFoundError:
+            return {"error": f"File not found: {path}"}
+        except IsADirectoryError:
+            return {"error": f"Not a file: {path}"}
         except (OSError, ValueError) as exc:
             return {"error": f"Could not read file: {exc}"}
 
-        new_content, occurrences = replace_unique_text(content, old_string, new_string)
+        new_content, occurrences = await asyncio.to_thread(replace_unique_text, content, old_string, new_string)
         if occurrences == 0:
             return {
                 "error": (
@@ -1333,7 +1333,8 @@ class FilesPlugin(WairuPlugin):
             }
 
         try:
-            revision = await write_revision_when_ready(resolved, new_content.encode("utf-8"), expected_revision)
+            data = new_content.encode("utf-8")
+            revision = await write_revision_when_ready(resolved, data, observed_revision)
         except (PatchDirectoryBusy, StalePatchTarget) as exc:
             return exc.tool_result()
         except (OSError, ValueError) as exc:
@@ -1343,7 +1344,7 @@ class FilesPlugin(WairuPlugin):
             "created": False,
             "revision": revision,
             "replaced": 1,
-            "size": len(new_content.encode("utf-8")),
+            "size": len(data),
         }
 
     @tool(
@@ -1388,18 +1389,17 @@ class FilesPlugin(WairuPlugin):
             resolved = await asyncio.to_thread(self._resolve, path, write=True)
         except PermissionError as exc:
             return {"error": str(exc)}
-        if not resolved.exists() or not resolved.is_file():
-            return {"error": f"File not found or not a file: {path}"}
-
         try:
-            content = read_editable(resolved, expected_revision)
+            content, observed_revision = await asyncio.to_thread(read_editable, resolved, expected_revision)
+        except (FileNotFoundError, IsADirectoryError):
+            return {"error": f"File not found or not a file: {path}"}
         except (OSError, ValueError) as exc:
             return {"error": f"Could not read file: {exc}"}
 
-        if atomic and not expected_revision:
-            expected_revision = byte_revision(content.encode("utf-8"))
         rejected_anchors = [] if atomic else None
-        content, applied, errors = apply_text_edits(content, edits, rejected_anchors=rejected_anchors)
+        content, applied, errors = await asyncio.to_thread(
+            apply_text_edits, content, edits, rejected_anchors=rejected_anchors,
+        )
 
         if atomic and errors:
             return {
@@ -1415,7 +1415,8 @@ class FilesPlugin(WairuPlugin):
             }
 
         try:
-            revision = await write_revision_when_ready(resolved, content.encode("utf-8"), expected_revision)
+            data = content.encode("utf-8")
+            revision = await write_revision_when_ready(resolved, data, observed_revision)
         except (PatchDirectoryBusy, StalePatchTarget) as exc:
             return exc.tool_result()
         except (OSError, ValueError) as exc:
@@ -1425,7 +1426,7 @@ class FilesPlugin(WairuPlugin):
             "applied": applied,
             "revision": revision,
             "failed": len(errors),
-            "size": len(content.encode("utf-8")),
+            "size": len(data),
         }
         if errors:
             result["errors"] = errors

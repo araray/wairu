@@ -1,7 +1,9 @@
 """Literal text edits shared by the approval preview and the workspace writer."""
 
 import hashlib
+import os
 import re
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,15 +68,16 @@ def decode_editable(data: bytes) -> str:
         raise ValueError("Cannot make a lossless UTF-8 text edit") from exc
 
 
-def read_editable(path: Path, expected: str = "") -> str:
-    """Compute an edit only from the bytes that match its pinned revision."""
-    if not expected:
-        return decode_editable(path.read_bytes())
+def read_editable(path: Path, expected: str = "") -> tuple[str, str]:
+    """Return lossless text and its revision from the same file read."""
     with open_canonical_file(path) as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError(f"Expected a regular edit target: {path}")
         data = source.read()
-    if byte_revision(data) != canonical_file_revision(expected):
+    revision = byte_revision(data)
+    if expected and revision != canonical_file_revision(expected):
         raise ValueError("Stale file revision: re-read the file before editing")
-    return decode_editable(data)
+    return decode_editable(data), revision
 
 
 def _multiline_literal(old: str) -> re.Pattern[str]:
