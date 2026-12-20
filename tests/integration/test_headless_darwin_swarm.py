@@ -259,9 +259,12 @@ def test_foreground_swarm_keeps_unread_claims_out_of_parent_feedback(tmp_path, e
         assert repaired["result"]["read_evidence"]["verified"] is True
 
 
-@pytest.mark.parametrize(("limit", "excerpt_only"), [(768, False), (8192, False), (768, True)],
-                         ids=["omitted-with-reader", "complete-reports", "excerpt"])
-def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_path, limit, excerpt_only):
+@pytest.mark.parametrize(
+    ("limit", "excerpt_only", "guarded"),
+    [(768, False, False), (8192, False, False), (768, True, False), (768, True, True)],
+    ids=["omitted-with-reader", "complete-reports", "excerpt", "guarded-excerpt"],
+)
+def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_path, limit, excerpt_only, guarded):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "source.txt").write_text("READ-SOURCE\n")
@@ -325,9 +328,13 @@ def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_pat
             f"swarm_report_page_bytes = {min(limit, 1800)}",
         ) + '\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n'
             f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(workspace))}]\n')
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(500_000_000, 256) if guarded else None
         result = invoke(workspace, env, profile, "--engine", "darwin", "--swarm", "--swarm-require-reads",
                         "--tool-scope", "agent_swarm,read_swarm_report", "-p", prompt,
-                        "--allowed-tools", "agent_swarm", "--output-format", "json", timeout=110)
+                        "--allowed-tools", "agent_swarm", "--output-format", "json",
+                        *(("--budget", budget) if budget else ()), timeout=110)
         assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
         payload = json.loads(result.stdout)
         assert payload["response"] == answer
@@ -348,18 +355,25 @@ def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_pat
             assert not offsets
             assert observed["complete"] == [1, 2] and observed["excerpts"] == []
         assert observed["not_visible"] == ([1] if limit == 768 else [])
-        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
         assert observed["batch_id"] == batch["id"]
         assert all(member["result"]["read_evidence"]["verified"]
                    for member in read_swarm(journal, str(workspace), batch["id"])["members"])
         shown = invoke(workspace, env, profile, "turn", "show", payload["turn_id"])
         assert shown.returncode == 0 and json.loads(shown.stdout)["swarm_report_coverage"] == coverage
-        requests = len(visible_coverage)
+        requests = len(provider.requests)
+        charges = ledger.status(budget, attempts=True)["attempts"] if budget else None
+        if budget:
+            assert charges
+            workloads = ledger.status(budget, by_workload=True)["workloads"]
+            assert workloads["darwin-parent"]["attempts"] == len(charges)
+            assert workloads["darwin-parent"]["held"] == 0
         resumed = invoke(workspace, env, profile, "--resume-turn", payload["turn_id"], "--output-format", "text")
         assert resumed.returncode == 0 and resumed.stdout.strip() == answer
         assert ("Swarm report coverage at decision" in resumed.stderr) == (limit == 768)
-        assert len(visible_coverage) == requests
+        assert len(provider.requests) == requests
+        if budget:
+            assert ledger.status(budget, attempts=True)["attempts"] == charges
 
 
 def test_darwin_carries_read_swarm_pages_across_history_and_restart(tmp_path):

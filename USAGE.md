@@ -14760,9 +14760,11 @@ Pin reviewers to a separate configured instance with
 `--swarm-route 'INSTANCE:MODEL?effort=LEVEL'`. The effort suffix is
 optional. Use `--swarm-budget ID` to put review requests on a workspace
 budget through a supported guarded stream. With a budget alone, the
-reviewers use the parent's model. Give Council seats a different
-budget ID if you want separate balances. The Darwin parent keeps
-its direct route.
+reviewers use the parent's model. On a recorded Darwin turn, `--budget`
+and `--pool` configure the parent. Use `--swarm-budget` and
+`--swarm-route` to configure the reviewers. Use the same budget ID on both
+options to share one balance, or give the parent, reviewers and Council
+distinct IDs to account for them separately.
 
 Wairu saves the reviewer destination before the first parent request.
 Resume uses the same destination, model, effort and budget. If the

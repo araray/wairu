@@ -586,24 +586,6 @@ def print_command(
                 swarm_darwin_config = wairu_config.get("swarm_darwin", {})
                 if not isinstance(swarm_darwin_config, dict):
                     raise ValueError("Set [wairu.swarm_darwin] to a Darwin worker configuration table.")
-        if swarm:
-            from wairu.sessions.deferred_tools import worker_tool_schema_from_config
-            from wairu.sessions.swarm_compaction import worker_compaction_policy
-
-            worker_route = f"pool:{pool}" if pool else None
-            if budget and not pool:
-                if effective_provider and not effective_model:
-                    effective_model = early_config.get("providers", {}).get(effective_provider, {}).get("default_model")
-                if not effective_provider or not effective_model:
-                    raise ValueError("Choose --model INSTANCE:MODEL or --pool for a budgeted swarm.")
-                worker_route = worker_grant(effective_provider, effective_model, None)
-            compaction = worker_compaction_policy(wairu_config.get("swarm_compaction", {}))
-            worker_tool_schema = worker_tool_schema_from_config(wairu_config.get("subagents", {}))
-            swarm_scope = headless_swarm_scope(budget, worker_route, compaction=compaction,
-                                               worker_tool_schema=worker_tool_schema, worktrees=swarm_worktrees,
-                                               required_edits=swarm_required_edits, review_readers=reader_grant,
-                                               require_reads=swarm_require_reads)
-            validate_headless_swarm_scope(swarm_scope, budget, pool)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -840,6 +822,32 @@ def print_command(
     if (swarm_route is not None or swarm_budget is not None) and (not recorded_darwin or not swarm or resume_turn is not None):
         print("Error: Use --swarm-route and --swarm-budget on a new recorded Darwin prompt with --swarm.", file=sys.stderr)
         return EXIT_FATAL
+    if swarm:
+        from wairu.sessions.deferred_tools import worker_tool_schema_from_config
+        from wairu.sessions.swarm_compaction import worker_compaction_policy
+
+        # Lite shares these options with its workers. Darwin binds the
+        # separate reviewer route and budget when it opens the recording.
+        worker_budget = None if recorded_darwin else budget
+        worker_pool = None if recorded_darwin else pool
+        worker_route = f"pool:{worker_pool}" if worker_pool else None
+        try:
+            if worker_budget and not worker_pool:
+                if effective_provider and not effective_model:
+                    effective_model = early_config.get("providers", {}).get(effective_provider, {}).get("default_model")
+                if not effective_provider or not effective_model:
+                    raise ValueError("Choose --model INSTANCE:MODEL or --pool for a budgeted swarm.")
+                worker_route = worker_grant(effective_provider, effective_model, None)
+            compaction = worker_compaction_policy(wairu_config.get("swarm_compaction", {}))
+            worker_tool_schema = worker_tool_schema_from_config(wairu_config.get("subagents", {}))
+            swarm_scope = headless_swarm_scope(worker_budget, worker_route, compaction=compaction,
+                                               worker_tool_schema=worker_tool_schema, worktrees=swarm_worktrees,
+                                               required_edits=swarm_required_edits, review_readers=reader_grant,
+                                               require_reads=swarm_require_reads)
+            validate_headless_swarm_scope(swarm_scope, worker_budget, worker_pool)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_FATAL
     program_opt_in = (
         journaled and isinstance(protocol_section, dict) and protocol_section.get("program_tools") is True
         and permission_mode != "deny-all"
