@@ -186,6 +186,7 @@ from wairu.sessions.required_edits import (
     LAST_EDIT_GROUP_BEFORE_VERIFIER,
     LAST_EDIT_GROUP_LIMIT,
     LAST_EDIT_GROUP_REQUEST_LOCAL,
+    LAST_EDIT_GROUP_RETRY,
     LAST_EDIT_REFRESH_BYTES,
     LAST_EDIT_SOURCE_BYTES,
     LAST_EDIT_WHOLE_FILE_READS,
@@ -998,6 +999,10 @@ class CodingReceipts(JournalWriter):
                 body[LAST_EDIT_GROUP_REQUEST_LOCAL] is not True or LAST_EDIT_GROUP_LIMIT not in body
             ):
                 raise ValueError("Request-local grouped source requires an admitted edit group")
+            if LAST_EDIT_GROUP_RETRY in body and (
+                body[LAST_EDIT_GROUP_RETRY] is not True or LAST_EDIT_GROUP_LIMIT not in body
+            ):
+                raise ValueError("Reserved edit group retry requires an admitted edit group")
             if LAST_EDIT_WHOLE_FILE_READS in body and (
                 body[LAST_EDIT_WHOLE_FILE_READS] is not True or LAST_EDIT_SOURCE_BYTES not in body
             ):
@@ -2881,9 +2886,9 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Tool schema recovery requires a matching local context refusal")
             self.tool_schema_recovery = {**body, "kind": kind, "sequence": sequence}
         elif kind in {"attempt.settled", "attempt.reconciled"}:
-            if self.read_edit_recovery and body["step"] == self.read_edit_recovery["step"] and body["calls"]:
+            if body["calls"] and (reservation := self.active_read_edit_reservation(body["step"])):
                 [call, *rest] = body["calls"]
-                if rest or not matches_read_edit_recovery_call(call, self.active_read_edit_reservation()):
+                if rest or not matches_read_edit_recovery_call(call, reservation):
                     raise ValueError("The read recovery round only admits the bound local patch")
             if focus := self.opened.get("headless_repair_focus"):
                 from wairu.sessions.repair_focus import matches_repair_focus
@@ -4049,13 +4054,21 @@ class CodingReceipts(JournalWriter):
             results.append(saved["result"])
         return local_read_round(calls, results, order_independent=order_independent)
 
-    def active_read_edit_reservation(self):
+    def active_read_edit_reservation(self, step):
+        if not self.read_edit_recovery:
+            return None
+        original = self.read_edit_recovery["step"]
+        if step != original and not (
+            self.opened.get(LAST_EDIT_GROUP_RETRY) and self.read_edit_recovery.get("reason") == LAST_EDIT_GROUP_BEFORE_VERIFIER
+            and step == original + 1 == self.boundary_argument_repair_step
+        ):
+            return None
         if self.read_edit_refresh:
             return refreshed_edit_reservation(self.read_edit_recovery, self.read_edit_refresh["sources"])
         return self.read_edit_recovery
 
     def read_edit_refresh_sequence(self, step):
-        if self.read_edit_refresh and self.read_edit_refresh["step"] == step:
+        if self.read_edit_refresh and self.active_read_edit_reservation(step):
             return self.read_edit_refresh["sequence"]
         return None
 

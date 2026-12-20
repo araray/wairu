@@ -534,6 +534,7 @@ interactive_native_response_repair = false
 # last_required_edit_whole_file_reads = true  # reuse a complete read_file with its exact named path and byte revision
 # last_required_edit_group_limit = 1   # raise to 2–16 to allow a grouped patch of missing named paths with saved source for each
 # last_required_edit_group_request_local = true  # limit the grouped source excerpts to the request that can edit those files
+# last_required_edit_group_retry = true  # keep the same group on an admitted last-round argument correction
 # revisioned_file_reads = true  # defaults on for named edits and can be enabled for all recorded local Lite coding turns
 # native_argument_enum_repair_hint = true  # diagnose rejected enumerated arguments without echoing their values
 # retry_argument_at_boundary = true  # permit one correction after a verified schema rejection at the last ordinary round

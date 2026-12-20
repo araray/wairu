@@ -20,6 +20,7 @@ LAST_EDIT_REFRESH_BYTES = "last_required_edit_refresh_bytes"
 LAST_EDIT_WHOLE_FILE_READS = "last_required_edit_whole_file_reads"
 LAST_EDIT_GROUP_LIMIT = "last_required_edit_group_limit"
 LAST_EDIT_GROUP_REQUEST_LOCAL = "last_required_edit_group_request_local"
+LAST_EDIT_GROUP_RETRY = "last_required_edit_group_retry"
 LAST_EDIT_BEFORE_VERIFIER = "last_edit_before_verifier"
 LAST_EDIT_GROUP_BEFORE_VERIFIER = "last_edit_group_before_verifier"
 
@@ -63,6 +64,9 @@ def last_edit_recovery_fields(protocol, *, reserves_check, rounds):
     group_request_local = settings.get(LAST_EDIT_GROUP_REQUEST_LOCAL, True)
     if type(group_request_local) is not bool:
         raise ValueError(f"[wairu.protocol].{LAST_EDIT_GROUP_REQUEST_LOCAL} must be a boolean.")
+    group_retry = settings.get(LAST_EDIT_GROUP_RETRY, True)
+    if type(group_retry) is not bool:
+        raise ValueError(f"[wairu.protocol].{LAST_EDIT_GROUP_RETRY} must be a boolean.")
     whole_file_reads = settings.get(LAST_EDIT_WHOLE_FILE_READS, True)
     if type(whole_file_reads) is not bool:
         raise ValueError(f"[wairu.protocol].{LAST_EDIT_WHOLE_FILE_READS} must be a boolean.")
@@ -78,6 +82,8 @@ def last_edit_recovery_fields(protocol, *, reserves_check, rounds):
         fields[LAST_EDIT_WHOLE_FILE_READS] = True
     if group_limit > 1:
         fields[LAST_EDIT_GROUP_LIMIT] = group_limit
+        if group_retry:
+            fields[LAST_EDIT_GROUP_RETRY] = True
         if group_request_local:
             fields[LAST_EDIT_GROUP_REQUEST_LOCAL] = True
     return fields

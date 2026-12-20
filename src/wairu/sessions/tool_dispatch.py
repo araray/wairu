@@ -5087,8 +5087,8 @@ class ToolDispatcher:
             edit_guidance = None
             cached = receipts.steps.get(_round) if receipts else None
             saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
-            read_edit = receipts.active_read_edit_reservation() if receipts else None
-            if read_edit and read_edit["step"] == _round:
+            read_edit = receipts.active_read_edit_reservation(_round) if receipts else None
+            if read_edit:
                 editor_name = read_recovery_editor(read_edit)
                 selected = next((tool for tool in llmcore_tools or () if tool.name == editor_name), None)
                 if selected is None or editor_name not in recovery_editors:
@@ -5111,7 +5111,7 @@ class ToolDispatcher:
                             await receipts.add(READ_EDIT_REFRESHED, str(_round), **refresh)
                             if self._recorder:
                                 self._recorder.receipt(READ_EDIT_REFRESHED, receipts.tail)
-                            read_edit = receipts.active_read_edit_reservation()
+                            read_edit = receipts.active_read_edit_reservation(_round)
                             changed = await asyncio.to_thread(changed_sources)
                     if changed:
                         path = changed[0]["path"]
@@ -5122,7 +5122,7 @@ class ToolDispatcher:
                 round_exclusive = {*round_exclusive, editor_name}
                 if read_edit.get("reason") == LAST_EDIT_GROUP_BEFORE_VERIFIER:
                     targets = read_edit["targets"]
-                    group = last_edit_group_source(receipts, _round, [target["path"] for target in targets],
+                    group = last_edit_group_source(receipts, read_edit["step"], [target["path"] for target in targets],
                                                    receipts.opened[LAST_EDIT_SOURCE_BYTES], refreshed=refreshed)
                     if group is None or group[0] != targets:
                         raise UnsettledTurn("contract_changed", "The grouped edit source evidence no longer matches the reservation")
@@ -5134,6 +5134,11 @@ class ToolDispatcher:
                         + fresh_notice + "\n"
                         + group[1]
                     )
+                    if read_edit["step"] != _round:
+                        group_instruction += (
+                            "\nCorrect the rejected tool call with the same group. Pass `files` as a JSON array "
+                            "of objects and each `edits` value as an array of objects. Supply arrays directly."
+                        )
                     if receipts.opened.get(LAST_EDIT_GROUP_REQUEST_LOCAL):
                         edit_guidance = group_instruction
                     else:
@@ -5538,7 +5543,7 @@ class ToolDispatcher:
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response, session=saved_session)
                     _validate_exclusive_group(tool_calls, round_exclusive)
-                    if read_edit and read_edit["step"] == _round:
+                    if read_edit:
                         for position, call in enumerate(tool_calls, 1):
                             if not matches_read_edit_recovery_call(call, read_edit):
                                 raise _ToolProposalError(
@@ -5867,6 +5872,9 @@ class ToolDispatcher:
                             request_text += f"\n{response_text}"
                         elif issue := tool_rejection.get("issue"):
                             request_text += "\n" + format_tool_proposal_issue(issue)
+                        if (receipts and (reserved := receipts.active_read_edit_reservation(_round + 1))
+                                and read_recovery_editor(reserved) == PATCH_FILES):
+                            continue
                         issue = tool_rejection.get("issue", {})
                         if (single_file_group_repair and _invalid_patch_group_array(issue)
                                 and any(tool.name == "patch_file" for tool in llmcore_tools or ())):
