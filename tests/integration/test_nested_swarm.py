@@ -203,8 +203,10 @@ class NestedScript:
         self.child_sends = 0
         self.cap_refusals = 0
         self.cut = cut
-        self.checked = (cut == "sent" and depth == 1) or cut == "missing-source"
+        self.checked = (cut == "sent" and depth == 1) or cut in {"missing-source", "wrong-finding"}
         self.required = [[{"path": "sample.txt", "start": 1, "end": 1}]]
+        self.finding = {"id": "sample", "question": "What text is on the line?", "ranges": [1]}
+        self.checked_summary = f"sample: {ORIGINAL} (range 1, line 1)"
         self.compacts = cut in {"compacted", "peer_compacted"}
         self.peer_compaction = cut == "peer_compacted"
         self.inbox_text = PEER_NOTE if self.peer_compaction else CORRECTION
@@ -269,6 +271,7 @@ class NestedScript:
             assert "delegate_review" in tools and "agent_swarm" not in tools
             nested_tool = next(row["function"] for row in body["tools"] if row["function"]["name"] == "delegate_review")
             assert ("member_required_reads" in nested_tool["parameters"]["required"]) == self.checked
+            assert ("member_required_findings" in nested_tool["parameters"]["properties"]) == (self.cut != "undispatched")
             self.lead_system = messages[0]["content"]
             if self.cut == "sent" and self.depth == 1:
                 assert "when the assignment calls for child reviews and delegate_review is available" in self.lead_system.lower()
@@ -276,15 +279,20 @@ class NestedScript:
                 assert "CANNOT delegate" not in self.lead_system
             elif self.cut == "undispatched":
                 assert "CANNOT delegate" in self.lead_system
-            if self.cut == "missing-source":
+            if self.cut in {"missing-source", "wrong-finding"}:
                 return "child", "delegate_review", {
                     "description": "Compare separate source reviews", "prompt_template": "Inspect {{item}}",
                     "items": ["leaf", "verified sibling"], "member_required_reads": self.required * 2,
+                    **({"member_required_findings": [[{**self.finding, "literal": ORIGINAL}],
+                                                    [{**self.finding, "citation_literal": ORIGINAL}]]}
+                       if self.cut == "wrong-finding" else {}),
                 }
             return "child", "delegate_review", {
                 "description": "Confirm file sample", "prompt_template": "Inspect {{item}}",
                 "items": ["branch 1" if self.depth > 1 else "leaf"],
                 **({"member_required_reads": self.required} if self.checked else {}),
+                **({"member_required_findings": [[{**self.finding, "citation_literal": ORIGINAL}]]}
+                   if self.checked else {}),
             }
         if query.endswith(("Inspect branch 1", "Inspect branch 2")):
             layer = int(query[-1])
@@ -308,9 +316,9 @@ class NestedScript:
             return send_observation
         assignment = query.split("\n\nRequired evidence.", 1)[0]
         if assignment.endswith("Inspect verified sibling"):
-            assert self.cut == "missing-source" and "sample.txt:1-1" in query
+            assert self.cut in {"missing-source", "wrong-finding"} and "sample.txt:1-1" in query
             assert "read_file_ranges" in tools
-            return "read-leaf", "read_file_ranges", {"ranges": [{"path": "sample.txt"}]}
+            return "read-sibling", "read_file_ranges", {"ranges": [{"path": "sample.txt"}]}
         if assignment.endswith("Inspect leaf"):
             self.child_sends += 1
             assert "read_file_lines" in tools and not {"delegate_review", "agent_swarm", "run_command"} & tools
@@ -387,7 +395,7 @@ class NestedScript:
             assert "send_peer_message" not in tools
             self.release_leaf.set()
             return "Shared the baseline with the leaf. GOAL_COMPLETE"
-        if last["tool_call_id"] == "read-leaf":
+        if last["tool_call_id"] in {"read-leaf", "read-sibling"}:
             self.child_sends += 1
             assert ORIGINAL in last["content"]
             if self.checked:
@@ -395,6 +403,13 @@ class NestedScript:
             if self.compacts:
                 self.correction = json.loads(query.split(self.inbox_header, 1)[1])
                 return "Retain this evidence and check the assignment again."
+            if self.checked and self.cut != "missing-source":
+                wrong = self.cut == "wrong-finding" and last["tool_call_id"] == "read-leaf"
+                finding = {"id": "sample", "citation": {"range": 1, "line": 1, "quote": ORIGINAL},
+                           "claim": "Wrong evidence claim." if wrong else "The numbered line contains the sample."}
+                if wrong:
+                    finding["value"] = "Wrong evidence value."
+                return json.dumps({"findings": [finding]}) + "\nGOAL_COMPLETE"
             return "Leaf confirmed original sample. GOAL_COMPLETE"
         if last["tool_call_id"].startswith("branch-"):
             result = json.loads(last["content"])
@@ -412,6 +427,15 @@ class NestedScript:
                 assert "unsupported claim" not in last["content"]
                 assert sibling["ok"] and sibling["summary"] == "Leaf confirmed original sample."
                 return "The leaf did not verify its source. GOAL_COMPLETE"
+            if self.cut == "wrong-finding":
+                member, sibling = result["members"]
+                assert not result["ok"] and not member["ok"] and member["read_evidence"]["verified"]
+                assert member["summary"] == "sample: literal not verified"
+                assert member["finding_evidence"] == {"findings": []}
+                assert "Wrong evidence" not in last["content"]
+                assert sibling["ok"] and sibling["summary"] == self.checked_summary
+                assert sibling["finding_evidence"]["findings"][0]["value"] == ORIGINAL
+                return "Only the sibling supplied a verified finding. GOAL_COMPLETE"
             if self.cut == "race":
                 if result["ok"]:
                     assert result["members"][0]["summary"] == "Leaf confirmed original sample."
@@ -420,6 +444,8 @@ class NestedScript:
                 self.cap_refusals += 1
                 return "The other branch used the last slot. GOAL_COMPLETE"
             summary = "Branch confirmed the leaf." if self.depth > 1 else "Leaf confirmed original sample."
+            if self.checked:
+                summary = self.checked_summary
             assert result["ok"] and result["members"][0]["summary"] == summary
             return "overflow", "delegate_review", {
                 "description": "Another opinion", "prompt_template": "Inspect {{item}}", "items": ["overflow leaf"],
@@ -431,7 +457,8 @@ class NestedScript:
         return "Lead retained the exact original review. GOAL_COMPLETE"
 
 
-def test_nested_review_withholds_a_claim_without_its_required_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cut", ["missing-source", "wrong-finding"])
+def test_nested_review_withholds_an_unsupported_claim(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -441,7 +468,7 @@ def test_nested_review_withholds_a_claim_without_its_required_read(tmp_path, mon
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "sample.txt").write_text(ORIGINAL + "\n" + EXTRA_READ_LINE + "\n")
-    script = NestedScript("missing-source", 1, None)
+    script = NestedScript(cut, 1, None)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         with (tmp_path / "wairu.toml").open("a") as config:
@@ -468,18 +495,25 @@ def test_nested_review_withholds_a_claim_without_its_required_read(tmp_path, mon
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-    assert script.child_sends == 2 and not script.failures
+    assert script.child_sends == (3 if cut == "wrong-finding" else 2) and not script.failures
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
     [child, _root] = journal.streams(str(workspace), "swarm")
     roster = read_swarm(journal, str(workspace), child["id"])
     worker, sibling = roster["members"]
     assert worker["required_reads"][0]["path"] == "sample.txt"
     result = worker["result"]
-    assert not result["ok"] and not result["read_evidence"]["verified"]
-    assert result["summary"] == "Required source lines were not verified."
+    assert not result["ok"]
     assert sibling["result"]["ok"] and sibling["result"]["read_evidence"]["verified"]
-    [receipt] = read_receipts(journal, str(workspace), child["id"])
-    assert (receipt["member"], receipt["first"], receipt["last"]) == (2, 1, 1)
+    receipts = {(row["member"], row["first"], row["last"]) for row in read_receipts(journal, str(workspace), child["id"])}
+    if cut == "missing-source":
+        assert not result["read_evidence"]["verified"]
+        assert result["summary"] == "Required source lines were not verified."
+        assert receipts == {(2, 1, 1)}
+    else:
+        assert result["read_evidence"]["verified"]
+        assert result["finding_evidence"]["findings"][0]["issue"] == "literal_not_verified"
+        assert sibling["result"]["finding_evidence"]["findings"][0]["value"] == ORIGINAL
+        assert receipts == {(1, 1, 1), (2, 1, 1)}
 
 
 @pytest.mark.parametrize(
@@ -515,7 +549,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         if cut == "undispatched":
             with (tmp_path / "wairu.toml").open("a") as config:
-                config.write("\n[wairu.subagents]\nnested_worker_guidance=false\n")
+                config.write("\n[wairu.subagents]\nnested_worker_guidance=false\nnested_findings=false\n")
         command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml")]
 
         def cli(*args):
@@ -898,7 +932,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 config = tmp_path / "wairu.toml"
                 profile = config.read_text().replace("[wairu.protocol]\n",
                                                      "[wairu.protocol]\nrequired_read_page_defaults=false\n")
-                config.write_text(profile + '\n[wairu.subagents]\nnested_worker_guidance=false\nnested_read_policy="off"\n')
+                config.write_text(profile + '\n[wairu.subagents]\nnested_worker_guidance=false\nnested_read_policy="off"\n'
+                                  'nested_findings=false\nnested_findings_repair_excerpt_bytes=0\n')
             with Peer([*command[:3], *launch, "--resume-turn", turn["id"]],
                       env, workspace, 35, tmp_path / "declined.log") as peer:
                 peer.terminal(b"swarm_pending")
@@ -968,11 +1003,14 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         child = cli("swarm", "status", nested["id"])
         settled = inspect_swarm_timeline(journal, str(workspace), nested["id"])
         assert report["parent"] == settled["parent"]
-        assert child["members"][0]["result"]["summary"] == "Leaf confirmed original sample."
+        assert child["members"][0]["result"]["summary"] == (
+            script.checked_summary if script.checked else "Leaf confirmed original sample."
+        )
         if script.checked:
             [admitted] = child["members"][0]["required_reads"]
             assert {key: admitted[key] for key in ("path", "start", "end")} == script.required[0][0]
             assert child["members"][0]["result"]["read_evidence"]["verified"]
+            assert child["members"][0]["result"]["finding_evidence"]["findings"][0]["value"] == ORIGINAL
             [confirmed] = read_receipts(journal, str(workspace), nested["id"])
             assert (confirmed["first"], confirmed["last"]) == (1, 1)
         if cut == "sealed":

@@ -96,6 +96,46 @@ def member_finding_policy(manifest, member):
     return policies[member - 1] if policies is not None else None
 
 
+def nested_finding_schema(max_members):
+    from wairu.sessions.swarm_evidence import MAX_RANGES
+
+    text = {"type": "string", "minLength": 1, "maxLength": MAX_QUOTE}
+    return {
+        "type": "array", "minItems": 1, "maxItems": max_members,
+        "description": "One list of checks per item, in item order. Use [] for an item with no checks. "
+                       "Requires member_required_reads. Use citation_literal to extract a known literal from a quote. "
+                       "Without a literal, Wairu verifies the quote and labels the claim advisory.",
+        "items": {
+            "type": "array", "maxItems": MAX_FINDINGS,
+            "items": {
+                "type": "object", "additionalProperties": False, "required": ["id", "question", "ranges"],
+                "properties": {
+                    "id": {"type": "string", "pattern": "^" + _CHECK_ID.pattern + "$"},
+                    "question": text,
+                    "ranges": {"type": "array", "minItems": 1, "maxItems": MAX_RANGES, "uniqueItems": True,
+                               "items": {"type": "integer", "minimum": 1, "maximum": MAX_RANGES},
+                               "description": "One-based indices into this item's required source ranges."},
+                    "literal": text,
+                    "citation_literal": text,
+                },
+            },
+        },
+    }
+
+
+def bind_nested_findings(value, reads, policy):
+    """Compile only caller checks and fill execution options from the original grant."""
+    if policy is None:
+        raise ValueError("The recorded root did not enable nested finding checks")
+    if (not isinstance(value, list) or any(not isinstance(checks, list) for checks in value)
+            or any(isinstance(check, dict) and "expected_value" in check for checks in value for check in checks)):
+        raise ValueError("Use one list of quote or literal checks per nested reviewer")
+    return validate_member_findings(
+        [{**policy, "checks": checks, "expand_literal_citations": True} if checks else None for checks in value],
+        reads, admitted=True,
+    )
+
+
 def _dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 

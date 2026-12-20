@@ -705,7 +705,7 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if body.keys() & {"model_comparison", "member_required_findings", "required_edit_path_progress",
+        if body.keys() & {"model_comparison", "required_edit_path_progress",
                           "worker_generation_budget", "opening_sources", "required_evidence_retry_turns",
                           "required_evidence_retry_findings_only"}:
             raise ValueError("This checked roster requires an operator swarm admission")
@@ -730,6 +730,11 @@ def operator_admission(body, workspace):
             validate_foreground_reads(body.get("member_required_reads"), len(body["items"]), admitted=True)
         elif "member_required_reads" in body:
             raise ValueError("Required reads need an operator submission or a recorded review grant")
+        if "member_required_findings" in body:
+            if (not nested or "nested_findings_policy" not in body or "foreground_required_reads" in body
+                    or not body.get("worker_transport")):
+                raise ValueError("Required findings need an operator submission or a recorded nested review grant")
+            validate_member_findings(body["member_required_findings"], body.get("member_required_reads"), admitted=True)
         if "foreground_required_edits" in body:
             member_worktrees(body)
         elif body.keys() & {"required_edit_baselines", "required_edit_guidance",

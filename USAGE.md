@@ -2394,6 +2394,31 @@ allow the field by default. Set `nested_read_policy = "off"` under
 `[wairu.subagents]` to remove it from new grants, or set it to
 `"required"` to enforce ranges by default.
 
+Ask the lead to include `member_required_findings` when a child must
+return an exact quotation. Use one list per child in item order and an
+empty list for a child that only needs source coverage. Each check
+names one or more of that child's required ranges by one-based index.
+For the example above, add this field to `delegate_review`:
+
+```json
+{
+  "member_required_findings": [[{
+    "id": "release-limit",
+    "question": "Quote the release-limit definition.",
+    "ranges": [1]
+  }]]
+}
+```
+
+The lead receives verified quotations and a diagnostic for each failed
+check. Free-form claims alongside a quotation are advisory. If the
+assignment already identifies a literal, set `citation_literal` to
+extract it from the verified quote, or set `literal` to require the
+worker to submit it as a value. `wairu swarm status CHILD_BATCH` retains
+the full check evidence. Set `[wairu.subagents].nested_findings` to
+`false` to disable this field on new grants. The opening read and the
+repair and synthesis excerpt limits are also configurable there.
+
 For checked workspace reviews, the numbered reader fills a missing
 `limit` from the assigned range that covers the requested offset. If
 the worker also omits `offset`, it starts at the earliest assigned

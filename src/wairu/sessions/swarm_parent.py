@@ -20,6 +20,7 @@ from wairu.sessions.swarm_nested import (
     NESTED_WORKER_GUIDANCE_VERSION,
     nested_parent_start,
     validate_nested_depth,
+    validate_nested_findings_policy,
     validate_nested_limit,
     validate_nested_read_policy,
 )
@@ -142,7 +143,7 @@ def validate_swarm_scope(scope, session):
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
-                "nested_worker_system", "nested_read_policy",
+                "nested_worker_system", "nested_read_policy", "nested_findings_policy",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
                 "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
@@ -242,6 +243,8 @@ def validate_swarm_scope(scope, session):
         validate_nested_read_policy(scope["nested_read_policy"])
         if "nested_reviewers" not in scope:
             raise ValueError("A nested read policy requires a nested review grant")
+    if "nested_findings_policy" in scope:
+        validate_nested_findings_policy(scope["nested_findings_policy"], scope.get("nested_read_policy"))
     if "nested_depth" in scope:
         validate_nested_depth(scope["nested_depth"])
         if "nested_reviewers" not in scope:
@@ -689,7 +692,9 @@ def _require_scope_manifest(scope, receipt, effect, opened):
         admitted_compaction = {key: value for key, value in admitted_compaction.items() if key != "context_reserves"}
     if admitted_compaction != granted_compaction:
         raise ValueError("Worker compaction differs from the recorded parent grant")
-    if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth", "nested_read_policy")):
+    if any(opened.get(field) != scope.get(field) for field in (
+        "nested_reviewers", "nested_depth", "nested_read_policy", "nested_findings_policy",
+    )):
         raise ValueError("Nested capacity, depth or read policy differs from the recorded parent grant")
     if "nested_worker_system" in scope:
         system = scope["nested_worker_system"]

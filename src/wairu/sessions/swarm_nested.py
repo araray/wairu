@@ -8,6 +8,14 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_findings import (
+    COMPACT_FINDING_PROMPT_VERSION,
+    MAX_EXCERPT_BYTES,
+    bind_nested_findings,
+    finding_summary,
+    member_finding_policy,
+    validate_member_findings,
+)
 from wairu.sessions.swarm_routes import read_member_route
 
 TOOL = "delegate_review"
@@ -23,6 +31,56 @@ def validate_nested_read_policy(policy):
     if not isinstance(policy, str) or policy not in {"off", "optional", "required"}:
         raise ValueError("Use off, optional or required for the nested Swarm read policy")
     return policy
+
+
+def validate_nested_findings_policy(policy, read_policy):
+    if (read_policy not in {"optional", "required"} or not isinstance(policy, dict)
+            or policy.keys() != {"prompt_version", "require_opening_read", "correction_excerpt_bytes",
+                                 "synthesis_excerpt_bytes"}
+            or type(policy["prompt_version"]) is not int or policy["prompt_version"] != COMPACT_FINDING_PROMPT_VERSION
+            or type(policy["require_opening_read"]) is not bool
+            or any(type(policy[key]) is not int or not 0 <= policy[key] <= MAX_EXCERPT_BYTES
+                   for key in ("correction_excerpt_bytes", "synthesis_excerpt_bytes"))):
+        raise ValueError("Nested findings need source ranges, a supported prompt and bounded excerpt settings")
+    return policy
+
+
+def nested_findings_from_config(settings, read_policy, protocol):
+    from wairu.sessions.findings_source_guidance import DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES
+    from wairu.sessions.turn_findings import DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES
+
+    enabled = settings.get("nested_findings", True)
+    if type(enabled) is not bool:
+        raise ValueError("wairu.subagents.nested_findings must be a boolean")
+    if not enabled or read_policy not in {"optional", "required"}:
+        return None
+    return validate_nested_findings_policy({
+        "prompt_version": COMPACT_FINDING_PROMPT_VERSION,
+        "require_opening_read": settings.get("nested_findings_opening_read", protocol.get("required_read_tool_opening", True)),
+        "correction_excerpt_bytes": settings.get("nested_findings_repair_excerpt_bytes", DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES),
+        "synthesis_excerpt_bytes": settings.get("nested_findings_synthesis_excerpt_bytes", DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES),
+    }, read_policy)
+
+
+def nested_review_feedback(result, checks):
+    """Expose verified child findings and check statuses to the delegating model."""
+    if not checks or "members" not in result:
+        return result
+    from wairu.sessions.swarm_evidence import MISSING_FOREGROUND_READS
+
+    members = []
+    for member in result["members"]:
+        ordinal = member["ordinal"]
+        if checks[ordinal - 1]:
+            member = dict(member)
+            member.pop("transcript", None)
+            if report := member.pop("finding_evidence", None):
+                member["summary"] = finding_summary(report)
+                member["finding_evidence"] = {"findings": [row for row in report["findings"] if "issue" not in row]}
+            elif member.get("summary") != MISSING_FOREGROUND_READS:
+                member["summary"] = "Required findings were not verified."
+        members.append(member)
+    return {**result, "members": members}
 
 
 def validate_nested_limit(value):
@@ -67,6 +125,18 @@ def nested_binding(opened):
         inherited["nested_read_policy"] = validate_nested_read_policy(opened["nested_read_policy"])
     if "root_batch" in effect and "member_required_reads" in opened:
         inherited["member_required_reads"] = opened["member_required_reads"]
+    if "nested_findings_policy" in opened:
+        if not grant and "root_batch" not in effect:
+            raise ValueError("A nested findings policy requires a nested review grant")
+        inherited["nested_findings_policy"] = validate_nested_findings_policy(
+            opened["nested_findings_policy"], inherited.get("nested_read_policy"),
+        )
+    if "root_batch" in effect and "member_required_findings" in opened:
+        if "nested_findings_policy" not in inherited:
+            raise ValueError("Nested findings require the root findings policy")
+        inherited["member_required_findings"] = validate_member_findings(
+            opened["member_required_findings"], inherited.get("member_required_reads"), admitted=True,
+        )
     if "nested_worker_system" in opened:
         system = opened["nested_worker_system"]
         if not grant or "root_batch" in effect or not isinstance(system, str) or not system.strip():
@@ -168,6 +238,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
     inherited_group = root_manifest.get("nested_peer_group")
     inherited_wakes = root_manifest.get("nested_peer_wakes")
     read_policy = root_manifest.get("nested_read_policy")
+    findings_policy = root_manifest.get("nested_findings_policy")
     if ({"nested_compaction", "nested_peers", "nested_peer_group", "nested_read_policy"} & root_manifest.keys()
             and nested_binding(root_manifest) != root_manifest.get("nested_binding")):
         raise ValueError("The root's nested review binding changed")
@@ -193,6 +264,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
             or manifest.get("nested_peer_group") != inherited_group
             or manifest.get("nested_peer_wakes") != inherited_wakes
             or manifest.get("nested_read_policy") != read_policy
+            or manifest.get("nested_findings_policy") != findings_policy
             or manifest.get("worker_compaction") != (root_manifest.get("worker_compaction") if inherited_compaction else None)
         ):
             raise ValueError("Nested review has no matching immediate parent")
@@ -231,7 +303,9 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         nested_peer_group=inherited_group,
         nested_peer_wakes=inherited_wakes,
         nested_read_policy=read_policy,
+        nested_findings_policy=findings_policy,
         required_reads=tuple(requirements[member - 1]) if requirements else (),
+        finding_policy=member_finding_policy(manifest, member),
         task_board=manifest.get("task_board"),
     )
     if source.turn_id(iteration) != effect["turn"]:
@@ -331,6 +405,10 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
                 raise ValueError("Nested required reads differ from the recorded assignment")
         elif source.nested_read_policy == "required" or "member_required_reads" in opened:
             raise ValueError("Nested reviewers need the source ranges from the recorded assignment")
+        findings = (bind_nested_findings(args["member_required_findings"], opened.get("member_required_reads"),
+                                         source.nested_findings_policy) if "member_required_findings" in args else None)
+        if opened.get("member_required_findings") != findings:
+            raise ValueError("Nested finding checks differ from the recorded assignment")
         peers = peer_grant(range(1, len(items) + 1)) if source.nested_peers and len(items) > 1 else None
         if (
             any(opened.get(key) != args[key] for key in ("description", "prompt_template", "items"))
@@ -346,6 +424,7 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             or opened.get("nested_peer_group") != source.nested_peer_group
             or opened.get("nested_peer_wakes") != source.nested_peer_wakes
             or opened.get("nested_read_policy") != source.nested_read_policy
+            or opened.get("nested_findings_policy") != source.nested_findings_policy
             or opened.get("peer_group") != source.nested_peer_group
             or opened.get("peer_messages") != peers
             or any(name in opened for name in (
