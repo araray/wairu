@@ -274,6 +274,11 @@ class NestedScript:
                 assert "CANNOT delegate" not in self.lead_system
             elif self.cut == "undispatched":
                 assert "CANNOT delegate" in self.lead_system
+            if self.cut == "missing-source":
+                return "child", "delegate_review", {
+                    "description": "Compare separate source reviews", "prompt_template": "Inspect {{item}}",
+                    "items": ["leaf", "verified sibling"], "member_required_reads": self.required * 2,
+                }
             return "child", "delegate_review", {
                 "description": "Confirm file sample", "prompt_template": "Inspect {{item}}",
                 "items": ["branch 1" if self.depth > 1 else "leaf"],
@@ -299,7 +304,11 @@ class NestedScript:
                 return "nested-peer", "send_peer_message", {"member": 1, "generation": 1, "text": PEER_NOTE}
 
             return send_observation
-        if query.split("\n\nRequired evidence.", 1)[0].endswith("Inspect leaf"):
+        assignment = query.split("\n\nRequired evidence.", 1)[0]
+        if assignment.endswith("Inspect verified sibling"):
+            assert self.cut == "missing-source" and "sample.txt:1-1" in query
+            return "read-leaf", "read_file_lines", {"path": "sample.txt", "offset": 1, "limit": 1}
+        if assignment.endswith("Inspect leaf"):
             self.child_sends += 1
             assert "read_file_lines" in tools and not {"delegate_review", "agent_swarm", "run_command"} & tools
             assert messages[0]["content"] == self.lead_system
@@ -391,11 +400,12 @@ class NestedScript:
         if last["tool_call_id"] == "child":
             result = json.loads(last["content"])
             if self.cut == "missing-source":
-                [member] = result["members"]
+                member, sibling = result["members"]
                 assert not result["ok"] and not member["ok"]
                 assert member["summary"] == "Required source lines were not verified."
                 assert member["error"] == "required_read_evidence_missing"
                 assert "unsupported claim" not in last["content"]
+                assert sibling["ok"] and sibling["summary"] == "Leaf confirmed original sample."
                 return "The leaf did not verify its source. GOAL_COMPLETE"
             if self.cut == "race":
                 if result["ok"]:
@@ -443,7 +453,7 @@ def test_nested_review_withholds_a_claim_without_its_required_read(tmp_path, mon
         with Peer(launch, env, workspace, 65, tmp_path / "terminal.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send((f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
-                       "--nested-reviewers 1 --require-nested-reads\r").encode())
+                       "--nested-reviewers 2 --require-nested-reads\r").encode())
             peer.terminal(b"Nested review assignments require numbered source ranges", b"Local swarm on.")
             peer.send(START.encode() + b"\r")
             peer.terminal(b"/allow 1")
@@ -452,15 +462,16 @@ def test_nested_review_withholds_a_claim_without_its_required_read(tmp_path, mon
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-    assert script.child_sends == 1 and not script.failures
+    assert script.child_sends == 2 and not script.failures
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
     [child, _root] = journal.streams(str(workspace), "swarm")
     roster = read_swarm(journal, str(workspace), child["id"])
-    [worker] = roster["members"]
+    worker, sibling = roster["members"]
     assert worker["required_reads"][0]["path"] == "sample.txt"
     result = worker["result"]
     assert not result["ok"] and not result["read_evidence"]["verified"]
     assert result["summary"] == "Required source lines were not verified."
+    assert sibling["result"]["ok"] and sibling["result"]["read_evidence"]["verified"]
 
 
 @pytest.mark.parametrize(
