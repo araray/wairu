@@ -175,8 +175,10 @@ native_context_receipts = true
 max_phase_input_tokens = 0
 # Bounded prompt history for sealed foreground Swarm reports. Defaults to 16384 in checked Swarms and 0 otherwise.
 # swarm_report_context_bytes = 16384
-# Maximum encoded page size for read_swarm_report, within the report context allowance.
+# Maximum encoded page size for read_swarm_report.
 # swarm_report_page_bytes = 1800
+# Encoded bytes of earlier Swarm report pages to retain beyond the ordinary decision history.
+# swarm_report_carry_bytes = 8192
 
 # Streaming cognitive loop for `wairu fly --engine darwin`: live
 # perceive → plan → act phase updates per iteration. The darwin engine is

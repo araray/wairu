@@ -371,7 +371,12 @@ async def run_headless_darwin_turn(
         from wairu.sessions.darwin_questions import DARWIN_QUESTION_POLICY, DarwinQuestions
         from wairu.sessions.darwin_stream import darwin_tool_metadata
         from wairu.sessions.darwin_source_guidance import workspace_read_resolver
-        from wairu.sessions.darwin_swarm_reports import READ_SWARM_REPORT, DarwinSwarmReports, swarm_report_context_limit
+        from wairu.sessions.darwin_swarm_reports import (
+            READ_SWARM_REPORT,
+            SWARM_REPORT_CARRY,
+            DarwinSwarmReports,
+            swarm_report_context_limit,
+        )
         from wairu.sessions.journal import contract_digest
         from wairu.sessions.tool_dispatch import tool_argument_schema
         from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
@@ -415,6 +420,7 @@ async def run_headless_darwin_turn(
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
            **({"swarm_result_observation_bytes": swarm_result_bytes} if swarm_result_bytes else {}),
            **({"swarm_report_context_bytes": report_context_bytes} if report_context_bytes else {}),
+           **({SWARM_REPORT_CARRY: darwin_config[SWARM_REPORT_CARRY]} if SWARM_REPORT_CARRY in darwin_config else {}),
            **({"retire_stale_tool_sources": True} if darwin_config.get("retire_stale_tool_sources") is True else {}),
            **({"retire_whole_file_sources": True} if darwin_config.get("retire_whole_file_sources") is True else {}),
            **({"live_source_limits": darwin_config["live_source_limits"]} if "live_source_limits" in darwin_config else {}),
@@ -1093,6 +1099,7 @@ async def run_headless_darwin_turn(
                 **({FOCUSED_DECLINE: pending_decline} if pending_decline is not None else {}),
                 **({FOCUSED_CORRECTION: pending_correction} if pending_correction is not None and not state.is_finished else {}),
                 **(source_history.observe(state) if source_history is not None else {}),
+                **(swarm_reports.observe(state) if swarm_reports is not None else {}),
                 **({"answer_truncated": usage.answer_truncated} if final_ready and response_contract else {}),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
                 **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),

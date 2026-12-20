@@ -116,6 +116,7 @@ _DARWIN_NAMED_EDIT_SCHEMA_OFFSET = 268435456
 _DARWIN_NAMED_EDIT_CORRECT_OFFSET = 536870912
 _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET = 1073741824
 _DARWIN_SWARM_REPORT_CONTEXT_OFFSET = 2147483648
+_DARWIN_SWARM_REPORT_CARRY_OFFSET = 4294967296
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -134,6 +135,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_NAMED_EDIT_REPAIR_OFFSET | _DARWIN_NAMED_EDIT_FOCUS_OFFSET | _DARWIN_NAMED_EDIT_DECLINE_OFFSET
     | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
     | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET | _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
+    | _DARWIN_SWARM_REPORT_CARRY_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -492,7 +494,9 @@ class DarwinRecording:
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
             from wairu.sessions.darwin_swarm_reports import (
+                SWARM_REPORT_CARRY,
                 SWARM_REPORT_PAGE_BYTES,
+                swarm_report_carry_limit,
                 swarm_report_context_limit,
                 swarm_report_page_limit,
             )
@@ -502,6 +506,11 @@ class DarwinRecording:
                     or (report_context and not body.get("swarm_scope"))
                     or (SWARM_REPORT_PAGE_BYTES in config and not swarm_report_page_limit(config))):
                 raise ValueError("Invalid recorded Darwin Swarm report context policy.")
+            if (SWARM_REPORT_CARRY in config) != bool(body["version"] & _DARWIN_SWARM_REPORT_CARRY_OFFSET) or (
+                SWARM_REPORT_CARRY in config and not report_context
+            ):
+                raise ValueError("Invalid recorded Darwin Swarm page retention policy.")
+            swarm_report_carry_limit(config)
             prompt_pinned = HEADLESS_NATIVE_PROMPT in config
             if (prompt_pinned != bool(body["version"] & _DARWIN_HEADLESS_PROMPT_OFFSET)
                     or (prompt_pinned and (interactive or type(config[HEADLESS_NATIVE_PROMPT]) is not bool))):
@@ -735,6 +744,10 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_PAGE, validate_swarm_report_page
+
+                if SWARM_REPORT_PAGE in body:
+                    validate_swarm_report_page(body, self.opening["darwin_config"], self.extra.get("iteration", 0))
                 if FOCUSED_DECLINE in body:
                     self._validate_focused_decline(body)
                 if FOCUSED_CORRECTION in body:
@@ -1320,10 +1333,12 @@ class DarwinRecording:
             version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
         if "headless_tool_scope" in body:
             version += _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET
-        from wairu.sessions.darwin_swarm_reports import swarm_report_context_limit
+        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_CARRY, swarm_report_context_limit
 
         if swarm_report_context_limit(body.get("darwin_config", {})):
             version += _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
+        if SWARM_REPORT_CARRY in body.get("darwin_config", {}):
+            version += _DARWIN_SWARM_REPORT_CARRY_OFFSET
         if body.get("darwin_config", {}).get("headless_named_edit_progress") is True:
             version += _DARWIN_EDIT_PROGRESS_OFFSET
         if repair_evidence_limit(body.get("darwin_config", {})):
@@ -1729,6 +1744,7 @@ class DarwinRecording:
 
     def status(self):
         from wairu.sessions.darwin_dialogue import dialogue_metadata
+        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_CARRY, SWARM_REPORT_PAGE
 
         route = FlyDarwinRoute.from_extra(self.opening)
         effect = self.extra.get("darwin_effect")
@@ -1739,7 +1755,8 @@ class DarwinRecording:
         verifier_job = pending_verifier_job(self) or edit_job or self.extra.get(TERMINAL_VERIFIER_JOB) or checkpoint_job
         headless = self.writer.category == DARWIN_RECORDING
         worker_scope = self.opening.get("swarm_scope", {}) if headless else {}
-        stream_bytes = headless_stream_decision_limit(self.opening.get("darwin_config", {})) if headless else 0
+        config = self.opening.get("darwin_config", {})
+        stream_bytes = headless_stream_decision_limit(config) if headless else 0
         return {
             "turn_id": self.writer.id, "engine": "darwin",
             "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
@@ -1759,6 +1776,8 @@ class DarwinRecording:
             **({"headless_tool_scope": self.opening["headless_tool_scope"]} if "headless_tool_scope" in self.opening else {}),
             **({"swarm_readers": readers} if (readers := worker_scope.get("review_readers")) else {}),
             **({"swarm_require_reads": True} if worker_scope.get("require_reads") else {}),
+            **({SWARM_REPORT_CARRY: config[SWARM_REPORT_CARRY]} if SWARM_REPORT_CARRY in config else {}),
+            **({"last_swarm_report_page": page["address"]} if (page := self.extra.get(SWARM_REPORT_PAGE)) else {}),
             **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
                                    "guarded": worker_scope["guarded_streams"]}}
                if (worker := worker_scope.get("worker_default")) else {}),

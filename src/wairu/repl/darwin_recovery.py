@@ -487,9 +487,14 @@ async def start_recorded_darwin(
             council_scope = await asyncio.to_thread(admit_private_council_scope, session, source)
         swarm = getattr(session, "_swarm", None)
         swarm_scope = await asyncio.to_thread(swarm.admit_recorded_scope) if swarm is not None else None
-        from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_CONTEXT, SWARM_REPORT_PAGE_BYTES, admit_swarm_report_context
+        from wairu.sessions.darwin_swarm_reports import (
+            SWARM_REPORT_CARRY,
+            SWARM_REPORT_CONTEXT,
+            SWARM_REPORT_PAGE_BYTES,
+            admit_swarm_report_context,
+        )
 
-        for setting in (SWARM_REPORT_CONTEXT, SWARM_REPORT_PAGE_BYTES):
+        for setting in (SWARM_REPORT_CONTEXT, SWARM_REPORT_PAGE_BYTES, SWARM_REPORT_CARRY):
             if setting in cfg:
                 darwin_config[setting] = cfg[setting]
         admit_swarm_report_context(darwin_config, swarm_scope)

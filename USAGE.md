@@ -371,6 +371,10 @@ wairu --engine darwin --swarm --swarm-require-reads \
 Swarms. Set a positive limit to use the projection for an ordinary Swarm
 or zero to use the earlier history view. `swarm_report_page_bytes`
 controls the maximum encoded size of each saved report page.
+`swarm_report_carry_bytes` defaults to 8,192. It keeps exact reopened pages
+available after they leave ordinary decision history, including after
+resume. Set it to zero to use ordinary page history. `wairu turn show`
+lists the saved allowance and the last page address.
 
 #### Recover an interactive coding turn
 

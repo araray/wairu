@@ -6,6 +6,7 @@ import re
 import shlex
 import sys
 import uuid
+from ast import literal_eval
 from pathlib import Path
 from threading import Event
 
@@ -311,7 +312,8 @@ def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_pat
         if path := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = path
         profile.write_text(profile.read_text().replace(
-            "headless_max_iterations = 6", f"headless_max_iterations = 6\nswarm_report_context_bytes = {limit}",
+            "headless_max_iterations = 6", f"headless_max_iterations = 6\nswarm_report_context_bytes = {limit}\n"
+            f"swarm_report_page_bytes = {min(limit, 1800)}",
         ) + '\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n'
             f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(workspace))}]\n')
         result = invoke(workspace, env, profile, "--engine", "darwin", "--swarm", "--swarm-require-reads",
@@ -325,6 +327,119 @@ def test_darwin_projects_complete_swarm_reports_or_reads_exact_omissions(tmp_pat
         [batch] = journal.streams(str(workspace), "swarm")
         assert all(member["result"]["read_evidence"]["verified"]
                    for member in read_swarm(journal, str(workspace), batch["id"])["members"])
+
+
+def test_darwin_carries_read_swarm_pages_across_history_and_restart(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "source.txt").write_text("PINNED-LINE\n")
+    prompt = "Review the long source report and report both bookends."
+    start = "FIRST-REPORT-FACT"
+    end = "LAST-REPORT-FACT"
+    report = start + " " + "The reviewer documented the exact state. " * 53 + end
+    provider = Script()
+    offsets = []
+    carried = {}
+    decoder = json.JSONDecoder()
+
+    def respond(body):
+        nonlocal carried
+        messages = body["messages"]
+        history = "\n".join(str(message["content"]) for message in messages)
+        if prompt not in history:
+            if any(message["role"] == "tool" for message in messages):
+                assert "PINNED-LINE" in history
+                return report + " GOAL_COMPLETE"
+            return "lines", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+        if "strategic planning agent" in history:
+            return "1. Get the report. 2. Read the pages and report the beginning and end."
+        latest_page = latest_batch = None
+        for match in re.finditer(r'\{\s*"recent_iterations"\s*:', history):
+            summary, _ = decoder.raw_decode(history, match.start())
+            for row in summary["recent_iterations"]:
+                name = (row.get("action") or {}).get("name")
+                if existing := row.get("carried_swarm_report_pages"):
+                    carried = existing
+                if name not in {"agent_swarm", "read_swarm_report"}:
+                    continue
+                content = (row.get("tool_result") or {}).get("content", "")
+                try:
+                    data = json.loads(content)
+                except ValueError:
+                    data = literal_eval(content)
+                if name == "agent_swarm":
+                    latest_batch = data
+                elif "next_offset" in data:
+                    latest_page = data
+        if latest_page:
+            if latest_page["next_offset"] is None:
+                assert end in latest_page["summary"]
+                assert carried["omitted_page_count"] == 0
+                assert any(page["offset"] == 0 and page["summary"].startswith(start) for page in carried["pages"])
+                if "You are a reflective AI agent" in history:
+                    return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+                return f"Final Answer: {start} and {end}"
+            batch, offset = latest_page["batch_id"], latest_page["next_offset"]
+        elif latest_batch:
+            assert latest_batch["omitted_ordinals"] == [1]
+            batch, offset = latest_batch["batch_id"], 0
+        else:
+            return "swarm", "agent_swarm", {
+                "description": "Read the approved source", "items": ["source.txt"],
+                "prompt_template": "Review {{item}}.",
+                "member_required_reads": [[{"path": "source.txt", "start": 1, "end": 1}]],
+            }
+        offsets.append(offset)
+        return f"page-{offset}", "read_swarm_report", {"batch_id": batch, "generation": 1, "member": 1, "offset": offset}
+
+    provider.answer = respond
+    host = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_PAGE
+
+original = DarwinRecording.checkpoint
+saved = 0
+
+async def stop_after_four_pages(self, **kwargs):
+    global saved
+    await original(self, **kwargs)
+    if SWARM_REPORT_PAGE in kwargs["extra"]:
+        saved += 1
+        if saved == 4:
+            os._exit(74)
+
+DarwinRecording.checkpoint = stop_after_four_pages
+main()
+"""
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        profile.write_text(profile.read_text().replace(
+            "headless_max_iterations = 6", "headless_max_iterations = 11\n"
+            "swarm_report_context_bytes = 768\nswarm_report_page_bytes = 650\n"
+            "headless_resume_snapshot = {max_iterations = 2}\n",
+        ).replace("headless_max_model_attempts = 12", "headless_max_model_attempts = 20")
+            + '\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n')
+        args = ["--engine", "darwin", "--swarm", "--swarm-require-reads", "--tool-scope", "agent_swarm,read_swarm_report",
+                "-p", prompt, "--allowed-tools", "agent_swarm", "--output-format", "jsonl"]
+        status, expired, out, err = replacement.invoke(
+            sys.executable, ["-B", "-c", host, "--config", str(profile), *args], env, workspace, 110,
+        )
+        assert not expired and status == 74 and not provider.failures, (out, err, provider.failures)
+        assert len(offsets) == 4
+        opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+        result = invoke(workspace, env, profile, "--resume-turn", opened["turn_id"], "--output-format", "json", timeout=100)
+        assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
+        assert json.loads(result.stdout)["response"] == f"{start} and {end}"
+        assert offsets[0] == 0 and offsets == sorted(set(offsets)) and len(offsets) > 4
+        status = invoke(workspace, env, profile, "turn", "show", opened["turn_id"])
+        assert status.returncode == 0
+        turn = json.loads(status.stdout)
+        assert turn["swarm_report_carry_bytes"] == 8192
+        assert turn["last_swarm_report_page"]["offset"] == offsets[-1]
 
 
 @pytest.mark.parametrize("boundary", ["parent", "parent-tools", "partial", "retained", "seal", "stream-seal", "denied"])
