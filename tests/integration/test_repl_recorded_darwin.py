@@ -925,6 +925,8 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(workspace))
         budget = ledger.create(1_000_000, 256)
