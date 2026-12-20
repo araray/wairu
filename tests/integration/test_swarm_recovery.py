@@ -4,6 +4,7 @@ import asyncio
 import json
 import multiprocessing
 import os
+import shlex
 import signal
 import sys
 import time
@@ -21,6 +22,81 @@ from wairu.sessions.journal import CoordinatorBusy, JournalConflict, SessionJour
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm, swarm_parent_report
 from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
+
+
+def test_operator_resumes_a_saved_worker_and_grants_resend_only_to_its_sibling(tmp_path):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+
+    class Review(Script):
+        def answer(self, body):
+            return "Reviewed. GOAL_COMPLETE"
+
+    host = """
+import asyncio
+import json
+import os
+from pathlib import Path
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+save = RecordedWorkerTurn.add
+async def cut(self, kind, key, **body):
+    await save(self, kind, key, **body)
+    worker = self.worker
+    if kind == 'turn.closed' and worker.member == 2:
+        Path('saved-worker').touch()
+        await asyncio.Event().wait()
+    if kind == 'attempt.started' and worker.member == 3:
+        while True:
+            with worker.journal.transaction() as db:
+                completed = db.execute(
+                    "SELECT body FROM events WHERE stream=? AND kind='member.result'", (worker.batch,),
+                ).fetchall()
+            if Path('saved-worker').exists() and any(json.loads(row[0])['ordinal'] == 1 for row in completed):
+                os._exit(76)
+            await asyncio.sleep(.05)
+
+RecordedWorkerTurn.add = cut
+next_main()
+"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + "\n[wairu.subagents]\nmax_parallel=3\n")
+
+        def invoke(*args, program=None):
+            entry, prefix = (sys.executable, ["-B", "-c", program]) if program else (Path(sys.executable).with_name("wairu"), [])
+            code, expired, out, err = fixture.invoke(entry, [*prefix, *flags[:2], *args], env, workspace, 65)
+            assert not expired, (out, err, script.failures)
+            return code, out, err
+
+        code, out, err = invoke("swarm", "run", "--task", "Finished", "--task", "Saved reply",
+                                "--task", "Interrupted reply", "--model", f"deepseek:{fixture.MODEL}", program=host)
+        assert code == 76 and len(script.requests) == 2, (out, err, script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        selection = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "2", "--member", "3")
+        code, out, err = invoke(*selection, "--retry-unknown-member", "2")
+        assert code and len(script.requests) == 2, (out, err)
+        assert read_swarm(journal, str(workspace), batch["id"])["generation"] == 1
+        code, out, err = invoke("swarm", "recovery", batch["id"])
+        assert code == 0, err
+        [combined] = [choice for choice in json.loads(out)["choices"] if "retry_unknown_members" in choice]
+        assert combined["members"] == [2, 3] and combined["retry_unknown_members"] == [3]
+        code, out, err = invoke(*shlex.split(combined["command"])[1:])
+        assert code == 0 and len(script.requests) == 3 and not script.failures, (out, err, script.failures)
+        assert "Interrupted reply" in script.requests[-1]["body"]["messages"][-1]["content"]
+        report = json.loads(out)
+        assert report["state"] == "completed" and report["generation"] == 2
+        assert [member.get("generation", 1) for member in report["members"]] == [1, 2, 2]
+        [resume] = [row["body"] for row in journal.events(str(workspace), "swarm", batch["id"])
+                    if row["kind"] == "batch.resumed"]
+        assert resume["retry_unknown"] is False and resume["retry_unknown_members"] == [3]
 
 
 @pytest.mark.parametrize(("measurement", "boundary", "input_limit"), [

@@ -632,6 +632,10 @@ def resume_swarm(
     failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
     settle: bool = typer.Option(False, "--settle", help="Publish saved results without starting workers."),
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
+    retry_unknown_member: list[int] | None = typer.Option(
+        None, "--retry-unknown-member", min=1, max=128, metavar="POSITION",
+        help="Authorize a resend for this selected member only. Repeat for other approved members.",
+    ),
     retry_read_timeout: int | None = typer.Option(
         None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",
         help="Set the HTTP read timeout for one selected direct Lite worker resend.",
@@ -656,7 +660,9 @@ def resume_swarm(
         settle_operator_swarm,
         settle_saved_swarm,
     )
-    from wairu.sessions.swarm_retry import fresh_worker_selection, retry_candidate, select_retry_members
+    from wairu.sessions.swarm_retry import (
+        fresh_worker_selection, retry_candidate, select_retry_members, unknown_retry_selection,
+    )
     from wairu.sessions.swarm_index import reviewed_index
     from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, MemberRoute, operator_recovery_routes
     from wairu.sessions.swarm_view import select_worker_attempt
@@ -665,7 +671,7 @@ def resume_swarm(
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         batch = uuid.UUID(batch_id).hex
         if settle:
-            if any((member, failed, retry_unknown, retry_read_timeout, restart, restart_member,
+            if any((member, failed, retry_unknown, retry_unknown_member, retry_read_timeout, restart, restart_member,
                     key_from_dotenv, trace_dir, trace_http_bodies)):
                 raise ValueError("Use --settle without worker selections, retry options, credentials or tracing")
             report = asyncio.run(settle_saved_swarm(
@@ -681,6 +687,7 @@ def resume_swarm(
             raise ValueError(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
         if reviewed_at is not None and reviewed_at != roster["through_seq"]:
             raise ValueError("The reviewed roster has changed")
+        retry_members = unknown_retry_selection(member, retry_unknown, retry_unknown_member)
         if retry_read_timeout is not None and (
             not retry_unknown or len(member or ()) != 1 or failed or restart or restart_member
             or opening["operator_submission"].get("tower")
@@ -703,6 +710,8 @@ def resume_swarm(
                 raise ValueError("Recover Tower writers with the Tower command and its configured credentials.")
             if restart or restart_member:
                 raise ValueError("Tower writers recover the original checkout and worker history")
+            if retry_members:
+                raise ValueError("Recover Tower writers through their Tower retry command")
             tower = Tower(Worktrees(journal, Path(workspace)))
             _, report = asyncio.run(resume(
                 tower, batch, generation, member or None, retry_unknown, (ctx.obj or {}).get("config_path"),
@@ -727,7 +736,8 @@ def resume_swarm(
             raise ValueError("A fresh worker restart requires individual --member selections")
         fresh_members = fresh_worker_selection(member, restart, restart_member)
         recovering_preset = "worker_preset" in opening
-        selected = select_retry_members(roster, member or None, retry_unknown, fresh_members=fresh_members)
+        selected = select_retry_members(roster, member or None, retry_unknown,
+                                        fresh_members=fresh_members, retry_unknown_members=retry_members)
         ordinals = [row["ordinal"] for row in selected]
         routes = operator_recovery_routes(opening, selected)
         scoped_recovery = (
@@ -765,7 +775,8 @@ def resume_swarm(
                     blocked = {row["ordinal"] for row in deferred}
                     attempted = [ordinal for ordinal in ordinals if ordinal not in blocked]
             result = await swarm.resume(batch, generation=generation, members=attempted,
-                                        retry_unknown=retry_unknown, restart=restart, restart_members=restart_member,
+                                        retry_unknown=retry_unknown, retry_unknown_members=retry_unknown_member,
+                                        restart=restart, restart_members=restart_member,
                                         reviewed_at=roster["through_seq"], retry_read_timeout=retry_read_timeout,
                                         defer_changed_worktrees=not exact_selection)
             return result, attempted, deferred

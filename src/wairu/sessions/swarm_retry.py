@@ -95,6 +95,34 @@ def fresh_worker_selection(members, restart, restart_members) -> set[int]:
     return set(members or ()) if restart else set()
 
 
+def unknown_retry_selection(members, retry_unknown, retry_unknown_members) -> set[int]:
+    if retry_unknown_members is None:
+        return set()
+    if (retry_unknown or not isinstance(members, list) or not isinstance(retry_unknown_members, list)
+            or not retry_unknown_members or any(type(n) is not int or n < 1 for n in retry_unknown_members)
+            or len(set(retry_unknown_members)) != len(retry_unknown_members)
+            or any(n not in members for n in retry_unknown_members)):
+        raise ValueError("Use --retry-unknown-member once per matching --member without --retry-unknown.")
+    return set(retry_unknown_members)
+
+
+def validate_unknown_retry_members(body, opening):
+    if "retry_unknown_members" not in body:
+        return ()
+    operator = opening.get("operator_submission")
+    if (not operator or operator.get("tower") or opening.get("parent_effect")
+            or body.get("retry_unknown") is not False or "retry_read_timeout" in body):
+        raise ValueError("Per-member resend authority requires an ordinary operator swarm generation")
+    selected = unknown_retry_selection(body.get("ordinals"), False, body["retry_unknown_members"])
+    if sorted(selected) != body["retry_unknown_members"]:
+        raise ValueError("Invalid per-member retry authority in the saved swarm generation")
+    return body["retry_unknown_members"]
+
+
+def member_can_retry_unknown(admission, member):
+    return admission.get("retry_unknown") is True or member in admission.get("retry_unknown_members", ())
+
+
 def swarm_recovery_command(operation, batch, generation, cursor, members, fresh, retry_unknown):
     command = f"{operation} {batch} --generation {generation} --at {cursor}"
     command += "".join(f" --member {ordinal}" for ordinal in members)
@@ -222,14 +250,15 @@ def fresh_reader_reason(roster: dict, member: dict) -> str | None:
     return None
 
 
-def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
+def select_retry_members(roster, members, retry_unknown, *, fresh_members=(), retry_unknown_members=()):
     if any(member.get("retained_completion") for member in roster["members"]):
         raise ValueError("Use swarm recovery to settle the retained worker results before retrying")
     selected = [
         member for member in roster["members"]
         if (retry_candidate(member)
             or (member["ordinal"] in fresh_members and can_restart_rejected_reader(roster, member)))
-        and (retry_unknown or roster.get("worker_transport") or roster.get("worker_stream")
+        and (retry_unknown or member["ordinal"] in retry_unknown_members
+             or roster.get("worker_transport") or roster.get("worker_stream")
              or member.get("pending_buffered_reply") or not needs_replay_authority(member))
     ]
     if members is not None:
@@ -256,7 +285,8 @@ def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
     if not selected:
         raise ValueError("No eligible members to resume. Use swarm recovery to inspect the recorded outcomes.")
     if not retry_unknown and any(
-        row["ordinal"] in fresh_members and row.get("pending_buffered_reply") for row in selected
+        row["ordinal"] in fresh_members and row["ordinal"] not in retry_unknown_members
+        and row.get("pending_buffered_reply") for row in selected
     ):
         raise ValueError("Use --retry-unknown to restart a worker with an unconfirmed provider request.")
     return selected

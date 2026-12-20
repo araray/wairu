@@ -507,6 +507,18 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 fresh = ordinals if action == "restart" else []
                 choices.append({"action": action, "members": ordinals, "retry_unknown": unknown,
                                 "command": command_for(ordinals, fresh, unknown)})
+        if operation == "wairu swarm resume" and submission == "operator" and not parent_turn:
+            ready = [w["ordinal"] for w in workers if w["action"] == "resume" and not w["retry_unknown"]]
+            uncertain = [w["ordinal"] for w in workers if w["action"] == "resume" and w["retry_unknown"]]
+            if ready and uncertain:
+                ordinals = sorted(ready + uncertain)
+                choices.append({
+                    "action": "resume", "members": ordinals, "retry_unknown": True,
+                    "retry_unknown_members": uncertain,
+                    "command": command_for(ordinals, [], False) + "".join(
+                        f" --retry-unknown-member {ordinal}" for ordinal in uncertain
+                    ),
+                })
         for worker in workers:
             if worker.get("replay_changes") and worker["action"] == "restart":
                 members = [worker["ordinal"]]
@@ -617,6 +629,8 @@ def format_swarm_recovery(report: dict) -> str:
             lines.append("Replace <path> with a new managed worktree path for the checked revision.")
         elif choice["action"] == "withdraw":
             lines.append("Withdraw this unsent instruction only if you intend to discard it. Refresh recovery to follow up.")
+        elif allowed := choice.get("retry_unknown_members"):
+            lines.append("Authorize a possible resend and charge for members " + ", ".join(map(str, allowed)) + ".")
         elif pending_members.intersection(choice["members"]):
             lines.append("Authorize another provider request and possible charge." if choice["retry_unknown"]
                          else "Resume to check for the saved reply without authorizing another send.")

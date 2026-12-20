@@ -91,6 +91,7 @@ from wairu.sessions.swarm_retry import (
     require_saved_worker_replies,
     retry_candidate,
     select_retry_members,
+    unknown_retry_selection,
 )
 from wairu.sessions.swarm_roles import (
     WORKTREE_ROLE,
@@ -2797,6 +2798,7 @@ class LocalSwarm:
         batch: str,
         *,
         retry_unknown: bool = False,
+        retry_unknown_members: list[int] | None = None,
         retry_read_timeout: int | None = None,
         members: list[int] | None = None,
         generation: int | None = None,
@@ -2829,6 +2831,12 @@ class LocalSwarm:
             manifest = first[0]["body"]
             if manifest["session_id"] != receipt.parent:
                 raise ValueError("Attach to the original parent session before resuming the batch")
+            retry_members = unknown_retry_selection(members, retry_unknown, retry_unknown_members)
+            operator = manifest.get("operator_submission")
+            if retry_members and (not operator or operator.get("tower") or manifest.get("parent_effect")
+                                  or generation is None or retry_request or retry_read_timeout is not None
+                                  or defer_changed_worktrees):
+                raise ValueError("Per-member resend authority requires an explicit operator recovery selection")
             if "darwin_invocation" in (parent := manifest.get("parent_effect") or {}) and owner_recovery_effect != parent:
                 raise ValueError("Recover this Swarm through its recorded Darwin conversation.")
             if owner_recovery_effect is not None and (
@@ -2978,7 +2986,8 @@ class LocalSwarm:
                     if not (guarded or checkpoint) and any(row["state"] == "started" for row in selected):
                         raise ValueError("Inspect the interrupted worker before authorizing another retry")
                 else:
-                    selected = select_retry_members(roster, members, retry_unknown, fresh_members=fresh_members)
+                    selected = select_retry_members(roster, members, retry_unknown,
+                                                    fresh_members=fresh_members, retry_unknown_members=retry_members)
                 prior_stops = any(
                     "stop_requested_at" in m or m["state"] == "cancelled"
                     for m in roster["members"]
@@ -3021,7 +3030,7 @@ class LocalSwarm:
                         ordinals = [member["ordinal"] for member in selected]
                 if not (attached or retry_unknown):
                     await require_saved_worker_replies(
-                        self.dispatcher._llmcore, receipt, selected,
+                        self.dispatcher._llmcore, receipt, [m for m in selected if m["ordinal"] not in retry_members],
                         guarded_budget=budget_id if guarded and parent_effect is None and owner_recovery_effect is None else None,
                     )
                 pending = [
@@ -3152,6 +3161,7 @@ class LocalSwarm:
                         {
                             **selection,
                             "retry_unknown": retry_unknown,
+                            **({"retry_unknown_members": sorted(retry_members)} if retry_members else {}),
                             **({"retry_read_timeout": timeout_pin} if timeout_pin else {}),
                             "generation_deadline": deadline,
                             **({"member_timeout_seconds": manifest["member_timeout_seconds"]}
@@ -3253,6 +3263,7 @@ class LocalSwarm:
                     required_edit_focus_read_rounds=manifest.get("required_edit_focus_read_rounds"),
                     required_edit_path_progress=manifest.get("required_edit_path_progress", False),
                     retry_unknown=retry_unknown,
+                    retry_unknown_members=retry_members,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
                     guarded_steering=guarded_steering,
@@ -3587,6 +3598,7 @@ class LocalSwarm:
         nested_peer_group: str | None = None,
         nested_peer_wakes: int | None = None,
         retry_unknown: bool = False,
+        retry_unknown_members: set[int] | None = None,
         attached_retry: bool = False,
         recover_existing: bool = False,
         guarded_steering: bool = False,
@@ -3885,7 +3897,8 @@ class LocalSwarm:
                 RecordedWorker(
                     self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
                     receipt.generation, stream_origins[ordinal], budget_id, route,
-                    retry_unknown=retry_unknown, forked=prefix is not None, attached_retry=attached_retry,
+                    retry_unknown=retry_unknown or ordinal in (retry_unknown_members or ()),
+                    forked=prefix is not None, attached_retry=attached_retry,
                     steering=guarded_steering or (buffered_checkpoint and inboxes is not None),
                     peer_effects=guarded_peers, wake_inputs=guarded_wake,
                     task_board=task_board,

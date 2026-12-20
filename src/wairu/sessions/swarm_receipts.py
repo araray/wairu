@@ -97,6 +97,7 @@ from wairu.sessions.swarm_retry import (
     settled_context_stop,
     supersede_queued_retries,
     validate_owner_recovery,
+    validate_unknown_retry_members,
     worker_retry_timeout,
 )
 from wairu.sessions.swarm_roles import manifest_roles, public_role
@@ -259,6 +260,7 @@ class SwarmReceipts(JournalWriter):
                     if projection != owner_swarm_feedback(projection):
                         raise ValueError("The parent result exposes an owner-only Swarm.")
                 if kind == "batch.resumed":
+                    validate_unknown_retry_members(body, manifest)
                     worker_retry_timeout(body, manifest)
                     deferred_worktree_members(manifest, body)
                     if "owner_recovery" in body:
@@ -1604,6 +1606,7 @@ def read_swarm(
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
+            validate_unknown_retry_members(body, opened)
             worker_retry_timeout(body, opened)
             deferred_worktrees = deferred_worktree_members(opened, body, bindings=worktrees)
             last_resume = event

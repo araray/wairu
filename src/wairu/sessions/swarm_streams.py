@@ -76,7 +76,9 @@ from wairu.sessions.swarm_findings import (
     valid_finding_report,
 )
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
-from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, parent_retry_admission
+from wairu.sessions.swarm_retry import (
+    WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, member_can_retry_unknown, parent_retry_admission,
+)
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import (
@@ -260,6 +262,8 @@ class RecordedWorker:
             or (not publishing_saved_reply and time.time() >= admission["generation_deadline"])
         ):
             raise ValueError("This recorded worker no longer has the current generation")
+        if "retry_unknown_members" in admission and self.retry_unknown != member_can_retry_unknown(admission, self.member):
+            raise ValueError("The worker's resend authority differs from the recorded selection")
         if _stopped(db, self.batch, self.member, self.generation):
             raise StopBeforeDispatch
         started = db.execute(
@@ -2162,6 +2166,11 @@ class RecordedWorkerTurn(CodingReceipts):
         if recovered is None:
             if worker.attached_retry or workflow_member is not None:
                 raise JournalConflict("The original parent retry is unavailable")
+            admission = _scope(db, worker.workspace, worker.parent, worker.batch, require_steering=False)
+            if "retry_unknown_members" in admission:
+                earlier = attempt.get("worker_generation")
+                return (admission["generation"] == worker.generation and member_can_retry_unknown(admission, worker.member)
+                        and type(earlier) is int and earlier < worker.generation)
             return True
         admission, cutoff = recovered
         if (workflow_member is not None or "owner_recovery" in admission) and (
@@ -2213,7 +2222,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 return "attempt.undispatched_retry"
             if attempt["worker_generation"] < worker.generation and self._may_retry_unknown(db, attempt):
                 admission = _scope(db, worker.workspace, worker.parent, worker.batch, require_steering=False)
-                if (admission["generation"] == worker.generation and admission.get("retry_unknown") is True
+                if (admission["generation"] == worker.generation and member_can_retry_unknown(admission, worker.member)
                         and worker.member in admission.get("ordinals", ())):
                     return "attempt.owner_retry"
             return None

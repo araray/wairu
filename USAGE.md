@@ -3003,6 +3003,19 @@ New swarms with pinned routes check the selected workers' configured instances
 and destinations. A selected pool retains its original route offers. Older
 recordings may require the provider configuration that was active at launch.
 
+Use `--retry-unknown-member N` on a standalone batch to recover saved work
+alongside a worker whose request needs explicit resend permission. Select
+every worker with `--member`, then grant resend permission only to the
+positions you reviewed. `swarm recovery` shows the combined command when
+both kinds of pending work are present.
+
+```sh
+wairu swarm resume "$batch" --generation 1 --member 1 --member 12 --retry-unknown-member 12
+```
+
+Here worker 1 can recover its saved reply, and only worker 12 can resend its
+unconfirmed request. The admission is visible in `swarm timeline`.
+
 To give one settled operator reviewer a new assignment, copy its `agent_id`
 from the roster and run this from the same workspace.
 
