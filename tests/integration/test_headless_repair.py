@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import signal
 import sys
 from pathlib import Path
 from threading import Lock
@@ -306,7 +307,10 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         assert len(script.requests) == 6
 
 
-def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path):
+@pytest.mark.parametrize("after_restart", [False, pytest.param(
+    True, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"),
+)], ids=["uninterrupted", "restart-after-reads"])
+def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path, after_restart):
     from benchmarks import replacement as fixture
 
     workspace = tmp_path / "work"
@@ -383,7 +387,34 @@ def test_repeated_diagnostics_focus_on_the_exact_previous_edit(tmp_path):
         target.write_text("old  \n")
         assert len(script.requests) == 5
 
-        result = run([*base, "--max-tool-rounds", "5", "--output-format", "json"], 0)
+        if after_restart:
+            cut = """
+import os, signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+
+async def add(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if (kind == 'tool.result' and body['step'] == 0
+            and self.opened.get('headless_repair_focus') and len(self.results) == 2):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = add
+next_main()
+"""
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-c", cut, *flags[:2], *base, "--max-tool-rounds", "5", "--output-format", "jsonl"],
+                env, workspace, 60,
+            )
+            assert code == -signal.SIGKILL and not expired and not script.failures, (out, err, script.failures)
+            opened = next(row for line in out.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
+            assert len(script.requests) == 6 and target.read_text() == "old  \n"
+            result = run(["--resume-turn", opened["turn_id"], "--output-format", "json"], 0)
+            assert result["turn_id"] == opened["turn_id"]
+        else:
+            result = run([*base, "--max-tool-rounds", "5", "--output-format", "json"], 0)
         assert target.read_text() == "new\n" and (workspace / "other.txt").read_text() == "preserve this\n"
         assert result["required_check"]["status"] == "passed"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
