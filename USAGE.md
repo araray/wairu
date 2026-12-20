@@ -2394,6 +2394,14 @@ allow the field by default. Set `nested_read_policy = "off"` under
 `[wairu.subagents]` to remove it from new grants, or set it to
 `"required"` to enforce ranges by default.
 
+For checked workspace reviews, the numbered reader fills a missing
+`limit` from the assigned range that covers the requested offset. If
+the worker also omits `offset`, it starts at the earliest assigned
+range in that file. A worker can request a wider page explicitly with
+`limit`. The default is recorded when each worker turn opens. Set
+`[wairu.protocol].required_read_page_defaults` to `false` to use the
+ordinary paging defaults for new worker turns.
+
 If `[wairu.swarm_compaction]` is enabled when the parent turn is recorded,
 the approved tree inherits that exact compaction policy. In model mode every
 descendant uses the same pinned summary destination and summary budget. A
