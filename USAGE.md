@@ -3254,7 +3254,9 @@ Use `--retry-unknown-member N` on a standalone batch to recover saved work
 alongside a worker whose request needs explicit resend permission. Select
 every worker with `--member`, then grant resend permission only to the
 positions you reviewed. `swarm recovery` shows the combined command when
-both kinds of pending work are present.
+both kinds of pending work are present. If a selected worker's saved reply
+is unavailable, the resume error names the scoped resend flags and lists the
+selected workers that can resume on their own.
 
 ```sh
 wairu swarm resume "$batch" --generation 1 --member 1 --member 12 --retry-unknown-member 12
@@ -3593,6 +3595,8 @@ lists. Required readers must all be available. Suggested readers are optional.
 The host saves each worker's resulting tool list for retries and continuations.
 These specialists handle their own reads. Standard reviewers can still delegate
 when nested reviews are enabled.
+For an agent-initiated background review, the approval checks the role's
+required runes against the local readers and roots granted to that job.
 
 This role uses only Wairu's numbered line reader.
 

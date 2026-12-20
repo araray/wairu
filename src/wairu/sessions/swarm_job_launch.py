@@ -106,15 +106,16 @@ def _review_runtime(config):
         raise ValueError("The configured Grimoire review runtime could not be loaded") from exc
 
 
-def _pin_roles(config, manifest):
+def _pin_roles(config, manifest, reader_runes):
     from wairu.sessions.coordination_roles import pinned_role_selector
     from wairu.sessions.swarm_roles import checked_launch_roles
 
     runtime = _review_runtime(config)
     pins = {}
     for selector, bound in checked_launch_roles(runtime, manifest).items():
-        if bound.descriptor.required_runes:
-            raise ValueError(f"{bound.descriptor.id} requires reader runes unavailable in detached review jobs")
+        missing = sorted(set(bound.descriptor.required_runes) - reader_runes)
+        if missing:
+            raise ValueError(f"{bound.descriptor.id} requires ungranted reader runes: {', '.join(missing)}")
         pins[selector] = pinned_role_selector(bound)
     return pins
 
@@ -239,6 +240,7 @@ def _reader_grants(workspace, entries, config):
     settings = config.get("wairu", {})
     allowed = settings.get("subagents", {}).get("allow_tools")
     readers = {}
+    runes = {}
     for tool in entries:
         handler = getattr(tool, "handler", None)
         owner = getattr(handler, "__self__", None)
@@ -252,9 +254,10 @@ def _reader_grants(workspace, entries, config):
         roots = workspace_reader_roots({"allowed_dirs": owner.allowed_dirs}, Path(workspace))
         if roots:
             readers[tool.name] = roots
+            runes[tool.name] = f"wairu/plugins/{owner.name}/{tool.name}"
     if not readers:
         raise ValueError("This conversation has no local workspace readers for a background review")
-    return readers
+    return readers, runes
 
 
 def _configuration(path, *, expected=None):
@@ -280,7 +283,7 @@ def prepare_review_launch(turn, step, call, client, service, readers, jobs, *, c
     config = str(Path(config).resolve(strict=True)) if config else None
     effective, stamp = _configuration(config, expected=request["arguments"]["profile"] if request else None)
     budget = effective_review_budget(turn)
-    roots = _reader_grants(turn.workspace, readers, effective)
+    roots, runes = _reader_grants(turn.workspace, readers, effective)
     follow = None
     grants = _choices(manifest)
     if instructions := manifest.get("resume_agent_ids"):
@@ -308,7 +311,7 @@ def prepare_review_launch(turn, step, call, client, service, readers, jobs, *, c
             raise ValueError("The original background reviewer destination changed")
         sealed[grant] = route.record()
     selectors = _role_selectors(manifest)
-    role_pins = _pin_roles(effective, manifest) if selectors else {}
+    role_pins = _pin_roles(effective, manifest, {runes[name] for name in roots}) if selectors else {}
     return ReviewLaunch(
         turn.workspace, turn.id, step, recorded_job_id(turn.id, step, call["id"]),
         {"manifest": manifest, "reader_roots": roots,
@@ -379,7 +382,7 @@ async def run_approved_launch(journal, launch):
     default = fresh[0] if fresh else next(iter(pins))
     runtime = await asyncio.to_thread(_review_runtime, config)
     provider, model, _ = split_worker_route(default)
-    client = await _create_llmcore(prepared["config"], provider, model, grimoire_instance=runtime.grimoire)
+    client = await _create_llmcore(prepared["config"], provider, model, **runtime.llmcore_options())
     try:
         _, current_stamp = await asyncio.to_thread(_configuration, prepared["config"], expected=stamp)
         if current_stamp != stamp:

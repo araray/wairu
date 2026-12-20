@@ -234,7 +234,7 @@ async def _coordinate_operator(
     try:
         provider_scope = await asyncio.to_thread(worker_startup_providers, options.get("config_path"), routes)
         client = await _create_llmcore(
-            options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire,
+            options.get("config_path"), provider, model, **runtime.llmcore_options(),
             **({"startup_providers": provider_scope} if provider_scope else {}),
             **({"require_default_provider": False} if pool_startup or scoped_recovery else {}),
             **({"disable_warm_up": True} if disable_warm_up else {}),

@@ -5827,10 +5827,31 @@ def test_buffered_worker_declines_when_reserved_output_fills_the_context(tmp_pat
 @pytest.mark.parametrize("templated", [False, True], ids=["literal", "template"])
 def test_typed_individual_roles_preserve_distinct_grimoire_pins(tmp_path, templated):
     from benchmarks import replacement
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.swarm_roles import bind_worker
 
     recovery = "wairu/subagents/roles/recovery"
-    versions = {role: bind_worker(None, role).sha256 for role in (ROLE, recovery)}
+    overlay = {}
+    if templated:
+        pack = tmp_path / "reviewers"
+        spells = pack / "spells"
+        spells.mkdir(parents=True)
+        (pack / "grimoire.yaml").write_text("name: reviewers\nversion: 1.0.0\n")
+        (spells / "recovery.spell.md").write_text(
+            "---\nid: review/recovery\nname: Recovery\nversion: 1.0.0\n"
+            "requires_runes: [wairu/plugins/files/read_file_lines]\nattributes:\n  grimoire_role:\n"
+            "    schema: grimoire.role.v1\n    output: wairu.swarm.review.v2\n    effects: [read_fs]\n"
+            "---\n\n# SYSTEM\nFollow one interrupted operation.\n"
+        )
+        recovery = "review/recovery"
+        overlay = {"user_repo_path": str(pack)}
+        from wairu.sessions.swarm_job_launch import _pin_roles
+
+        with pytest.raises(ValueError, match="requires ungranted reader runes: wairu/plugins/files/read_file_lines"):
+            _pin_roles({"wairu": {"grimoire": overlay}}, {"items": ["Read"], "role": recovery},
+                       {"wairu/plugins/files/list_dir"})
+    runtime = build_grimoire_runtime(overlay)
+    versions = {role: bind_worker(runtime, role).sha256 for role in (ROLE, recovery)}
     items = {"behavior {{item}}": (ROLE, "Trace the changed behavior"),
              "interruption": (recovery, "Follow one interrupted operation")}
     tasks = {f"Check {item}": role for item, role in items.items()}
@@ -5845,13 +5866,18 @@ def test_typed_individual_roles_preserve_distinct_grimoire_pins(tmp_path, templa
             expected = tasks[user["content"].removeprefix("Task: ")][1]
             assert expected in system["content"]
             assert all(marker not in system["content"] for _, marker in tasks.values() if marker != expected)
+            if templated and expected == tasks["Check interruption"][1]:
+                assert {tool["function"]["name"] for tool in body["tools"]} == {"read_file_lines"}
             return f"Verified {user['content']}. GOAL_COMPLETE"
 
     workspace = tmp_path / "work"
     workspace.mkdir()
     entry = Path(sys.executable).with_name("wairu")
     with replacement.serve(script := Reviews()) as endpoint:
-        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if overlay:
+            with Path(flags[1]).open("a") as settings:
+                settings.write("\n[wairu.grimoire]\nuser_repo_path=" + json.dumps(overlay["user_repo_path"]) + "\n")
         command = ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--request-id", REQUEST_ID,
                    "--model", f"deepseek:{replacement.MODEL}"]
         if templated:

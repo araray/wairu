@@ -88,6 +88,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
     held, release, parent_seen_job = threading.Event(), threading.Event(), threading.Event()
     launches = []
     allowed = decision in {"allow", "allow-budget", "allow-overflow"}
+    specialist = "reviews/archive" if decision == "allow" else None
 
     class ReviewScript(Script):
         def answer(self, body):
@@ -154,6 +155,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 return "launch-reviews", "start_swarm_review", {
                     "description": "Review two fixtures", "items": ["fast.txt", "slow.txt"],
                     "prompt_template": "Inspect {{item}} independently.",
+                    **({"member_roles": [None, specialist]} if specialist else {}),
                 }
             if len(done := replacement.native_feedback(messages, "review-found")) == 2:
                 report = json.loads(done[1][1])
@@ -198,7 +200,11 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 return next_call
             assert allowed
             assert not any(parent_prompt in (message.get("content") or "") for message in messages)
-            assert names == {"list_dir", "read_file_lines"}
+            if specialist and ("slow.txt" in request or replacement.native_feedback(messages, "slow-archive")):
+                assert names == {"read_file_lines"}
+                assert "Check the exact archived source." in messages[0]["content"]
+            else:
+                assert names == {"list_dir", "read_file_lines"}
             if len(read := replacement.native_feedback(messages, "slow-archive")) == 2:
                 assert slow_source in read[1][1]
                 return slow_finding + " GOAL_COMPLETE"
@@ -226,7 +232,20 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
                    TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = tmp_path / "wairu.toml"
+        if specialist:
+            pack = tmp_path / "reviewers"
+            spells = pack / "spells"
+            spells.mkdir(parents=True)
+            (pack / "grimoire.yaml").write_text("name: reviewers\nversion: 1.0.0\n")
+            (spells / "archive.spell.md").write_text(
+                "---\nid: reviews/archive\nname: Archive reader\nversion: 1.0.0\n"
+                "requires_runes: [wairu/plugins/files/read_file_lines]\nattributes:\n  grimoire_role:\n"
+                "    schema: grimoire.role.v1\n    output: wairu.swarm.review.v2\n    effects: [read_fs]\n"
+                "---\n\n# SYSTEM\nCheck the exact archived source.\n"
+            )
         with profile.open("a") as settings:
+            if specialist:
+                settings.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n')
             if not default_profile:
                 settings.write('\n[wairu.plugins.jobs]\nenabled=true\n')
             settings.write('\n[wairu.subagents]\nallow_tools=["list_dir","read_file_lines"]\n')
@@ -281,6 +300,8 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert reviewed["budget"] == budget
                 assert reviewed["manifest"]["model"] == f"deepseek/{replacement.MODEL}"
                 assert reviewed["reader_roots"] == {name: [workspace] for name in ("list_dir", "read_file_lines")}
+                if specialist:
+                    assert reviewed["role_pins"][specialist].startswith(f"{specialist}@")
                 assert not jobs.list() and len(script.requests) == 1
                 if decision == "change-profile":
                     with profile.open("a") as settings:
