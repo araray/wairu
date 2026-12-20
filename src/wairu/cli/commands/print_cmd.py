@@ -511,8 +511,15 @@ def print_command(
     named_launch_route = None
     try:
         if repair_plan is not None:
-            named_launch_route = read_route_record(repair_plan["route"])
-            provider, model, qualified = named_launch_route.choice.provider, named_launch_route.choice.model, True
+            if repair_plan["route"] is not None:
+                named_launch_route = read_route_record(repair_plan["route"])
+                provider, model = named_launch_route.choice.provider, named_launch_route.choice.model
+            else:
+                from wairu.sessions.headless_repair import read_repair_destination
+
+                destination = read_repair_destination(repair_plan["headless_repair_destination"])
+                provider, model = destination.instance, destination.model
+            qualified = True
         elif route is None:
             provider, model, qualified = parse_launch_model(
                 config, provider, model, load_dotenv_file=key_from_dotenv is None,
@@ -1341,6 +1348,8 @@ def print_command(
                                  else receipts.opened.get("headless_repair_source"))
                 repair_progress = (repair_plan if repair_plan is not None
                                    else receipts.opened).get("headless_repair_progress")
+                repair_destination = (repair_plan if repair_plan is not None
+                                      else receipts.opened).get("headless_repair_destination")
                 binding_fields = {
                     "provider": None if pinned_pool else effective_provider,
                     "model": None if pinned_pool else effective_model,
@@ -1356,6 +1365,7 @@ def print_command(
                     **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                     **({"headless_repair_source": repair_source} if repair_source else {}),
                     **({"headless_repair_progress": repair_progress} if repair_progress else {}),
+                    **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
@@ -1505,6 +1515,7 @@ def print_command(
                         **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                         **({"headless_repair_source": repair_source} if repair_source else {}),
                         **({"headless_repair_progress": repair_progress} if repair_progress else {}),
+                        **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
                         headless_approval_policy={"permission_mode": binding_fields["permission_mode"],
                                                   "allowed_tools": binding_fields["allowed_tools"]},
@@ -1932,6 +1943,7 @@ async def _run_headless(
 
     try:
         bootstrap = receipts.opened.get("llmcore_bootstrap") if receipts is not None else None
+        repair_opening = direct_opening[0] if direct_opening else (receipts.opened if receipts else {})
         darwin_launch_defaults = {"provider": provider or None, "model": model or None}
         darwin_bootstrap = (
             darwin_recording.opening.get("llmcore_bootstrap") if darwin_recording is not None else None
@@ -1944,7 +1956,8 @@ async def _run_headless(
             **({"key_from_dotenv": key_from_dotenv, "saved_scope": saved_route.scope if saved_route else None}
                if key_from_dotenv is not None else {}),
             **({"validate_config": validate_config} if darwin_recording is not None else {}),
-            **({"disable_warm_up": True} if darwin_recording is not None or opening_preview else {}),
+            **({"disable_warm_up": True} if darwin_recording is not None or opening_preview
+               or repair_opening.get("headless_repair_source") else {}),
         )
     except ProviderStartupError as exc:
         if exc.requirement:
@@ -2008,6 +2021,10 @@ async def _run_headless(
         draft = direct_opening or deferred_opening
         preview_or_opening = draft[0] if draft else opening_preview
         scope = (preview_or_opening or {}).get("swarm_scope")
+        if repair_destination := repair_opening.get("headless_repair_destination"):
+            from wairu.sessions.headless_repair import require_repair_destination
+
+            require_repair_destination(llmcore, repair_destination)
         if scope and (scope.get("worktree_grants") or swarm_roles or scope.get("nested_reviewers")):
             journal = receipts.journal if receipts else default_journal()
             scope = await asyncio.to_thread(

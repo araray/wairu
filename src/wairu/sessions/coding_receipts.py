@@ -1139,7 +1139,7 @@ class CodingReceipts(JournalWriter):
                 if type(limit) is not int or limit < 2 or body.get("tool_limit_synthesis") not in TOOL_LIMIT_SYNTHESIS_POLICIES:
                     raise ValueError("A reserved check requires ordinary tool rounds and final synthesis")
             if "headless_repair_source" in body:
-                from wairu.sessions.headless_repair import valid_repair_source
+                from wairu.sessions.headless_repair import read_repair_destination, valid_repair_source
 
                 source = body["headless_repair_source"]
                 if (self.stream_category != "coding" or self.parent or body.get("parent_session")
@@ -1147,6 +1147,14 @@ class CodingReceipts(JournalWriter):
                         or version not in RESERVED_CHECK_TURN_VERSIONS or not valid_repair_source(source)
                         or source["turn_id"] == self.id):
                     raise ValueError("A headless repair needs a distinct sealed verifier source and a scoped direct route")
+                if "headless_repair_destination" in body:
+                    destination = read_repair_destination(body["headless_repair_destination"])
+                    if body["headless_route"].get("choice") != {
+                        "provider": destination.instance, "model": destination.model, "effort": None,
+                    }:
+                        raise ValueError("The repair route differs from its recorded buffered destination")
+            elif "headless_repair_destination" in body:
+                raise ValueError("A buffered repair destination requires a failed verifier source")
             if "headless_repair_progress" in body:
                 from wairu.sessions.repair_progress import valid_repair_progress
 

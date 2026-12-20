@@ -24,7 +24,7 @@ def _recorded_restoration(journal, workspace, turn_id):
         db.execute("BEGIN")
         turn = CodingReceipts(journal, str(workspace), UUID(turn_id).hex)
         turn.load_in(db)
-        source, _, envelope = _closed_failure(db, turn)
+        source, _, envelope, _ = _closed_failure(db, turn)
         _, _, _, reference = _task_ancestry(
             db, turn.workspace, source, turn.opened, envelope, progress_version=REPAIR_PROGRESS_VERSION,
         )
@@ -50,7 +50,8 @@ def _recorded_restoration(journal, workspace, turn_id):
                 raise ValueError("The stronger verifier is outside the repair ancestry.")
             ancestor = CodingReceipts(journal, str(workspace), link["turn_id"])
             ancestor.load_in(db)
-            if _closed_failure(db, ancestor)[0] != link or not _same_contract(turn.opened, ancestor.opened, ancestor.closed):
+            source_link, _, _, authority = _closed_failure(db, ancestor)
+            if source_link != link or not _same_contract(turn.opened, ancestor.opened, ancestor.closed, authority):
                 raise ValueError("The verifier or route changed in the repair ancestry.")
             turn = ancestor
     return source, reference, [item for batch in reversed(batches) for item in batch]

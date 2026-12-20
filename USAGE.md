@@ -15958,14 +15958,20 @@ wairu turn repair TURN_ID --output-format jsonl
 ```
 
 Use the same workspace and profile as the failed turn. Repair starts a
-new recorded Lite turn from a sealed, scoped direct turn with a failed
-or timed-out required verifier. It carries the original task, the verifier
-result and bounded, redacted diagnostics. Wairu checks the recorded
-route before sending the repair prompt. The new turn uses the original
-tool scope, approval policy and exact verifier. Individual approvals
-belong to their own turn. The opening identifies the source turn and
-verifier receipt. A normal `--resume-turn` reopens the new repair if it
-is interrupted.
+new recorded Lite turn from a completed standalone Lite turn with a
+settled failed or timed-out required verifier. An ordinary `--require-check`
+turn is eligible when it recorded the necessary tool and route evidence.
+The repair carries the original task, the verifier result and bounded,
+redacted diagnostics. Wairu uses the saved direct route or checks that
+the buffered replies all came from one recorded provider destination.
+It verifies the destination again before starting the repair.
+
+Wairu keeps the original tool scope when present. For an opening without
+an explicit scope, it keeps the local file tools and verifier available
+in the settled requests. The repair inherits the approval policy and
+exact verifier. Individual approvals belong to their own turn. The
+opening identifies the source turn and verifier receipt. A normal
+`--resume-turn` reopens the new repair if it is interrupted.
 
 Set `[wairu.protocol].repair_verify_after_edit = true` to run the exact
 required verifier after settled repair tool groups with verified
