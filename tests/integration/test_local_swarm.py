@@ -55,6 +55,29 @@ async def test_invalid_swarm_proposal_returns_missing_field_before_approval(tmp_
     assert not pending and not executed
 
 
+async def test_required_swarm_reads_allow_one_item_at_route_review(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    parent = ToolDispatcher(None, "parent")
+    plugin = SubagentsPlugin({})
+    await plugin.initialize()
+    plugin.configure_parent(dispatcher=parent)
+    swarm = LocalSwarm(parent, plugin)
+    repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite", _record_coding_turns=True))
+    await repl.handle("/swarm on --require-reads")
+    arguments = {"description": "Review one file", "items": ["source.txt"], "prompt_template": "Read {{item}}."}
+    with pytest.raises(ValueError, match="member_required_reads"):
+        swarm.review_proposal(arguments)
+    arguments["member_required_reads"] = [[{"path": "source.txt", "start": 1, "end": 1}]]
+    assert swarm.review_proposal(arguments) is None
+    assert swarm.review_worker_routes(arguments, None) is None
+    [definition] = swarm.get_tool_definitions()
+    assert "member_required_reads" in definition.parameters["required"]
+    await repl.handle("/swarm off")
+    await repl.handle("/swarm on")
+    [definition] = swarm.get_tool_definitions()
+    assert "member_required_reads" not in definition.parameters["properties"]
+
+
 class ReviewProvider:
     def __init__(self, slow=False):
         self.raw = {}

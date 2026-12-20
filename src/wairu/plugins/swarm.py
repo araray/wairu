@@ -1320,6 +1320,7 @@ class LocalSwarm:
         items, _, requests = _review_inputs(
             arguments.get("description"), arguments.get("prompt_template"),
             arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
+            minimum=1 if self.require_reads else 2,
         )
         choices = self._fresh_model_choices(
             len(items), arguments.get("model", _OMITTED), arguments.get("member_models", _OMITTED),
