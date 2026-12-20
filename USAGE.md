@@ -15857,6 +15857,14 @@ and final verification. A resumed turn uses its recorded setting.
 `wairu turn usage ID --json` shows `check_checkpoint`, and JSONL records
 `check.checkpoint` when Wairu requests the early check.
 
+For a turn with named required edits, set `verify_when_required_edits_ready = true`
+under `[wairu.protocol]` to let Wairu choose the early step. The turn needs
+a selected verifier and a reserved final round. Wairu asks for the exact
+check once all the named edits match the approved file revisions on disk
+and there is still room to repair. It uses the existing approval policy
+and retains the final round for a recheck. `wairu turn usage ID --json`
+reports this early result under `required_edits_checkpoint`.
+
 Use `check_checkpoint_command` under `[wairu.protocol]` to run a separate
 smoke check at that checkpoint. For example, set it to
 `"python3 scripts/check_startup.py"` while keeping the full verifier selected
