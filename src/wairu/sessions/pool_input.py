@@ -5,12 +5,20 @@ from wairu.sessions.journal import contract_digest
 
 CAPPED_CODING_POOL_TURN_VERSION = 53
 DIRECT_INPUT_WINDOW_TURN_VERSION = 54
+VERIFIED_DRAFT_WORKER_TURN_VERSION = 60
 MODEL_WINDOW_INPUT_LIMIT = "model-window"
 
 
-def coding_opening_profile_version(opening):
+def coding_wire_profile_version(opening):
     version = opening.get("version")
     return opening.get("tool_schema_profile_version") if version in TOOL_SCHEMA_TURN_VERSIONS else version
+
+
+def coding_opening_profile_version(opening):
+    version = coding_wire_profile_version(opening)
+    if version == VERIFIED_DRAFT_WORKER_TURN_VERSION:
+        return opening.get("verified_draft_profile_version")
+    return version
 
 
 def coding_opening_version(opening):

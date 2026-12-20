@@ -38,7 +38,11 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_SCHEMA_FIELDS, member_tool_schema
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest, drain_write
-from wairu.sessions.pool_input import coding_opening_profile_version
+from wairu.sessions.pool_input import (
+    VERIFIED_DRAFT_WORKER_TURN_VERSION,
+    coding_opening_profile_version,
+    coding_wire_profile_version,
+)
 from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.signals import worker_escalation
 from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
@@ -81,6 +85,7 @@ from wairu.sessions.swarm_worktrees import (
     WORKTREE_TOOLS,
     WorkerCheckout,
     _valid_checkpoint,
+    required_edit_baseline,
     required_edit_members,
 )
 from wairu.sessions.tool_outcomes import (
@@ -549,6 +554,13 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("The worker opening has an invalid findings carry")
             version = guarded_worker_context_version(body)
             profile_version = coding_opening_profile_version(body)
+            if coding_wire_profile_version(body) == VERIFIED_DRAFT_WORKER_TURN_VERSION:
+                if (self.worker.engine is not None or self.worker.checkout is None or self.worker.draft_check is None
+                        or type(body.get("verified_draft_profile_version")) is not int
+                        or not _valid_checkpoint(body.get("verified_draft_baseline"))):
+                    raise ValueError("Verified draft completion requires an admitted Lite writer and check")
+            elif {"verified_draft_profile_version", "verified_draft_baseline"} & body.keys():
+                raise ValueError("Unsupported Lite verified draft completion policy")
             tool_schema = {key: body[key] for key in TOOL_SCHEMA_FIELDS & body.keys()}
             if self.worker.tool_schema is not None and tool_schema != self.worker.tool_schema:
                 raise ValueError("The recorded turn's tool schema budget differs from its Swarm")
@@ -877,6 +889,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def load_in(self, db, *, through=None):
         super().load_in(db, through=through)
+        self._check_verified_draft_baseline(db, self.opened)
         if self.closed is not None:
             self._check_verified_draft_completion(db, self.closed)
         if self.review_invalidation is None:
@@ -890,6 +903,20 @@ class RecordedWorkerTurn(CodingReceipts):
         review = json.loads(row["body"]).get("parent_effect", {}).get("review") if row else None
         if not review or self.review_invalidation != review["files"][self.worker.member - 1]:
             raise ValueError("The invalidated read differs from the original workflow approval")
+
+    def _check_verified_draft_baseline(self, db, opening):
+        if "verified_draft_baseline" not in opening:
+            return
+        row = db.execute(
+            """SELECT e.body FROM events e JOIN streams s ON s.id=e.stream
+            WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm'
+            AND e.seq=1 AND e.kind='batch.opened'""",
+            (self.worker.batch, self.workspace, self.parent),
+        ).fetchone()
+        if row is None or opening["verified_draft_baseline"] != required_edit_baseline(
+            json.loads(row["body"]), self.worker.member, self.worker.checkout.binding,
+        ):
+            raise ValueError("The Lite writer's verified draft baseline differs from the required edit admission")
 
     def _check_verified_draft_completion(self, db, body):
         if "verified_draft_completion" not in body:
@@ -1482,7 +1509,7 @@ class RecordedWorkerTurn(CodingReceipts):
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, repair_failed_draft_after_cutoff=True,
-                   repair_timed_out_draft=True,
+                   repair_timed_out_draft=True, complete_verified_lite_draft=False,
                    native_argument_repair_hint=True,
                    native_argument_nested_repair_hint=True,
                    native_argument_repair_scope="selected", retry_buffered_once=False,
@@ -1510,6 +1537,8 @@ class RecordedWorkerTurn(CodingReceipts):
             )
         if type(retry_checked_summary) is not bool:
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
+        if type(complete_verified_lite_draft) is not bool:
+            raise ValueError("wairu.protocol.complete_verified_lite_draft must be a boolean")
         if type(repair_failed_draft_after_cutoff) is not bool:
             raise ValueError("wairu.protocol.repair_failed_draft_after_cutoff must be a boolean")
         if type(repair_timed_out_draft) is not bool:
@@ -1587,6 +1616,12 @@ class RecordedWorkerTurn(CodingReceipts):
             version = GUARDED_WORKER_CAPPED_POOL_TURN_VERSION
         if not guarded_context:
             version = self._receipt_version()
+        checkout = self.worker.checkout
+        if (complete_verified_lite_draft and self.worker.engine is None and self.worker.draft_check is not None
+                and checkout is not None and checkout.edit_baseline is not None
+                and not self.worker.required_reads and self.worker.finding_policy is None):
+            context.update(verified_draft_profile_version=version, verified_draft_baseline=checkout.edit_baseline)
+            version = VERIFIED_DRAFT_WORKER_TURN_VERSION
         if self.worker.tool_schema:
             context.update(self.worker.tool_schema, tool_schema_profile_version=version)
             version = SWARM_TOOL_SCHEMA_TURN_VERSION
@@ -1783,8 +1818,9 @@ class RecordedWorkerTurn(CodingReceipts):
             self.worker.require_current(db)
             if before_insert is not None:
                 before_insert(db)
-            if kind == "turn.opened" and "finding_carry" in body:
-                if body["finding_carry"] != self._finding_carry_in(db):
+            if kind == "turn.opened":
+                self._check_verified_draft_baseline(db, body)
+                if "finding_carry" in body and body["finding_carry"] != self._finding_carry_in(db):
                     raise JournalConflict("The prior closed worker findings changed before correction")
             if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
                 attempt = self._budget_wait_attempt(body)

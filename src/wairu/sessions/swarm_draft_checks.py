@@ -11,7 +11,14 @@ from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, _is_contention, contract_digest
 from wairu.sessions.required_edits import native_edit_images
-from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION, worker_completion, worker_escalation
+from wairu.sessions.signals import (
+    GOAL_COMPLETE,
+    NEEDS_ESCALATION,
+    strip_think_blocks,
+    token_regex,
+    worker_completion,
+    worker_escalation,
+)
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
@@ -389,15 +396,28 @@ def checked_summary_pin(draft):
 def draft_completion_proof(turn, response, *, db=None, confirm_checkout=False):
     """Bind an unmarked worker report to the passing check of its admitted edit."""
     worker = turn.worker
-    if (not (worker.engine or {}).get("complete_verified_draft") or worker.draft_check is None
-            or worker.required_reads or worker.finding_policy is not None
+    if (worker.draft_check is None or worker.required_reads or worker.finding_policy is not None
             or not isinstance(response, str) or not response.strip()
             or worker_completion(response) is not None or worker_escalation(response) is not None):
+        return None
+    lite_baseline = turn.opened.get("verified_draft_baseline")
+    if worker.engine is None:
+        if lite_baseline is None:
+            return None
+        terminal = turn.steps.get(max(turn.steps, default=-1), {})
+        finish = terminal.get("stream_finish_reason") or terminal.get("buffered_finish_reason")
+        visible = strip_think_blocks(response)
+        if (finish != "stop" or terminal.get("calls") or terminal.get("text") != response
+                or not visible or token_regex(NEEDS_ESCALATION).search(visible)):
+            return None
+    elif not worker.engine.get("complete_verified_draft"):
         return None
     draft = checked_draft_for_summary(turn, db=db)
     if draft is None:
         return None
     checkpoint, check = draft["checkpoint"], draft["evidence"]
+    if checkpoint == lite_baseline:
+        return None
     if confirm_checkout:
         checkout = worker.checkout
         if checkout is None:

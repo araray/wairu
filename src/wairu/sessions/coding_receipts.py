@@ -237,8 +237,10 @@ from wairu.sessions.pool_input import (
     CAPPED_CODING_POOL_TURN_VERSION,
     DIRECT_INPUT_WINDOW_TURN_VERSION,
     MODEL_WINDOW_INPUT_LIMIT,
+    VERIFIED_DRAFT_WORKER_TURN_VERSION,
     coding_opening_profile_version,
     coding_opening_version,
+    coding_wire_profile_version,
     local_input_proof,
     valid_pool_input_limit,
 )
@@ -895,6 +897,9 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if (self.stream_category != "swarm-turn"
+                    and coding_wire_profile_version(body) == VERIFIED_DRAFT_WORKER_TURN_VERSION):
+                raise ValueError("Verified draft completion is a Swarm worker profile")
             if "numbered_read_guidance" in body:
                 from wairu.sessions.numbered_read_guidance import NUMBERED_READ_GUIDANCE_VERSIONS
 

@@ -999,8 +999,9 @@ main()
     assert [row["status"] for row in rejected] == (["required_edit_pending"] if correct else [])
 
 
+@pytest.mark.parametrize("engine", ["darwin", "lite"])
 @pytest.mark.parametrize("scenario", ["resume", "stale-draft", "blocker", "missing-path", "failed-check"])
-def test_darwin_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path, scenario):
+def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path, engine, scenario):
     from wairu.sessions.journal import SessionJournal
 
     entry = Path(sys.executable).with_name("wairu")
@@ -1037,9 +1038,10 @@ def test_darwin_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path,
                     "expected_revision": byte_revision(source),
                 }
             assert phase == 3 and not wire.get("tools")
+            prefix = "Final Answer: " if engine == "darwin" else ""
             if scenario == "blocker":
-                return "Final Answer: The edit passed the check.\n\nNEEDS_ESCALATION: The owner must resolve a remaining requirement."
-            return "Final Answer: " + report
+                return prefix + "The edit passed the check.\n\nNEEDS_ESCALATION: The owner must resolve a remaining requirement."
+            return prefix + report
 
     model = Writer()
     launcher = [sys.executable, "-B", "-c", """
@@ -1068,8 +1070,13 @@ main()
             "max_tool_attempts=2\nfinalize_on_tool_limit=true\ncontinue_after_limit=false\n"
             "max_draft_repair_turns=0\ncomplete_verified_draft=true\n"
         )
+        if engine == "lite":
+            config = config.replace('tool_loop="coding"', 'tool_loop="coding"\ncomplete_verified_lite_draft=true')
+        config += "\n[wairu.subagents]\nmax_tool_rounds_per_iteration=2\n"
+        if engine == "lite" and scenario == "resume":
+            config += 'tool_schema_budget=10000\ntool_schema_eager=["read_file_lines", "patch_file"]\n'
         if scenario in {"missing-path", "failed-check"}:
-            config += "\n[wairu.subagents]\nmax_iterations_per_child=1\n"
+            config += "max_iterations_per_child=1\n"
         config_file.write_text(config)
 
         def command(*args, expected=0):
@@ -1080,7 +1087,7 @@ main()
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt",
                              "--owns", "neighbour.txt", "--verifier-profile", str(check))
         launch = ["swarm", "run", "--task", "Update and verify the assigned state", "--worktree", f"1={assignment['assignment']}",
-                  "--member-engine", "1=darwin", "--model", f"deepseek:{fixture.MODEL}", "--require-edit", "1",
+                  "--member-engine", f"1={engine}", "--model", f"deepseek:{fixture.MODEL}", "--require-edit", "1",
                   "--require-edit-path", "1=assigned.txt", "--draft-check", "1=state-check"]
         if scenario == "missing-path":
             launch.extend(["--require-edit-path", "1=neighbour.txt"])
@@ -1089,7 +1096,8 @@ main()
             assert not expired and code == 76, (model.failures, out, err)
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
             [saved] = journal.streams(str(origin), "swarm")
-            config_file.write_text(config.replace("complete_verified_draft=true", "complete_verified_draft=false"))
+            setting = "complete_verified_lite_draft" if engine == "lite" else "complete_verified_draft"
+            config_file.write_text(config.replace(f"{setting}=true", f"{setting}=false"))
             if scenario == "stale-draft":
                 (checkout / "assigned.txt").write_text("state=external\n")
             result = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1",

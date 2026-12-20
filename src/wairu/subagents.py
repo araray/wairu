@@ -1462,6 +1462,7 @@ class SubagentRunner:
                                                if self._recorded_worker.engine is None else None),
                     **guarded_context,
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
+                    complete_verified_lite_draft=(protocol or {}).get("complete_verified_lite_draft", False),
                     repair_failed_draft_after_cutoff=(protocol or {}).get("repair_failed_draft_after_cutoff", True),
                     repair_timed_out_draft=(protocol or {}).get("repair_timed_out_draft", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),
@@ -1546,7 +1547,8 @@ class SubagentRunner:
                     self._cutoff.begin_local_close()
                 if (not complete and not (result.output_truncated or result.tool_stop or result.draft_repair
                                           or result.required_edit_reverted or result.darwin_host_handoff)
-                        and (self._recorded_worker.engine or {}).get("complete_verified_draft")):
+                        and ("verified_draft_baseline" in receipts.opened
+                             or (self._recorded_worker.engine or {}).get("complete_verified_draft"))):
                     from wairu.sessions.swarm_draft_checks import draft_completion_proof
 
                     result.verified_draft_completion = await asyncio.to_thread(
