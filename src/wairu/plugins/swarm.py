@@ -2414,7 +2414,8 @@ class LocalSwarm:
                         for path in paths:
                             checkout.resolve(path, [str(checkout.root)], write=True)
                 opening_sources = {}
-                if _operator_submission and (_operator_submission.opening_sources or _operator_submission.opening_queries):
+                if _operator_submission and (_operator_submission.opening_sources or _operator_submission.opening_queries
+                                             or _operator_submission.opening_symbols):
                     from wairu.sessions.swarm_opening_sources import (
                         capture_opening_sources,
                         find_opening_sources,
@@ -2429,6 +2430,7 @@ class LocalSwarm:
                         )
                     opening_sources = await capture_opening_sources(
                         selections, checkout_mounts, len(sources), self.plugin.config, worktree_manifest["worktree_catalog"],
+                        symbols=_operator_submission.opening_symbols,
                     )
                     for position, excerpts in opening_sources.items():
                         prompts[int(position) - 1] += opening_source_prompt(excerpts)

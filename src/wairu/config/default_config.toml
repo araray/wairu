@@ -759,6 +759,7 @@ warn_usd = 0.0
 # opening_source_batch_max_bytes = 131072  # rendered Git excerpts shared by the whole batch
 # opening_source_max_blob_bytes = 2097152  # committed file size limit when reading an opening excerpt
 # opening_source_edit_revisions = true  # attach full-file revisions for verified editable checkout bytes
+# opening_symbol_seconds = 2  # time budget for resolving a managed writer's opening declarations
 # opening_query_results = 3  # keyword candidates per writer's opening query
 # opening_query_lines = 24  # maximum lines selected around a keyword match
 # required_edit_read_limit_turns = 2  # focus after this many tool-using iterations without required edit progress, zero disables

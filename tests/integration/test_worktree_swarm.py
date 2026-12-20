@@ -1133,22 +1133,29 @@ def test_required_lite_edit_has_a_bounded_continuation(tmp_path, monkeypatch, ca
                 assert len(script.requests) == requests
 
 
-@pytest.mark.parametrize("case", ["verified-restart", "converted-checkout", "disabled"])
+@pytest.mark.parametrize("case", ["verified-restart", "converted-checkout", "disabled", "symbol-restart"])
 def test_opening_source_provides_revision_for_an_owned_checkout_file(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
 
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
-    original = b"Keep this heading.\nBefore.\nKeep this tail.\n"
-    (origin / "assigned.txt").write_bytes(original)
+    declaration = case == "symbol-restart"
+    if declaration:
+        pytest.importorskip("semantiscan.analysis")
+        filename, first, last = "assigned.py", 3, 4
+        original = b"# Keep this heading.\n\ndef target():\n    return 'Before.'\n\n# Keep this tail.\n"
+    else:
+        filename, first, last = "assigned.txt", 2, 2
+        original = b"Keep this heading.\nBefore.\nKeep this tail.\n"
+    (origin / filename).write_bytes(original)
     (origin / "reference.txt").write_text("Read-only sample.\n")
     if case == "converted-checkout":
         (origin / ".gitattributes").write_text("*.txt text eol=crlf\n")
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
-    can_pin = case == "verified-restart"
+    can_pin = case in {"verified-restart", "symbol-restart"}
     expected = byte_revision(original if case != "converted-checkout" else original.replace(b"\n", b"\r\n"))
 
     class Writer:
@@ -1161,19 +1168,23 @@ def test_opening_source_provides_revision_for_an_owned_checkout_file(tmp_path, c
             step = len(self.requests) - 1
             if step == 0:
                 lines = messages[-1]["content"].splitlines()
-                source = next(line for line in lines if line.startswith("assigned.txt:2-2"))
+                source = next(line for line in lines if line.startswith(f"{filename}:{first}-{last}"))
                 reference = next(line for line in lines if line.startswith("reference.txt:1-1"))
                 assert "expected_revision" not in reference
-                assert "Keep this tail." not in lines and "> 2|Before." in lines
+                assert all("Keep this tail." not in line for line in lines)
+                if declaration:
+                    assert "declaration target" in source and "> 4|    return 'Before.'" in lines
+                else:
+                    assert "> 2|Before." in lines
                 if not can_pin:
                     assert "expected_revision" not in source and "read_file_lines" in tools
-                    return "read", "read_file_lines", {"path": "assigned.txt", "offset": 2, "limit": 1}
+                    return "read", "read_file_lines", {"path": filename, "offset": 2, "limit": 1}
                 assert f"expected_revision={expected}" in source and "read_file_lines" not in tools
             if step == int(not can_pin):
                 if not can_pin:
                     _, reply = fixture.native_feedback(messages, "read")
                     assert json.loads(reply[1])["revision"] == expected
-                return "edit", "patch_file", {"path": "assigned.txt", "old_string": "Before.", "new_string": "After.",
+                return "edit", "patch_file", {"path": filename, "old_string": "Before.", "new_string": "After.",
                                               "expected_revision": expected}
             assert fixture.native_feedback(messages, "edit")
             return "Updated the assigned line. GOAL_COMPLETE"
@@ -1195,13 +1206,13 @@ def test_opening_source_provides_revision_for_an_owned_checkout_file(tmp_path, c
             assert not expired and not script.failures, (error.decode(), script.failures, output.decode())
             return code, json.loads(output) if output else None, error.decode()
 
-        code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")
+        code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main", "--owns", filename)
         assert code == 0, error
-        assert byte_revision((checkout / "assigned.txt").read_bytes()) == expected
-        code, report, error = cli("swarm", "run", "--task", "Change Before to After in assigned.txt.",
+        assert byte_revision((checkout / filename).read_bytes()) == expected
+        selector = ("--opening-symbol", f"1={filename}#target") if declaration else ("--opening-source", f"1={filename}:2-2")
+        code, report, error = cli("swarm", "run", "--task", f"Change Before to After in {filename}.",
                                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
-                                  "--require-edit", "1", "--opening-source", "1=assigned.txt:2-2",
-                                  "--opening-source", "1=reference.txt:1-1", cut=can_pin)
+                                  "--require-edit", "1", "--opening-source", "1=reference.txt:1-1", *selector, cut=can_pin)
         if can_pin:
             assert code == -signal.SIGKILL and not script.requests, error
             profile.write_text(profile.read_text().replace("opening_source_edit_revisions=true",
@@ -1212,14 +1223,16 @@ def test_opening_source_provides_revision_for_an_owned_checkout_file(tmp_path, c
         [member] = report["members"]
         assert member["state"] == "completed" and member["result"]["iterations"] == 1
         assert len(script.requests) == 2 + int(not can_pin)
-        assert (checkout / "assigned.txt").read_bytes() == (
+        assert (checkout / filename).read_bytes() == (
             original if case != "converted-checkout" else original.replace(b"\n", b"\r\n")
         ).replace(b"Before.", b"After.")
-        assert (origin / "assigned.txt").read_bytes() == original
+        assert (origin / filename).read_bytes() == original
         _, saved, _ = cli("swarm", "assignment", report["batch_id"], "1", "--json")
         assert (f"expected_revision={expected}" in saved["text"]) == can_pin
-        [editable, reference] = saved["opening_sources"]
-        assert editable["path"] == "assigned.txt" and editable["first"] == editable["last"] == 2
+        [reference, editable] = saved["opening_sources"]
+        assert (editable["path"], editable["first"], editable["last"]) == (filename, first, last)
+        if declaration:
+            assert editable["symbol"] == {"selector": "target", "qualified_name": "target"}
         assert editable.get("expected_revision") == (expected if can_pin else None)
         assert reference["path"] == "reference.txt" and "expected_revision" not in reference
 

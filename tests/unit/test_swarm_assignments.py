@@ -64,7 +64,7 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     flags = _launch_flags(
         f'--task "Review the candidate" --task "Fix the candidate" '
         f'--worktree 2={assignment} --draft-check 2=regressions --check-base --require-edit 2 '
-        '--opening-source 2=src/core.py:5-8 '
+        '--opening-source 2=src/core.py:5-8 --opening-symbol "2=src/core.py#Parser.parse" '
         '--max-output-tokens 2048 --reasoning-tokens 512',
     )
     worktrees = worktree_options(len(flags.task), flags.worktree)
@@ -73,6 +73,7 @@ def test_slash_launch_pairs_a_draft_check_with_its_fresh_writer():
     assert args["member_draft_checks"] == [None, "regressions"]
     assert args["member_required_edits"] == [2]
     assert args["member_opening_sources"] == ["2=src/core.py:5-8"]
+    assert args["member_opening_symbols"] == ["2=src/core.py#Parser.parse"]
     assert args["check_base"] is True
     assert args["worker_generation_budget"] == {"max_output_tokens": 2048, "reasoning_tokens": 512}
     with pytest.raises(ValueError, match="below the total output limit"):

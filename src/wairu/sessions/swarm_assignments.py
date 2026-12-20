@@ -167,7 +167,7 @@ def read_worker_assignment(journal, workspace, batch, ordinal, *, digest=None):
             raise ValueError("The recorded assignment does not match that SHA-256.")
         return WorkerAssignment(batch, ordinal, digest, _split_pages(item))
     opening_sources = tuple(
-        {key: entry[key] for key in ("path", "commit", "blob", "first", "last", "expected_revision") if key in entry}
+        {key: entry[key] for key in ("path", "commit", "blob", "first", "last", "expected_revision", "symbol") if key in entry}
         for entry in opened.get("opening_sources", {}).get(str(ordinal), ())
     )
     return WorkerAssignment(batch, ordinal, observed, _split_pages(text), opening_sources)

@@ -298,6 +298,7 @@ def _submit_operator(
         args.pop("member_draft_checks", None)
         args.pop("member_opening_sources", None)
         args.pop("member_opening_queries", None)
+        args.pop("member_opening_symbols", None)
         args.pop("member_engines", None)
         args.pop("resume_engines", None)
         args.pop("check_base", None)
@@ -399,6 +400,8 @@ def run_swarm(
                                              help="Quote lines from a managed writer's original Git base. Repeat for more ranges."),
     opening_query: list[str] = typer.Option([], "--opening-query", metavar="POSITION=QUERY",
                                             help="Select a managed writer's opening evidence from --code-index."),
+    opening_symbol: list[str] = typer.Option([], "--opening-symbol", metavar="POSITION=PATH#SYMBOL",
+                                             help="Quote a declaration from a managed writer's original Git base."),
     draft_check: list[str] = typer.Option(
         [], "--draft-check", metavar="POSITION=CHECK",
         help="Select a pinned check or POSITION=@all. Omit to use the profile's writer check.",
@@ -475,6 +478,8 @@ def run_swarm(
             raise ValueError("Use --opening-source with a fresh --worktree assignment, or member_opening_sources in a manifest.")
         if opening_query and (not worktree or manifest is not None):
             raise ValueError("Use --opening-query with a fresh --worktree assignment, or member_opening_queries in a manifest.")
+        if opening_symbol and (not worktree or manifest is not None):
+            raise ValueError("Use --opening-symbol with a fresh --worktree assignment, or member_opening_symbols in a manifest.")
         if check_base and not draft_check:
             raise ValueError("Use --check-base with --draft-check POSITION=CHECK.")
         if member_role and (not (task or item) or compare_models or preset is not None or role is not None):
@@ -554,6 +559,8 @@ def run_swarm(
                 args["member_opening_sources"] = opening_source
             if opening_query:
                 args["member_opening_queries"] = opening_query
+            if opening_symbol:
+                args["member_opening_symbols"] = opening_symbol
             if draft_check:
                 args["member_draft_checks"] = draft_check_options(len(tasks), draft_check)
             if require_edit:

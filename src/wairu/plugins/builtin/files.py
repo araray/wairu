@@ -1042,13 +1042,20 @@ class FilesPlugin(WairuPlugin):
         pinned = getattr(getattr(self, "worker_checkout", None), "read_revision", None)
         if any(expected and expected != revision for expected in (expected_revision, pinned)):
             return {"error": "File revision changed. Start a new read to inspect the current file."}
-        if resolved.suffix in (".py", ".pyi"):
-            return self._locate_python_file_symbol(resolved, payload, symbol, revision, budget)
-        if _cpp_suffix_language(path) == "cpp":
-            return self._locate_cpp_file_symbol(resolved, payload, symbol, revision, budget)
-        return self._locate_ecmascript_file_symbol(resolved, payload, symbol, revision, budget)
+        return self.locate_source_symbol(resolved, payload, symbol, revision, budget, requested_path=path)
 
-    def _selected_symbol(self, entries, symbol: str, *, label: str, span_for, revision: str,
+    @staticmethod
+    def locate_source_symbol(resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
+                             *, requested_path: str | None = None) -> dict[str, Any]:
+        """Find a declaration in bytes already admitted by a workspace or Git reader."""
+        if resolved.suffix in (".py", ".pyi"):
+            return FilesPlugin._locate_python_file_symbol(resolved, payload, symbol, revision, budget)
+        if _cpp_suffix_language(requested_path or str(resolved)) == "cpp":
+            return FilesPlugin._locate_cpp_file_symbol(resolved, payload, symbol, revision, budget)
+        return FilesPlugin._locate_ecmascript_file_symbol(resolved, payload, symbol, revision, budget)
+
+    @staticmethod
+    def _selected_symbol(entries, symbol: str, *, label: str, span_for, revision: str,
                          budget: SearchBudget, pin_ambiguity: bool = False) -> dict[str, Any]:
         """Shared match, ambiguity and not-found selection over declaration entries.
 
@@ -1084,8 +1091,9 @@ class FilesPlugin(WairuPlugin):
             selected["selector"] = selector
         return selected
 
+    @staticmethod
     def _locate_python_file_symbol(
-        self, resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
+        resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
     ) -> dict[str, Any]:
         try:
             source = payload.decode("utf-8-sig")
@@ -1107,14 +1115,15 @@ class FilesPlugin(WairuPlugin):
             return {"error": "The Python source could not be parsed for symbol lookup.",
                     "code": "symbol_parse_failed"}
         budget.check()
-        selected = self._selected_symbol(
+        selected = FilesPlugin._selected_symbol(
             entries, symbol, label="Python", revision=revision, budget=budget,
             span_for=lambda row: _reader_lines_for_ast_span(source, row.start_line, row.end_line),
         )
         return selected if "error" in selected else {**selected, "revision": revision}
 
+    @staticmethod
     def _locate_cpp_file_symbol(
-        self, resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
+        resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
     ) -> dict[str, Any]:
         try:
             # Imports through the public semantiscan.analysis parent package so
@@ -1133,14 +1142,15 @@ class FilesPlugin(WairuPlugin):
             return {"error": "The C++ source could not be parsed for symbol lookup.",
                     "code": "symbol_parse_failed"}
         budget.check()
-        selected = self._selected_symbol(
+        selected = FilesPlugin._selected_symbol(
             entries, symbol, label="C++", revision=revision, budget=budget, pin_ambiguity=True,
             span_for=lambda row: _reader_rows_for_byte_span(payload, row.start_byte, row.end_byte),
         )
         return selected if "error" in selected else {**selected, "revision": revision}
 
+    @staticmethod
     def _locate_ecmascript_file_symbol(
-        self, resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
+        resolved: Path, payload: bytes, symbol: str, revision: str, budget: SearchBudget,
     ) -> dict[str, Any]:
         if resolved.suffix.lower() not in _ECMASCRIPT_SUFFIXES:
             return {"error": f"The requested file type has no named symbol parser: {resolved}",
@@ -1167,7 +1177,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"The {label} source could not be parsed for symbol lookup.",
                     "code": "symbol_parse_failed"}
         budget.check()
-        selected = self._selected_symbol(
+        selected = FilesPlugin._selected_symbol(
             entries, symbol, label=label, revision=revision, budget=budget,
             span_for=lambda row: _reader_rows_for_byte_span(payload, row.start_byte, row.end_byte),
         )

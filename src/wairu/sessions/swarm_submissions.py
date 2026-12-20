@@ -22,7 +22,9 @@ from wairu.sessions.swarm_index import parse_review_index
 from wairu.sessions.swarm_evidence import align_member_evidence, validate_required_reads
 from wairu.sessions.swarm_findings import validate_member_findings
 from wairu.sessions.swarm_member_limits import check_member_timeout
-from wairu.sessions.swarm_opening_sources import opening_query_specs, opening_source_specs, validate_opening_sources
+from wairu.sessions.swarm_opening_sources import (
+    opening_query_specs, opening_source_specs, opening_symbol_specs, validate_opening_sources,
+)
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     MemberRoute,
@@ -47,7 +49,8 @@ _FIELDS = {
     "member_timeout_seconds", "require_edit", "member_required_edits", "member_required_edit_paths",
     "compare_models", "expected_destinations", "expected_pool_reviews", "member_required_reads",
     "member_required_findings", "review_commits", "stream",
-    "worker_generation_budget", "member_opening_sources", "member_opening_queries", "member_tool_schema_eager",
+    "worker_generation_budget", "member_opening_sources", "member_opening_queries", "member_opening_symbols",
+    "member_tool_schema_eager",
     "required_evidence_retry_turns",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
@@ -342,6 +345,8 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         opening_source_specs(args["member_opening_sources"], args.get("member_worktrees"))
     if "member_opening_queries" in args:
         opening_query_specs(args["member_opening_queries"], args.get("member_worktrees"), args.get("code_index"))
+    if "member_opening_symbols" in args:
+        opening_symbol_specs(args["member_opening_symbols"], args.get("member_worktrees"))
     if "member_engines" in args:
         from wairu.sessions.swarm_darwin import fresh_worker_engines
 
@@ -500,6 +505,7 @@ class OperatorSubmission:
     member_tool_schema_eager: list[list[str] | None] | None = None
     opening_sources: dict | None = None
     opening_queries: dict | None = None
+    opening_symbols: dict | None = None
 
     @property
     def verification_run(self):
@@ -573,7 +579,9 @@ class OperatorSubmission:
                    if "member_opening_sources" in args else None,
                    opening_queries=opening_query_specs(
                        args["member_opening_queries"], args.get("member_worktrees"), args.get("code_index"),
-                   ) if "member_opening_queries" in args else None)
+                   ) if "member_opening_queries" in args else None,
+                   opening_symbols=opening_symbol_specs(args["member_opening_symbols"], args.get("member_worktrees"))
+                   if "member_opening_symbols" in args else None)
 
     def record(self):
         if self.tower_plan is not None:

@@ -12635,6 +12635,15 @@ selects the coder for the second worker. For a typed launch, pair
 `--member-role 2=wairu/subagents/roles/worktree-coder` with
 `--worktree 2=ASSIGNMENT_ID`.
 
+Use `--opening-symbol '2=src/formatter.py#Formatter.render'` to give a
+fresh managed writer the declaration from its assigned Git base.
+Repeat the option for additional declarations. In a manifest, put the
+same strings in `member_opening_symbols`. Wairu shows the admitted
+declaration and numbered lines in `swarm assignment BATCH 2`. Use a
+qualified name or the exact overload selector when a short name
+matches several declarations. Lookup uses the installed Semantiscan
+parser for the file type and shares the configured opening-source limits.
+
 Choose `--member-engine 2=darwin` to run that managed writer through the
 Darwin engine. Its saved report and native tool results become a reviewable
 worker transcript. Preview the exact checkout with `wairu swarm commit BATCH 2`.

@@ -28,6 +28,12 @@ class OpeningRange:
     retrieval: dict | None = None
 
 
+@dataclass(frozen=True)
+class OpeningSymbol:
+    path: str
+    selector: str
+
+
 def _source_path(path):
     if not isinstance(path, str) or not path.isprintable() or "\\" in path:
         return False
@@ -76,6 +82,31 @@ def opening_query_specs(values, worktrees, code_index):
             raise ValueError("The opening query contains a value covered by transcript redaction")
         queries[ordinal] = query
     return queries
+
+
+def _symbol_name(value):
+    return isinstance(value, str) and 1 <= len(value) <= 256 and value.isprintable() and value.strip() == value
+
+
+def opening_symbol_specs(values, worktrees):
+    if not isinstance(values, list) or not values or len(values) > 1024:
+        raise ValueError("Choose at most 1024 opening symbols for fresh managed writers")
+    sources = {}
+    for value in values:
+        position, _, source = value.partition("=") if isinstance(value, str) else ("", "", "")
+        path, _, symbol = source.partition("#")
+        if (not re.fullmatch(r"[1-9][0-9]{0,5}", position) or not _source_path(path) or not _symbol_name(symbol)
+                or redact_known_secrets(source) != source):
+            raise ValueError("Use --opening-symbol POSITION=PATH#SYMBOL with a repository-relative path and an exact symbol")
+        ordinal = int(position)
+        if not worktrees or ordinal > len(worktrees) or worktrees[ordinal - 1] is None:
+            raise ValueError("An opening symbol must select a fresh managed worktree writer")
+        selection = OpeningSymbol(path, symbol)
+        scoped = sources.setdefault(ordinal, [])
+        if selection in scoped:
+            raise ValueError("Each writer's opening symbols must be distinct")
+        scoped.append(selection)
+    return sources
 
 
 async def find_opening_sources(sources, queries, mounts, offset, config, index_reader, catalog):
@@ -131,10 +162,11 @@ def opening_source_prompt(entries):
     for entry in entries:
         retrieval = entry.get("retrieval")
         index = f", keyword generation {retrieval['generation']}" if retrieval else ""
+        declaration = f", declaration {entry['symbol']['qualified_name']}" if "symbol" in entry else ""
         revision = f", expected_revision={entry['expected_revision']}" if "expected_revision" in entry else ""
         chunks.append(
             f"\n{entry['path']}:{entry['first']}-{entry['last']} "
-            f"(commit {entry['commit']}, blob {entry['blob']}{index}{revision})\n"
+            f"(commit {entry['commit']}, blob {entry['blob']}{index}{declaration}{revision})\n"
             + "\n".join(f"> {index}|{line}" for index, line in enumerate(entry["lines"], entry["first"]))
         )
     return "\n".join(chunks)
@@ -173,7 +205,28 @@ def _check_opening_size(ordinal, selection, needed, member_limit, batch_limit, b
     )
 
 
-async def capture_opening_sources(specs, mounts, offset, config, catalog):
+def _opening_symbol_range(ordinal, selection, data, revision, budget):
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.plugins.lexical_search import SearchPageError
+
+    try:
+        budget.check()
+        result = FilesPlugin.locate_source_symbol(Path(selection.path), data, selection.selector, revision, budget)
+    except SearchPageError as exc:
+        raise ValueError(f"Opening symbol lookup exceeded its time limit for writer {ordinal}") from exc
+    if error := result.get("error"):
+        matches = [match.get("selector") or match["qualified_name"] for match in result.get("matches", [])]
+        choices = f" Candidates: {', '.join(matches)}." if matches else ""
+        raise ValueError(redact_known_secrets(f"Opening symbol for writer {ordinal}: {selection.path}. {error}{choices}"))
+    if not _symbol_name(result["qualified_name"]):
+        raise ValueError(f"The declaration name exceeds the opening selector limit for writer {ordinal}")
+    return result["start_line"], result["end_line"], {
+        "selector": selection.selector, "qualified_name": result["qualified_name"],
+    }
+
+
+async def capture_opening_sources(specs, mounts, offset, config, catalog, *, symbols=None):
+    from wairu.plugins.lexical_search import SearchBudget
     from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
     per_member = _limit(config, "opening_source_max_bytes", 8192, _MAX_MEMBER_BYTES)
@@ -185,17 +238,22 @@ async def capture_opening_sources(specs, mounts, offset, config, catalog):
     editor_roots = [row["roots"] for row in catalog if row["schema"]["name"] in WORKTREE_EDITS]
     batch_bytes = 0
     snapshot = {}
-    for ordinal, ranges in specs.items():
+    for ordinal in dict.fromkeys([*specs, *(symbols or {})]):
+        ranges = [*specs.get(ordinal, ()), *(symbols or {}).get(ordinal, ())]
+        if len(ranges) > 1024:
+            raise ValueError("Choose at most 1024 opening source excerpts per writer")
         checkout = mounts[ordinal + offset]
         base = checkout.binding["base"]
         entries = []
         candidate_revisions = {}
         member_bytes = 0
         previous = None
+        symbol_budget = SearchBudget(_limit(config, "opening_symbol_seconds", 2, 60)) if symbols and ordinal in symbols else None
         for selection in ranges:
-            path, first, last = selection.path, selection.first, selection.last
-            _check_opening_size(ordinal, selection, 4 * (last - first + 1), per_member, per_batch, batch_bytes,
-                                minimum=True)
+            path = selection.path
+            if isinstance(selection, OpeningRange):
+                _check_opening_size(ordinal, selection, 4 * (selection.last - selection.first + 1), per_member,
+                                    per_batch, batch_bytes, minimum=True)
             if previous != path:
                 commit, blob, data = await read_committed_blob(
                     checkout.worktrees.origin, base, path, max_bytes=blob_limit,
@@ -205,10 +263,19 @@ async def capture_opening_sources(specs, mounts, offset, config, catalog):
                 except UnicodeDecodeError as exc:
                     raise ValueError(f"Opening source is not UTF-8 text: {path}") from exc
                 previous = path
-                revision = byte_revision(data) if edit_revisions or selection.retrieval else None
+                revision = byte_revision(data)
                 if edit_revisions and editor_roots and checkout.owns(checkout.root / path) and b"\0" not in data:
                     candidate_revisions[path] = (revision, len(data))
-            if selection.retrieval and (revision or byte_revision(data)) != selection.retrieval["revision"]:
+            symbol = None
+            if isinstance(selection, OpeningSymbol):
+                first, last, symbol = await asyncio.to_thread(
+                    _opening_symbol_range, ordinal, selection, data, revision, symbol_budget,
+                )
+                selection = OpeningRange(path, first, last)
+                _check_opening_size(ordinal, selection, 4 * (last - first + 1), per_member, per_batch, batch_bytes,
+                                    minimum=True)
+            first, last = selection.first, selection.last
+            if selection.retrieval and revision != selection.retrieval["revision"]:
                 raise ValueError(f"Indexed opening source differs from the assigned Git base: {path}")
             selected = [
                 line.removesuffix("\n").removesuffix("\r")
@@ -221,6 +288,8 @@ async def capture_opening_sources(specs, mounts, offset, config, catalog):
             entry = {"path": path, "commit": commit, "blob": blob, "first": first, "last": last, "lines": selected}
             if selection.retrieval:
                 entry["retrieval"] = selection.retrieval
+            if symbol:
+                entry["symbol"] = symbol
             entries.append(entry)
             member_bytes = len(opening_source_prompt(entries).encode("utf-8"))
             _check_opening_size(ordinal, selection, member_bytes, per_member, per_batch, batch_bytes)
@@ -272,7 +341,8 @@ def validate_opening_sources(snapshot, worktrees, continued, index=None):
         revision_paths = set()
         for entry in entries:
             if (not isinstance(entry, dict)
-                    or entry.keys() - {"retrieval", "expected_revision"} != {"path", "commit", "blob", "first", "last", "lines"}
+                    or entry.keys() - {"retrieval", "expected_revision", "symbol"}
+                    != {"path", "commit", "blob", "first", "last", "lines"}
                     or entry["commit"] != base or not isinstance(entry["blob"], str)
                     or len(entry["blob"]) != len(base) or not _OBJECT.fullmatch(entry["blob"])
                     or not _source_path(entry["path"]) or type(entry["first"]) is not int
@@ -280,6 +350,11 @@ def validate_opening_sources(snapshot, worktrees, continued, index=None):
                     or not isinstance(entry["lines"], list) or len(entry["lines"]) != entry["last"] - entry["first"] + 1
                     or not all(_source_line(line) for line in entry["lines"])):
                 raise ValueError("Invalid recorded opening source range")
+            if "symbol" in entry:
+                symbol = entry["symbol"]
+                if (not isinstance(symbol, dict) or symbol.keys() != {"selector", "qualified_name"}
+                        or not all(_symbol_name(value) for value in symbol.values()) or "retrieval" in entry):
+                    raise ValueError("Invalid recorded opening declaration")
             if "expected_revision" in entry:
                 path = PurePosixPath(entry["path"])
                 revision = entry["expected_revision"]

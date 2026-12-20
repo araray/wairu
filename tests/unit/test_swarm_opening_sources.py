@@ -61,3 +61,42 @@ async def test_opening_redaction_reports_selected_range_without_its_content(monk
             {1: [sources.OpeningRange("source.py", 2, 2)]}, {1: mount}, 0, {}, [],
         )
     assert placeholder not in str(error.value)
+
+
+@pytest.mark.parametrize(("selector", "message"), [
+    ("1=../source.py#parse", "repository-relative"),
+    ("2=source.py#parse", "fresh managed worktree"),
+    ("1=source.py#", "exact symbol"),
+])
+def test_opening_symbol_requires_a_scoped_nonempty_selector(selector, message):
+    with pytest.raises(ValueError, match=message):
+        sources.opening_symbol_specs([selector], ["writer", None])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("selector", "error"), [
+    ("Two.parse", None), ("parse", r"more than one declaration.*One.parse, Two.parse"), ("missing", "was not found"),
+])
+async def test_opening_symbol_resolves_only_one_exact_committed_declaration(monkeypatch, tmp_path, selector, error):
+    pytest.importorskip("semantiscan.analysis")
+    commit, blob = "a" * 40, "b" * 40
+
+    async def read(*args, **kwargs):
+        return (commit, blob, b"class One:\n    def parse(self):\n        return 1\n\n"
+                b"class Two:\n    def parse(self):\n        return 2\n\nsecret = 'fixture-unrelated-value'\n")
+
+    monkeypatch.setattr(sources, "read_committed_blob", read)
+    mount = SimpleNamespace(binding={"base": commit}, worktrees=SimpleNamespace(origin=tmp_path))
+    symbols = {1: [sources.OpeningSymbol("source.py", selector)]}
+    args = ({}, {1: mount}, 0, {"opening_source_edit_revisions": False}, [])
+    if error:
+        with pytest.raises(ValueError, match=error) as exc:
+            await sources.capture_opening_sources(*args, symbols=symbols)
+        assert "fixture-unrelated-value" not in str(exc.value)
+    else:
+        snapshot = await sources.capture_opening_sources(*args, symbols=symbols)
+        sources.validate_opening_sources(snapshot, [mount.binding], 0)
+        [entry] = snapshot["1"]
+        assert (entry["first"], entry["last"]) == (6, 7)
+        assert entry["symbol"] == {"selector": "Two.parse", "qualified_name": "Two.parse"}
+        assert entry["lines"] == ["    def parse(self):", "        return 2"]

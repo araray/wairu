@@ -186,6 +186,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["member_opening_sources"] = flags.opening_source
     if flags.opening_query:
         args["member_opening_queries"] = flags.opening_query
+    if flags.opening_symbol:
+        args["member_opening_symbols"] = flags.opening_symbol
     if flags.check_base:
         args["check_base"] = True
     if review_commits:
@@ -372,6 +374,7 @@ LAUNCH_OPTIONS = {
     "--worktree": (1, True, "Assign an existing managed worktree as POSITION=ASSIGNMENT_ID"),
     "--opening-source": (1, True, "Quote lines from the assigned Git base as POSITION=PATH:FIRST-LAST"),
     "--opening-query": (1, True, "Select opening evidence from --code-index as POSITION=QUERY"),
+    "--opening-symbol": (1, True, "Quote a declaration from the assigned Git base as POSITION=PATH#SYMBOL"),
     "--draft-check": (1, True, "Run a pinned verifier check for a fresh writer as POSITION=CHECK"),
     "--require-edit": (1, True, "Require a recorded edit and changed draft from this fresh writer position"),
     "--check-base": (0, False, "Run each selected draft check before the fresh writer's first model request"),
@@ -436,6 +439,8 @@ def _launch_flags(arguments):
         raise ValueError("Use --opening-source with a fresh --worktree assignment, or member_opening_sources in a manifest.")
     if flags.opening_query and (not flags.worktree or manifest_selected):
         raise ValueError("Use --opening-query with a fresh --worktree assignment, or member_opening_queries in a manifest.")
+    if flags.opening_symbol and (not flags.worktree or manifest_selected):
+        raise ValueError("Use --opening-symbol with a fresh --worktree assignment, or member_opening_symbols in a manifest.")
     if flags.check_base and not flags.draft_check:
         raise ValueError("Use --check-base with --draft-check POSITION=CHECK.")
     if flags.member_role and (not explicit or manifest_selected or flags.changes is not None
