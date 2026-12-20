@@ -26,13 +26,16 @@ DEFAULT_FINDINGS_READ_BYTES = 16_384
 
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
-    optional = {"from_swarm", "swarm_only", "synthesize_when_covered"}
+    optional = {"from_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches"}
     if (not isinstance(contract, dict) or contract.keys() - optional != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
             or not valid_findings_excerpt_bytes(contract["synthesis_bytes"])
             or ("from_swarm" in contract and (contract["from_swarm"] is not True or not contract["synthesis_bytes"]))
             or ("swarm_only" in contract and (contract["swarm_only"] is not True or contract.get("from_swarm") is not True))
+            or ("include_partial_batches" in contract and (
+                contract["include_partial_batches"] is not True or contract.get("from_swarm") is not True
+            ))
             or ("synthesize_when_covered" in contract and (
                 contract["synthesize_when_covered"] is not True or contract.get("swarm_only") is not True
             ))):
@@ -78,6 +81,7 @@ class DarwinFindings:
         self.from_swarm = contract.get("from_swarm", False)
         self.swarm_only = contract.get("swarm_only", False)
         self.synthesize_when_covered = contract.get("synthesize_when_covered", False)
+        self.include_partial_batches = contract.get("include_partial_batches", False)
         self.relevant_ranges = {index for check in self.policy["checks"] for index in check["ranges"]}
         self.deferrals = set()
         self.join_fragments = self.manifest.get("join_numbered_fragments", True)
@@ -91,7 +95,8 @@ class DarwinFindings:
         self._swarm_rows = []
 
     def settled_swarm(self, effect):
-        if self.from_swarm and effect["state"] == "succeeded" and effect.get("swarm"):
+        settled = effect["state"] == "succeeded" or (effect["state"] == "failed" and self.include_partial_batches)
+        if self.from_swarm and settled and effect.get("swarm"):
             self._swarm_effects[effect["swarm"]["batch"]] = effect
 
     def _swarm_sources(self, batch):

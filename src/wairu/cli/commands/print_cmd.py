@@ -1039,7 +1039,7 @@ def print_command(
                 **({"darwin_findings": {"manifest": required_findings, "repairs": findings_repair_limit,
                                        "excerpt_bytes": findings_repair_excerpt_bytes,
                                        "synthesis_bytes": findings_synthesis_excerpt_bytes or 0,
-                                       **({"from_swarm": True} if use_swarm_findings else {})}}
+                                       **({"from_swarm": True, "include_partial_batches": True} if use_swarm_findings else {})}}
                    if required_findings is not None and resume_turn is None else {}),
                 "council_preset": council_preset, "council_budget": council_budget,
                 "council_settings": wairu_config.get("council", {}),

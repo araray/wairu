@@ -71,7 +71,7 @@ def prepare_findings_request(session, args):
         "repairs": repairs,
         "excerpt_bytes": protocol.get("repl_findings_repair_excerpt_bytes", DEFAULT_FINDINGS_REPAIR_EXCERPT_BYTES),
         "synthesis_bytes": protocol.get("repl_findings_synthesis_excerpt_bytes", DEFAULT_FINDINGS_SYNTHESIS_EXCERPT_BYTES),
-        **({"from_swarm": True} if from_swarm else {}),
+        **({"from_swarm": True, "include_partial_batches": True} if from_swarm else {}),
         **({"swarm_only": True} if swarm_only else {}),
         **({"synthesize_when_covered": True} if swarm_only and synthesize_when_covered else {}),
     }

@@ -14,9 +14,10 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.darwin_findings import FINDINGS_SWARM_EXCERPTS, darwin_history_rows
 
 
-@pytest.mark.parametrize("mode", ["avui-swarm", "classic-direct", "classic-unsupported"])
+@pytest.mark.parametrize("mode", ["avui-swarm", "avui-partial", "classic-direct", "classic-unsupported"])
 def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
-    swarm = mode == "avui-swarm"
+    swarm = mode.startswith("avui-")
+    partial = mode == "avui-partial"
     checked = mode != "classic-unsupported"
     if swarm:
         pytest.importorskip("avui")
@@ -42,6 +43,8 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         if replacement.TITLE in text:
             return "Check the assignment"
         if prompt not in text:
+            if "Read the assignment missing." in text:
+                return "Unverified worker text. GOAL_COMPLETE"
             if replacement.native_feedback(messages, "read"):
                 assert "answer = 42" in text
                 return "Read verified. GOAL_COMPLETE"
@@ -55,16 +58,18 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
             return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
         if mode == "classic-direct" and "1|answer = 42" not in text:
             return "read", "read_file_lines", {"path": "source.py", "offset": 1, "limit": 1}
-        if swarm and "Read verified." not in text:
-            return "review", "agent_swarm", {
-                "description": "Check the assignment", "items": ["answer"],
-                "prompt_template": "Read the assignment {{item}}.",
-                "member_required_reads": [[{"path": "source.py", "start": 1, "end": 1}]],
-            }
         excerpts = [item[FINDINGS_SWARM_EXCERPTS]["rows"] for item in darwin_history_rows(messages)
                     if FINDINGS_SWARM_EXCERPTS in item]
+        if swarm and not excerpts:
+            items = ["answer", "missing"] if partial else ["answer"]
+            return "review", "agent_swarm", {
+                "description": "Check the assignment", "items": items,
+                "prompt_template": "Read the assignment {{item}}.",
+                "member_required_reads": [[{"path": "source.py", "start": 1, "end": 1}]] * len(items),
+            }
         assert excerpts == ([[{"range": 1, "line": 1, "text": "answer = 42"}]] if swarm else [])
         if swarm:
+            assert "Unverified worker text" not in text
             assert not body.get("tools")
         return "Final Answer: " + json.dumps({
             "findings": [{"id": "answer", "claim": "The line assigns an integer.", "value": 42,
@@ -78,7 +83,8 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         if path := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = path
         with profile.open("a") as file:
-            file.write('repl_record_turns=true\n\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n')
+            file.write('repl_record_turns=true\n\n[wairu.subagents]\nallow_tools=["read_file_lines"]\n'
+                       'max_iterations_per_child=2\n')
         launcher = [str(Path(sys.executable).with_name("wairu")), "--config", str(profile), "run",
                     "--engine", "darwin", "--session", "findings-review",
                     *(["--tui-backend", "avui"] if swarm else ["--no-tui"])]
@@ -109,6 +115,14 @@ def test_terminal_darwin_findings(tmp_path, monkeypatch, mode):
         report = json.loads(verify.stdout)
         assert verify.returncode == int(not checked) and report["verified"] == int(checked)
         assert report["observed_lines"] == int(checked)
+        if partial:
+            from wairu.sessions.journal import SessionJournal
+            from wairu.sessions.swarm_receipts import read_swarm
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            [batch] = journal.streams(str(workspace), "swarm")
+            result = read_swarm(journal, str(workspace), batch["id"])
+            assert [member["state"] for member in result["members"]] == ["completed", "failed"]
         manifest.unlink()
         with Peer(launcher, env, workspace, 60, tmp_path / "reopened.log") as peer:
             peer.terminal(initial)

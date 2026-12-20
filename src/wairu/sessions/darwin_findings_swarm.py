@@ -66,6 +66,8 @@ def verified_swarm_finding_rows(recording, effect, ranges, *, join_fragments):
     _, result = darwin_swarm_result(recording, effect)
     if result is None or result.get("status") == "owner_review":
         return {}
+    if effect["state"] != ("succeeded" if result["ok"] else "failed"):
+        return {}
     writer = recording.writer
     [event] = writer.journal.events(writer.workspace, "swarm", result["batch_id"], limit=1)
     opened = event["body"]
