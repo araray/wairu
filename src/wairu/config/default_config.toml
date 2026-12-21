@@ -549,6 +549,7 @@ interactive_native_response_repair = false
 # focused_batch_anchor_read_retry = true  # include rejected literal replacements in native multi-file patches
 # focused_revision_read_retry = true  # reopen a bounded read for a stale, missing, or invalid patch revision, including an invalidated review
 # focused_batch_revision_read_retry = true  # refresh multiple rejected patch sources with one native range read
+# focused_patch_repair_scope = true  # preserve the whole patch and exact revisions after a successful grouped refresh
 # required_edit_opening_read_rounds = false  # set a nonnegative count to start fresh managed Lite writers with focused file tools
 
 # A positive schema token budget enables the Lite coding loop and loads

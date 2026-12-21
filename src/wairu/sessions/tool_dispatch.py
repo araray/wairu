@@ -238,6 +238,7 @@ from wairu.sessions.swarm_streams import (
     PEER_GUIDANCE,
     STEERING_GUIDANCE,
     RecordedWorkerTurn,
+    matches_refreshed_patch,
 )
 from wairu.sessions.swarm_routes import (
     MemberRoute, RouteEvidenceError, read_member_route, verify_worker_efforts, worker_replay_config,
@@ -1854,6 +1855,19 @@ def _read_recovery_editor(tool, target):
     }})
 
 
+def _refreshed_patch_editor(tool, scope):
+    original, revisions = scope
+    schema = deepcopy(tool.parameters)
+    files = schema["properties"]["files"]
+    files.update(minItems=len(original), maxItems=len(original))
+    properties = files["items"]["properties"]
+    properties["path"]["enum"] = list(original)
+    properties["expected_revision"]["enum"] = sorted({
+        revisions[path] if path in revisions else operand["expected_revision"] for path, operand in original.items()
+    })
+    return tool.model_copy(update={"parameters": schema})
+
+
 def argument_schema_issue(error: ValueError, tool: str, *, call: int = 1) -> dict:
     """Project declared schema constraints without retaining proposed arguments."""
     issue = {"code": "argument_schema", "call": call}
@@ -1877,9 +1891,14 @@ def _validate_coding_group(
     calls: list[dict[str, Any]], catalog: dict[str, Any], *, schema_limits: bool = False,
     schema_fields: bool = False, schema_strings: bool = False, schema_enums: bool = False,
     verifier_opening: dict | None = None, patch_revision_preflight: bool = False,
-    patch_read_paths: tuple[str, ...] = (),
+    patch_read_paths: tuple[str, ...] = (), patch_repair=None,
 ) -> None:
     """Validate every invocation against the advertised schema before permitting effects."""
+    if calls and patch_repair and (len(calls) != 1 or not matches_refreshed_patch(calls[0], patch_repair)):
+        raise _ToolProposalError(
+            "resubmit the whole patch with the refreshed revisions and the other file entries unchanged",
+            "argument_schema", 1,
+        )
     for position, call in enumerate(calls, 1):
         schema = catalog.get(call["name"])
         if schema is None:
@@ -1930,6 +1949,7 @@ def _valid_retained_proposal(
     verifier_opening=None,
     patch_revision_preflight=False,
     patch_read_paths=(),
+    patch_repair=None,
 ):
     try:
         group = extract_tool_calls({"message": {"tool_calls": calls}}, strict=True)
@@ -1937,7 +1957,7 @@ def _valid_retained_proposal(
         _validate_coding_group(group, catalog, schema_limits=schema_limits, schema_fields=schema_fields,
                                schema_strings=schema_strings, schema_enums=schema_enums,
                                verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight,
-                               patch_read_paths=patch_read_paths)
+                               patch_read_paths=patch_read_paths, patch_repair=patch_repair)
     except _ToolProposalError as exc:
         if typed and valid_tool_proposal_issue(exc.issue):
             from llmcore.context.tool_feedback import ToolProposalIssue, ToolProposalIssueCode
@@ -5102,6 +5122,7 @@ class ToolDispatcher:
             cached = receipts.steps.get(_round) if receipts else None
             saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
             read_edit = receipts.active_read_edit_reservation(_round) if receipts else None
+            patch_repair = worker_turn.refreshed_patch_scope(_round) if worker_turn else None
             if read_edit:
                 editor_name = read_recovery_editor(read_edit)
                 selected = next((tool for tool in llmcore_tools or () if tool.name == editor_name), None)
@@ -5185,6 +5206,13 @@ class ToolDispatcher:
                         "Use the existing source results to propose one exact literal replacement with `patch_file`. "
                         "Copy the fixed `path` and `expected_revision` from the tool schema and use a nonempty `old_string`."
                     )
+            elif patch_repair and llmcore_tools:
+                selected = next((tool for tool in llmcore_tools if tool.name == PATCH_FILES), None)
+                if patch_repair[1] is not None and selected is None:
+                    raise UnsettledTurn("contract_changed", "Restore the admitted native patch for grouped recovery")
+                repair_catalog, llmcore_tools = llmcore_tools, (
+                    [_refreshed_patch_editor(selected, patch_repair)] if patch_repair[1] is not None else None
+                )
             elif (select_argument_repair_tool or single_file_group_repair) and llmcore_tools and not verifier_round:
                 # Rebuild the one-request catalog from the settled rejection on replay.
                 rejection = proposal_rejections.get(_round - 1, {})
@@ -5296,6 +5324,7 @@ class ToolDispatcher:
                         verifier_opening=verifier_opening,
                         patch_revision_preflight=patch_revision_preflight,
                         patch_read_paths=focused_read_paths,
+                        patch_repair=patch_repair,
                     )
                 try:
                     if self._worker_spend is not None:
@@ -5590,7 +5619,7 @@ class ToolDispatcher:
                                                schema_limits=schema_limits, schema_fields=schema_fields,
                                                schema_strings=schema_strings, schema_enums=schema_enums,
                                                verifier_opening=verifier_opening, patch_revision_preflight=patch_revision_preflight,
-                                               patch_read_paths=focused_read_paths)
+                                               patch_read_paths=focused_read_paths, patch_repair=patch_repair)
                 except ValueError as exc:
                     if cached:
                         raise UnsettledTurn(
@@ -6339,10 +6368,22 @@ class ToolDispatcher:
                 continuation = f"{local_note}\n\n{continuation}"
             if worker_turn and not tool_stall and not limit_reached:
                 if worker_turn.settled_focused_patch_read(_round):
-                    continuation += (
-                        "\n\nThe one-time read is complete and its tool is no longer available. "
-                        "Use the revisions in the read result to submit the complete corrected patch."
-                    )
+                    repair = worker_turn.refreshed_patch_scope(_round + 1)
+                    if repair is not None and repair[1] is None:
+                        continuation += (
+                            "\n\nThe one-time read did not verify all requested revisions. "
+                            "Report which sources could not be refreshed and leave the group unapplied."
+                        )
+                    else:
+                        continuation += (
+                            "\n\nThe one-time read is complete and its tool is no longer available. "
+                            "Use the revisions in the read result to submit the complete corrected patch."
+                        )
+                        if repair is not None:
+                            continuation += (
+                                " Keep every file in the original group and copy the unrefreshed entries exactly. "
+                                "Refreshed revisions by path: " + json.dumps(repair[1], separators=(",", ":"))
+                            )
                 elif (sources := worker_turn.settled_focused_patch_read(_round - 1)) and len(tool_calls) == 1:
                     call = tool_calls[0]
                     if (call["name"] == PATCH_FILES and tool_outcome_ok(PATCH_FILES, round_results[0])

@@ -469,6 +469,33 @@ class WorkerBudgetWait(UnsettledTurn):
         return {**super().diagnostic(), "attempt_sequence": self.attempt_sequence, "budget_denial": self.denial}
 
 
+def matches_refreshed_patch(call, scope) -> bool:
+    original, revisions = scope
+    if revisions is None or call["name"] != PATCH_FILES:
+        return False
+    arguments = call["arguments"]
+    files = arguments.get("files")
+    if arguments.keys() != {"files"} or not isinstance(files, list) or len(files) != len(original):
+        return False
+    remaining = dict(original)
+    methods = {"edits", "line_edits"}
+    editable = methods | {"expected_revision"}
+    for file in files:
+        if not isinstance(file, dict) or not isinstance(path := file.get("path"), str) or path not in remaining:
+            return False
+        before = remaining.pop(path)
+        if path not in revisions:
+            if contract_digest(file) != contract_digest(before):
+                return False
+            continue
+        if (file.get("expected_revision") != revisions[path]
+                or len(file.keys() & methods) != len(before.keys() & methods)
+                or contract_digest({key: val for key, val in file.items() if key not in editable})
+                != contract_digest({key: val for key, val in before.items() if key not in editable})):
+            return False
+    return True
+
+
 class RecordedWorkerTurn(CodingReceipts):
     """Reuse the coding journal for a worker without exposing a user turn."""
 
@@ -589,6 +616,10 @@ class RecordedWorkerTurn(CodingReceipts):
                                            "darwin_reused_reads",
                                            "darwin_steered_prompt_sha256", "darwin_spend_available")):
                 raise ValueError("Darwin phases require a recorded engine binding")
+            if kind != "attempt.started" and body.get("calls") and (repair := self.refreshed_patch_scope(body["step"])):
+                calls = body["calls"]
+                if len(calls) != 1 or not matches_refreshed_patch(calls[0], repair):
+                    raise ValueError("The recorded patch differs from the original group or its refreshed revisions")
             if kind == "attempt.started":
                 from wairu.sessions.live_native_sources import (
                     WORKTREE_RETRY_SOURCES, pins_worktree_retry_sources, valid_worktree_retry_sources,
@@ -780,6 +811,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("host_tool_validation") not in FOCUSED_PATCH_REVISION_POLICIES
             ):
                 raise ValueError("Reviewed revision recovery requires an admitted focused Lite writer")
+            if "focused_patch_repair_scope" in body and (
+                body["focused_patch_repair_scope"] is not True
+                or body.get("host_tool_validation") not in BATCH_PATCH_REVISION_POLICIES
+            ):
+                raise ValueError("A revision-bound patch correction requires batched Lite revision recovery")
             if "focus_failed_draft" in body and (
                 body["focus_failed_draft"] is not True or self.worker.engine is not None
                 or self.worker.checkout is None or self.worker.draft_check is None
@@ -1554,6 +1590,36 @@ class RecordedWorkerTurn(CodingReceipts):
             return paths
         return ()
 
+    def refreshed_patch_scope(self, step: int) -> tuple[dict[str, dict], dict[str, str] | None] | None:
+        """Recover the original group and fresh revisions for the next edit decision."""
+        if not self.opened.get("focused_patch_repair_scope") or step < 2:
+            return None
+        read_step = step - 1
+        while (self.steps.get(read_step, {}).get("tool_rejection") or {}).get("repair") is True:
+            read_step -= 1
+        paths = self.settled_focused_patch_read(read_step)
+        if not paths:
+            return None
+        [patch] = self.steps[read_step - 1]["calls"]
+        [read] = self.steps[read_step]["calls"]
+        original = {file["path"]: file for file in patch["arguments"]["files"]}
+        saved = self.results[self.call_key(read_step, read["id"])]["result"].get("result")
+        pages = saved.get("results") if isinstance(saved, dict) else None
+        ranges = read["arguments"]["ranges"]
+        if not isinstance(pages, list) or len(pages) != len(ranges) or len(pages) != len(paths):
+            return original, None
+        revisions = {}
+        for range_, page in zip(ranges, pages, strict=True):
+            path = range_["path"]
+            revision = page.get("revision") if isinstance(page, dict) else None
+            resolved = page.get("path") if isinstance(page, dict) else None
+            if (not isinstance(revision, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", revision)
+                    or "error" in page or not isinstance(resolved, str)
+                    or Path(resolved) != self.worker.checkout.root / path):
+                return original, None
+            revisions[path] = revision
+        return original, revisions if set(revisions) == set(paths) else None
+
     def recoverable_worktree_patch(self, step: int) -> bool:
         """Recognize the original patch effect or its saved local observation."""
         if self.worker.checkout is None or self.worker.engine is not None:
@@ -1763,6 +1829,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    retry_argument_at_boundary=False, focused_anchor_read_retry=True, focused_revision_read_retry=True,
                    focused_batch_anchor_read_retry=True,
                    focused_batch_revision_read_retry=True,
+                   focused_patch_repair_scope=True,
                    required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False, darwin_opening_sources=None,
                    darwin_argument_editor=None,
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
@@ -1826,6 +1893,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.focused_revision_read_retry must be a boolean")
         if type(focused_batch_revision_read_retry) is not bool:
             raise ValueError("wairu.protocol.focused_batch_revision_read_retry must be a boolean")
+        if type(focused_patch_repair_scope) is not bool:
+            raise ValueError("wairu.protocol.focused_patch_repair_scope must be a boolean")
         validation_policy = HOST_TOOL_VALIDATION_POLICY
         if focused_revision_read_retry and focused_edits and self.worker.engine is None and self.worker.checkout is not None:
             validation_policy = BATCH_PATCH_REVISION_POLICY if focused_batch_revision_read_retry else FOCUSED_PATCH_REVISION_POLICY
@@ -1990,6 +2059,9 @@ class RecordedWorkerTurn(CodingReceipts):
                 focused_revision_read_retry and focused_edits
             ) else {}),
             **({"focused_review_read_retry": True} if validation_policy in FOCUSED_PATCH_REVISION_POLICIES else {}),
+            **({"focused_patch_repair_scope": True} if (
+                focused_patch_repair_scope and validation_policy in BATCH_PATCH_REVISION_POLICIES
+            ) else {}),
             **({"focus_failed_draft": True} if (
                 self.worker.engine is None and self.worker.checkout is not None and self.worker.draft_check is not None
                 and self.worker.required_edit_focus_read_rounds is not None

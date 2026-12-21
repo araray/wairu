@@ -1,5 +1,6 @@
 """Managed worktree range receipts must match their admitted checkout."""
 
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from wairu.sessions.batch_patch import PATCH_FILES, bound_patch
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_reads import verify_worktree_feedback
+from wairu.sessions.swarm_streams import matches_refreshed_patch
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 
 
@@ -70,6 +72,38 @@ async def test_worktree_patch_syntax_is_pinned_by_saved_catalog_and_digest(tmp_p
                 checkout, entries, saved, line_edits=not expected,
             ))
             assert bound_patch(darwin[PATCH_FILES]).line_edits is not expected
+
+
+def test_refreshed_patch_keeps_every_operand_and_pins_each_revision():
+    literal = [{"old": "before", "new": "after"}]
+    original = {
+        "first.txt": {"path": "first.txt", "expected_revision": "old-first", "edits": literal},
+        "second.txt": {"path": "second.txt", "move_to": "moved.txt"},
+        "third.txt": {"path": "third.txt", "expected_revision": "same-third", "edits": literal},
+    }
+    revisions = {"first.txt": "current-first", "second.txt": "current-second"}
+    arguments = {"files": [
+        {**original["second.txt"], "expected_revision": revisions["second.txt"]},
+        {"path": "first.txt", "expected_revision": revisions["first.txt"],
+         "line_edits": [{"start_line": 2, "end_line": 2, "lines": ["after"]}]},
+        original["third.txt"],
+    ]}
+
+    def matches(args):
+        return matches_refreshed_patch({"name": PATCH_FILES, "arguments": args}, (original, revisions))
+
+    assert matches(arguments)
+    assert not matches({"files": arguments["files"][:2]})
+    assert not matches_refreshed_patch({"name": PATCH_FILES, "arguments": arguments}, (original, None))
+    for position, changes in (
+        (0, {"move_to": "elsewhere.txt"}),
+        (1, {"expected_revision": revisions["second.txt"]}),
+        (2, {"edits": [{"old": "before", "new": "different"}]}),
+        (2, {"path": "first.txt"}),
+    ):
+        bad = deepcopy(arguments)
+        bad["files"][position].update(changes)
+        assert not matches(bad)
 
 
 @pytest.mark.asyncio

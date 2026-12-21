@@ -1454,6 +1454,8 @@ def test_focused_lite_writer_corrects_a_progress_only_reply_in_the_same_turn(tmp
     "zero-missing-restart", "zero-missing-disabled", "zero-missing-different-path", "zero-missing-unowned",
     "zero-blob-revision",
     "zero-multi-revision-restart", "zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart",
+    "zero-multi-revision-keep-sibling-restart", "zero-multi-revision-drop-sibling-restart",
+    "zero-multi-revision-unscoped-sibling-restart",
     "zero-multi-revision-applied-restart", "zero-multi-revision-applied-drift-restart",
     "zero-multi-revision-installed-restart", "zero-multi-revision-partial-restart",
     "zero-multi-revision-partial-twice-restart", "zero-multi-revision-partial-replaced-restart",
@@ -1480,7 +1482,10 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     zero_opening = case.startswith("zero-") or reviewed
     phase_offset = 2 if zero_opening else 0
     multi_revision = case.startswith("zero-multi-revision-") or case == "reviewed-batch-restart"
-    read_restart = case in {"zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart"}
+    reject_sibling_drop = case == "zero-multi-revision-drop-sibling-restart"
+    unscoped_sibling = case == "zero-multi-revision-unscoped-sibling-restart"
+    check_sibling = reject_sibling_drop or unscoped_sibling or case == "zero-multi-revision-keep-sibling-restart"
+    read_restart = check_sibling or case in {"zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart"}
     projected_guidance = case == "zero-multi-revision-read-restart"
     operator_notice = "Keep both current revisions tied to the approved edit."
     applied_restart = case.startswith("zero-multi-revision-applied-")
@@ -1502,6 +1507,13 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
         "path": "other.txt", "expected_revision": byte_revision(other_text.encode()),
         "edits": [{"old": "Another file", "new": "Updated file"}],
     }
+    sibling_text = "A fresh source that still needs its edit.\n"
+    sibling_edit = {
+        "path": "sibling.txt", "expected_revision": byte_revision(sibling_text.encode()),
+        "edits": [{"old": "still needs", "new": "now has"}],
+    }
+    if check_sibling:
+        (origin / "sibling.txt").write_text(sibling_text)
 
     def assigned_edit(revision, old="Exact existing anchor.", new="Updated anchor."):
         return {
@@ -1545,7 +1557,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     first = {**other_edit, "expected_revision": "sha256:" + "f" * 64}
                     second = assigned_edit(None)
                     del second["expected_revision"]
-                    return "stale", "patch_files", {"files": [first, second]}
+                    return "stale", "patch_files", {"files": [first, second, *([sibling_edit] if check_sibling else [])]}
                 if missing:
                     target = assigned_edit(None)
                     if disabled:
@@ -1617,9 +1629,15 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     first, second = read["results"]
                     assert first["lines"] == ["1|Another file in the ordinary workspace."]
                     assert second["lines"] == ["2|Exact existing anchor."]
-                    return "fixed", "patch_files", {"files": [
-                        {**other_edit, "expected_revision": first["revision"]}, assigned_edit(second["revision"]),
-                    ]}
+                    corrected = [{**other_edit, "expected_revision": first["revision"]}, assigned_edit(second["revision"])]
+                    if check_sibling and not unscoped_sibling:
+                        files = catalog["patch_files"]["properties"]["files"]
+                        assert set(catalog) == {"patch_files"}
+                        assert files["minItems"] == files["maxItems"] == 3
+                        assert files["items"]["properties"]["path"]["enum"] == ["other.txt", "assigned.txt", "sibling.txt"]
+                        if not reject_sibling_drop:
+                            corrected.append(sibling_edit)
+                    return "fixed", "patch_files", {"files": corrected}
                 assert read["lines"] == ["2|Exact existing anchor."]
                 if stale:
                     return revision_edit("fixed", read["revision"])
@@ -1638,6 +1656,17 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             if partial_twice and step == 7:
                 assert json.loads(fixture.native_feedback(messages, "finish-partial")[-1][1])["status"] == "applied"
                 return "Updated the remaining file. GOAL_COMPLETE"
+            if reject_sibling_drop:
+                assert not fixture.native_feedback(messages, "fixed")
+                if step == 6:
+                    assert catalog["patch_files"]["properties"]["files"]["minItems"] == 3
+                    read = json.loads(fixture.native_feedback(messages, "reopened")[-1][1])
+                    first, second = read["results"]
+                    return "still-incomplete", "patch_files", {"files": [
+                        {**other_edit, "expected_revision": first["revision"]}, assigned_edit(second["revision"]),
+                    ]}
+                assert step == 7 and not fixture.native_feedback(messages, "still-incomplete")
+                return "NEEDS_ESCALATION: The incomplete grouped proposal was rejected."
             assert step == 6
             if line_patch:
                 result = json.loads(fixture.native_feedback(messages, "fixed")[-1][1])
@@ -1660,7 +1689,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                         return "finish-partial", "patch_files", {"files": [assigned_edit(remaining["before"])]}
                     return "NEEDS_ESCALATION: The interrupted patch applied only the first operand."
                 assert "The corrected patch was applied to all refreshed sources" in json.dumps(messages[-2:])
-                assert result["status"] == "applied" and len(result["files"]) == 2
+                assert result["status"] == "applied" and len(result["files"]) == (3 if check_sibling and not unscoped_sibling else 2)
                 assert all(row["state"] == "after" for row in result["files"])
                 if installed_restart:
                     assert result["recovery"] == "observed"
@@ -1678,6 +1707,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                            f"focused_revision_read_retry={str(not (stale and disabled)).lower()}\n"
                            f"focused_batch_anchor_read_retry={str(case != 'batch-anchor-disabled').lower()}\n"
                            "focused_batch_revision_read_retry=true\n"
+                           + ("focused_patch_repair_scope=false\n" if unscoped_sibling else "")
                            + (f"worker_feedback_guidance_after_bytes={int(projected_guidance)}\n" if read_restart else "")
                            + "[wairu.subagents]\nrequired_edit_retry_turns=1\nmax_tool_rounds_per_iteration=5\n"
                            + f"revisioned_line_patches={str(line_catalog).lower()}\n"
@@ -1703,7 +1733,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             return code, result, error.decode()
 
         code, assignment, error = cli("worktree", "create", str(checkout), "--target", "main",
-                                      "--owns", "other.txt", *([] if unowned else ["--owns", "assigned.txt"]))
+                                      "--owns", "other.txt", *([] if unowned else ["--owns", "assigned.txt"]),
+                                      *(["--owns", "sibling.txt"] if check_sibling else []))
         assert code == 0, error
         repair = "focused_revision_read" if stale else "focused_anchor_read"
         restart = case.endswith("restart")
@@ -1720,6 +1751,10 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             option = ("focused_batch_revision_read_retry" if multi_revision else
                       "focused_batch_anchor_read_retry" if batch_anchor else f"{repair}_retry")
             updated = profile.read_text().replace(f"{option}=true", f"{option}=false")
+            if unscoped_sibling:
+                updated = updated.replace("focused_patch_repair_scope=false", "focused_patch_repair_scope=true")
+            elif check_sibling:
+                updated = updated.replace("[wairu.protocol]\n", "[wairu.protocol]\nfocused_patch_repair_scope=false\n")
             if line_patch or case == "batch-anchor-restart":
                 updated = updated.replace(f"revisioned_line_patches={str(line_catalog).lower()}",
                                           f"revisioned_line_patches={str(not line_catalog).lower()}")
@@ -1762,8 +1797,21 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 assert recovery["workers"][0]["retry_unknown"] is False, recovery
             code, result, error = cli(*args, "2" if partial_twice else "1")
         incomplete = applied_drift or replaced_partial or (partial_restart and not partial_twice)
-        assert code == (1 if incomplete else 0), error
+        assert code == (1 if incomplete or reject_sibling_drop else 0), error
         [member] = result["members"]
+        if check_sibling:
+            journal = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
+            with sqlite3.connect(journal) as db:
+                approvals = db.execute("SELECT json_extract(body, '$.call_id') FROM events WHERE kind='approval.decided'").fetchall()
+            assert approvals == ([] if reject_sibling_drop else [("fixed",)])
+            assert (origin / "sibling.txt").read_text() == sibling_text
+            if reject_sibling_drop:
+                assert member["state"] == "failed"
+                for path in ("assigned.txt", "other.txt", "sibling.txt"):
+                    assert (checkout / path).read_bytes() == (origin / path).read_bytes()
+                return
+            expected = sibling_text if unscoped_sibling else sibling_text.replace("still needs", "now has")
+            assert (checkout / "sibling.txt").read_text() == expected
         if applied_drift:
             assert member["state"] == "failed"
             assert member["result"]["recovery_state"] == "worker_source_changed"

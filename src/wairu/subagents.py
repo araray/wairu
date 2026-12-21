@@ -1554,6 +1554,7 @@ class SubagentRunner:
                     focused_batch_anchor_read_retry=(protocol or {}).get("focused_batch_anchor_read_retry", True),
                     focused_revision_read_retry=(protocol or {}).get("focused_revision_read_retry", True),
                     focused_batch_revision_read_retry=(protocol or {}).get("focused_batch_revision_read_retry", True),
+                    focused_patch_repair_scope=(protocol or {}).get("focused_patch_repair_scope", True),
                     retry_buffered_once=retry_buffered,
                     retry_unsent_once=retry_unsent,
                     feedback_assignment_bytes=(protocol or {}).get("worker_feedback_assignment_bytes", 0),
