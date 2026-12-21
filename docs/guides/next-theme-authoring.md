@@ -6,6 +6,19 @@
 
 Start with the approval above. It has one recipient, one live request and one answer. A designer can move its surroundings, and a developer can add evidence to the review. Neither change should replace the pending request. Verify this by retaining the original future, focused control and draft in a test, then changing theme and width. Complete the request once and check the transcript for exactly one result.
 
+## Check a source pairing before release
+
+The initial four-view branch was checked against [AVUI’s transcript and rendering changes](https://github.com/araray/avui/tree/feature/agent-transcript-styles) through `d895555`. Use both source trees with the Python environment that supplies the `wairu-next` console entry. From the root of the Wairu checkout, the following commands scope the imports to a single process. Replace the sample AVUI path with the root of its checkout.
+
+```sh
+avui_root=/path/to/avui
+PYTHONPATH="$PWD/src:$avui_root/python" python -m benchmarks.next_tour swarm
+PYTHONPATH="$PWD/src:$avui_root/python" python -m benchmarks.next_tour council
+PYTHONPATH="$PWD/src:$avui_root/python" python -m pytest -q tests/integration/test_next_tour.py
+```
+
+Use [the tour instructions](next-views.md#take-a-guided-tour-without-a-model-account) to inspect the same screens as another reviewer. The Swarm tour creates journal receipts when you open the inspector. The Council tour requires the NEXT launcher next to the active Python interpreter and an available loopback port. The terminal tests cover startup, worker changes, a vote read, a new preview and cleanup. Inspect a real project with `wairu-next run --tui-backend avui` only when you want to work with its actual profile and journal.
+
 ## Where to make a change
 
 All paths below are relative to [src/wairu](../../src/wairu/). The table doubles as a review order for an AI coding agent.

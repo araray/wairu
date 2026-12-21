@@ -10,6 +10,20 @@ The pictures show the actual AVUI cell grid with demonstration data, rasterized 
 
 [Open the offline gallery](next-views/gallery/index.html) from a local checkout. The gallery pairs each of 16 states with all four views. Use ← and → to compare the same selection across themes, then ↑ and ↓ to follow the workflow. Each address ends with a view and screen, such as `#farol/tally`. If your Git host shows the HTML source, open `docs/guides/next-views/gallery/index.html` in a browser from disk. No server or provider is needed.
 
+## Take a guided tour without a model account
+
+From the root of a source checkout with Wairu NEXT and AVUI installed in the active environment, run either command below. Each opens a new disposable project. You can leave your normal Wairu profile as it is.
+
+```sh
+python -m benchmarks.next_tour swarm
+python -m benchmarks.next_tour council
+```
+
+* **Swarm** opens Revoada. Press Enter on the prefilled `/swarm` command. Observe the first completed assignment, then follow the second as a new receipt arrives every three seconds. Use Alt+P to expand and Alt+V to compare the layout. Move to member twelve. Its task stays the same when you change views.
+* **Council** prepares a local case before opening Farol. It starts a loopback fixture, records two scripted voters, appoints the Guaíba workgroup and records a follow-up vote. The fixture stops before the terminal opens. The model names in the receipts are sample labels. Press Enter on `/polls`, then B. Read the totals, escape, and press 2 to see the workgroup. N opens the editor. Try the three choices in [Prepare a named poll](#prepare-a-named-poll).
+
+Press Esc to return through the screens. In chat, `/theme` and `/swarm` are available in either tour. The Council tour also supports `/polls`. A staged vote cannot send a model request from the tour. Use `/quit` to exit and discard the temporary profile and journal. These short commands belong to the [tour script](../../benchmarks/next_tour.py). The normal launcher uses full batch and Council IDs.
+
 ## Try a view in one minute
 
 Open a project directory and run the NEXT launcher with the AVUI dependency installed.
