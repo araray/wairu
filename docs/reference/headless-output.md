@@ -84,10 +84,12 @@ Every line on stdout is one JSON object:
 | `at` | On recorded frames: the journal sequence of the receipt. Use it as the `--at` cursor for `turn` commands. |
 | `replayed` | `true` when the frame re-reports a receipt committed before this invocation (for example after `--resume-turn`). Replay never re-executes the effect. |
 
-The first frame is `start` with `mode` set to `print`, `resume`, or
-`preview`. A complete stream ends with a `result` frame. If the stream ends
-early, check the process exit status and inspect the recorded turn when
-you have its ID.
+The first frame is `start` with `mode` set to `print`, `resume`,
+`preview`, `repair` or `auto_repair`. Repair streams include
+`max_attempts` and include `root_turn_id` when the root is already
+recorded. A complete stream ends with a `result` frame. If the stream
+ends early, check the process exit status and inspect the recorded turn
+when you have its ID.
 
 ### Frame types
 
