@@ -165,10 +165,10 @@ def format_headless_darwin_recovery(snapshot):
     ]
     if failure := snapshot.get("provider_failure"):
         lines.append(format_darwin_attempt_failure(failure))
-    if issue := snapshot.get("buffered_source_block"):
-        from wairu.sessions.darwin_steering import buffered_source_block_message
+    if issue := snapshot.get("buffered_source_block") or snapshot.get("stream_source_block"):
+        from wairu.sessions.darwin_steering import resend_source_block_message
 
-        lines.append(buffered_source_block_message(issue))
+        lines.append(resend_source_block_message(issue))
     if "verifier_job_state" in snapshot:
         lines.append(format_foreground_job(snapshot["verifier_job_id"], snapshot.get("verifier_job_observation")))
     if budget := snapshot.get("parent_budget_id"):

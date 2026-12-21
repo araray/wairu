@@ -19,6 +19,8 @@ HEADLESS_BUFFERED_RETRY_BYTES = "headless_buffered_retry_bytes"
 HEADLESS_BUFFERED_PHASES = frozenset({"plan", "think"})
 BUFFERED_SOURCE_PIN = "darwin_buffered_source_pin"
 BUFFERED_SOURCE_BLOCK = "darwin_buffered_source_block"
+STREAM_SOURCE_PIN = "darwin_stream_source_pin"
+STREAM_SOURCE_BLOCK = "darwin_stream_source_block"
 
 
 def pin_headless_buffered_requests(config, *, default=False):

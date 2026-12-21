@@ -57,6 +57,8 @@ from wairu.sessions.darwin_retry import (
     RESEND_OF,
     RETRY_AUTHORIZATION,
     SHARED_PROVIDER_RETRY,
+    STREAM_SOURCE_BLOCK,
+    STREAM_SOURCE_PIN,
     discard_headless_request,
     headless_buffered_retry_limit,
     headless_stream_retry_limit,
@@ -127,6 +129,7 @@ _DARWIN_SWARM_REPORT_COVERAGE_OFFSET = 8589934592
 _DARWIN_FINDINGS_OFFSET = 17179869184
 _DARWIN_BUFFERED_RETRY_OFFSET = 34359738368
 _DARWIN_BUFFERED_SOURCE_OFFSET = 68719476736
+_DARWIN_STREAM_SOURCE_OFFSET = 137438953472
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -146,7 +149,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
     | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET | _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
     | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET | _DARWIN_FINDINGS_OFFSET
-    | _DARWIN_BUFFERED_RETRY_OFFSET | _DARWIN_BUFFERED_SOURCE_OFFSET
+    | _DARWIN_BUFFERED_RETRY_OFFSET | _DARWIN_BUFFERED_SOURCE_OFFSET | _DARWIN_STREAM_SOURCE_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -201,6 +204,12 @@ def headless_stream_decision_limit(config: dict) -> int:
     if type(limit) is not int or limit < 0:
         raise ValueError("[wairu.darwin].headless_stream_decision_bytes must be a non-negative integer.")
     return limit
+
+
+def _pins_headless_stream_requests(version: int | None, config: dict) -> bool:
+    return version in (DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION) or (
+        version == DARWIN_HEADLESS_COUNCIL_VERSION and bool(headless_stream_decision_limit(config))
+    )
 
 
 def find_darwin_recording(turn_id: str | None, *, include_interactive: bool = False, journal=None, workspace=None):
@@ -276,7 +285,7 @@ class DarwinRecording:
         self.findings = None
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
-        self.buffered_sources: dict[int, list[dict]] = {}
+        self.resend_sources: dict[int, list[dict]] = {}
         self.native_inputs: dict[int, dict] = {}
         self.native_stream_timings: dict[int, dict] = {}
         self.input_preflights: dict[int, dict] = {}
@@ -353,18 +362,20 @@ class DarwinRecording:
 
     @property
     def pins_headless_stream_requests(self) -> bool:
-        return self.base_version in (DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION) or (
-            self.base_version == DARWIN_HEADLESS_COUNCIL_VERSION
-            and bool(headless_stream_decision_limit(self.opening["darwin_config"]))
-        )
+        return _pins_headless_stream_requests(self.base_version, self.opening.get("darwin_config", {}))
 
     @property
     def pins_headless_buffered_requests(self) -> bool:
         return bool(self.opening.get("version", 0) & _DARWIN_BUFFERED_RETRY_OFFSET)
 
     @property
-    def checks_buffered_resend_sources(self) -> bool:
-        return bool(self.opening.get("version", 0) & _DARWIN_BUFFERED_SOURCE_OFFSET)
+    def resend_source_fields(self) -> tuple[str, str] | None:
+        version = self.opening.get("version", 0)
+        if version & _DARWIN_BUFFERED_SOURCE_OFFSET:
+            return BUFFERED_SOURCE_PIN, BUFFERED_SOURCE_BLOCK
+        if version & _DARWIN_STREAM_SOURCE_OFFSET:
+            return STREAM_SOURCE_PIN, STREAM_SOURCE_BLOCK
+        return None
 
     @property
     def verifier_test_policy(self):
@@ -492,10 +503,13 @@ class DarwinRecording:
                 version in _HEADLESS_STREAM_VERSIONS
             ):
                 raise ValueError("Invalid recorded headless Darwin stream limit.")
-            if version in (DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION) or (
-                version == DARWIN_HEADLESS_COUNCIL_VERSION and streamed
-            ):
+            stream_retry = _pins_headless_stream_requests(version, body.get("darwin_config", {}))
+            if stream_retry:
                 headless_stream_retry_limit(body["darwin_config"])
+            if body["version"] & _DARWIN_STREAM_SOURCE_OFFSET and (
+                not stream_retry or not streamed or PARENT_SPEND in body or not body["darwin_config"].get("live_source_limits")
+            ):
+                raise ValueError("Streamed Darwin source checks require pinned requests and an admitted live source scope.")
             if "llmcore_bootstrap" in body:
                 from wairu.sessions.coding_receipts import valid_llmcore_bootstrap
 
@@ -993,7 +1007,7 @@ class DarwinRecording:
                     self.provider_request_pins[recent["number"]] = pin
                     if RESEND_OF in body:
                         self.provider_resends[recent["number"]] = body[RESEND_OF]
-                self._apply_buffered_sources(body, recent)
+                self._apply_resend_sources(body, recent)
                 if self.pins_headless_buffered_requests:
                     from wairu.sessions.darwin_steering import STEERING_PLAN, valid_darwin_plan
 
@@ -1431,6 +1445,10 @@ class DarwinRecording:
             version += _DARWIN_BUFFERED_RETRY_OFFSET
             if body["darwin_config"].get("live_source_limits"):
                 version += _DARWIN_BUFFERED_SOURCE_OFFSET
+        elif (self.writer.category == DARWIN_RECORDING and PARENT_SPEND not in body
+              and _pins_headless_stream_requests(_base_recording_version(version), body.get("darwin_config", {}))
+              and body["darwin_config"].get("live_source_limits")):
+            version += _DARWIN_STREAM_SOURCE_OFFSET
         if body.get("darwin_config", {}).get("read_post_hook_scope") is not None:
             version += _DARWIN_READ_POST_HOOK_OFFSET
         if "live_source_limits" in body.get("darwin_config", {}):
@@ -1924,8 +1942,8 @@ class DarwinRecording:
             **({"native_input_summary": totals} if (totals := self.native_input_summary()) else {}),
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"provider_failure": failure} if (failure := self.latest_provider_failure()) else {}),
-            **({"buffered_source_block": block} if (block := self.extra.get(BUFFERED_SOURCE_BLOCK))
-               and block["attempt"] == self.unconfirmed_provider_attempt else {}),
+            **{key.removeprefix("darwin_"): self.extra[key] for key in (BUFFERED_SOURCE_BLOCK, STREAM_SOURCE_BLOCK)
+               if key in self.extra and self.extra[key]["attempt"] == self.unconfirmed_provider_attempt},
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
             **parent_pool_operator_status(self),
@@ -2099,32 +2117,34 @@ class DarwinRecording:
 
         return FlyDarwinAttempts(self, Path(self.writer.workspace), self.session_id, self.extra, recorded_turn=True)
 
-    def _apply_buffered_sources(self, body, recent):
-        from wairu.sessions.darwin_source_history import valid_buffered_sources
+    def _apply_resend_sources(self, body, recent):
+        from wairu.sessions.darwin_source_history import valid_resend_sources
 
-        expects_pin = (self.checks_buffered_resend_sources and recent.get("phase") == "think"
+        pin_field, block_field = self.resend_source_fields or (None, None)
+        fields = {BUFFERED_SOURCE_PIN, BUFFERED_SOURCE_BLOCK, STREAM_SOURCE_PIN, STREAM_SOURCE_BLOCK}
+        expects_pin = (pin_field is not None and recent.get("phase") == "think"
                        and recent.get("outcome") == "started" and recent["number"] not in self.attempts)
-        if expects_pin != (BUFFERED_SOURCE_PIN in body):
-            raise ValueError("Unexpected or missing buffered Darwin source evidence.")
+        if fields.intersection(body) - {pin_field, block_field} or expects_pin != (pin_field in body):
+            raise ValueError("Unexpected or missing Darwin resend source evidence.")
         if expects_pin:
-            pin = body[BUFFERED_SOURCE_PIN]
+            pin = body[pin_field]
             limit = self.opening["darwin_config"]["live_source_limits"]["paths"]
             number = recent["number"]
             if (not isinstance(pin, dict) or pin.keys() != {"attempt", "sources"}
                     or type(pin["attempt"]) is not int or pin["attempt"] != number
-                    or not valid_buffered_sources(pin["sources"], limit)
-                    or (RESEND_OF in body and pin["sources"] != self.buffered_sources.get(body[RESEND_OF]))):
-                raise ValueError("Invalid buffered Darwin source evidence.")
-            self.buffered_sources[number] = pin["sources"]
-        if BUFFERED_SOURCE_BLOCK in body:
-            block = body[BUFFERED_SOURCE_BLOCK]
-            if (body.keys() != {BUFFERED_SOURCE_BLOCK} or not isinstance(block, dict)
+                    or not valid_resend_sources(pin["sources"], limit)
+                    or (RESEND_OF in body and pin["sources"] != self.resend_sources.get(body[RESEND_OF]))):
+                raise ValueError("Invalid Darwin resend source evidence.")
+            self.resend_sources[number] = pin["sources"]
+        if block_field in body:
+            block = body[block_field]
+            if (body.keys() != {block_field} or not isinstance(block, dict)
                     or block.keys() != {"attempt", "path", "state"} or type(block["attempt"]) is not int
                     or block["attempt"] != self.unconfirmed_provider_attempt
                     or self.extra.get("authorized_provider_retry") != block["attempt"]
                     or block["state"] not in ("changed", "missing", "unavailable")
-                    or not any(row["path"] == block["path"] for row in self.buffered_sources.get(block["attempt"], ()))):
-                raise ValueError("Invalid buffered Darwin source stop.")
+                    or not any(row["path"] == block["path"] for row in self.resend_sources.get(block["attempt"], ()))):
+                raise ValueError("Invalid Darwin resend source stop.")
 
     def _save_input_preflight(self, body, saved, sequence):
         from llmcore.context.recovery import LocalInputLimitRejection

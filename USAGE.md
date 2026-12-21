@@ -15625,12 +15625,6 @@ recovery. A changed fingerprint stops the resend before dispatch. Set
 `headless_pin_buffered_requests = false` to use the earlier behavior for
 new buffered turns.
 
-With live source checks enabled, Wairu also rechecks the file revisions
-used in a retained buffered decision. If a source changed, disappeared
-or cannot be verified, recovery identifies the file and stops before
-sending. Restore the original revision to resend that attempt, or open a
-new turn to work from the current files.
-
 New streamed turns bind that authorization to the original provider
 request. Wairu keeps one pending request in the private journal when it
 fits `headless_stream_retry_bytes` and passes the credential check. The
@@ -15638,6 +15632,13 @@ default is 2 MiB. Set it to zero to use fingerprint verification with
 rebuilt input only. If Wairu cannot match the original request, it stops
 before calling the provider. A settled request is removed from the pending
 store.
+
+With live source checks enabled, Wairu rechecks revisions from verified
+local file reads before resending a recorded unguarded buffered or
+streamed decision. If a source changed, disappeared or cannot be
+verified, `wairu turn recovery TURN` identifies it and the resend stops
+before dispatch. Restore the original revision to resend that attempt,
+or open a new turn to work from the current files.
 
 An ordinary local `run_command` can also resume at review. The
 approval shows the exact command, working directory, shell and

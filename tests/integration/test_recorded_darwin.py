@@ -2831,9 +2831,12 @@ def test_headless_darwin_stops_before_dispatch_when_a_native_stream_exceeds_its_
         assert len(provider.requests) == 1 and target.read_text() == "BEFORE\n"
 
 
-@pytest.mark.parametrize("prior_read,retain_request", [(False, True), (True, True), (True, False)],
-                         ids=["after-plan", "after-read", "fingerprint-only"])
-def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, monkeypatch, prior_read, retain_request):
+@pytest.mark.parametrize("prior_read,retain_request,change_source", [
+    (False, True, False), (True, True, False), (True, False, False), (True, True, True),
+], ids=["after-plan", "after-read", "fingerprint-only", "changed-source"])
+def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(
+    tmp_path, monkeypatch, prior_read, retain_request, change_source,
+):
     import sqlite3
     from contextlib import closing
 
@@ -2884,6 +2887,8 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile.write_text(profile.read_text() + "headless_stream_decision_bytes = 4096\n"
+                           + ("headless_observe_file_edits = true\nheadless_read_observation_bytes = 4096\n"
+                              if change_source else "")
                            + ("" if retain_request else "headless_stream_retry_bytes = 0\n"))
         allowed = "read_file_lines,patch_file" if prior_read else "patch_file"
         run = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--allowed-tools", allowed,
@@ -2904,8 +2909,21 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
                 assert not database.execute("SELECT 1 FROM sqlite_schema WHERE name='darwin_headless_stream_requests'").fetchone()
 
         profile.write_text(profile.read_text() + "single_native_proposal = false\n")
-        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--retry-provider-at", str(attempt),
-                         "--output-format", "json", timeout=100)
+        retry = ("--resume-turn", turn, "--retry-provider-at", str(attempt), "--output-format", "json")
+        if change_source:
+            start = len(provider.requests)
+            target.write_text("Operator change\nBEFORE\n")
+            refused = invoke(workspace, env, profile, *retry, timeout=100)
+            assert refused.returncode != 0 and len(provider.requests) == start
+            assert json.loads(refused.stdout)["termination_reason"] == "provider_resend_source_changed"
+            recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+            assert recovery.returncode == 0, recovery.stderr
+            assert json.loads(recovery.stdout)["stream_source_block"] == {
+                "attempt": attempt, "path": target.name, "state": "changed",
+            }
+            assert target.read_text() == "Operator change\nBEFORE\n"
+            target.write_text("BEFORE\n")
+        resumed = invoke(workspace, env, profile, *retry, timeout=100)
         if not retain_request:
             assert resumed.returncode != 0 and target.read_text() == "BEFORE\n"
             assert json.loads(resumed.stdout)["termination_reason"] == "provider_resend_changed"
