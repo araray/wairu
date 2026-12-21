@@ -103,8 +103,9 @@ main()
         assert member["state"] == ("started" if cut else "failed")
         failure = member["provider_failure"]
         assert failure["diagnosis"] == {"kind": "authentication", "status_code": 401}
+        expected_outcome = "unconfirmed" if guarded else "failed"
         assert (failure["generation"], failure["step"], failure["instance"], failure["model"], failure["outcome"]) == (
-            1, 1, "deepseek", fixture.MODEL, "failed",
+            1, 1, "deepseek", fixture.MODEL, expected_outcome,
         )
         recovery_report = json.loads(invoke("swarm", "recovery", batch))
         [worker] = recovery_report["workers"]
@@ -125,7 +126,7 @@ main()
             assert check["action"] == resend["action"] == "resume"
             assert check["retry_unknown"] is False and resend["retry_unknown"] is True
             if guarded:
-                checked = json.loads(invoke(*shlex.split(check["command"])[1:]))
+                checked = json.loads(invoke(*shlex.split(check["command"])[1:], expected=1))
                 assert checked["members"][0]["state"] == "failed" and len(script.requests) == 2
                 report_after_check = json.loads(invoke("swarm", "recovery", batch))
                 [resend] = [choice for choice in report_after_check["choices"] if choice["retry_unknown"]]
