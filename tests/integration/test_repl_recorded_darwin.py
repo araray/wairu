@@ -1788,6 +1788,80 @@ main()
         assert duplicate["last_observation"] == "call.blocked" and duplicate["approval_wait_ns"] is None
 
 
+@pytest.mark.parametrize("streamed,change_source", [(False, False), (False, True), (True, True)],
+                         ids=["buffered-exact", "buffered-changed", "streamed-changed"])
+def test_classic_darwin_reopens_an_exact_decision_after_a_saved_read(tmp_path, monkeypatch, streamed, change_source):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    target.write_text("ORIGINAL_CANDIDATE_VALUE\n")
+    provider = Script()
+    before_retry = None
+    planning_calls = 0
+
+    def answer(body):
+        nonlocal before_retry, planning_calls
+        wire = json.dumps(body["messages"])
+        if "strategic planning agent" in wire:
+            planning_calls += 1
+            if planning_calls == 1:
+                return "PLAN:\n1. Read the candidate.\n2. Report its value.\nREASONING:\nUse the verified file."
+            return "PLAN:\n1. Change the plan.\n2. Report later."
+        if "ORIGINAL_CANDIDATE_VALUE" in wire:
+            if before_retry is None:
+                before_retry = body
+                return None
+            return "Final Answer: The original candidate value is verified."
+        if "You are a reflective AI agent" in wire:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+        return "saved-source", "read_file_lines", {"path": target.name, "offset": 1, "limit": 1}
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = profile.read_text() + "repl_record_turns = true\nrepl_read_observation_bytes = 4096\n"
+        if streamed:
+            config += "repl_stream_native_decisions = true\n"
+        profile.write_text(config)
+        command = [str(Path(sys.executable).with_name("wairu")), "--config", str(profile), "run", "--engine", "darwin",
+                   "--no-tui", "--session", "classic-saved-source"]
+        with Peer(command, env, workspace, 65, tmp_path / "original.log") as peer:
+            peer.terminal(b"wairu [")
+            peer.send(b"Read the candidate and report its value.\r")
+            peer.terminal(b"Use /recovery to inspect the recorded turn.")
+            stopped = _recorded_darwin_status(workspace, env, profile)
+            assert stopped["pending_provider_at"] == 3 and len(provider.requests) == 3
+            assert before_retry is not None and bool(before_retry.get("stream")) == streamed
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        if change_source:
+            target.write_text("New operator value\n")
+        with Peer(command, env, workspace, 60, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"wairu [")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Darwin model attempt 3 is unconfirmed")
+            assert len(provider.requests) == 3
+            peer.send(b"/resume-turn --retry-provider-at 3\r")
+            expected = b"was changed during the resend check" if change_source else b"The original candidate value is verified."
+            alternate = b"The original candidate value is verified." if change_source else b"Use /recovery to inspect the recorded turn."
+            assert peer.terminal(expected, alternate) == expected
+            if change_source:
+                assert len(provider.requests) == 3 and target.read_text() == "New operator value\n"
+                shown = _recorded_darwin_status(workspace, env, profile)
+                assert shown["terminal_source_block"] == {"attempt": 3, "path": target.name, "state": "changed"}
+            else:
+                assert [request["body"] for request in provider.requests[3:]] == [before_retry]
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert planning_calls == 1 and not provider.failures
+
+
 @pytest.mark.parametrize("method", ["command", "picker", "shared-picker", "classic-picker"])
 def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tmp_path, monkeypatch, method):
     pytest.importorskip("avui")

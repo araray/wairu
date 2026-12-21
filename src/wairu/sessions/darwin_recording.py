@@ -52,17 +52,21 @@ from wairu.sessions.darwin_verifier_job import (
 from wairu.sessions.darwin_retry import (
     BUFFERED_SOURCE_BLOCK,
     BUFFERED_SOURCE_PIN,
-    HEADLESS_BUFFERED_PHASES,
+    PINNED_DECISION_PHASES,
     REQUEST_PIN,
     RESEND_OF,
     RETRY_AUTHORIZATION,
     SHARED_PROVIDER_RETRY,
     STREAM_SOURCE_BLOCK,
     STREAM_SOURCE_PIN,
+    TERMINAL_SOURCE_BLOCK,
+    TERMINAL_SOURCE_PIN,
     discard_headless_request,
     headless_buffered_retry_limit,
     headless_stream_retry_limit,
     pin_headless_buffered_requests,
+    pin_terminal_requests,
+    terminal_retry_limit,
 )
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
@@ -130,6 +134,7 @@ _DARWIN_FINDINGS_OFFSET = 17179869184
 _DARWIN_BUFFERED_RETRY_OFFSET = 34359738368
 _DARWIN_BUFFERED_SOURCE_OFFSET = 68719476736
 _DARWIN_STREAM_SOURCE_OFFSET = 137438953472
+_DARWIN_TERMINAL_RETRY_OFFSET = 274877906944
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -150,6 +155,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET | _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
     | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET | _DARWIN_FINDINGS_OFFSET
     | _DARWIN_BUFFERED_RETRY_OFFSET | _DARWIN_BUFFERED_SOURCE_OFFSET | _DARWIN_STREAM_SOURCE_OFFSET
+    | _DARWIN_TERMINAL_RETRY_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -369,12 +375,22 @@ class DarwinRecording:
         return bool(self.opening.get("version", 0) & _DARWIN_BUFFERED_RETRY_OFFSET)
 
     @property
+    def pins_terminal_requests(self) -> bool:
+        return bool(self.opening.get("version", 0) & _DARWIN_TERMINAL_RETRY_OFFSET)
+
+    @property
+    def pins_plan_and_decision_requests(self) -> bool:
+        return self.pins_headless_buffered_requests or self.pins_terminal_requests
+
+    @property
     def resend_source_fields(self) -> tuple[str, str] | None:
         version = self.opening.get("version", 0)
         if version & _DARWIN_BUFFERED_SOURCE_OFFSET:
             return BUFFERED_SOURCE_PIN, BUFFERED_SOURCE_BLOCK
         if version & _DARWIN_STREAM_SOURCE_OFFSET:
             return STREAM_SOURCE_PIN, STREAM_SOURCE_BLOCK
+        if version & _DARWIN_TERMINAL_RETRY_OFFSET and self.opening["darwin_config"].get("live_source_limits"):
+            return TERMINAL_SOURCE_PIN, TERMINAL_SOURCE_BLOCK
         return None
 
     @property
@@ -510,6 +526,13 @@ class DarwinRecording:
                 not stream_retry or not streamed or PARENT_SPEND in body or not body["darwin_config"].get("live_source_limits")
             ):
                 raise ValueError("Streamed Darwin source checks require pinned requests and an admitted live source scope.")
+            terminal_retry = bool(body["version"] & _DARWIN_TERMINAL_RETRY_OFFSET)
+            if terminal_retry != pin_terminal_requests(body.get("darwin_config", {})) or (
+                terminal_retry and (not interactive or PARENT_SPEND in body or "editor_buffer_guard" in body)
+            ):
+                raise ValueError("Invalid recorded terminal Darwin retry policy.")
+            if terminal_retry:
+                terminal_retry_limit(body["darwin_config"])
             if "llmcore_bootstrap" in body:
                 from wairu.sessions.coding_receipts import valid_llmcore_bootstrap
 
@@ -987,14 +1010,14 @@ class DarwinRecording:
                             or original not in self.provider_request_pins or body.get(REQUEST_PIN) != self.provider_request_pins[original]):
                         raise ValueError("Invalid recorded Darwin resend input fingerprint.")
                 recent = saved["recent"][-1] if saved and saved["recent"] else {}
-                must_pin = self.pins_headless_buffered_requests and recent.get("phase") in HEADLESS_BUFFERED_PHASES
+                must_pin = self.pins_plan_and_decision_requests and recent.get("phase") in PINNED_DECISION_PHASES
                 if must_pin and recent.get("outcome") == "started" and recent["number"] not in self.attempts:
                     if REQUEST_PIN not in body:
-                        raise ValueError("The buffered Darwin request has no saved fingerprint.")
+                        raise ValueError("The Darwin request has no saved fingerprint.")
                     if (pending := self.unconfirmed_provider_attempt) in self.provider_request_pins and (
                         body.get(RESEND_OF) != pending or self.extra.get("authorized_provider_retry") != pending
                     ):
-                        raise ValueError("The buffered Darwin resend has no matching operator authorization.")
+                        raise ValueError("The Darwin resend has no matching operator authorization.")
                 if REQUEST_PIN in body:
                     pin = body[REQUEST_PIN]
                     allowed = self.opening.get(SHARED_PROVIDER_RETRY) or (
@@ -1008,7 +1031,7 @@ class DarwinRecording:
                     if RESEND_OF in body:
                         self.provider_resends[recent["number"]] = body[RESEND_OF]
                 self._apply_resend_sources(body, recent)
-                if self.pins_headless_buffered_requests:
+                if self.pins_plan_and_decision_requests:
                     from wairu.sessions.darwin_steering import STEERING_PLAN, valid_darwin_plan
 
                     if STEERING_PLAN in body:
@@ -1449,6 +1472,8 @@ class DarwinRecording:
               and _pins_headless_stream_requests(_base_recording_version(version), body.get("darwin_config", {}))
               and body["darwin_config"].get("live_source_limits")):
             version += _DARWIN_STREAM_SOURCE_OFFSET
+        if self.writer.category == INTERACTIVE_DARWIN_RECORDING and pin_terminal_requests(body.get("darwin_config", {})):
+            version += _DARWIN_TERMINAL_RETRY_OFFSET
         if body.get("darwin_config", {}).get("read_post_hook_scope") is not None:
             version += _DARWIN_READ_POST_HOOK_OFFSET
         if "live_source_limits" in body.get("darwin_config", {}):
@@ -1942,7 +1967,8 @@ class DarwinRecording:
             **({"native_input_summary": totals} if (totals := self.native_input_summary()) else {}),
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"provider_failure": failure} if (failure := self.latest_provider_failure()) else {}),
-            **{key.removeprefix("darwin_"): self.extra[key] for key in (BUFFERED_SOURCE_BLOCK, STREAM_SOURCE_BLOCK)
+            **{key.removeprefix("darwin_"): self.extra[key]
+               for key in (BUFFERED_SOURCE_BLOCK, STREAM_SOURCE_BLOCK, TERMINAL_SOURCE_BLOCK)
                if key in self.extra and self.extra[key]["attempt"] == self.unconfirmed_provider_attempt},
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
@@ -2121,7 +2147,8 @@ class DarwinRecording:
         from wairu.sessions.darwin_source_history import valid_resend_sources
 
         pin_field, block_field = self.resend_source_fields or (None, None)
-        fields = {BUFFERED_SOURCE_PIN, BUFFERED_SOURCE_BLOCK, STREAM_SOURCE_PIN, STREAM_SOURCE_BLOCK}
+        fields = {BUFFERED_SOURCE_PIN, BUFFERED_SOURCE_BLOCK, STREAM_SOURCE_PIN, STREAM_SOURCE_BLOCK,
+                  TERMINAL_SOURCE_PIN, TERMINAL_SOURCE_BLOCK}
         expects_pin = (pin_field is not None and recent.get("phase") == "think"
                        and recent.get("outcome") == "started" and recent["number"] not in self.attempts)
         if fields.intersection(body) - {pin_field, block_field} or expects_pin != (pin_field in body):

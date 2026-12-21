@@ -917,6 +917,10 @@ class TurnRecovery:
             lines.append(f"Saved proposal {approval['tool']} · {approval['decision']}.")
         if stale := status.get("last_stale_file_review"):
             lines.append(f"File review for {stale['tool']} became stale before dispatch at #{stale['sequence']}.")
+        if source := status.get("terminal_source_block"):
+            from wairu.sessions.darwin_steering import resend_source_block_message
+
+            lines.append(resend_source_block_message(source))
         if decision := status.get("pending_native_decision"):
             lines.append(f"Saved decision {decision['tool']} from model attempt {decision['attempt']} · before review.")
         if question := status.get("pending_question"):

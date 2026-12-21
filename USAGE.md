@@ -15609,6 +15609,20 @@ oversized stream keeps the recorded attempt open. Run `/recovery` and
 use the displayed `/resume-turn --retry-provider-at N` to authorize a
 new request under the original attempt limit.
 
+Recorded unguarded terminal turns bind a planning or decision retry to
+the original request. A resumed decision can use its saved plan and
+verified file reads. `/recovery` identifies a changed or unavailable
+file before another model request is sent. Restore the original file
+revision to authorize the same resend, or use `/recovery pick` to close
+the interrupted turn before working with current files.
+
+The private journal can keep one pending request up to
+`[wairu.darwin].repl_provider_retry_bytes`, 2 MiB by default. Set it to
+zero to require a match from rebuilt input. The journal retains a
+request only when it passes the credential check. Set
+`repl_pin_provider_requests = false` to use the earlier behavior for
+new terminal turns.
+
 For `wairu -p ... --engine darwin --record-turn`, set
 `headless_stream_decision_bytes` under `[wairu.darwin]` to a positive byte
 limit. Zero keeps headless decisions buffered. Wairu restores the

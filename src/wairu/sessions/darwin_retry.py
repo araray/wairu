@@ -16,11 +16,15 @@ RETRY_AUTHORIZED_EVENT = "darwin.provider_retry_authorized"
 RESEND_OF = "darwin_provider_resend_of"
 HEADLESS_BUFFERED_RETRY = "headless_pin_buffered_requests"
 HEADLESS_BUFFERED_RETRY_BYTES = "headless_buffered_retry_bytes"
-HEADLESS_BUFFERED_PHASES = frozenset({"plan", "think"})
+TERMINAL_RETRY = "repl_pin_provider_requests"
+TERMINAL_RETRY_BYTES = "repl_provider_retry_bytes"
+PINNED_DECISION_PHASES = frozenset({"plan", "think"})
 BUFFERED_SOURCE_PIN = "darwin_buffered_source_pin"
 BUFFERED_SOURCE_BLOCK = "darwin_buffered_source_block"
 STREAM_SOURCE_PIN = "darwin_stream_source_pin"
 STREAM_SOURCE_BLOCK = "darwin_stream_source_block"
+TERMINAL_SOURCE_PIN = "darwin_terminal_source_pin"
+TERMINAL_SOURCE_BLOCK = "darwin_terminal_source_block"
 
 
 def pin_headless_buffered_requests(config, *, default=False):
@@ -30,7 +34,14 @@ def pin_headless_buffered_requests(config, *, default=False):
     return value
 
 
-def _headless_retry_limit(config, key):
+def pin_terminal_requests(config, *, default=False):
+    value = config.get(TERMINAL_RETRY, default)
+    if type(value) is not bool:
+        raise ValueError(f"[wairu.darwin].{TERMINAL_RETRY} must be a boolean.")
+    return value
+
+
+def _request_retry_limit(config, key):
     limit = config.get(key, 2097152)
     if type(limit) is not int or limit < 0:
         raise ValueError(f"[wairu.darwin].{key} must be a non-negative integer.")
@@ -38,11 +49,15 @@ def _headless_retry_limit(config, key):
 
 
 def headless_stream_retry_limit(config):
-    return _headless_retry_limit(config, "headless_stream_retry_bytes")
+    return _request_retry_limit(config, "headless_stream_retry_bytes")
 
 
 def headless_buffered_retry_limit(config):
-    return _headless_retry_limit(config, HEADLESS_BUFFERED_RETRY_BYTES)
+    return _request_retry_limit(config, HEADLESS_BUFFERED_RETRY_BYTES)
+
+
+def terminal_retry_limit(config):
+    return _request_retry_limit(config, TERMINAL_RETRY_BYTES)
 
 
 def encode_headless_request(wire, *, limit, allowed):

@@ -57,7 +57,9 @@ from wairu.sessions.darwin_recording import (
     snapshot_limits,
 )
 from wairu.sessions.darwin_response import INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
-from wairu.sessions.darwin_retry import SHARED_PROVIDER_RETRY
+from wairu.sessions.darwin_retry import (
+    SHARED_PROVIDER_RETRY, TERMINAL_RETRY, TERMINAL_RETRY_BYTES, pin_terminal_requests, terminal_retry_limit,
+)
 from wairu.sessions.darwin_approval import edit_preview_bytes
 from wairu.sessions.darwin_shared_review import DEFAULT_REVIEW_BYTES
 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
@@ -484,6 +486,9 @@ async def start_recorded_darwin(
         else:
             parent_scope = await asyncio.to_thread(prepare_parent_spend, session._llmcore, recording, route,
                                                    budget, darwin_config, stream=stream)
+    if not editor and parent_scope is None and pin_terminal_requests(cfg, default=True):
+        darwin_config[TERMINAL_RETRY] = True
+        darwin_config[TERMINAL_RETRY_BYTES] = terminal_retry_limit(cfg)
     keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
     async with AsyncExitStack() as turn_scope:
         turn_scope.enter_context(DarwinVerifierReceipts(session.session_id).writer.claim())
@@ -1002,7 +1007,8 @@ async def _drive(session, manager, recording, route, check) -> str:
         message = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
         if result.breaker_reason:
             message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
-        if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed", "provider_resend_changed",
+        if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed",
+                      "provider_resend_changed", "provider_resend_source_changed",
                       "attempt_checkpoint_failed", "awaiting_question", "question_changed",
                       "guarded_parent_changed", "guarded_reply_unconfirmed", "budget_denied",
                       "context_input_limit", "limits_unavailable") and result.error:

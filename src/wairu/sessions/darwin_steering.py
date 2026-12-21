@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 
 from wairu.sessions.darwin_retry import (
-    HEADLESS_BUFFERED_PHASES,
+    PINNED_DECISION_PHASES,
     REQUEST_PIN,
     RESEND_OF,
     SHARED_PROVIDER_RETRY,
@@ -18,6 +18,7 @@ from wairu.sessions.darwin_retry import (
     load_headless_request,
     provider_request_digest,
     save_headless_request,
+    terminal_retry_limit,
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.turn_steering import (
@@ -128,7 +129,7 @@ def delivered_darwin_steering(db, workspace, turn, *, before_seq=None):
 
 
 class DarwinSteering:
-    def __init__(self, recording, *, allow_headless_evidence=None, source_history=None):
+    def __init__(self, recording, *, allow_request_evidence=None, source_history=None):
         self._recording = recording
         self.writer = recording.writer
         self.retry_at = recording.retry_provider_at
@@ -137,12 +138,14 @@ class DarwinSteering:
         self._steering_enabled = recording.opening.get("darwin_steering") == 1
         self._pins_requests = recording.opening.get(SHARED_PROVIDER_RETRY) is True
         self._pins_headless_streams = recording.pins_headless_stream_requests
-        self._pins_headless_buffered = recording.pins_headless_buffered_requests
-        self._headless_retry_bytes = (
-            headless_buffered_retry_limit(recording.opening["darwin_config"]) if self._pins_headless_buffered else
-            headless_stream_retry_limit(recording.opening["darwin_config"]) if self._pins_headless_streams else 0
+        self._pins_decision_requests = recording.pins_plan_and_decision_requests
+        config = recording.opening.get("darwin_config", {})
+        self._retry_bytes = (
+            terminal_retry_limit(config) if recording.pins_terminal_requests else
+            headless_buffered_retry_limit(config) if recording.pins_headless_buffered_requests else
+            headless_stream_retry_limit(config) if self._pins_headless_streams else 0
         )
-        self._allow_headless_evidence = allow_headless_evidence
+        self._allow_request_evidence = allow_request_evidence
         self._source_history = source_history
         self._source_fields = recording.resend_source_fields
         self._retry_pin = recording.provider_request_pins.get(self.retry_at)
@@ -153,7 +156,7 @@ class DarwinSteering:
         return self.retry_at is not None and self._retry_pin is not None
 
     def _plan_input(self, provider, model, wire, state, instance):
-        if self._pins_headless_buffered:
+        if self._pins_decision_requests:
             request = provider_request_digest(provider.get_name(), instance, model, "plan", wire)
             return contract_digest({"request": request, "iteration": state.iteration_count}) if request else None
         return contract_digest({"provider": provider.get_name(), "model": model, "iteration": state.iteration_count,
@@ -183,11 +186,11 @@ class DarwinSteering:
         if not content or len(content.encode()) > MAX_GUIDANCE_BYTES:
             return None
         plan = content
-        if not self._pins_headless_buffered:
+        if not self._pins_decision_requests:
             parsed = _parse_plan_response(content, PlanInput(goal=state.goal))
             plan = "PLAN:\n" + "\n".join(f"{index}. {step}" for index, step in enumerate(parsed.step_descriptions, 1))
         if len(plan.encode()) > MAX_GUIDANCE_BYTES or (
-            self._allow_headless_evidence is not None and not self._allow_headless_evidence(plan)
+            self._allow_request_evidence is not None and not self._allow_request_evidence(plan)
         ):
             return None
         if not (plan_input := self._plan_input(provider, model, wire, state, instance)):
@@ -247,7 +250,7 @@ class DarwinSteering:
         replacement = self.retry_at is not None and phase == self.retry_phase
         while True:
             extra = {}
-            guard = None
+            before_insert = []
             guided = wire
             if self._steering_enabled and carries_steering(phase):
                 try:
@@ -261,11 +264,11 @@ class DarwinSteering:
                 attempt = checkpoint.started + 1
                 extra = {STEERING_BINDING: _binding(attempt, phase, selected)}
                 if queued is not None:
-                    guard = partial(bind_steering, receipts=self.writer, step=attempt, selected=queued)
+                    before_insert.append(partial(bind_steering, receipts=self.writer, step=attempt, selected=queued))
             streamed_native = (
                 self._pins_headless_streams and phase == "think" and wire.get("stream") is True and bool(wire.get("tools"))
             )
-            must_pin = streamed_native or (self._pins_headless_buffered and phase in HEADLESS_BUFFERED_PHASES)
+            must_pin = streamed_native or (self._pins_decision_requests and phase in PINNED_DECISION_PHASES)
             if self._source_fields and phase == "think":
                 pin_field, block_field = self._source_fields
                 sources = await self._request_sources(replacement, block_field)
@@ -276,27 +279,31 @@ class DarwinSteering:
                     if not (self._retry_sources is None and self._source_history is not None
                             and self._source_history.resend_source_drift):
                         original = await asyncio.to_thread(load_headless_request, self.writer, self.retry_at,
-                                                           iteration, self._headless_retry_bytes)
+                                                           iteration, self._retry_bytes)
                         if original is not None:
                             guided = original
                 pin = provider_request_digest(provider, instance, model, phase, guided)
                 if self.matching_resend_pending and (not replacement or pin != self._retry_pin):
                     raise DarwinStop("provider_resend_changed", "Restore the original request inputs and resume again.")
                 if must_pin and pin is None:
-                    raise DarwinStop("provider_request_unrecordable", "The headless Darwin request cannot be verified for retry.")
+                    raise DarwinStop("provider_request_unrecordable", "The Darwin request cannot be verified for retry.")
                 if pin is not None:
                     extra[REQUEST_PIN] = pin
                 if self.matching_resend_pending:
                     extra[RESEND_OF] = self.retry_at
-                if must_pin and iteration is not None and self._allow_headless_evidence is not None:
-                    payload = encode_headless_request(guided, limit=self._headless_retry_bytes,
-                                                             allowed=self._allow_headless_evidence)
+                if must_pin and iteration is not None and self._allow_request_evidence is not None:
+                    payload = encode_headless_request(guided, limit=self._retry_bytes, allowed=self._allow_request_evidence)
                     if payload is not None:
-                        guard = partial(save_headless_request, turn=self.writer.id, attempt=checkpoint.started + 1,
-                                        iteration=iteration, payload=payload)
+                        before_insert.append(partial(save_headless_request, turn=self.writer.id,
+                                                     attempt=checkpoint.started + 1, iteration=iteration, payload=payload))
+
+            def bind_request(db):
+                for write in before_insert:
+                    write(db)
+
             try:
                 number = await checkpoint.begin(provider, model, instance=instance, phase=phase, trace=trace,
-                                                extra=extra, before_insert=guard)
+                                                extra=extra, before_insert=bind_request if before_insert else None)
             except SteeringAdvanced:
                 # An inbox submission won the write transaction. Rebuild before dispatch.
                 continue
@@ -326,7 +333,7 @@ class DarwinSteering:
         return sources
 
     def finish_request(self, number, outcome):
-        if (self._pins_headless_streams or self._pins_headless_buffered) and outcome in {"completed", "failed"}:
+        if (self._pins_headless_streams or self._pins_decision_requests) and outcome in {"completed", "failed"}:
             return partial(discard_headless_request, turn=self.writer.id, attempt=number)
         return None
 

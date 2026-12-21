@@ -441,7 +441,7 @@ class DarwinSourceHistory:
         current = self._confirmed_edits()
         live = self._live_revisions.get(read["iteration"], {})
         if (read["tool"] in _RESEND_READERS and
-                (self._recording.pins_headless_buffered_requests or self._recording.pins_headless_stream_requests)):
+                (self._recording.pins_plan_and_decision_requests or self._recording.pins_headless_stream_requests)):
             for cursor in read["cursors"]:
                 if not cursor or (observed := live.get(cursor["path"])) is None:
                     continue
