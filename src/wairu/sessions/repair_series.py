@@ -61,6 +61,39 @@ def read_repair_series(journal, workspace: str, root: str) -> list[dict]:
         return []
 
 
+def repair_followup_in(db, workspace: str, source: dict) -> dict | None:
+    """Follow a verified failed verifier to the latest child of its saved series."""
+    children = repair_series_in(db, workspace, source["turn_id"])
+    if not children:
+        return None
+    if children[0]["source"] != source:
+        raise ValueError("The repair series does not start at the reviewed verifier.")
+    latest = children[-1]
+    if UUID(latest["turn_id"]).hex != latest["turn_id"]:
+        raise ValueError("The latest repair has an invalid turn ID.")
+    record = db.execute(
+        "SELECT kind, body, digest FROM events WHERE stream=? AND seq=?",
+        (latest["turn_id"], latest["tail"]),
+    ).fetchone()
+    if record is None:
+        raise ValueError("The latest repair receipt is unavailable.")
+    body = _event_body(record, label="latest repair")
+    if not isinstance(body, dict):
+        raise ValueError("The latest repair receipt is invalid.")
+    state = {"turn.closed": "closed", "turn.cancelled": "cancelled", "turn.archived": "archived"}.get(
+        record["kind"], "open",
+    )
+    result = {"turn_id": latest["turn_id"], "through_seq": latest["tail"], "state": state,
+              "attempt": latest["series"]["attempt"], "limit": latest["series"]["limit"]}
+    if state == "closed" and isinstance(check := body.get("required_check"), dict):
+        if check.get("status") in ("passed", "failed", "timed_out", "unconfirmed", "inconsistent", "denied",
+                                  "missing", "superseded"):
+            result["required_check"] = check["status"]
+    if state == "closed" and isinstance(edits := body.get("required_edits"), dict) and edits.get("status") == "missing":
+        result["required_edits"] = "missing"
+    return result
+
+
 def auto_repair_in(db, workspace: str, root: str) -> dict | None:
     row = db.execute(
         """SELECT e.kind, e.body, e.digest FROM streams s JOIN events e ON e.stream=s.id

@@ -139,6 +139,8 @@ Keep the scopes separate. Run can include merged workers and side questions. A s
 
 The queue shows up to five open turns and the most recent finished turn. Select a row to see its full ID, recorded route, saved cursor and required shell check when available. **R** reloads the receipts and keeps the selected turn when it is still visible. Use the displayed `wairu turn watch ID` or `wairu turn recovery ID` from a shell for further inspection. Classic `wairu` shows the same turn records in its `/status workspace` text report.
 
+When a failed Lite turn already has a repair, **Saved repair** shows its latest attempt and **Inspect saved repair** names the exact child to inspect. A repair row shows its ordinal and original limit. The shell inspection works even after the queue advances to a newer finished turn.
+
 ## Compare two recorded turns
 
 In a checkout try `python -m benchmarks.next_tour usage`. Press Enter to open the run page, then **5**. The tour writes two synthetic turns to its own local journal. An actual session needs closed recorded turns in the current conversation. A fresh session may have live counters with no history yet.

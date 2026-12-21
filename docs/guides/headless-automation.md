@@ -127,6 +127,9 @@ to continue the saved series, including when you used the default one
 attempt. Its limit and planning options are pinned. A closed child
 replays its result without rerunning the verifier. An uncertain provider
 request goes through explicit recovery on the reported child turn.
+Run `wairu turn recovery TURN` to find the saved child and see whether
+its latest receipt is open or closed. The command gives the exact child
+ID for further inspection.
 Use that child ID as the source if you want to start another repair
 after exhausting the limit on a failed verifier.
 

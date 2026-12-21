@@ -67,6 +67,17 @@ The values above are placeholders. Always branch on the exit code first,
 then on `state`. `storage_unavailable` uses exit 3 and means llmcore could
 not open the configured storage before provider startup.
 
+## Saved repair lookup
+
+`wairu turn recovery TURN --json` is a read-only report. For a failed
+Lite verifier with a saved series, `repair_followup` names the latest
+child using `turn_id`, `through_seq`, `attempt`, `limit` and `state`.
+The state is `open`, `closed`, `cancelled` or `archived`. A closed child
+can include `required_check` and `required_edits`. A follow-up whose
+receipts cannot be verified has only `state: "unavailable"`.
+`repair_attempt` on a child has `root_turn_id`, `source_turn_id`,
+`attempt` and `limit`.
+
 ## `jsonl`: the frame stream
 
 Every line on stdout is one JSON object:

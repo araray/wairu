@@ -538,7 +538,10 @@ def _headless_workspace_status(db, journal, workspace: str) -> dict:
             else:
                 turn = CodingReceipts(journal, workspace, row["id"])
                 turn.load_in(db)
-                recovery = turn_recovery_in(db, turn, live=bool(row["pending"] and turn.claimed()), include_spending=False)
+                recovery = turn_recovery_in(
+                    db, turn, live=bool(row["pending"] and turn.claimed()),
+                    include_spending=False, include_repair_followup=True,
+                )
                 status = describe_recovery_phase(recovery)
         except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
             entry.update(phase="unavailable", status="Saved turn could not be verified")
@@ -552,6 +555,9 @@ def _headless_workspace_status(db, journal, workspace: str) -> dict:
                 entry["recorded_route"] = route
             if check := recovery.get("required_check"):
                 entry["required_check"] = check["status"]
+            for key in ("repair_attempt", "repair_followup"):
+                if value := recovery.get(key):
+                    entry[key] = value
         entries.append(entry)
     paired = list(zip(rows, entries, strict=True))
     return {"turns": rows[0]["turns"], "pending_turns": rows[0]["pending_turns"], "latest": entries[0],
@@ -616,7 +622,7 @@ def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
     count = headless["pending_turns"]
     rows.append(("Pending headless turns", f"{count} · showing {len(pending)}" if count > len(pending) else str(count)))
     if latest := headless["latest"]:
-        from wairu.sessions.turn_recovery import recorded_route_row
+        from wairu.sessions.turn_recovery import recorded_route_row, repair_recovery_rows
 
         entries = [latest, *(row for row in pending if row["turn_id"] != latest["turn_id"])]
         finished = headless.get("latest_finished")
@@ -638,6 +644,7 @@ def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
             if check := entry.get("required_check"):
                 detail.append(f"verification {check}")
             rows.append((label, " · ".join(detail)))
+            rows.extend(repair_recovery_rows(entry))
             if command := entry.get("command"):
                 rows.append(("Watch headless turn" if entry["coordinator_active"] else "Inspect headless turn", command))
     return rows

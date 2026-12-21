@@ -8,7 +8,7 @@ from wairu.repl.usage_stats import run_route_tokens
 from wairu.sessions.journal import default_journal
 from wairu.sessions.session_history import workspace_headless_status
 from wairu.sessions.turn_comparison import read_turn_usage_history, turn_usage_history_rows
-from wairu.sessions.turn_recovery import recorded_route_row
+from wairu.sessions.turn_recovery import recorded_route_row, repair_recovery_rows
 
 from .inspector import Inspector, Row, line
 
@@ -77,7 +77,10 @@ def queue_rows(queue):
     rows = []
     for entry in entries:
         ident = entry["turn_id"]
-        summary = f"{entry['engine'].title()} · {entry['status']}"
+        kind = entry["engine"].title()
+        if attempt := entry.get("repair_attempt"):
+            kind += f" repair {attempt['attempt']}/{attempt['limit']}"
+        summary = f"{kind} · {entry['status']}"
         detail = [ident, summary]
         if entry.get("through_seq") is not None:
             detail.append(f"Recorded through #{entry['through_seq']}")
@@ -86,6 +89,7 @@ def queue_rows(queue):
             detail.append(f"{label} · {value}")
         if check := entry.get("required_check"):
             detail.append(f"Required shell check · {check}")
+        detail.extend(f"{label} · {value}" for label, value in repair_recovery_rows(entry))
         if command := entry.get("command"):
             detail.extend(("", "Watch this turn in a shell" if entry["coordinator_active"] else "Review in a shell", command))
         rows.append(Row(ident[:10], summary, "\n".join(detail), ident))

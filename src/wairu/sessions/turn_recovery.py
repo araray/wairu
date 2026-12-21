@@ -52,7 +52,7 @@ def read_turn_recovery_with_reply(journal, workspace, turn_id=None, *, parent=""
                 return None, None
             turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
             turn.load_in(db)
-            snapshot = turn_recovery_in(db, turn, live=turn.claimed())
+            snapshot = turn_recovery_in(db, turn, live=turn.claimed(), include_repair_followup=True)
             if work := _recorded_work(turn):
                 snapshot["recorded_work"] = work
             candidate = pending_saved_reply(turn, snapshot)
@@ -104,7 +104,7 @@ def recorded_startup_provider(turn: CodingReceipts) -> str | None:
     return turn.opened.get("llmcore_bootstrap", {}).get("provider") or turn.opened.get("provider")
 
 
-def turn_recovery_in(db, turn, *, live, include_spending=True):
+def turn_recovery_in(db, turn, *, live, include_spending=True, include_repair_followup=False):
     snapshot = turn.provider_recovery_status(db)
     open_turn = not (turn.closed or turn.archived or turn.archive_request or turn.cancelled)
     approvals = [
@@ -211,9 +211,24 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
                 snapshot["repair_regression"] = regression
         if turn.closed and check["status"] in {"failed", "timed_out"}:
             from wairu.sessions.headless_repair import repair_source_in
-
-            if source := repair_source_in(db, turn):
+            source = repair_source_in(db, turn)
+            if source:
                 snapshot["repair_source"] = source
+            if source and include_repair_followup:
+                from wairu.sessions.repair_series import repair_followup_in
+
+                try:
+                    followup = repair_followup_in(db, turn.workspace, source)
+                except (ValueError, TypeError, sqlite3.Error):
+                    snapshot["repair_followup"] = {"state": "unavailable"}
+                else:
+                    if followup is not None:
+                        snapshot["repair_followup"] = followup
+    if series := turn.opened.get("headless_repair_series"):
+        snapshot["repair_attempt"] = {
+            "attempt": series["attempt"], "limit": series["limit"], "root_turn_id": series["root"],
+            "source_turn_id": turn.opened["headless_repair_source"]["turn_id"],
+        }
     if edits := required_edits_report(turn):
         snapshot["required_edits"] = edits
     if turn.closed and (spec := spec_completion_summary(turn.closed.get("spec_verification"))):
@@ -530,6 +545,25 @@ def observation_kind(effect):
     return None
 
 
+def repair_recovery_rows(snapshot):
+    if attempt := snapshot.get("repair_attempt"):
+        yield "Repair attempt", f'{attempt["attempt"]} of {attempt["limit"]} · root {attempt["root_turn_id"]}'
+        if attempt["source_turn_id"] != attempt["root_turn_id"]:
+            yield "Repaired turn", attempt["source_turn_id"]
+    if followup := snapshot.get("repair_followup"):
+        if followup["state"] == "unavailable":
+            yield "Saved repair", "Receipts unavailable"
+            return
+        ident = followup["turn_id"]
+        detail = f'{followup["attempt"]} of {followup["limit"]} · {followup["state"]} through #{followup["through_seq"]}'
+        if check := followup.get("required_check"):
+            detail += f" · shell check {check.replace('_', ' ')}"
+        if followup.get("required_edits") == "missing":
+            detail += " · required edits missing"
+        yield "Saved repair", detail
+        yield "Inspect saved repair", f"wairu turn recovery {ident}"
+
+
 def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     """Render receipt coordinates and the actions available in this client."""
     ident, at = snapshot["turn_id"], snapshot["through_seq"]
@@ -684,7 +718,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
             lines.append(f"{condition}/retry-provider {timeout_at} --retry-read-timeout SECONDS sets the timeout for this resend.")
     if live:
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
-    if surface == "cli" and phase == "closed" and snapshot.get("repair_source"):
+    lines.extend(f"{label} · {value}" for label, value in repair_recovery_rows(snapshot))
+    if surface == "cli" and phase == "closed" and snapshot.get("repair_source") and not snapshot.get("repair_followup"):
         lines.append(f"Use wairu turn repair {ident} --plan to inspect a new repair using the saved verifier evidence.")
     if regression := snapshot.get("repair_regression"):
         current, reference = regression["current"], regression["reference"]
