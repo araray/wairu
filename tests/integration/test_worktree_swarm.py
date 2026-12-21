@@ -566,12 +566,12 @@ main()
                 return "read-source", "read_file_lines", {"path": "source.txt"}
             _, (_, feedback, failed) = fixture.native_feedback(messages, "read-source")
             assert not failed
-            revision = json.loads(feedback)["revision"]
             if phase == 2:
                 if reader:
                     return "Observed the pending state. GOAL_COMPLETE"
                 return "Inspected the source. The edit is still pending."
             if phase == 3:
+                revision = json.loads(feedback)["revision"]
                 return "edit-source", "patch_file", {
                     "path": "source.txt", "old_string": "state=pending", "new_string": "state=approved",
                     "expected_revision": revision,
