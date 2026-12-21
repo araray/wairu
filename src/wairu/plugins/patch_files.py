@@ -21,6 +21,7 @@ from weakref import WeakValueDictionary
 from wairu.plugins.text_edits import (
     EditReadLocation,
     StaleProposalRevision,
+    apply_line_edits,
     apply_text_edits,
     byte_revision,
     canonical_file_revision,
@@ -595,10 +596,12 @@ def _read_operand(raw, expected, resolve, seen, root, *, allow_missing_parent=Fa
     return path, data, mode
 
 
-def _edit_bytes(before, edits, path, read_path):
+def _edit_bytes(before, edits, path, read_path, *, by_line=False):
     if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_FILES:
         raise ValueError(f"Provide between 1 and {MAX_FILES} replacements per file")
     original = decode_editable(before)
+    if by_line:
+        return apply_line_edits(original, edits).encode("utf-8")
     rejected = []
     content, _, errors = apply_text_edits(original, edits, rejected_anchors=rejected)
     if errors:
@@ -611,6 +614,7 @@ def _edit_bytes(before, edits, path, read_path):
 
 def prepare_files(
     files: list[dict], resolve, *, legacy: bool = False, root: Path | None = None, revision_read_limit: int = 1,
+    line_edits: bool = False,
 ) -> tuple[PreparedFile, ...]:
     """Resolve every revision and edit before publishing a preview."""
     if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
@@ -620,12 +624,16 @@ def prepare_files(
     revision_errors: list[StaleProposalRevision | PatchRevisionRequired] = []
     size = 0
     existing_actions = ({"edits"},) if legacy else ({"edits"}, {"delete"}, {"move_to"}, {"move_to", "edits"})
+    if line_edits and not legacy:
+        existing_actions += ({"line_edits"}, {"move_to", "line_edits"})
     for spec in files:
         if not isinstance(spec, dict):
             raise ValueError("A patch file requires a path")
         requested = spec.get("expected_revision")
         revision = canonical_file_revision(requested) if isinstance(requested, str) else ""
         fields = set(spec) - {"path", "expected_revision"}
+        if line_edits and {"edits", "line_edits"} <= fields:
+            raise ValueError("Use either edits or line_edits for one file's replacements")
         if revision != "absent" and not _REVISION.fullmatch(revision):
             if legacy or fields not in existing_actions:
                 raise PatchRevisionRequired(None)
@@ -645,10 +653,11 @@ def prepare_files(
                 raise revision_errors[0] from None
             continue
         move_to = None
+        edit_field = "line_edits" if "line_edits" in spec else "edits"
         if "move_to" in spec:
             move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen, root, reread_source=False)
-            if "edits" in spec:
-                moved = _edit_bytes(before, spec["edits"], path, spec["path"])
+            if edit_field in spec:
+                moved = _edit_bytes(before, spec[edit_field], path, spec["path"], by_line=edit_field == "line_edits")
             else:
                 decode_editable(before)
                 moved = before
@@ -668,7 +677,7 @@ def prepare_files(
                 raise ValueError("New file content must be text")
             after = content.encode("utf-8")
         else:
-            after = _edit_bytes(before, spec["edits"], path, spec["path"])
+            after = _edit_bytes(before, spec[edit_field], path, spec["path"], by_line=edit_field == "line_edits")
         if (after is not None and b"\0" in after) or before == after:
             raise ValueError(f"Patch must produce changed UTF-8 text: {path}")
         size += len(before or b"") + len(after or b"")

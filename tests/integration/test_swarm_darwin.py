@@ -151,7 +151,8 @@ main()
 """
 
 
-@pytest.mark.parametrize("mode", ["control", "repair", "reopen", "exhausted", "deliberated", "restore-windows"])
+@pytest.mark.parametrize("mode", ["control", "repair", "reopen", "exhausted", "deliberated", "restore-windows",
+                                  "line-repair", "line-reopen"])
 def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -166,8 +167,9 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
     enabled = mode != "control"
     direct = mode != "deliberated"
-    completed = mode in {"repair", "reopen", "deliberated", "restore-windows"}
-    interrupted = mode in {"reopen", "restore-windows"}
+    line_patch = mode in {"line-repair", "line-reopen"}
+    completed = mode in {"repair", "reopen", "deliberated", "restore-windows"} or line_patch
+    interrupted = mode in {"reopen", "restore-windows", "line-reopen"}
     marker = "Verified numbered source for this edit decision."
 
     class Writer:
@@ -184,8 +186,13 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
                         return "Evaluation: Correct the rejection.\nProgress: 20%\nStep_Completed: no"
                     return "Plan:\n1. Correct the rejected replacement.\nReasoning:\nUse both saved pages."
                 return "Final Answer: The recorded edits are settled. GOAL_COMPLETE"
+            patch = next(tool["function"] for tool in wire["tools"] if tool["function"]["name"] == "patch_files")
+            assert ("line_edits" in patch["parameters"]["properties"]["files"]["items"]["properties"]) == line_patch
             if decision == 1:
-                return "source", "read_file_ranges", {"ranges": [{"path": name, "limit": 60} for name in before]}
+                ranges = [{"path": name, "limit": 60} for name in before]
+                if line_patch:
+                    ranges[-1].update(offset=43, limit=2)
+                return "source", "read_file_ranges", {"ranges": ranges}
             assert decision in {2, 3}
             assert {tool["function"]["name"] for tool in wire["tools"]} <= {"patch_files", "patch_file", "edit_file"}
             text = "\n".join(message["content"] or "" for message in wire["messages"])
@@ -193,6 +200,20 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
             assert all((checkout / name).read_text() == original for name, original in before.items())
             if decision == 3:
                 assert enabled
+                if line_patch:
+                    assert '[edit_anchor_mismatch]' in text and 'Candidate anchor locations' not in text
+                    assert 'patch_files can use line_edits' in text
+                    packet = json.loads(text.split(marker, 1)[1].splitlines()[1])
+                    assert [window["path"] for window in packet] == list(before)
+                    first, last = packet
+                    [pending] = [row for row in last["lines"] if row.endswith("|pending")]
+                    line = int(pending.split("|", 1)[0])
+                    return "patch-lines", "patch_files", {"files": [
+                        {"path": first["path"], "expected_revision": first["revision"],
+                         "edits": [{"old": "state=pending", "new": "state=done"}]},
+                        {"path": last["path"], "expected_revision": last["revision"],
+                         "line_edits": [{"start_line": line, "end_line": line, "lines": ["done"]}]},
+                    ]}
                 assert '[edit_anchor_mismatch]' in text and 'Candidate anchor locations at the rejected revision:' in text
                 packet = json.loads(text.split(marker, 1)[1].splitlines()[1])
                 assert [window["path"] for window in packet] == ["second.txt", "second.txt", "first.txt"]
@@ -202,6 +223,8 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
                 assert sum(len("\n".join(window["lines"])) for window in packet) <= 500
                 assert '"next_read"' not in text
             old = "second marker\npending" if decision == 3 and completed else "pending"
+            if line_patch:
+                old = "an imagined anchor absent from every source line"
             change = "resolved" if decision == 3 and mode == "exhausted" else "done"
             edits = [{"old": "state=pending", "new": "state=done"}, {"old": old, "new": old.replace("pending", change)}]
             return f"patch-{decision}", "patch_files", {"files": [
@@ -220,6 +243,7 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
                          'max_tool_attempts=2\nreserve_edit_tool_positions=1\nscope_reserved_edit_decisions=true\n'
                          f'anchor_repair_feedback=true\nanchor_repair_retries={int(enabled)}\n'
                          f'direct_anchor_repair={str(direct).lower()}\n'
+                         f'revisioned_line_patches={str(line_patch).lower()}\n'
                          'edit_correction_excerpt_chars=500\n[wairu.subagents]\nrequired_edit_retry_turns=0\n')
         entry = Path(sys.executable).with_name("wairu")
         wrapper = tmp_path / "cut-anchor-repair"
@@ -248,10 +272,14 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
         if interrupted:
             assert len(writer.requests) == 2
             [batch] = command("swarm", "list")
-            if mode == "reopen":
+            if mode in {"reopen", "line-reopen"}:
                 [recovery] = command("swarm", "recovery", batch["id"])["workers"]
                 assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
             updated = profile.read_text().replace("direct_anchor_repair=true", "direct_anchor_repair=false")
+            if line_patch:
+                updated = updated.replace("revisioned_line_patches=true", "revisioned_line_patches=false")
+            else:
+                updated = updated.replace("revisioned_line_patches=false", "revisioned_line_patches=true")
             updated = updated.replace("edit_correction_excerpt_chars=500",
                                       "edit_correction_excerpt_chars=500\nedit_correction_anchor_windows=0")
             profile.write_text(updated)
@@ -262,7 +290,7 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
         events = command("swarm", "timeline", run["batch_id"])["worker_events"]
         focused = [row["darwin_edit_correction_source"] for row in events
                    if len(row.get("darwin_edit_correction_source", {}).get("windows", ())) == 3]
-        assert len(focused) == (2 if mode == "restore-windows" else int(enabled))
+        assert len(focused) == (2 if mode == "restore-windows" else int(enabled and not line_patch))
         if focused:
             assert all(record == focused[0] for record in focused)
         rejections = [row for row in events if row.get("error_code") == "edit_anchor_mismatch"]

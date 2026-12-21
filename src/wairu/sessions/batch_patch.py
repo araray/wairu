@@ -29,11 +29,13 @@ PATCH_OBSERVED = "patch_images_observed"
 
 
 class BatchPatch:
-    def __init__(self, files, workspace: Path, *, legacy: bool = False, workspace_only: bool = False):
+    def __init__(self, files, workspace: Path, *, legacy: bool = False, workspace_only: bool = False,
+                 line_edits: bool = False):
         self.files = files
         self.workspace = workspace
         self.legacy = legacy
         self.workspace_only = workspace_only
+        self.line_edits = line_edits and not legacy
 
     @property
     def worker_checkout(self):
@@ -73,6 +75,24 @@ class BatchPatch:
                 "Give edits with unique old and new text, absent and content to create, delete=true to remove, "
                 "or move_to for an absent destination with optional edits. A move uses two of the 16 paths."
             )
+        if self.line_edits:
+            file["properties"]["line_edits"] = {
+                "type": "array", "minItems": 1, "maxItems": MAX_FILES,
+                "description": "Use instead of edits on an existing file, with the exact revision from numbered source.",
+                "items": {
+                    "type": "object", "required": ["start_line", "end_line", "lines"], "additionalProperties": False,
+                    "properties": {
+                        "start_line": {"type": "integer", "minimum": 1, "description": "First row to replace."},
+                        "end_line": {"type": "integer", "minimum": 1, "description": "Last row to replace, inclusive."},
+                        "lines": {"type": "array", "items": {"type": "string"},
+                                  "description": "Replacement rows without separators. An empty array deletes the range."},
+                    },
+                },
+            }
+            description += (
+                " For revision-pinned ranges use line_edits with start_line, end_line and replacement lines. "
+                "Use nonoverlapping original line numbers from read_file_lines or read_file_ranges."
+            )
         return ToolDefinition(
             name=PATCH_FILES,
             description=description,
@@ -88,7 +108,7 @@ class BatchPatch:
 
     def prepare(self, arguments, *, revision_read_limit=1):
         plan = prepare_files(arguments.get("files"), self.resolve, legacy=self.legacy, root=self.workspace,
-                             revision_read_limit=revision_read_limit)
+                             revision_read_limit=revision_read_limit, line_edits=self.line_edits)
         diff = workspace_patch_diff(plan, self.workspace)
         if len(diff.encode("utf-8")) > MAX_DIFF_BYTES:
             raise ValueError("Patch preview exceeds 64 KiB. Split the edits into smaller patches.")

@@ -200,7 +200,7 @@ def read_darwin_binding(binding):
         "retain_numbered_reads_after_edit",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
-        "anchor_repair_feedback", "anchor_repair_retries", "direct_anchor_repair",
+        "anchor_repair_feedback", "anchor_repair_retries", "direct_anchor_repair", "revisioned_line_patches",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
         LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY, VERIFY_RETRY_SOURCES,
     } != set(_ENGINE_ARGS):
@@ -258,6 +258,7 @@ def read_darwin_binding(binding):
         or ("preserve_original_assignment" in binding and binding["preserve_original_assignment"] is not True)
         or ("observe_source_reads" in binding and binding["observe_source_reads"] is not True)
         or ("anchor_repair_feedback" in binding and binding["anchor_repair_feedback"] is not True)
+        or ("revisioned_line_patches" in binding and binding["revisioned_line_patches"] is not True)
         or ("anchor_repair_retries" in binding and (
             type(binding["anchor_repair_retries"]) is not int or binding["anchor_repair_retries"] < 1
             or not binding.get("anchor_repair_feedback")
@@ -612,6 +613,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     direct_anchor_repair = config.get("direct_anchor_repair", True)
     if type(direct_anchor_repair) is not bool:
         raise ValueError("Set wairu.swarm_darwin.direct_anchor_repair to true or false")
+    line_patches = config.get("revisioned_line_patches", True)
+    if type(line_patches) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.revisioned_line_patches to true or false")
     scope_limit_continuation = config.get("scope_limit_continuation", False)
     if type(scope_limit_continuation) is not bool:
         raise ValueError("Set wairu.swarm_darwin.scope_limit_continuation to true or false")
@@ -743,6 +747,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"anchor_repair_feedback": True} if anchor_feedback else {}),
         **({"anchor_repair_retries": anchor_retries} if anchor_feedback and anchor_retries else {}),
         **({"direct_anchor_repair": True} if anchor_feedback and anchor_retries and direct_anchor_repair else {}),
+        **({"revisioned_line_patches": True} if line_patches else {}),
         **({"scope_limit_continuation": True} if scope_limit_continuation else {}),
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),
@@ -767,6 +772,7 @@ def admit_workflow_darwin_binding(client, config, runtime):
     settings = {key: value for key, value in config.items() if key in options}
     settings["phase_steering"] = False
     settings["retire_stale_tool_sources"] = False
+    settings["revisioned_line_patches"] = False
     binding = admit_darwin_binding(client, settings, runtime, guarded=True)
     binding = read_darwin_binding({**binding, "workflow_reader": True})
     require_darwin_descriptor(client, binding)
@@ -1094,6 +1100,11 @@ def _phase_input(
         guidance = binding["edit_correction_evidence"]["guidance"]["text"]
         if isinstance(edit_page, list):
             prompt += "\n\nEach saved window is specific to its listed path and revision."
+        if binding.get("revisioned_line_patches") and any(tool.name == PATCH_FILES for tool in request.tools):
+            prompt += (
+                "\n\nFor a whole-line change, patch_files can use line_edits with inclusive start_line and end_line, "
+                "and a lines array of replacement rows. Use verified numbered rows and their exact expected_revision."
+            )
         prompt += "\n\n" + guidance + "\n" + json.dumps(edit_page, ensure_ascii=True, sort_keys=True)
     system = "\n\n".join(message.content for message in messages if message.role == "system")
     if guidance := binding.get("follow_history", {}).get("guidance"):

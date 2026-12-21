@@ -39,6 +39,57 @@ def test_batch_and_pinned_writer_keep_canonical_receipts_for_bare_digest(tmp_pat
     assert target.read_bytes() == b"new"
 
 
+def test_revisioned_line_patch_uses_numbered_preimage_and_preserves_boundaries(tmp_path, resolve):
+    target = tmp_path / "mixed.txt"
+    original = "\ufeffalpha\r\nrepeat\r\nspacer\u2028repeat\nomega".encode()
+    target.write_bytes(original)
+    spec = {"path": str(target), "expected_revision": byte_revision(original), "line_edits": [
+        {"start_line": 4, "end_line": 4, "lines": ["only this occurrence", "added"]},
+        {"start_line": 1, "end_line": 1, "lines": ["heading"]},
+        {"start_line": 3, "end_line": 3, "lines": []},
+        {"start_line": 5, "end_line": 5, "lines": ["tail", "unterminated"]},
+    ]}
+    [edit] = patch_files.prepare_files([spec], resolve, line_edits=True)
+    expected = "\ufeffheading\r\nrepeat\r\nonly this occurrence\nadded\ntail\nunterminated".encode()
+    assert edit.before == original and edit.after == expected
+    assert edit.receipt()["after"] == byte_revision(expected)
+    assert target.read_bytes() == original
+
+
+@pytest.mark.parametrize(("problem", "reason"), [
+    ("disabled", "Patch entry requires"), ("overlap", "ranges overlap"),
+    ("missing revision", "exact expected_revision"), ("stale", "Stale file revision"),
+    ("mixed", "Use either edits or line_edits"), ("invalid separator", "without a line separator"),
+    ("out of bounds", "inclusive range"), ("boolean line", "inclusive range"),
+])
+def test_revisioned_line_patch_refuses_invalid_groups_before_any_change(tmp_path, resolve, problem, reason):
+    first, target = tmp_path / "first", tmp_path / "target"
+    first.write_bytes(b"unchanged\n")
+    original = b"one\nrepeat\nthree\n"
+    target.write_bytes(original)
+    line_edit = {"start_line": 2, "end_line": 2, "lines": ["changed"]}
+    spec = {"path": str(target), "expected_revision": byte_revision(original), "line_edits": [line_edit]}
+    if problem == "overlap":
+        spec["line_edits"].append({"start_line": 2, "end_line": 3, "lines": ["other"]})
+    elif problem == "missing revision":
+        del spec["expected_revision"]
+    elif problem == "stale":
+        spec["expected_revision"] = byte_revision(b"previous revision\n")
+    elif problem == "mixed":
+        spec["edits"] = [{"old": "one", "new": "other"}]
+    elif problem == "invalid separator":
+        line_edit["lines"] = ["one\u2028two"]
+    elif problem == "out of bounds":
+        line_edit["end_line"] = 4
+    elif problem == "boolean line":
+        line_edit["start_line"] = True
+    with pytest.raises(ValueError, match=reason):
+        patch_files.prepare_files([observed(first, "unchanged", "candidate"), spec], resolve,
+                                  line_edits=problem != "disabled")
+    assert first.read_bytes() == b"unchanged\n"
+    assert target.read_bytes() == original
+
+
 def test_pinned_write_replaces_complete_image_and_preserves_metadata(tmp_path):
     target = tmp_path / "document"
     original = b"old\n" * (patch_files.MAX_BYTES // 4 + 1)

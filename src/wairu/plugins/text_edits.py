@@ -158,6 +158,47 @@ def apply_text_edits(
     return content, applied, errors
 
 
+def apply_line_edits(content: str, edits: list[Any]) -> str:
+    """Apply nonoverlapping ranges numbered against one original file revision."""
+    rows = content.splitlines(keepends=True)
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    if bom:
+        rows[0] = rows[0].removeprefix(bom)
+    ranges = []
+    for index, edit in enumerate(edits):
+        if not isinstance(edit, dict) or edit.keys() != {"start_line", "end_line", "lines"}:
+            raise ValueError(f"line edit {index}: supply start_line, end_line and lines")
+        first, last, replacement = edit["start_line"], edit["end_line"], edit["lines"]
+        if type(first) is not int or type(last) is not int or not 1 <= first <= last <= len(rows):
+            raise ValueError(f"line edit {index}: use an inclusive range within the file's {len(rows)} numbered lines")
+        if not isinstance(replacement, list) or any(
+            not isinstance(line, str) or "\0" in line or LINE_BREAK_RE.search(line) for line in replacement
+        ):
+            raise ValueError(f"line edit {index}: each replacement line must be text without a line separator or NUL")
+        ranges.append((first - 1, last, replacement))
+
+    result = [bom]
+    cursor = 0
+    for start, stop, replacement in sorted(ranges, key=lambda item: item[0]):
+        if start < cursor:
+            raise ValueError("Line edit ranges overlap on the requested file revision")
+        result.extend(rows[cursor:start])
+        if replacement:
+            endings = [match.group() if (match := LINE_BREAK_RE.search(row)) else "" for row in rows[start:stop]]
+            boundary = endings[-1]
+            if not (local := endings[0]) and start and (previous := LINE_BREAK_RE.search(rows[start - 1])):
+                local = previous.group()
+            for index, line in enumerate(replacement):
+                if index == len(replacement) - 1:
+                    ending = boundary
+                else:
+                    ending = (endings[index] if index < len(endings) else "") or local or "\n"
+                result.extend((line, ending))
+        cursor = stop
+    result.extend(rows[cursor:])
+    return "".join(result)
+
+
 def rejected_edit_batch(errors: list[str], *, anchor_mismatch: bool) -> str:
     """Explain why a batch was rejected without copying file content."""
     details = ". ".join(errors[:4])

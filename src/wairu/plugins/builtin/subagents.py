@@ -794,7 +794,7 @@ class SubagentsPlugin(WairuPlugin):
         return recorded_scope() or (entries, catalog)
 
     @staticmethod
-    def _mount_worktree(checkout, entries, catalog, index_reader=None):
+    def _mount_worktree(checkout, entries, catalog, index_reader=None, *, line_edits=False):
         from wairu.plugins.builtin.files import DEFAULT_SEARCH_MATCH_BYTES
         from wairu.sessions.batch_patch import BatchPatch, bound_patch
 
@@ -812,7 +812,7 @@ class SubagentsPlugin(WairuPlugin):
                     owner.max_grep_results = policy["max_results"]
                 else:
                     owner.max_glob_results = policy["max_results"]
-            mounted_tool = BatchPatch(owner, checkout.root).definition() if patch is not None else replace(
+            mounted_tool = BatchPatch(owner, checkout.root, line_edits=line_edits).definition() if patch is not None else replace(
                 td, handler=getattr(owner, td.name),
             )
             mounted.append((mounted_tool, None))
@@ -865,7 +865,8 @@ class SubagentsPlugin(WairuPlugin):
         index_reader = next((td.handler.__self__ for td, _ in scoped if is_review_index_reader(td)), None)
         runners = [
             self._runner_from_scope(
-                self._mount_worktree(worker.checkout, *worktree_scope, index_reader=index_reader)
+                self._mount_worktree(worker.checkout, *worktree_scope, index_reader=index_reader,
+                                     line_edits=(worker.engine or {}).get("revisioned_line_patches", False))
                 if worker and worker.checkout else self._mount_review_file(review_file, readers) if review_file
                 else [] if is_survey(worker) else readers,
                 self._max_iterations, prefix, guard, schedule,
