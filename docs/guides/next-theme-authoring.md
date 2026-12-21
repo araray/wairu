@@ -149,6 +149,8 @@ A label and palette alone cannot draw a new landscape. Finish the drawing and it
 
 ### 2. Supply the illustration and layout
 
+Keep the startup choice separate from the view a developer happens to use. `NEXT_DEFAULT_THEME` in [appearance.py](../../src/wairu/repl/appearance.py) supplies Minuano when `next_theme` is missing or invalid. Test that case with a saved classic palette and again with a saved NEXT override. Opening a view must leave the profile untouched.
+
 Add a deterministic function to `artwork.py`. For a top banner return a `Pixel` image 120 pixels wide. Every two vertical pixels share a terminal cell. Set the native height to twice the desired row count. A minimal starting point for a still study is below.
 
 ```python
@@ -161,6 +163,10 @@ def serra(phase):
     p.plus(12 + round(18 * (1 - math.cos(math.tau * phase))), 4, "FFDB85")
     return p
 ```
+
+**Keep lettering at native resolution.** Minuano draws on `Pixel(120, 18, fixed_left=44)`. Its first 44 columns contain WAIRU. The stage centers this strip vertically, crops the surrounding sky and resamples only the landscape to its right. A new banner with no fixed lettering can leave `fixed_left` at zero.
+
+At 123 × 42, compare [Welcome](next-views/minuano-live/task.png) with [Conversation](next-views/minuano-live/ticket.png). Welcome gets nine rows. Conversation gets seven, even in a tall terminal. Resampling the entire image from 18 to 14 pixels used to drop the top and crossbar of the A. At the smallest illustrated size of 100 × 29, only eight vertical pixels remain. Keep all seven rows of lettering inside that central band. The [wordmark regression test](../../tests/unit/test_next_views.py) reconstructs both halves of each cell at two animation phases.
 
 The `illustration` callback and `banner_rows` in the registry connect this function to the existing stage. The optional `sky` color fills the sides beyond the 120-pixel canvas. A side illustration uses a 32 × 27 image and a `caption` in a 36-column margin. A side view without a callback uses the bird field guide. Test any new dock independently before making it selectable.
 

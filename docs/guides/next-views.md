@@ -10,6 +10,12 @@ The pictures show the actual AVUI cell grid with demonstration data, rasterized 
 
 [Open the offline gallery](next-views/gallery/index.html) from a local checkout. The gallery pairs each of 20 states with all four views. Use ← and → to compare the same selection across themes, then ↑ and ↓ to follow the workflow. Each address ends with a view and screen, such as `#farol/tally`. If your Git host shows the HTML source, open `docs/guides/next-views/gallery/index.html` in a browser from disk. No server or provider is needed.
 
+## Watch a live session
+
+[![Review the proposed ferry clock in a 123 × 42 Minuano terminal](next-views/minuano-live/review.png)](next-live-session.md)
+
+The [live walkthrough](next-live-session.md) starts with a blank directory and a question about the last ferry. Watch two file reviews, two shell approvals and the usage dashboard in the [42-second recording](next-views/minuano-live/cais-live.gif). The screenshots in that walkthrough show an actual OpenAI session at 123 × 42. Cais is the name of the little program. Minuano stays active throughout.
+
 ## Take a guided tour without a model account
 
 From the root of a source checkout with Wairu NEXT and AVUI installed in the active environment, choose one of the commands below. Each opens a new disposable project. You can leave your normal Wairu profile as it is.
@@ -49,7 +55,9 @@ Start with an empty composer. Type `/theme`, then move the highlight with the ar
 | Use plain terminal colors | `/theme terminal` or `/theme auto` |
 | Choose a static palette | `/theme light`, `/theme dark` or `/theme high-contrast` |
 
-For a separate profile use `wairu-next --config /path/to/profile.toml run --tui-backend avui`. A saved NEXT choice uses `next_theme`. A valid explicit shared `theme` is the fallback, followed by Minuano. A saved motion setting has a separate key. For example this profile opens NEXT in a still Farol and keeps the classic palette dark.
+**Minuano is the NEXT default.** The classic `theme` setting only controls `wairu`. If `next_theme` is absent or unrecognized, NEXT uses Minuano for the session and leaves the file alone. A valid saved NEXT view or static palette takes precedence. If you previously relied on the classic palette carrying over, select it once in NEXT with a command such as `/theme dark --save`. Choose `/theme minuano --save` to restore the illustrated default.
+
+For a separate profile use `wairu-next --config /path/to/profile.toml run --tui-backend avui`. In this example NEXT opens in a still Farol while classic AVUI stays dark. Removing the `next_theme` line brings back Minuano with motion still disabled.
 
 ```toml
 [wairu.interactive]
