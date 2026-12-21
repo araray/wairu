@@ -177,6 +177,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
+        "correct_argument_continuation",
         "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
@@ -280,6 +281,9 @@ def read_darwin_binding(binding):
         or ("correct_reserved_edit_proposals" in binding and (
             binding["correct_reserved_edit_proposals"] is not True or not binding.get("scope_reserved_edit_decisions")
         ))
+        or ("correct_argument_continuation" in binding and (
+            binding["correct_argument_continuation"] is not True or not binding.get("scope_limit_continuation") or not repairs
+        ))
         or ("complete_verified_draft" in binding and binding["complete_verified_draft"] is not True)
         or ("finish_after_verified_draft" in binding and binding["finish_after_verified_draft"] is not True)
         or ("edit_correction_evidence" in binding and (
@@ -344,6 +348,7 @@ def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations)
         engine["apply_edit_tool_reserve"] = True
     if not required_edit:
         engine.pop("correct_reserved_edit_proposals", None)
+        engine.pop("correct_argument_continuation", None)
     if not (checked and required_edit):
         engine.pop("complete_verified_draft", None)
         engine.pop("finish_after_verified_draft", None)
@@ -453,6 +458,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     correct_reserved = config.get("correct_reserved_edit_proposals", False)
     if type(correct_reserved) is not bool:
         raise ValueError("Set wairu.swarm_darwin.correct_reserved_edit_proposals to true or false")
+    correct_argument_continuation = config.get("correct_argument_continuation", False)
+    if type(correct_argument_continuation) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.correct_argument_continuation to true or false")
     complete_verified = config.get("complete_verified_draft", False)
     if type(complete_verified) is not bool:
         raise ValueError("Set wairu.swarm_darwin.complete_verified_draft to true or false")
@@ -551,6 +559,14 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
             raise ValueError("Darwin reserved edit correction requires scoped decisions, reserved edit positions and proposal repairs")
         _require_reserved_edit_rejection()
         reserve["correct_reserved_edit_proposals"] = True
+    if correct_argument_continuation and scope_limit_continuation and repairs:
+        try:
+            _require_reserved_edit_rejection()
+        except ValueError:
+            # Older engines can keep the scoped edit without the extra correction.
+            pass
+        else:
+            reserve["correct_argument_continuation"] = True
     edit_evidence = edit_excerpt_chars and (reserve.get("narrow_edit_corrections") or reserve.get("scope_reserved_edit_decisions"))
     if evidence_paths or revision_paths or read_redirect or show_tool_budget or edit_evidence or turn_history_bytes:
         from wairu.integrations.grimoire_runtime import bundled_runtime
@@ -802,10 +818,22 @@ def _identical_patch(call):
     return False
 
 
+def _can_correct_edit_decision(receipts, attempt):
+    binding = receipts.worker.engine
+    return bool(attempt.get("darwin_reserved_edit_tools") and (
+        binding.get("correct_reserved_edit_proposals") or (
+            binding.get("correct_argument_continuation")
+            and not attempt.get("guarded_input")
+            and _argument_editor_at(receipts, attempt["step"], "cognitive.think") is not None
+        )
+    ))
+
+
 def _reserved_edit_correction(receipts, request, attempt, calls, text):
     binding = receipts.worker.engine
-    if (not binding.get("correct_reserved_edit_proposals") or not attempt.get("darwin_reserved_edit_tools")
-            or request.ordinal >= binding["max_model_attempts"]):
+    used_repairs = sum("darwin_repair_of" in phase for phase in receipts.steps.values())
+    if (not _can_correct_edit_decision(receipts, attempt) or request.ordinal >= binding["max_model_attempts"]
+            or used_repairs >= binding["descriptor"].get("max_proposal_repairs", 0)):
         return None
     if calls and all(_identical_patch(call) for call in calls):
         return _IDENTICAL_EDIT
@@ -1391,7 +1419,7 @@ def project_phase(receipts, kind, body, sequence=None):
     ):
         raise ValueError("A reduced Darwin correction must preserve the required edit allowance")
     if rejection is not None and rejection.status == _RESERVED_EDIT_REJECTION and (
-        not binding.get("correct_reserved_edit_proposals") or not (prior or {}).get("darwin_reserved_edit_tools")
+        not _can_correct_edit_decision(receipts, prior or {})
         or (prior or {}).get("step") != step or step + 1 >= binding["max_model_attempts"]
         or rejection.detail not in {_IDENTICAL_EDIT, _MISSING_EDIT}
         or (rejection.detail == _MISSING_EDIT and "darwin_repair_of" in prior)
@@ -1916,7 +1944,7 @@ async def run_darwin_worker(dispatcher, receipts):
     if scope_edits and not _supports_reserved_edit_scope():
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen scoped Darwin edit decisions")
     try:
-        if binding.get("correct_reserved_edit_proposals"):
+        if binding.get("correct_reserved_edit_proposals") or binding.get("correct_argument_continuation"):
             _require_reserved_edit_rejection()
         policy = require_darwin_descriptor(dispatcher._llmcore, binding)
     except ValueError as exc:

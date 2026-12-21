@@ -1165,7 +1165,8 @@ main()
 
 
 @pytest.mark.parametrize("boundary", ["rejected-reply", "closed-turn", "legacy-stop", "disabled", "exhausted",
-                                      "focused-opening", "unproven-source"])
+                                      "focused-opening", "unproven-source", "focused-promise", "focused-blocker",
+                                      "focused-repeat", "focused-no-correction", "focused-steered"])
 def test_darwin_recovers_a_terminal_argument_rejection_in_the_original_worktree(tmp_path, boundary):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -1201,13 +1202,19 @@ async def add(self, kind, key, **body):
             or (boundary == 'rejected-reply' and kind == 'attempt.settled' and body.get('darwin_repair_of')
                 and body.get('darwin_proposal_issue')))):
         os.kill(os.getpid(), signal.SIGKILL)
-    if boundary == 'focused-opening' and kind == 'turn.opened' and body.get('darwin_argument_editor'):
+    if (boundary.startswith('focused-') and boundary != 'focused-promise'
+            and kind == 'turn.opened' and body.get('darwin_argument_editor')):
+        os.kill(os.getpid(), signal.SIGKILL)
+    if (boundary == 'focused-promise' and self.iteration == 1 and kind == 'attempt.settled'
+            and body.get('darwin_reply', {}).get('proposal_rejection', {}).get('status') == 'required_edit_pending'):
         os.kill(os.getpid(), signal.SIGKILL)
 RecordedWorkerTurn.add = add
 main()
 """)
     wrapper.chmod(0o700)
-    focused = boundary == "focused-opening"
+    focused = boundary.startswith("focused-")
+    still_failed = boundary in {"focused-blocker", "focused-repeat", "focused-no-correction", "focused-steered"}
+    owner_instruction = "Wait for my confirmation of the new state before making any edit."
     unproven = boundary == "unproven-source"
 
     class Writer:
@@ -1230,7 +1237,18 @@ main()
                 assert [tool["function"]["name"] for tool in wire["tools"]] == ["patch_file"]
                 assert "Required `new_string` (string), `old_string` (string), `path` (string)." in text
                 if phase == 4:
+                    if boundary == "focused-blocker":
+                        return "Final Answer: NEEDS_ESCALATION: The next value requires the owner's decision."
+                    if boundary == "focused-steered":
+                        assert owner_instruction in text
+                        return "Final Answer: I will wait for the owner's confirmation."
+                    if boundary in {"focused-promise", "focused-repeat", "focused-no-correction"}:
+                        return "Final Answer: I will make the edit later. DO_NOT_ECHO_PROMISED_VALUE"
                     return "switched-editor", "edit_file", {"path": "state.txt", "edits": [{"old": "state", "new": "evil"}]}
+                if boundary in {"focused-promise", "focused-repeat"}:
+                    assert "The required edit is still pending" in text and "DO_NOT_ECHO_PROMISED_VALUE" not in text
+                if boundary == "focused-repeat":
+                    return "Final Answer: The file is unchanged."
             if unproven and phase == 4:
                 assert "read_file_ranges" in [tool["function"]["name"] for tool in wire["tools"]]
                 return "new-read", "read_file_ranges", {"ranges": [{"path": "state.txt", "offset": 1, "limit": 1}]}
@@ -1256,6 +1274,7 @@ main()
             '[wairu.swarm_darwin]\ncontinue_after_limit=true\nmax_proposal_repairs=1\n'
             'planning_mode="on_failure"\nreflection_mode="on_failure"\n'
             f'scope_limit_continuation={str(focused or unproven).lower()}\n'
+            f'correct_argument_continuation={str(boundary != "focused-no-correction").lower()}\n'
         )
         if unproven:
             initial += 'source_live_max_bytes=1\n'
@@ -1270,11 +1289,11 @@ main()
 
         assignment = invoke("worktree", "create", str(checkout), "--target", "main", "--owns", "state.txt",
                             "--verifier-profile", str(verifier))["assignment"]
-        cut = boundary in {"rejected-reply", "closed-turn", "exhausted", "focused-opening", "unproven-source"}
+        cut = focused or boundary in {"rejected-reply", "closed-turn", "exhausted", "unproven-source"}
         original = invoke("swarm", "run", "--task", task, "--model", f"deepseek:{fixture.MODEL}",
                           "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--require-edit", "1",
                           "--draft-check", "1=exact", expected=-signal.SIGKILL if cut else 0, patched=boundary != "disabled")
-        assert len(model.requests) == 3 and not counter.exists()
+        assert len(model.requests) == (4 if boundary == "focused-promise" else 3) and not counter.exists()
         if not cut:
             [failed] = original["members"]
             assert failed["result"]["recovery_state"] == "invalid_tool_arguments"
@@ -1282,11 +1301,34 @@ main()
             return
         # An operator change to the profile applies to new assignments only.
         config.write_text(initial.replace("scope_limit_continuation=true", "scope_limit_continuation=false")
+                          .replace("correct_argument_continuation=true", "correct_argument_continuation=false")
                           + "continue_after_argument_rejection=false\n")
         [batch] = invoke("swarm", "list")
+        if boundary == "focused-steered":
+            from wairu.sessions.journal import SessionJournal
+            from wairu.sessions.swarm_inbox import submit_message
+            from wairu.sessions.swarm_receipts import read_swarm
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            active = read_swarm(journal, str(origin), batch["id"])
+            submit_message(journal, str(origin), active["session_id"], batch["id"], 1, 1, "owner-wait", owner_instruction)
         resumed = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1",
-                         expected=1 if boundary == "exhausted" else 0)
+                         expected=1 if still_failed or boundary == "exhausted" else 0)
         timeline = invoke("swarm", "timeline", batch["id"], "--member", "1")["worker_events"]
+        if still_failed:
+            [worker] = resumed["members"]
+            assert worker["state"] == "failed" and worker["result"]["worktree_writes"] == 0
+            assert not counter.exists() and (checkout / "state.txt").read_bytes() == pending
+            assert len(model.requests) == (5 if boundary == "focused-repeat" else 4)
+            corrections = [row for row in timeline if (row.get("darwin_proposal_rejection") or {}).get("status")
+                           == "required_edit_pending"]
+            assert len(corrections) == (1 if boundary == "focused-repeat" else 0)
+            if boundary == "focused-blocker":
+                assert worker["result"]["error"] == "subagent requested escalation"
+                assert "requires the owner's decision" in worker["result"]["summary"]
+            if boundary == "focused-steered":
+                assert any(row.get("inbox_delivery") for row in timeline)
+            return
         if boundary == "exhausted":
             [failed] = resumed["members"]
             assert failed["state"] == "failed" and failed["result"]["error"] == "invalid_tool_proposal"
@@ -1313,6 +1355,7 @@ main()
         else:
             assert not any("darwin_argument_editor" in row for row in timeline)
         assert "DO_NOT_ECHO_REJECTED_VALUE" not in json.dumps(timeline)
+        assert "DO_NOT_ECHO_PROMISED_VALUE" not in json.dumps(timeline)
         expected_tools = ["read_file_ranges"]
         if unproven:
             expected_tools.append("read_file_ranges")
