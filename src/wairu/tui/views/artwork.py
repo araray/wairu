@@ -210,7 +210,7 @@ def _waterfront():
         2,
         1,
         "..............rr................../.............nnnn................./..............ns................../..............ns................../..............ns................../..............ns................../..............ns................../..............ns................../.............nns................../......nnnnn..nns................../...nnnnnnnnnnnns.....nnnnnnn....../.nnnnnnnnnnnnnnnnnnnnnnnnnnnnnn.../nnlnlnlnlnlnnnnnnnsnsnsnlnlnlnnnnn/nnlnlnlnlnlnnnnnnnsnsnsnlnlnlnnnnn/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
-        dict(n=night, s="402054", l="FF9E5F", r="FF6567"),
+        {"n": night, "s": "402054", "l": "FF9E5F", "r": "FF6567"},
     )
     # The old port crane.
     for offset in (102,):
@@ -218,12 +218,12 @@ def _waterfront():
             offset - 8,
             3,
             "r................./.n..........nn..../..n........nnnn.../...nn.....nnnnn.../.....nn..nnn.n..../.......nnnn..n..../........nn...n..../........nn...n..../.......nnnn..n..../......nn..nn.r..../.....nn....nn...../....nn......nn..../...nn........nn...",
-            dict(n=night, r=light),
+            {"n": night, "r": light},
         )
         p.rect(92, 14, 28, 2, night)
     for j in range(16, 22):
         p.rect(0, j, 120, 1, grad(["6C2688", "2E1D73", "100F3A"], (j - 16) / 5))
-        for i in range(28):
+        for _ in range(28):
             x = rng.randint(0, 119)
             c = rng.choice(["9844B2", "3D54BB", "E74E9F", "342175", "BE5DBD", "221349"])
             if j >= 19:
@@ -247,7 +247,7 @@ def cais(phase):
         x,
         11,
         "....r.............../....xx............../...xxxxxxxxx......../..xlxlxllxlxlxx...../xxxxxxnnnnnnnnnnnnnn/.xxxxxxxxxxxxxxxxxx.",
-        dict(x="0A0521", n="0A0521", l="FFEE9A", r="FFDFBB"),
+        {"x": "0A0521", "n": "0A0521", "l": "FFEE9A", "r": "FFDFBB"},
     )
     p.rect(x - 2, 17, 19, 1, "301456")
     p.rect(x - 7, 17, 7, 1, "FF929B")
@@ -279,7 +279,7 @@ def lamp_image():
         ".......n......./......nnn....../.....nnnnn...../....nnnnnnn..../.....nwww n...../.....nwww n...../...nnnnnnnnn.../....nnnnnnn..../.....nwwwn...../.....nwwwn...../....nrwrrrn..../....nrrrwwn..../....nwwwwwn..../....nwwnwwn..../...nrrrnnrrn.../...nrrrrrrrn.../...nwwwwwwwn.../...nwwnnnwwn.../.nnnwwnnnwwnnn./nnnnnnnnnnnnnnn".replace(
             "www n", "wwwn"
         ),
-        dict(n=ink, w="FFF7DB", r=red),
+        {"n": ink, "w": "FFF7DB", "r": red},
     )
     for x in range(32):
         p.rect(x, 21 if x < 3 or x > 26 else 20 if x < 7 or x > 23 else 19, 1, 3, ink)
@@ -305,24 +305,24 @@ inks = ["FF8B91", "FDC75E", "86EDFA", "A1EF83", "85F4D3", "FFE97E", "FFA6BC", "D
 @lru_cache(maxsize=8)
 def bird(i):
     p = Pixel(16, 12)
-    colors = dict(
-        n="090C22",
-        s="303654",
-        g="A1B0C6",
-        w="FFFCE2",
-        y="FFDF56",
-        o="FF892D",
-        b="42B4FF",
-        d="2753BC",
-        r="FF4550",
-        h="B52E53",
-        l="AFF054",
-        a="27C787",
-        k="168875",
-        v="A270E9",
-        m="7249A9",
-        c="ADEEEE",
-    )
+    colors = {
+        "n": "090C22",
+        "s": "303654",
+        "g": "A1B0C6",
+        "w": "FFFCE2",
+        "y": "FFDF56",
+        "o": "FF892D",
+        "b": "42B4FF",
+        "d": "2753BC",
+        "r": "FF4550",
+        "h": "B52E53",
+        "l": "AFF054",
+        "a": "27C787",
+        "k": "168875",
+        "v": "A270E9",
+        "m": "7249A9",
+        "c": "ADEEEE",
+    }
     glyph = [
         ".......rrrr...../......rrwwwwy.../.....rrrwwnnyy../....rrrrrwwwyyn./...rrrrrrr..nn../..rrryyyrr....../..yyybbbrh....../.bbbdbbrh......./.bdddbhr......../.dd.r.y........./..rh..oo......../.rh.............",
         ".....ssss......./....sswwnyyyooo./...sswwwwyyyooor/...sswwwwyyooorr/..ssswwww....rr./..ssssswy......./.ssnsssy......../.snnsso........./ssssoor........./ss...b........../s....bb........./................",

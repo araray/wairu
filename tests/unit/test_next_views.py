@@ -40,17 +40,21 @@ def test_catalogue_and_geometry():
                     assert frame.contains_point(rect.origin)
                     assert rect.right <= frame.right and rect.bottom <= frame.bottom
                     for other in regions[:i]:
-                        assert (rect.right <= other.origin.x or other.right <= rect.origin.x
-                                or rect.bottom <= other.origin.y or other.bottom <= rect.origin.y)
+                        assert (
+                            rect.right <= other.origin.x
+                            or other.right <= rect.origin.x
+                            or rect.bottom <= other.origin.y
+                            or other.bottom <= rect.origin.y
+                        )
 
 
 def test_optic_rotates_behind_tower_and_catches_water():
-    back, front = artwork.farol(.25), artwork.farol(.75)
+    back, front = artwork.farol(0.25), artwork.farol(0.75)
     assert back.arr[23:] == artwork.lamp_image().arr[23:]
     assert front.arr[23:] != back.arr[23:]
-    assert artwork.farol(0).arr != artwork.farol(.5).arr
-    assert artwork.minuano(0).arr != artwork.minuano(.25).arr
-    assert artwork.cais(0).arr != artwork.cais(.5).arr
+    assert artwork.farol(0).arr != artwork.farol(0.5).arr
+    assert artwork.minuano(0).arr != artwork.minuano(0.25).arr
+    assert artwork.cais(0).arr != artwork.cais(0.5).arr
     assert len({str(artwork.bird(i).arr) for i in range(8)}) == 8
 
 
@@ -83,23 +87,36 @@ async def test_alt_v_cycles_inside_real_inspectors_without_moving_selection(tmp_
     actions = []
     try:
         await wait_for(lambda: "MINUANO" in backend.plain_text())
-        swarm = SwarmPicker([
-            SimpleNamespace(label=name, detail="Read-only work", problem=None)
-            for name in ("Arara", "Tucano", "Caturrita")
-        ], (), actions.append)
+        swarm = SwarmPicker(
+            [
+                SimpleNamespace(label=name, detail="Read-only work", problem=None)
+                for name in ("Arara", "Tucano", "Caturrita")
+            ],
+            (),
+            actions.append,
+        )
         council = CouncilHistory(
-            {"decisions": [{"id": str(i), "state": "sealed", "question_preview": title}
-                           for i, title in enumerate(("Verify scope", "Review timing"))], "next_before": None},
-            scope="current session", read_page=None, read_memo=None, compare=None,
-            add_to_draft=None, close=None,
+            {
+                "decisions": [
+                    {"id": str(i), "state": "sealed", "question_preview": title}
+                    for i, title in enumerate(("Verify scope", "Review timing"))
+                ],
+                "next_before": None,
+            },
+            scope="current session",
+            read_page=None,
+            read_memo=None,
+            compare=None,
+            add_to_draft=None,
+            close=None,
         )
         for panel, title in ((swarm, "Swarm workers"), (council, "Council history")):
             host._mount_view(panel, panel.selection)
             panel.selection.move_cursor(1)
-            await wait_for(lambda: title in backend.plain_text())
+            await wait_for(lambda title=title: title in backend.plain_text())
             for name in ("farol", "revoada", "cais", "minuano"):
                 press("Alt+V")
-                await wait_for(lambda: name.upper() in backend.plain_text())
+                await wait_for(lambda name=name: name.upper() in backend.plain_text())
                 assert host.surface.tree.focused_widget is panel.selection
                 assert panel.selection.cursor_row == 1
                 assert host.composer.value == "Review the crossing"
@@ -146,11 +163,17 @@ async def test_preview_motion_resize_and_an_unanswered_request(tmp_path):
         host._open_approval_view(pending)
         await wait_for(lambda: "Review approval" in backend.plain_text())
         focus = host.surface.tree.focused_widget
-        for size, name in zip((Size(80, 24), Size(58, 20), Size(120, 36)), ("farol", "revoada", "cais")):
+        for size, name in zip(
+            (Size(80, 24), Size(58, 20), Size(120, 36)), ("farol", "revoada", "cais"), strict=True
+        ):
             backend.resize(size)
-            await wait_for(lambda: host.stage.content_rect.size == size and "source.py" in backend.plain_text())
+            await wait_for(
+                lambda size=size: (
+                    host.stage.content_rect.size == size and "source.py" in backend.plain_text()
+                )
+            )
             press("Alt+V")
-            await wait_for(lambda: host.stage.scene.name == name)
+            await wait_for(lambda name=name: host.stage.scene.name == name)
             assert host.pending is pending and not pending.done()
             assert host.surface.tree.focused_widget is focus
             assert host.composer.value == "unsent text"
@@ -162,3 +185,76 @@ async def test_preview_motion_resize_and_an_unanswered_request(tmp_path):
         host.app.stop(reason="test complete")
         await run
 
+
+def sample_roster():
+    members = (
+        ("Read the public timetable", "completed"),
+        ("Check the midnight boundary", "started"),
+        ("Review regression cases", "queued"),
+        ("Verify the displayed duration", "queued"),
+        ("Check the return trip", "queued"),
+    )
+    nodes = [
+        {
+            "id": "ferry",
+            "parent": None,
+            "label": "Crossing review",
+            "state": "open",
+            "detail": "Local work",
+        }
+    ]
+    for i, (label, state) in enumerate(members, start=1):
+        nodes.append(
+            {
+                "id": f"worker-{i}",
+                "label": f"{i} · {label}",
+                "state": state,
+                "parent": "ferry",
+                "detail": f"Member {i} · generation 2\n{label}",
+            }
+        )
+    nodes.append(
+        {
+            "id": "worker-1/log",
+            "label": "Generation 1",
+            "state": "completed",
+            "parent": "worker-1",
+            "detail": "Previous work",
+        }
+    )
+    return {
+        "batch_id": "ferry",
+        "generation": 2,
+        "nodes": nodes,
+        "eligible": {},
+        "retryable": {},
+        "retry_notice": None,
+        "through_seq": 9,
+    }
+
+
+async def test_revoada_pages_live_members_and_omits_historical_nodes(tmp_path):
+    from wairu.sessions.journal import SessionJournal
+    from wairu.tui.swarm_inspector import SwarmInspector
+
+    host, backend, _press = terminal(tmp_path / "prefs.toml")
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "MINUANO" in backend.plain_text())
+        await host.theme.select("revoada")
+        roster = SwarmInspector(
+            SessionJournal(tmp_path), "workspace", "ferry", close=lambda _: None
+        )
+        host._mount_view(roster.surface, roster.graph.tree_view)
+        host.swarm_roster = roster
+        roster._show_view(sample_roster())
+        await wait_for(lambda: "Generation 2 · 5 members" in backend.plain_text())
+        roster.graph.tree_view.move_cursor_edge(True)
+        await wait_for(lambda: ">5 queued" in backend.plain_text())
+        assert host.stage.snapshot().members[0].number == 5
+        roster.read_error = True
+        assert host.stage.snapshot().members == ()
+        assert host.stage.snapshot().detail == "Roster unavailable"
+    finally:
+        host.app.stop(reason="test complete")
+        await run

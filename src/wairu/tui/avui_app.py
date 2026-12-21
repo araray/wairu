@@ -317,9 +317,10 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
         self.stage = None
         if next_profile:
+            from wairu.tui.views.projection import snapshot
             from wairu.tui.views.stage import Stage
 
-            self.stage = Stage(self.surface, self.theme, self._view_snapshot)
+            self.stage = Stage(self.surface, self.theme, partial(snapshot, self))
         self.app.set_root(InterruptSurface(
             self.stage if self.stage is not None else self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
             quit_terminal=self._request_exit, review_approval=self._review_approval_shortcut,
@@ -402,37 +403,6 @@ class WairuAvui:
         self.prediction = PromptPrediction(session)
         self._prediction_task: asyncio.Task | None = None
         self._prediction_hint = None
-
-    def _view_snapshot(self):
-        from wairu.tui.views.design import DETAIL, SCREENS
-        from wairu.tui.views.stage import Snapshot
-
-        if len(self.surface.children) > 3:
-            top = self.surface.children[-1]
-            screen = SCREENS.get(top.identifier, DETAIL)
-            if top.identifier == "swarm-inspector" and len(top.children) > 1:
-                screen = SCREENS.get(top.children[-1].identifier, screen)
-        elif self.side_chat is not None:
-            screen = SCREENS["side-conversation"]
-        elif self.slash_menu.rows:
-            screen = SCREENS["slash-menu"]
-        elif not self.model.empty or self._inline_lines or self.pending is not None or self.turn is not None:
-            screen = SCREENS["chat"]
-        else:
-            screen = SCREENS["home"]
-        if self.pending is not None and not self.pending.done():
-            state = "Approval pending"
-        elif self.pending_question is not None:
-            state = "Question pending"
-        elif self.streaming_block is not None:
-            state = "Streaming"
-        elif self.turn is not None and not self.turn.done():
-            state = "Working"
-        else:
-            state = ""
-        fields = (getattr(self.session, "provider", None), getattr(self.session, "model", None))
-        route = ":".join(value for value in fields if isinstance(value, str) and value)
-        return Snapshot(screen, " ".join(plain_output(redact_known_secrets(route)).split())[:160], state)
 
     def _append(
         self, role: TranscriptRole, text: str, status: TranscriptStatus = TranscriptStatus.COMPLETE

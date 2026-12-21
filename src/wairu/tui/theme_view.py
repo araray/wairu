@@ -11,7 +11,12 @@ from avui.widget import WidgetConfig
 from avui.widgets import Label, ListSelectionMode, ListView, Stack
 
 from wairu.repl.appearance import (
-    NEXT_THEMES, THEME_NAMES, parse_theme_command, profile_motion, profile_theme, save_theme,
+    NEXT_THEMES,
+    THEME_NAMES,
+    parse_theme_command,
+    profile_motion,
+    profile_theme,
+    save_theme,
 )
 from wairu.tui.views.design import VIEWS
 
@@ -30,7 +35,12 @@ _PALETTES = {
     "light": Palette("1c2a38", "f3f6f9", "005d78", "425b6b", "981f27"),
     "high-contrast": Palette("ffffff", "000000", "57ffff", "ffec72", "ff9b9b"),
 }
-_LABELS = {"terminal": "Terminal defaults", "dark": "Dark", "light": "Light", "high-contrast": "High contrast"}
+_LABELS = {
+    "terminal": "Terminal defaults",
+    "dark": "Dark",
+    "light": "Light",
+    "high-contrast": "High contrast",
+}
 
 
 def _color(value):
@@ -45,20 +55,27 @@ def _palette_theme(app, name):
     detail = StylePatch(fg=_color(palette.secondary))
     error = StylePatch(fg=_color(palette.error), attrs=Attr.BOLD)
     parts = (
-        ("role-user", emphasis), ("role-tool", detail), ("role-system", detail),
-        ("status-streaming", emphasis), ("status-failed", error),
+        ("role-user", emphasis),
+        ("role-tool", detail),
+        ("role-system", detail),
+        ("status-streaming", emphasis),
+        ("status-failed", error),
     )
     rules = []
     if name in VIEWS:
         alternate = StylePatch(fg=_color(palette.alternate), attrs=Attr.BOLD)
         inset = StylePatch(bg=_color(palette.inset))
-        cursor = StylePatch(fg=_color(palette.background), bg=_color(palette.accent), attrs=Attr.BOLD)
-        rules.extend((
-            ClassRule("agent-composer", inset),
-            ClassRule("listbox", parts=(("cursor", cursor), ("match", alternate))),
-            ClassRule("next-hints", alternate),
-            ClassRule("next-activity", emphasis),
-        ))
+        cursor = StylePatch(
+            fg=_color(palette.background), bg=_color(palette.accent), attrs=Attr.BOLD
+        )
+        rules.extend(
+            (
+                ClassRule("agent-composer", inset),
+                ClassRule("listbox", parts=(("cursor", cursor), ("match", alternate))),
+                ClassRule("next-hints", alternate),
+                ClassRule("next-activity", emphasis),
+            )
+        )
         parts += (("role-assistant", alternate), ("status-interrupted-gap", error))
     rules.append(ClassRule("agent-transcript", parts=parts))
     theme = Theme(
@@ -117,7 +134,9 @@ class ThemeController:
         self._compiled_theme(target)  # Check compatibility before a durable write.
         saved = None
         if persist:
-            saved = await asyncio.to_thread(save_theme, self.config_path, name, next_profile=self.next_profile)
+            saved = await asyncio.to_thread(
+                save_theme, self.config_path, name, next_profile=self.next_profile
+            )
         if motion:
             self.motion = name == "motion on"
         self.preview(target)
@@ -126,7 +145,9 @@ class ThemeController:
 
     def report(self, *, listing=False):
         if listing:
-            return "Themes · " + " · ".join(name + (" (current)" if name == self.current else "") for name in self.names)
+            return "Themes · " + " · ".join(
+                name + (" (current)" if name == self.current else "") for name in self.names
+            )
         preferred = profile_theme(self.config_path, next_profile=self.next_profile)
         summary = f"Theme {self.current} · profile {preferred}"
         if self.next_profile:
@@ -150,10 +171,12 @@ class ThemePicker(Stack):
         self.controller, self.close = controller, close
         self.choices = ListView(WidgetConfig("theme-choices", tab_index=1))
         self.choices.set_selection_mode(ListSelectionMode.NONE)
-        self.choices.model.replace_all([
-            {"id": name, "label": VIEWS[name].label if name in VIEWS else _LABELS[name]}
-            for name in controller.names
-        ])
+        self.choices.model.replace_all(
+            [
+                {"id": name, "label": VIEWS[name].label if name in VIEWS else _LABELS[name]}
+                for name in controller.names
+            ]
+        )
         self.choices.move_cursor_edge(False)
         self.choices.move_cursor(controller.names.index(controller.current))
         self.hint = Label("↑/↓ preview · Enter use · S save · Esc restore")
@@ -166,8 +189,10 @@ class ThemePicker(Stack):
     def on_mount(self):
         super().on_mount()
         self.router = self.tree.router
-        self.handlers = tuple(self.router.add_handler(self, name, self._key, capture=True)
-                              for name in ("input.key.pressed", "input.text"))
+        self.handlers = tuple(
+            self.router.add_handler(self, name, self._key, capture=True)
+            for name in ("input.key.pressed", "input.text")
+        )
 
     def on_unmount(self):
         for handler in self.handlers:
@@ -204,7 +229,9 @@ class ThemePicker(Stack):
 
     async def _select(self, *, persist):
         try:
-            text = await self.controller.select(self.controller.names[self.choices.cursor_row], persist=persist)
+            text = await self.controller.select(
+                self.controller.names[self.choices.cursor_row], persist=persist
+            )
         except (OSError, ValueError, LifecycleError) as exc:
             if self.mounted:
                 self.hint.set_text(str(exc))

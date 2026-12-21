@@ -1,6 +1,6 @@
 """Responsive, non-interactive AVUI chrome around a single persistent workspace."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import groupby
 
@@ -8,26 +8,19 @@ from avui.core import Point, Rect, Size
 from avui.layout import EllipsisPlacement
 from avui.render import Attr, Color, Style
 from avui.widget import InvalidationClass, Widget
-from avui.widgets import Stack
+from avui.widgets import PREFERRED_NOTIFICATION_WIDTH, Stack
 from avui.widgets.text import display_width, ellipsize
 
 from . import artwork
-from .design import SCREENS, VIEWS, Screen
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    screen: Screen
-    route: str = ""
-    state: str = ""
+from .design import SCREENS, VIEWS
 
 
 @dataclass(frozen=True)
 class Layout:
     workspace: Rect
-    heading: Rect = Rect()
-    art: Rect = Rect()
-    welcome: Rect = Rect()
+    heading: Rect = field(default_factory=Rect)
+    art: Rect = field(default_factory=Rect)
+    welcome: Rect = field(default_factory=Rect)
 
 
 def _rect(x, y, w, h):
@@ -48,7 +41,7 @@ def arrange(frame, name, screen):
     opening = screen == SCREENS["home"]
     if view.dock == "top" and w >= 100 and h >= 28:
         full = 9 if name == "minuano" else 11
-        rows = min(h - 24, full if opening or screen == SCREENS["theme-picker"] else 4)
+        rows = min(h - 24, full if opening or screen == SCREENS["theme-picker"] else 7)
         art = _rect(x, y, w, rows)
         h -= rows
         y += rows
@@ -69,7 +62,11 @@ def arrange(frame, name, screen):
 
 @lru_cache(maxsize=1024)
 def _style(fg, bg, bold=False):
-    return Style(Color.rgb(*bytes.fromhex(fg)), Color.rgb(*bytes.fromhex(bg)), Attr.BOLD if bold else Attr.NONE)
+    return Style(
+        Color.rgb(*bytes.fromhex(fg)),
+        Color.rgb(*bytes.fromhex(bg)),
+        Attr.BOLD if bold else Attr.NONE,
+    )
 
 
 def _text(painter, rect, x, y, text, fg, bg, bold=False, *, width=None):
@@ -83,9 +80,7 @@ def _text(painter, rect, x, y, text, fg, bg, bold=False, *, width=None):
 
 
 @lru_cache(maxsize=96)
-def _pixels(name, pose, bird):
-    if name == "revoada":
-        return artwork.bird(bird)
+def _pixels(name, pose):
     draw = {"minuano": artwork.minuano, "farol": artwork.farol, "cais": artwork.cais}
     return draw[name](pose * VIEWS[name].tick_ms / VIEWS[name].period_ms)
 
@@ -97,25 +92,30 @@ def _picture(painter, area, pic, background, *, x=0, y=0, width=None, height=Non
     for j in range(height):
         upper = pic.arr[2 * j * pic.h // (height * 2)]
         lower = pic.arr[(2 * j + 1) * pic.h // (height * 2)]
-        pairs = ((upper[i * pic.w // width] or background, lower[i * pic.w // width] or background)
-                 for i in range(width))
+        pairs = (
+            (upper[i * pic.w // width] or background, lower[i * pic.w // width] or background)
+            for i in range(width)
+        )
         column = area.origin.x + x
         for (fg, bg), run in groupby(pairs):
             count = sum(1 for _ in run)
             if fg != background or bg != background:
-                painter.write_text(Point(column, area.origin.y + y + j),
-                                   (" " if fg == bg else "▀") * count, _style(fg, bg))
+                painter.write_text(
+                    Point(column, area.origin.y + y + j),
+                    (" " if fg == bg else "▀") * count,
+                    _style(fg, bg),
+                )
             column += count
 
 
 class Scene(Widget):
     """All timers belong to the mounted AVUI widget scope."""
 
-    def __init__(self):
+    def __init__(self, snapshot):
         super().__init__(id="next-scene")
+        self.snapshot = snapshot
         self.name = "terminal"
         self.motion = False
-        self.screen = SCREENS["home"]
         self._paused = False
         self._start = 0
         self.timer = 0
@@ -134,13 +134,21 @@ class Scene(Widget):
 
     def _sync(self):
         scheduler = self.tree.scheduler if self.mounted else None
-        if (not scheduler or self._paused or not self.motion or scheduler.reduced_motion
-                or self.name not in VIEWS or not self.content_rect.size.width):
+        if (
+            not scheduler
+            or self._paused
+            or not self.motion
+            or scheduler.reduced_motion
+            or self.name not in VIEWS
+            or not self.content_rect.size.width
+        ):
             self._stop()
             self.pose = 0
         elif not self.timer:
             self._start = scheduler.now_ms
-            self.timer = scheduler.call_every(VIEWS[self.name].tick_ms, self._tick, self.widget_scope)
+            self.timer = scheduler.call_every(
+                VIEWS[self.name].tick_ms, self._tick, self.widget_scope
+            )
 
     def _tick(self):
         if not self.timer:
@@ -180,29 +188,68 @@ class Scene(Widget):
             bg = "300822" if self.name == "minuano" else "0D092B"
             painter.fill(area, _style(view.text, bg))
             width = min(120, w)
-            _picture(painter, area, _pixels(self.name, self.pose, 0), bg,
-                     x=(w - width) // 2, width=width, height=h)
+            _picture(
+                painter,
+                area,
+                _pixels(self.name, self.pose),
+                bg,
+                x=(w - width) // 2,
+                width=width,
+                height=h,
+            )
             return
         bg = view.inset
         painter.fill(area, _style(view.text, bg))
-        pattern = self.screen.pattern
+        facts = self.snapshot()
+        pattern = facts.screen.pattern
         if self.name == "farol":
-            _picture(painter, area, _pixels("farol", self.pose, 0), bg, x=2, y=1)
+            _picture(painter, area, _pixels("farol", self.pose), bg, x=2, y=1)
             _text(painter, area, 2, 16, "FAROL    /    PORTO ALEGRE", view.alternate, bg, True)
         else:
-            # A field guide, never a guessed list of live workers.
-            _text(painter, area, 2, 1, "REVOADA    /    FIELD GUIDE", view.alternate, bg, True)
-            for slot in range(4):
-                index = (pattern.bird + slot) % len(artwork.birds)
+            # The field guide is ornamental. A roster replaces it with actual
+            # member numbers and states, including the current cursor page.
+            roster = facts.members
+            title = "REVOADA    /    SWARM" if roster else "REVOADA    /    FIELD GUIDE"
+            _text(painter, area, 2, 1, title, view.alternate, bg, True)
+            for slot in range(len(roster) if roster else 4):
+                member = roster[slot] if roster else None
+                index = ((member.number - 1) if member else (pattern.bird + slot)) % len(
+                    artwork.birds
+                )
                 x, y = 1 + 17 * (slot % 2), 3 + 8 * (slot // 2)
-                hop = int(slot == 0 and self.pose in (24, 25, 28))
-                _picture(painter, area, artwork.bird(index), bg, x=x, y=y-hop)
-                _text(painter, area, x+2, y+6, artwork.birds[index], artwork.inks[index], bg, True)
-        _text(painter, area, 2, h-7, "─" * 32, view.secondary, bg)
-        _text(painter, area, 2, h-6, self.screen.title.upper(), view.accent, bg, True)
-        _text(painter, area, 2, h-4, pattern.name, view.text, bg, True)
-        _text(painter, area, 2, h-3, pattern.cue, view.secondary, bg)
-
+                focus = member.focused if member else slot == 0
+                hop = int(focus and self.pose in (24, 25, 28))
+                _picture(painter, area, artwork.bird(index), bg, x=x, y=y - hop)
+                if member:
+                    prefix = ">" if member.focused else " "
+                    _text(
+                        painter,
+                        area,
+                        x,
+                        y + 6,
+                        f"{prefix}{member.number} {member.state}",
+                        artwork.inks[index],
+                        bg,
+                        True,
+                        width=16,
+                    )
+                else:
+                    _text(
+                        painter,
+                        area,
+                        x + 2,
+                        y + 6,
+                        artwork.birds[index],
+                        artwork.inks[index],
+                        bg,
+                        True,
+                    )
+        if h >= 31 and facts.detail:
+            _text(painter, area, 2, h - 9, facts.detail, view.alternate, bg, True, width=32)
+        _text(painter, area, 2, h - 7, "─" * 32, view.secondary, bg)
+        _text(painter, area, 2, h - 6, facts.screen.title.upper(), view.accent, bg, True)
+        _text(painter, area, 2, h - 4, pattern.name, view.text, bg, True)
+        _text(painter, area, 2, h - 3, pattern.cue, view.secondary, bg)
 
 
 class Stage(Stack):
@@ -211,7 +258,7 @@ class Stage(Stack):
     def __init__(self, workspace, controller, snapshot):
         self.workspace = workspace
         self.snapshot = snapshot
-        self.scene = Scene()
+        self.scene = Scene(snapshot)
         super().__init__(self.scene, workspace, id="next-stage")
         self.layout = Layout(Rect())
         controller.on_preview = self.present
@@ -224,7 +271,6 @@ class Stage(Stack):
     def on_arrange(self, context, content):
         screen = self.snapshot().screen
         self.layout = arrange(content, self.scene.name, screen)
-        self.scene.screen = screen
         self.scene.layout_node().arrange(context, self.layout.art)
         self.workspace.layout_node().arrange(context, self.layout.workspace)
 
@@ -236,16 +282,47 @@ class Stage(Stack):
         view = VIEWS[self.scene.name]
         facts = self.snapshot()
         painter.fill(rect, _style(view.text, view.inset))
+        # AVUI overlays anchor at the top right. Leave their whole width
+        # free, even when a second notice is waiting behind the first.
+        if facts.notices:
+            w -= PREFERRED_NOTIFICATION_WIDTH
+            if w < 46:
+                _text(
+                    painter,
+                    rect,
+                    0,
+                    0,
+                    f" {self.scene.name.upper()} / {facts.screen.title} ",
+                    view.background,
+                    view.accent,
+                    True,
+                    width=w,
+                )
+                return
         title = f" WAIRU NEXT   /   {self.scene.name.upper()} "
         _text(painter, rect, 0, 0, title, view.background, view.accent, True)
         x = len(title) + 2
-        _text(painter, rect, x, 0, facts.screen.title, view.text, view.inset, True)
+        state = "" if facts.notices else (facts.state or "Alt+V views")
+        _text(
+            painter,
+            rect,
+            x,
+            0,
+            facts.screen.title,
+            view.text,
+            view.inset,
+            True,
+            width=w - x - len(state) - 3,
+        )
         x += display_width(facts.screen.title) + 3
-        state = facts.state or "Alt+V views"
         right = w - len(state) - 2
-        _text(painter, rect, right, 0, state, view.alternate, view.inset, True)
-        if right > x+8:
-            _text(painter, rect, x, 0, facts.route, view.secondary, view.inset, width=right-x-2)
+        if state:
+            _text(painter, rect, right, 0, state, view.alternate, view.inset, True)
+        if facts.detail and right > x + len(facts.detail) + 10:
+            right -= len(facts.detail) + 4
+            _text(painter, rect, right, 0, facts.detail, view.accent, view.inset)
+        if right > x + 8:
+            _text(painter, rect, x, 0, facts.route, view.secondary, view.inset, width=right - x - 2)
         if self.layout.welcome.size.height and facts.screen == SCREENS["home"]:
             self._welcome(painter, view)
 
@@ -264,7 +341,6 @@ class Stage(Stack):
             row = 3 + i * (2 if wide else 1)
             half = area.size.width // 2
             _text(painter, area, left, row, a, view.accent, bg, True)
-            _text(painter, area, left + 11, row, b, view.text, bg, width=half-left-12)
+            _text(painter, area, left + 11, row, b, view.text, bg, width=half - left - 12)
             _text(painter, area, half, row, c, view.alternate, bg, True)
             _text(painter, area, half + 7, row, d, view.text, bg)
-

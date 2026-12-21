@@ -20,14 +20,58 @@ class View:
 
 
 VIEWS = {
-    "minuano": View("Minuano  ·  Wind over the hills", "top", 14000, 200,
-                    "FFEEDC", "1C101F", "FFAC68", "CFABBF", "FF938D", "351B31", "99E4F9"),
-    "farol": View("Farol  ·  The reading light", "left", 7200, 100,
-                  "191D34", "FFF5DC", "203AC0", "65574D", "AC2612", "F4E5C6", "9B291B"),
-    "revoada": View("Revoada  ·  A field guide", "right", 9000, 300,
-                    "ECF2FF", "090E20", "EAFF70", "AFBFDA", "FF8B91", "141D39", "67FADB"),
-    "cais": View("Cais  ·  Sunset on the Guaíba", "top", 22000, 400,
-                 "F9F1FF", "0D0927", "76F9FE", "BEB6DB", "FF84B9", "20183F", "FFD76A"),
+    "minuano": View(
+        "Minuano  ·  Wind over the hills",
+        "top",
+        14000,
+        200,
+        "FFEEDC",
+        "1C101F",
+        "FFAC68",
+        "CFABBF",
+        "FF938D",
+        "351B31",
+        "99E4F9",
+    ),
+    "farol": View(
+        "Farol  ·  The reading light",
+        "left",
+        7200,
+        100,
+        "191D34",
+        "FFF5DC",
+        "203AC0",
+        "65574D",
+        "AC2612",
+        "F4E5C6",
+        "9B291B",
+    ),
+    "revoada": View(
+        "Revoada  ·  A field guide",
+        "right",
+        9000,
+        300,
+        "ECF2FF",
+        "090E20",
+        "EAFF70",
+        "AFBFDA",
+        "FF8B91",
+        "141D39",
+        "67FADB",
+    ),
+    "cais": View(
+        "Cais  ·  Sunset on the Guaíba",
+        "top",
+        22000,
+        400,
+        "F9F1FF",
+        "0D0927",
+        "76F9FE",
+        "BEB6DB",
+        "FF84B9",
+        "20183F",
+        "FFD76A",
+    ),
 }
 
 
@@ -112,4 +156,3 @@ SCREENS = {
     "swarm-task-board": Screen("Swarm board", BOARD),
 }
 DETAIL = Screen("Inspector", TREE)
-
