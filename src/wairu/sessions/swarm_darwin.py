@@ -51,7 +51,7 @@ from wairu.sessions.swarm_revision_context import render_revision_context, revis
 from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import (
-    format_tool_proposal_issue, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
+    TOOL_REJECTED, format_tool_proposal_issue, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.turn_usage import valid_model_usage
@@ -177,6 +177,7 @@ def read_darwin_binding(binding):
         "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
         "complete_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
+        "continue_after_argument_rejection",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
         LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY,
     } != set(_ENGINE_ARGS):
@@ -253,6 +254,9 @@ def read_darwin_binding(binding):
         ))
         or ("turn_history" in binding and not _valid_turn_history(binding["turn_history"]))
         or ("continue_after_limit" in binding and binding["continue_after_limit"] is not True)
+        or ("continue_after_argument_rejection" in binding and (
+            binding["continue_after_argument_rejection"] is not False or not binding.get("continue_after_limit")
+        ))
         or ("scope_limit_continuation" in binding and (
             binding["scope_limit_continuation"] is not True or not binding.get("continue_after_limit")
             or "turn_history" not in binding
@@ -497,6 +501,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     continue_after_limit = config.get("continue_after_limit", False)
     if type(continue_after_limit) is not bool:
         raise ValueError("Set wairu.swarm_darwin.continue_after_limit to true or false")
+    continue_after_arguments = config.get("continue_after_argument_rejection", True)
+    if type(continue_after_arguments) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.continue_after_argument_rejection to true or false")
     scope_limit_continuation = config.get("scope_limit_continuation", False)
     if type(scope_limit_continuation) is not bool:
         raise ValueError("Set wairu.swarm_darwin.scope_limit_continuation to true or false")
@@ -593,6 +600,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"max_phase_input_tokens": input_limit} if input_limit else {}),
         **({"pool_input_fallback": pool_input_policy} if pool_input_policy else {}),
         **({"continue_after_limit": True} if continue_after_limit else {}),
+        **({"continue_after_argument_rejection": False} if continue_after_limit and not continue_after_arguments else {}),
         **({"scope_limit_continuation": True} if scope_limit_continuation else {}),
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),
@@ -1449,6 +1457,49 @@ def project_phase(receipts, kind, body, sequence=None):
         receipts.darwin_pool_input_refusals.clear()
 
 
+def darwin_argument_stop(receipts):
+    """Prove that a typed rejection ended the hosted turn with every prior effect settled."""
+    worker = getattr(receipts, "worker", None)
+    binding = (worker.engine or {}) if worker is not None else {}
+    step = max(receipts.steps, default=-1)
+    last = receipts.steps.get(step, {})
+    rejection = last.get("darwin_reply", {}).get("proposal_rejection", {})
+    issue = last.get("darwin_proposal_issue")
+    limit = (binding.get("descriptor") or {}).get("max_proposal_repairs", 0)
+    if (not binding.get("continue_after_limit") or binding.get("continue_after_argument_rejection") is False
+            or not worker.checkout or not limit or receipts.inflight is not None or receipts.cancelled
+            or last.get("darwin_input", {}).get("operation") != "cognitive.think" or last.get("calls") or last.get("text")
+            or rejection.get("status") != "invalid_tool_arguments"
+            or not valid_tool_proposal_issue(issue) or issue["code"] != "argument_schema"
+            or any(receipts.call_key(index, call["id"]) not in receipts.results
+                   for index, phase in receipts.steps.items() for call in phase["calls"])):
+        return None
+    # The hosted loop stops when the turn has used its inline corrections,
+    # or when the same diagnostic recurs within the current correction chain.
+    sequence = receipts.step_sequences[step]
+    if sum("darwin_repair_of" in phase for phase in receipts.steps.values()) >= limit:
+        return sequence, issue
+    while last.get("darwin_repair_of"):
+        step -= 1
+        last = receipts.steps[step]
+        if last["darwin_reply"].get("proposal_rejection") == rejection:
+            return sequence, issue
+    return None
+
+
+def darwin_argument_stop_notice(issue):
+    return "Darwin stopped after rejecting an edit or inspection proposal. " + format_tool_proposal_issue(issue)
+
+
+def validate_darwin_argument_stop(receipts, body):
+    source = body["darwin_argument_stop_at"]
+    stop = darwin_argument_stop(receipts)
+    if (not stop or type(source) is not int or source != stop[0] or body.get("tool_stop") != TOOL_REJECTED
+            or body.get("response") != darwin_argument_stop_notice(stop[1])
+            or {"darwin_limit_reason", "darwin_host_handoff", "verified_draft_completion", "output_truncated"} & body.keys()):
+        raise ValueError("Darwin argument closure requires the exact terminal rejected proposal")
+
+
 def validate_darwin_close(receipts, body):
     step = len(receipts.steps) - 1
     latest = receipts.steps.get(step, {})
@@ -1460,6 +1511,9 @@ def validate_darwin_close(receipts, body):
                 or body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE
                 or "darwin_limit_reason" in body or "darwin_host_handoff" in body):
             raise ValueError("Darwin revision stop requires a settled, approved workflow read")
+        return
+    if "darwin_argument_stop_at" in body:
+        validate_darwin_argument_stop(receipts, body)
         return
     if "darwin_limit_reason" in body:
         reason = body["darwin_limit_reason"]
@@ -2304,6 +2358,10 @@ async def run_darwin_worker(dispatcher, receipts):
         )
     if result.status == "host_handoff" and result.host_handoff is not None and handoff_repair is not None:
         return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
+    if result.status == "invalid_tool_arguments" and (stop := darwin_argument_stop(receipts)):
+        sequence, issue = stop
+        return ToolTurnResult(response_text=darwin_argument_stop_notice(issue), tools_executed=executed,
+                              tool_stop=TOOL_REJECTED, darwin_argument_stop_at=sequence)
     if result.status != "returned":
         raise UnsettledTurn(result.status, "The Darwin worker stopped at its last recorded operation")
     limit_reason = (result.termination_reason if binding.get("continue_after_limit")

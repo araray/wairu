@@ -3914,8 +3914,7 @@ class LocalSwarm:
                 and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)
             )
             rejected_archive = (
-                result and result.error == TOOL_REJECTED and worker is not None
-                and worker.engine is None and result.iterations > 0
+                result and result.error == TOOL_REJECTED and worker is not None and result.iterations > 0
                 and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)
             )
             checkout = (checkouts or {}).get(ordinal)

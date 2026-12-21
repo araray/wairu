@@ -489,6 +489,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     draft_repairs = {}
     draft_completion_at = None
     limit_reasons = {}
+    darwin_argument_stops = {}
     reverted_edits = []
     findings = {}
     finding_carry = None
@@ -558,6 +559,14 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             if (worker.engine is not None and row["kind"] == "turn.closed"
                     and valid_darwin_limit_reason(reason := row["body"].get("darwin_limit_reason"))):
                 limit_reasons[row["seq"]] = reason
+            if worker.engine is not None and row["kind"] == "turn.closed" and "darwin_argument_stop_at" in row["body"]:
+                source = row["body"]["darwin_argument_stop_at"]
+                if type(source) is not int or source >= row["seq"]:
+                    raise ValueError("Invalid Darwin argument stop sequence in the timeline")
+                rejection = phases.get(source, {}).get("darwin_reply", {}).get("proposal_rejection", {})
+                if rejection.get("status") != "invalid_tool_arguments":
+                    raise ValueError("Darwin argument stop is missing its rejected proposal in the timeline")
+                darwin_argument_stops[row["seq"]] = source
             try:
                 evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
             except (KeyError, TypeError, ValueError, sqlite3.Error):
@@ -573,6 +582,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entries[1]["inherited_operator_instruction_count"] = inherited_instructions
     for sequence, reason in limit_reasons.items():
         entries[sequence]["darwin_limit_reason"] = reason
+    for sequence, source in darwin_argument_stops.items():
+        entries[sequence]["darwin_argument_stop_at"] = source
     for sequence, body in phases.items():
         entry = entries[sequence]
         operation = body["darwin_input"]["operation"]
@@ -1232,6 +1243,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + "  Native tool allowance exhausted · report from settled evidence"
     if reason := entry.get("darwin_limit_reason"):
         details += ("\n" if details else "") + f"  Hosted finalization · {reason.replace('_', ' ')}"
+    if rejected := entry.get("darwin_argument_stop_at"):
+        details += ("\n" if details else "") + f"  Hosted turn closed at rejected proposal #{rejected}"
     if proof := entry.get("verified_draft_completion"):
         details += ("\n" if details else "") + f"  Completed from passing draft check · {proof['check']} · edit #{proof['edit_receipt']}"
     if budget := entry.get("darwin_budget"):

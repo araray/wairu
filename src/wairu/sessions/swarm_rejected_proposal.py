@@ -92,7 +92,7 @@ def verify_rejected_member(db, receipt, body):
         raise ValueError("A rejected transcript needs a recorded worker turn")
     origin = json.loads(start["body"])["stream_origin"]
     rows = db.execute(
-        """SELECT e.body FROM streams s
+        """SELECT s.id,e.body FROM streams s
            JOIN events o ON o.stream=s.id AND o.seq=1
            JOIN events e ON e.stream=s.id AND e.kind='turn.closed'
            WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn'
@@ -103,7 +103,13 @@ def verify_rejected_member(db, receipt, body):
     if len(rows) != 1:
         raise ValueError("The rejected worker turn is unavailable")
     closed = json.loads(rows[0]["body"])
-    archive = rejected_transcript_id(closed["output_pin"]["session_id"])
+    session = closed["output_pin"]["session_id"]
+    if "darwin_argument_stop_at" in closed:
+        from wairu.sessions.swarm_darwin_archive import darwin_transcript_id
+
+        archive = darwin_transcript_id(session, rows[0]["id"] if result["iterations"] > 1 else None)
+    else:
+        archive = rejected_transcript_id(session)
     if (closed.get("tool_stop") != TOOL_REJECTED or closed.get("response") != result["summary"]
             or result.get("ok") is not False or result.get("session_id") != archive
             or result["transcript"].get("session_id") != archive):

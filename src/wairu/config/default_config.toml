@@ -836,6 +836,7 @@ source_live_prefer_owned_paths = true  # Spend the live check budget on assigned
 # source_live_max_bytes = 8388608
 # source_live_max_paths = 64
 continue_after_limit = true  # Let a writer continue after a reported inner limit while a Swarm turn remains.
+continue_after_argument_rejection = true  # Let a writer correct a settled terminal proposal in a remaining Swarm turn.
 scope_limit_continuation = true  # With owned numbered source, offer editors on the first decision after the limit.
 show_tool_budget = true  # Include the remaining allowances in each native tool decision.
 show_spend_availability = true  # Include the shared balance observed before a budgeted phase.

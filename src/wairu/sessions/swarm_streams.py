@@ -959,7 +959,7 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "turn.closed":
             if self.worker.engine is not None:
                 validate_darwin_close(self, body)
-            elif "darwin_host_handoff" in body or "darwin_limit_reason" in body:
+            elif {"darwin_host_handoff", "darwin_limit_reason", "darwin_argument_stop_at"} & body.keys():
                 raise ValueError("A hosted handoff or finalization reason requires a Darwin worker")
             self._validate_finding_close(body)
         if kind == "turn.closed" and "draft_repair" in body:
@@ -1336,6 +1336,13 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def boundary_argument_issue(self) -> dict | None:
         """Return a settled diagnostic eligible for a correction in the next iteration."""
+        if (self.closed or {}).get("darwin_argument_stop_at") is not None:
+            if not self.opened.get("darwin_continuation_admitted"):
+                return None
+            from wairu.sessions.swarm_darwin import darwin_argument_stop
+
+            stop = darwin_argument_stop(self)
+            return stop[1] if stop else None
         if not self.opened.get("retry_argument_at_boundary") or (self.closed or {}).get("tool_stop") != TOOL_REJECTED:
             return None
         step = max(self.steps, default=-1)

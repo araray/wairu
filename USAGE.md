@@ -12898,6 +12898,15 @@ assignment with the original tool grant. The rejected result stays
 failed and cannot be committed. For an older failed result whose
 transcript is missing, resume the original recorded batch first.
 
+For a managed Darwin writer, `swarm resume` can settle a saved
+argument rejection and use any already admitted turn to correct it.
+If the turn allowance is exhausted, resume publishes the failed result.
+An unchanged checkout remains available for `swarm follow` with the
+same stable agent ID. Add `--engine darwin` and `--draft-check CHECK`
+to retain Darwin and run the original named check in the follow-up.
+To disable this recovery for new writers, set
+`wairu.swarm_darwin.continue_after_argument_rejection = false`.
+
 Create a clean managed worktree for each writer and grant its ID in the lite
 REPL or AVUI session.
 

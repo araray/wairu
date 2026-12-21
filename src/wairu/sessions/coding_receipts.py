@@ -4235,6 +4235,11 @@ class CodingReceipts(JournalWriter):
             self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
             else TOOL_REJECTED if last or post_rejection_check else None
         )
+        if "darwin_argument_stop_at" in body:
+            from wairu.sessions.swarm_darwin import validate_darwin_argument_stop
+
+            validate_darwin_argument_stop(self, body)
+            expected_stop = TOOL_REJECTED
         checked_read_stall = "finding_report_after_read_stall" in body
         if checked_read_stall:
             if (self.stream_category != "swarm-turn"

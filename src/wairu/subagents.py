@@ -1363,6 +1363,7 @@ class SubagentRunner:
                         verified_draft_completion=receipts.closed.get("verified_draft_completion"),
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
                         darwin_limit_reason=receipts.closed.get("darwin_limit_reason"),
+                        darwin_argument_stop_at=receipts.closed.get("darwin_argument_stop_at"),
                     ), receipts.closed["output_pin"], receipts.opened, path_images())
             if require_unchanged_checkout and not receipts.effects:
                 if not await asyncio.to_thread(self._checkout.matches_required_edit_baseline):
@@ -1618,6 +1619,8 @@ class SubagentRunner:
                                    **({"darwin_host_handoff": True} if result.darwin_host_handoff else {}),
                                    **({"darwin_limit_reason": result.darwin_limit_reason}
                                       if result.darwin_limit_reason else {}),
+                                   **({"darwin_argument_stop_at": result.darwin_argument_stop_at}
+                                      if result.darwin_argument_stop_at is not None else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"required_edit_reverted": True} if result.required_edit_reverted else {}),
                                    **({"verified_draft_completion": proof} if (proof := result.verified_draft_completion) else {}),
