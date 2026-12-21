@@ -1605,7 +1605,9 @@ class RecordedWorkerTurn(CodingReceipts):
                 return None
             if saved := self.results.get(key):
                 result = saved["result"]
-                if (unfinished or saved.get("executed") is not True or saved.get("pending") is not None
+                reused = (name in WORKTREE_NUMBERED_READS and saved.get("executed") is False
+                          and bool(saved.get("darwin_reused_read")) and key not in self.effects)
+                if (unfinished or (saved.get("executed") is not True and not reused) or saved.get("pending") is not None
                         or result["tool_name"] != name or not tool_outcome_ok(name, result)
                         or (name == PATCH_FILES and result["result"]["status"] != "applied")):
                     return None

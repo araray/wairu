@@ -3414,7 +3414,7 @@ def test_unchanged_numbered_group_reuses_saved_pages_before_a_new_native_read(tm
         ]
 
 
-@pytest.mark.parametrize("boundary", ["settled-reuse", "stale-before-reuse"])
+@pytest.mark.parametrize("boundary", ["settled-reuse", "stale-before-reuse", "stale-after-reuse"])
 def test_darwin_mixed_numbered_reads_reuse_covered_page_and_keep_fresh_position(tmp_path, boundary):
     from llmcore.agents.cognitive.hosted_replay import HostedReplay
 
@@ -3428,7 +3428,8 @@ def test_darwin_mixed_numbered_reads_reuse_covered_page_and_keep_fresh_position(
     fixture.git(origin, "init", "-qb", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
-    stale = boundary == "stale-before-reuse"
+    stale = boundary.startswith("stale")
+    stale_before = boundary == "stale-before-reuse"
     launcher = """
 import os
 from pathlib import Path
@@ -3438,15 +3439,15 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 original_add = RecordedWorkerTurn.add
 async def add(self, kind, key, **body):
     await original_add(self, kind, key, **body)
-    if STALE and kind == "attempt.settled" and body.get("darwin_reused_reads"):
+    if STALE_BEFORE_REUSE and kind == "attempt.settled" and body.get("darwin_reused_reads"):
         path = Path(os.environ["TEST_STALE_SOURCE"])
         path.write_bytes(path.read_bytes().replace(b"pending", b"changed"))
-    if not STALE and kind == "tool.result" and body.get("darwin_reused_read"):
+    if not STALE_BEFORE_REUSE and kind == "tool.result" and body.get("darwin_reused_read"):
         os._exit(73)
 RecordedWorkerTurn.add = add
 main()
 """
-    launcher = f"STALE = {stale!r}\n" + launcher
+    launcher = f"STALE_BEFORE_REUSE = {stale_before!r}\n" + launcher
 
     class Writer:
         def __init__(self):
@@ -3493,32 +3494,46 @@ main()
             code, expired, stdout, stderr = fixture.invoke(prefix[0], [*prefix[1:], *flags[:2], *args], env, origin, 90)
             assert not writer.failures, writer.failures
             assert not expired and code == expected, (stdout + stderr).decode(errors="replace")
+            if expected == 2:
+                return stderr.decode(errors="replace")
             return None if expected == 73 else json.loads(stdout)
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "state.txt")["assignment"]
         report = command("swarm", "run", "--task", "Read the source and reference and mark the state done",
                          "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}", "--member-engine", "1=darwin",
-                         "--require-edit-path", "1=state.txt", wrapped=True, expected=0 if stale else 73)
-        if not stale:
+                         "--require-edit-path", "1=state.txt", wrapped=True, expected=0 if stale_before else 73)
+        if not stale_before:
             assert len(writer.requests) == 2
             [batch] = command("swarm", "list")
             profile.write_text(profile.read_text().replace("reuse_numbered_read_probe_bytes=4096", "reuse_numbered_read_probe_bytes=0"))
-            report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
-        [member] = report["members"]
-        assert member["state"] == ("failed" if stale else "completed") and len(writer.requests) == (2 if stale else 4)
-        timeline = command("swarm", "timeline", report["batch_id"], "--member", "1")
+            [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+            assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
+            resume = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+            if stale:
+                (checkout / "state.txt").write_bytes(original.replace(b"pending", b"changed"))
+                assert "checkout changed after admission" in command(*resume, expected=2)
+                [unchanged] = command("swarm", "list")
+                assert unchanged["generation"] == 1
+            else:
+                report = command(*resume)
+        assert len(writer.requests) == (2 if stale else 4)
+        if report is not None:
+            [member] = report["members"]
+            assert member["state"] == ("failed" if stale_before else "completed")
+            if stale_before:
+                assert member["result"]["recovery_state"] == "worker_source_changed"
+        batch_id = report["batch_id"] if report is not None else batch["id"]
+        timeline = command("swarm", "timeline", batch_id, "--member", "1")
         events = [event for event in timeline["worker_events"] if event["kind"] == "tool.result"]
-        if stale:
-            assert member["result"]["recovery_state"] == "worker_source_changed"
-        assert [(event["tool"], event["outcome"]) for event in events] == (
-            [("read_file_lines", "succeeded")]
-            if stale else [("read_file_lines", "succeeded"), ("read_file_lines", "reused"),
-                           ("read_file_lines", "succeeded"), ("patch_file", "succeeded")]
-        )
-        if not stale:
+        expected_results = [("read_file_lines", "succeeded")]
+        if not stale_before:
+            expected_results.append(("read_file_lines", "reused"))
             assert events[1]["darwin_reused_read"] == [{"receipt": events[0]["sequence"], "range": 0}]
-            usage = command("swarm", "usage", report["batch_id"], "--member", "1")
+        if not stale:
+            expected_results.extend([("read_file_lines", "succeeded"), ("patch_file", "succeeded")])
+            usage = command("swarm", "usage", batch_id, "--member", "1")
             assert usage["tool_results"]["outcomes"] == {"succeeded": 3, "reused": 1}
+        assert [(event["tool"], event["outcome"]) for event in events] == expected_results
         assert (origin / "state.txt").read_bytes() == original
         assert (checkout / "state.txt").read_bytes() == original.replace(b"pending", b"changed" if stale else b"done")
 
