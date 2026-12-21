@@ -480,12 +480,12 @@ def worktree_progress(journal, bindings):
 class WorkerCheckout:
     """Resolve tools within the original assignment without changing process cwd."""
 
-    def __init__(self, worktrees, binding, *, baseline=None, edit_baseline=None):
+    def __init__(self, worktrees, binding, *, baseline=None, edit_baseline=None, required_edit_paths=()):
         self.worktrees = worktrees
         self.binding = binding
         self.baseline = baseline
         self.edit_baseline = edit_baseline
-        self.required_edit_paths = ()
+        self.required_edit_paths = tuple(required_edit_paths)
         self.required_edit_path_progress = False
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]

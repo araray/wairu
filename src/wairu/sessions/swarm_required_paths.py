@@ -57,19 +57,26 @@ def worker_turn_path_images(turn, root, paths):
             yield image, (turn.id, sequence), size
 
 
-def worker_path_edits(worker, paths, iterations):
-    """Read settled edits in the original worker stream and check their live postimages."""
-    def images(db):
+def worker_net_path_edits_in(db, worker, paths, iterations, *, latest=None):
+    def images():
         for iteration in range(iterations):
-            turn = worker.turn(iteration)
-            if not turn._exists(db):
-                break
-            turn.load_in(db)
+            if latest is not None and iteration == latest.iteration:
+                turn = latest
+            else:
+                turn = worker.turn(iteration)
+                if not turn._exists(db):
+                    break
+                turn.load_in(db)
             yield from worker_turn_path_images(turn, worker.checkout.root, paths)
 
+    return net_native_edits(worker.checkout.root, paths, images())
+
+
+def worker_path_edits(worker, paths, iterations):
+    """Read settled edits in the original worker stream and check their live postimages."""
     with worker.journal.transaction() as db:
         db.execute("BEGIN")
-        net = net_native_edits(worker.checkout.root, paths, images(db))
+        net = worker_net_path_edits_in(db, worker, paths, iterations)
     edits, unconfirmed = [], []
     for (path, (_, (turn_id, sequence), _)), observation in zip(net.items(), inspect_native_edits(net), strict=True):
         if observation["state"] == "after":

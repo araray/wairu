@@ -961,8 +961,9 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "turn.closed":
             if self.worker.engine is not None:
                 validate_darwin_close(self, body)
-            elif {"darwin_host_handoff", "darwin_limit_reason", "darwin_argument_stop_at"} & body.keys():
-                raise ValueError("A hosted handoff or finalization reason requires a Darwin worker")
+            elif {"darwin_host_handoff", "darwin_limit_reason", "darwin_argument_stop_at",
+                  "darwin_verified_draft_stop"} & body.keys():
+                raise ValueError("A hosted terminal receipt requires a Darwin worker")
             self._validate_finding_close(body)
         if kind == "turn.closed" and "draft_repair" in body:
             from wairu.sessions.swarm_draft_checks import valid_draft_repair_pin
@@ -1021,11 +1022,18 @@ class RecordedWorkerTurn(CodingReceipts):
     def _check_verified_draft_completion(self, db, body):
         if "verified_draft_completion" not in body:
             return
-        from wairu.sessions.swarm_draft_checks import draft_completion_proof
+        from wairu.sessions.swarm_draft_checks import (
+            draft_completion_proof, verified_draft_stop, verified_draft_stop_response,
+        )
 
+        if body.get("darwin_verified_draft_stop") is True:
+            proof = verified_draft_stop(self, db=db)
+            if proof is None or body["response"] != verified_draft_stop_response(proof):
+                raise ValueError("The host report differs from its verified draft result")
+        else:
+            proof = draft_completion_proof(self, body["response"], db=db)
         if ({"output_truncated", "tool_stop", "draft_repair", "required_edit_reverted", "darwin_host_handoff"} & body.keys()
-                or (proof := draft_completion_proof(self, body["response"], db=db)) is None
-                or body["verified_draft_completion"] != proof):
+                or proof is None or body["verified_draft_completion"] != proof):
             raise ValueError("The worker's completion does not match its passing draft receipt")
 
     def _last_numbered_review_read(self):
@@ -2084,6 +2092,9 @@ class RecordedWorkerTurn(CodingReceipts):
             if kind == "turn.closed" and "read_evidence" in body and body["read_evidence"] != self._read_evidence_in(db):
                 raise JournalConflict("Required read evidence changed before worker settlement")
             if kind == "turn.closed":
+                if (body.get("darwin_verified_draft_stop") and self.worker.steering
+                        and next_queued_message(db, self.worker.batch, self.worker.member) is not None):
+                    raise UnsettledTurn("worker_input_changed", "A new operator instruction arrived before draft completion")
                 self._check_verified_draft_completion(db, body)
                 self._validate_finding_close(body)
                 if ("finding_evidence" in body

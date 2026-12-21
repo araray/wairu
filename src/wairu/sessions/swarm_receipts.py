@@ -1174,12 +1174,16 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
 
 def recorded_worker_for_inspection(journal, workspace, batch, opened, member, route, source_count, compaction, binding):
     """Restore the immutable worker admission for reading a recorded turn."""
+    from wairu.sessions.swarm_required_paths import assigned_required_paths
     from wairu.sessions.tower_surveys import worker_context
 
     ordinal = member["ordinal"]
     engine = member_engine(opened, ordinal)
     required_edit = member.get("required_edit") is True
-    checkout = WorkerCheckout(None, binding, edit_baseline=required_edit_baseline(opened, ordinal, binding)) if binding else None
+    checkout = WorkerCheckout(
+        None, binding, edit_baseline=required_edit_baseline(opened, ordinal, binding),
+        required_edit_paths=assigned_required_paths(opened, ordinal),
+    ) if binding else None
     return RecordedWorker(
         journal, workspace, opened["session_id"], batch, ordinal,
         member.get("generation", 1), member["stream_origin"], opened.get("budget_id"), route,

@@ -313,6 +313,7 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     """Restore the recorded worker policy for a journal read without opening its checkout."""
     from wairu.sessions.deferred_tools import member_tool_schema
     from wairu.sessions.swarm_memory import member_memory
+    from wairu.sessions.swarm_required_paths import assigned_required_paths
 
     worktrees = member_worktrees(manifest)
     binding = worktrees[worker.member - 1] if worktrees else None
@@ -322,6 +323,7 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     edit_required = worker.member in required_edit_members(manifest)
     checkout = WorkerCheckout(
         None, binding, edit_baseline=required_edit_baseline(manifest, worker.member, binding),
+        required_edit_paths=assigned_required_paths(manifest, worker.member),
     ) if binding else None
     return replace(
         worker, generation=generation, checkout=checkout,
@@ -725,6 +727,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         replayed = replay_worker_turn(worker, worker_turn.iteration, manifest, generation)
         replayed.load_in(db, through=draft_completion_at)
         entries[draft_completion_at]["verified_draft_completion"] = replayed.closed["verified_draft_completion"]
+        if replayed.closed.get("darwin_verified_draft_stop") is True:
+            entries[draft_completion_at]["darwin_verified_draft_stop"] = True
     if finding_carry is not None:
         entries[1]["finding_carry"] = finding_carry
     for sequence in reverted_edits:
@@ -1261,6 +1265,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Correct {editor['tool']} from prior turn proposal #{editor['rejection']}"
     if proof := entry.get("verified_draft_completion"):
         details += ("\n" if details else "") + f"  Completed from passing draft check · {proof['check']} · edit #{proof['edit_receipt']}"
+        if entry.get("darwin_verified_draft_stop"):
+            details += " · no further model request"
     if budget := entry.get("darwin_budget"):
         details += ("\n" if details else "") + (
             f"  Allowance at dispatch · {budget['tool_positions']} tool positions · "

@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import re
+import sqlite3
 from contextlib import ExitStack, aclosing, nullcontext
 from dataclasses import asdict
 from uuid import NAMESPACE_URL, uuid5
@@ -176,7 +177,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
-        "complete_verified_draft", "max_draft_repair_turns", "show_spend_availability",
+        "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
@@ -280,6 +281,7 @@ def read_darwin_binding(binding):
             binding["correct_reserved_edit_proposals"] is not True or not binding.get("scope_reserved_edit_decisions")
         ))
         or ("complete_verified_draft" in binding and binding["complete_verified_draft"] is not True)
+        or ("finish_after_verified_draft" in binding and binding["finish_after_verified_draft"] is not True)
         or ("edit_correction_evidence" in binding and (
             not (binding.get("narrow_edit_corrections") or binding.get("scope_reserved_edit_decisions"))
             or not _valid_edit_correction_evidence(binding["edit_correction_evidence"])
@@ -344,6 +346,7 @@ def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations)
         engine.pop("correct_reserved_edit_proposals", None)
     if not (checked and required_edit):
         engine.pop("complete_verified_draft", None)
+        engine.pop("finish_after_verified_draft", None)
     return engine
 
 
@@ -453,6 +456,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     complete_verified = config.get("complete_verified_draft", False)
     if type(complete_verified) is not bool:
         raise ValueError("Set wairu.swarm_darwin.complete_verified_draft to true or false")
+    finish_verified = config.get("finish_after_verified_draft", False)
+    if type(finish_verified) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.finish_after_verified_draft to true or false")
     edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
     edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
     if (
@@ -607,6 +613,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"show_spend_availability": True} if guarded and show_spend else {}),
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
         **({"complete_verified_draft": True} if complete_verified else {}),
+        **({"finish_after_verified_draft": True} if finish_verified else {}),
         **reserve,
         **evidence,
     })
@@ -1550,6 +1557,12 @@ def validate_darwin_close(receipts, body):
     if "darwin_argument_stop_at" in body:
         validate_darwin_argument_stop(receipts, body)
         return
+    if "darwin_verified_draft_stop" in body:
+        if (body["darwin_verified_draft_stop"] is not True or not binding.get("finish_after_verified_draft")
+                or not body.get("verified_draft_completion") or phase != "cognitive.think"
+                or "darwin_limit_reason" in body):
+            raise ValueError("Darwin host completion requires a verified native edit and its original check")
+        return
     if "darwin_limit_reason" in body:
         reason = body["darwin_limit_reason"]
         if (not binding.get("continue_after_limit") or phase != "cognitive.finalize" or not valid_darwin_limit_reason(reason)
@@ -1976,6 +1989,7 @@ async def run_darwin_worker(dispatcher, receipts):
     local_failure = None
     budget_wait = None
     handoff_repair = None
+    host_completion = None
 
     def worktree_results(calls):
         return [receipts.results[receipts.call_key(worktree_step, call["id"])]["result"] for call in calls]
@@ -2000,11 +2014,26 @@ async def run_darwin_worker(dispatcher, receipts):
             return tuple(name for name in offered if name in _WRITE_TOOLS)
         return offered
 
+    async def check_host_completion(step):
+        if not binding.get("finish_after_verified_draft") or not step or receipts.inflight is not None:
+            return None
+        if worker.steering and (await asyncio.to_thread(receipts.steering_input, step))[0]:
+            return None
+        from wairu.sessions.swarm_draft_checks import verified_draft_stop
+
+        try:
+            return await asyncio.to_thread(verified_draft_stop, receipts, confirm_checkout=True)
+        except (OSError, sqlite3.Error, ValueError):
+            # Ordinary provider feedback remains available for an unconfirmed draft.
+            return None
+
     async def dispatch_phase(request):
-        nonlocal budget_wait, completed_phase, phase_usage, recovered_phase, local_failure
+        nonlocal budget_wait, completed_phase, phase_usage, recovered_phase, local_failure, host_completion
         if workflow_reader and receipts.workflow_review_source_changed():
             raise AdviceModelRefused(WORKFLOW_REVIEW_REVISION_CHANGED)
         step = request.ordinal - 1
+        if host_completion := await check_host_completion(step):
+            raise AdviceModelRefused("verified_draft_complete")
         if worktree_prefix is not None and step == worktree_step + 1:
             calls = receipts.steps[worktree_step]["calls"]
             try:
@@ -2409,6 +2438,15 @@ async def run_darwin_worker(dispatcher, receipts):
         )
     if result.status == "host_handoff" and result.host_handoff is not None and handoff_repair is not None:
         return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
+    if result.status in {"model_attempt_limit", "tool_attempt_limit"}:
+        host_completion = await check_host_completion(len(receipts.steps))
+    if host_completion is not None and result.status in {
+        "verified_draft_complete", "model_attempt_limit", "tool_attempt_limit",
+    }:
+        from wairu.sessions.swarm_draft_checks import verified_draft_stop_response
+
+        return ToolTurnResult(response_text=verified_draft_stop_response(host_completion), tools_executed=executed,
+                              verified_draft_completion=host_completion, darwin_verified_draft_stop=True)
     if result.status == "invalid_tool_arguments" and (stop := darwin_argument_stop(receipts)):
         sequence, issue = stop
         return ToolTurnResult(response_text=darwin_argument_stop_notice(issue), tools_executed=executed,

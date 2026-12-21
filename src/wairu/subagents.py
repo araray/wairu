@@ -1375,6 +1375,7 @@ class SubagentRunner:
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
                         darwin_limit_reason=receipts.closed.get("darwin_limit_reason"),
                         darwin_argument_stop_at=receipts.closed.get("darwin_argument_stop_at"),
+                        darwin_verified_draft_stop=receipts.closed.get("darwin_verified_draft_stop", False),
                     ), receipts.closed["output_pin"], receipts.opened, path_images())
             if require_unchanged_checkout and not receipts.effects:
                 if not await asyncio.to_thread(self._checkout.matches_required_edit_baseline):
@@ -1616,7 +1617,7 @@ class SubagentRunner:
                         logger.debug("Required edit checkpoint unavailable (%s)", type(exc).__name__)
                 if self._cutoff is not None:
                     self._cutoff.begin_local_close()
-                if (not complete and not (result.output_truncated or result.tool_stop or result.draft_repair
+                if (not complete and not (result.verified_draft_completion or result.output_truncated or result.tool_stop or result.draft_repair
                                           or result.required_edit_reverted or result.darwin_host_handoff)
                         and ("verified_draft_baseline" in receipts.opened
                              or (self._recorded_worker.engine or {}).get("complete_verified_draft"))):
@@ -1638,6 +1639,7 @@ class SubagentRunner:
                                       if result.darwin_limit_reason else {}),
                                    **({"darwin_argument_stop_at": result.darwin_argument_stop_at}
                                       if result.darwin_argument_stop_at is not None else {}),
+                                   **({"darwin_verified_draft_stop": True} if result.darwin_verified_draft_stop else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"required_edit_reverted": True} if result.required_edit_reverted else {}),
                                    **({"verified_draft_completion": proof} if (proof := result.verified_draft_completion) else {}),

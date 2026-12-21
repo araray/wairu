@@ -12907,6 +12907,13 @@ to retain Darwin and run the original named check in the follow-up.
 To disable this recovery for new writers, set
 `wairu.swarm_darwin.continue_after_argument_rejection = false`.
 
+When the named edits and draft check are sufficient to accept the task,
+set `wairu.swarm_darwin.finish_after_verified_draft = true`. Give the
+Darwin assignment explicit `--require-edit-path` values and a
+`--draft-check`. Wairu can finish from the passing check without asking
+the model to summarize it. The timeline links the result to the original
+verifier and edit receipts.
+
 Create a clean managed worktree for each writer and grant its ID in the lite
 REPL or AVUI session.
 

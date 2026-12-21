@@ -2595,6 +2595,7 @@ class ToolTurnResult:
     darwin_host_handoff: bool = False
     darwin_limit_reason: str | None = None
     darwin_argument_stop_at: int | None = None
+    darwin_verified_draft_stop: bool = False
     tool_rejection_code: str | None = None
     boundary_argument_issue: dict[str, Any] | None = None
 

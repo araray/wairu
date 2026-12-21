@@ -999,11 +999,14 @@ main()
     assert [row["status"] for row in rejected] == (["required_edit_pending"] if correct else [])
 
 
-@pytest.mark.parametrize("engine", ["darwin", "lite"])
+@pytest.mark.parametrize("engine", ["darwin", "lite", "darwin-host-finish"])
 @pytest.mark.parametrize("scenario", ["resume", "stale-draft", "blocker", "missing-path", "failed-check"])
 def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path, engine, scenario):
     from wairu.sessions.journal import SessionJournal
 
+    host_finish = engine == "darwin-host-finish"
+    if host_finish:
+        engine = "darwin"
     entry = Path(sys.executable).with_name("wairu")
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -1021,7 +1024,9 @@ def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path,
     check.write_text('version=1\n[[checks]]\nname="state-check"\ntimeout_seconds=10\nargv='
                      + json.dumps([sys.executable, "-B", "-c", script]) + "\n")
     cut_after_close = scenario in {"resume", "stale-draft"}
+    cut_after_check = host_finish and scenario in {"resume", "blocker"}
     report = "I updated the assigned file."
+    owner_instruction = "Before reporting, check whether any owner action is still required."
 
     class Writer:
         def __init__(self):
@@ -1040,6 +1045,8 @@ def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path,
             assert phase == 3 and not wire.get("tools")
             prefix = "Final Answer: " if engine == "darwin" else ""
             if scenario == "blocker":
+                if host_finish:
+                    assert owner_instruction in "\n".join(message["content"] or "" for message in wire["messages"])
                 return prefix + "The edit passed the check.\n\nNEEDS_ESCALATION: The owner must resolve a remaining requirement."
             return prefix + report
 
@@ -1047,6 +1054,7 @@ def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path,
     launcher = [sys.executable, "-B", "-c", """
 import os
 from wairu.cli.main import main
+from wairu.sessions import swarm_draft_checks
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 save = RecordedWorkerTurn.add
@@ -1057,6 +1065,12 @@ async def cut(self, kind, key, **extra):
     return result
 
 RecordedWorkerTurn.add = cut
+if os.environ.get('CUT_AFTER_DRAFT_CHECK'):
+    check = swarm_draft_checks._check_round
+    def cut_after_check(*args, **kwargs):
+        outcome = check(*args, **kwargs)
+        os._exit(76)
+    swarm_draft_checks._check_round = cut_after_check
 main()
 """]
     with fixture.serve(model) as endpoint:
@@ -1072,6 +1086,10 @@ main()
         )
         if engine == "lite":
             config = config.replace('tool_loop="coding"', 'tool_loop="coding"\ncomplete_verified_lite_draft=true')
+        if host_finish:
+            config += "finish_after_verified_draft=true\n"
+            if scenario == "resume":
+                config += "max_model_attempts=2\n"
         config += "\n[wairu.subagents]\nmax_tool_rounds_per_iteration=2\n"
         if engine == "lite" and scenario == "resume":
             config += 'tool_schema_budget=10000\ntool_schema_eager=["read_file_lines", "patch_file"]\n'
@@ -1091,33 +1109,48 @@ main()
                   "--require-edit-path", "1=assigned.txt", "--draft-check", "1=state-check"]
         if scenario == "missing-path":
             launch.extend(["--require-edit-path", "1=neighbour.txt"])
-        if cut_after_close:
+        if cut_after_close or cut_after_check:
+            if cut_after_check:
+                env["CUT_AFTER_DRAFT_CHECK"] = "1"
             code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *flags[:2], *launch], env, origin, 65)
             assert not expired and code == 76, (model.failures, out, err)
+            env.pop("CUT_AFTER_DRAFT_CHECK", None)
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
             [saved] = journal.streams(str(origin), "swarm")
-            setting = "complete_verified_lite_draft" if engine == "lite" else "complete_verified_draft"
+            setting = ("finish_after_verified_draft" if host_finish else
+                       "complete_verified_lite_draft" if engine == "lite" else "complete_verified_draft")
             config_file.write_text(config.replace(f"{setting}=true", f"{setting}=false"))
             if scenario == "stale-draft":
                 (checkout / "assigned.txt").write_text("state=external\n")
+            if scenario == "blocker":
+                from wairu.sessions.swarm_inbox import submit_message
+                from wairu.sessions.swarm_receipts import read_swarm
+
+                active = read_swarm(journal, str(origin), saved["id"])
+                submit_message(journal, str(origin), active["session_id"], saved["id"], 1, 1, "owner-steer", owner_instruction)
             result = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1",
-                             expected=1 if scenario == "stale-draft" else 0)
+                             expected=1 if scenario in {"stale-draft", "blocker"} else 0)
         else:
             result = command(*launch)
         timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
-    assert not model.failures and len(model.requests) == 3
+    local_completion = host_finish and scenario in {"resume", "stale-draft"}
+    assert not model.failures and len(model.requests) == (2 if local_completion else 3)
     assert ran.read_text() == "ran\n"
     [member] = result["members"]
     assert (result["state"] == "completed") is (scenario == "resume"), result
     assert (origin / "assigned.txt").read_bytes() == source
     proofs = [row["verified_draft_completion"] for row in timeline["worker_events"] if "verified_draft_completion" in row]
+    assert any(row.get("darwin_verified_draft_stop") is True for row in timeline["worker_events"]) is local_completion
     if cut_after_close:
         [proof] = proofs
         assert proof["state"] == "passed" and proof["check"] == "state-check"
     else:
         assert not proofs
     if scenario == "resume":
-        assert member["result"]["summary"] == report and member["result"]["iterations"] == 1
+        assert member["result"]["summary"] == (
+            "Wairu verified the required file edits. The named draft check `state-check` passed." if host_finish else report
+        )
+        assert member["result"]["iterations"] == 1
         assert member["result"]["verified_draft"]["run"] == proof["run"]
     if scenario == "stale-draft":
         assert "verified_draft" not in member["result"]

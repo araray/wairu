@@ -496,6 +496,7 @@ def _public_rows(worker, iterations, prefix=(), *, start=0, turn_openings=None):
             final = turn.steps[len(turn.steps) - 1]["worker_usage"]
             row("assistant", turn.closed["response"], metadata={
                 **{key: final[key] for key in ("provider", "configured_instance", "model")},
+                **({"host_verified_draft": True} if turn.closed.get("darwin_verified_draft_stop") else {}),
                 "turn": turn.id, "through_seq": turn.tail,
             })
     return rows, turns
