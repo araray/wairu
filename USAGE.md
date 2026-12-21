@@ -3921,7 +3921,7 @@ saved revision and original approval path. The next ordinary decision
 can spend its remaining positions on inspection or verification.
 `swarm timeline` records the rejection and the editors offered.
 
-On a checked Darwin draft retry, `focus_draft_repair_paths` uses the
+On a checked Darwin draft retry, `focus_draft_repair_paths = true` uses the
 worker's settled edits to name outstanding `--require-edit-path` files.
 The retry retains the assignment and verifier diagnostics. It uses the
 saved sources first and can still inspect or repair other authorized
