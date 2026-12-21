@@ -71,6 +71,8 @@ Suppose the next feature is a read-only report comparing a worker's proposed che
 
 ## Build a dashboard or a command inspector
 
+The [help listing](next-views.md#read-the-command-list-at-terminal-width) also needs the width of that workspace. `WairuAvui.command_help_width` reads the surface after arrangement. The REPL uses it to size the Rich panel before AVUI captures the result as transcript text. Keep that measurement independent of dock, view name and provider. Existing messages are snapshots. Submit a new `/help` after resizing when you check wrapping.
+
 The [shared inspector](../../src/wairu/tui/views/inspector.py) supplies a native AVUI list, a wrapped selectable `TextView` and an optional `TextInput`. It measures labels in display cells. The heading, summary strip, list, detail rule and hint are laid out inside the workspace left by the current illustration. Check both shapes in [Farol history](next-views/gallery/farol-history.png) and [Cais comparison](next-views/gallery/cais-compare.png).
 
 | Change | Implementation | Check before publishing |
