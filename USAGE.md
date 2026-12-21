@@ -15616,6 +15616,15 @@ turn's original limit and route on `--resume-turn`. `wairu turn show`
 reports the limit and any unconfirmed attempt. To authorize a new
 request for that attempt, use `wairu --resume-turn TURN --retry-provider-at N`.
 
+New unguarded buffered headless turns also verify the original planning
+and decision inputs. After an interruption they can reuse the saved plan
+and resend the same decision without planning again. The private journal
+keeps one vetted request up to `[wairu.darwin].headless_buffered_retry_bytes`
+bytes, which defaults to 2 MiB. Set it to zero for fingerprint-only
+recovery. A changed fingerprint stops the resend before dispatch. Set
+`headless_pin_buffered_requests = false` to use the earlier behavior for
+new buffered turns.
+
 New streamed turns bind that authorization to the original provider
 request. Wairu keeps one pending request in the private journal when it
 fits `headless_stream_retry_bytes` and passes the credential check. The
