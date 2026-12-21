@@ -323,6 +323,7 @@ class REPLSession:
         route_sources: dict[str, str] | None = None,
         tool_schema_budget_override: int | None = None,
         resume_swarm_grant: "TerminalSwarmGrant | None" = None,
+        next_profile: bool = False,
     ):
         from wairu.repl.recovery import TurnRecovery
 
@@ -390,6 +391,7 @@ class REPLSession:
         # SAME llmcore session instead of forking a parallel one.
         self.llmcore_session_id: str = self.session_id
         self._record_coding_turns = record_turns or resume_turn is not None
+        self.next_profile = next_profile
         self._scoped_instructions_default = scoped_instructions_default
         self._batch_reads_default = batch_reads_default
         self._workspace_edit_scope: tuple[str, str] | None = None

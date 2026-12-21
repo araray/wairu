@@ -346,6 +346,18 @@ class REPLCommandHandler:
             logger.debug("Command argument completion unavailable (%s)", type(exc).__name__)
             return []
 
+    def _builtin_help(self, spec: CommandSpec) -> str:
+        # In classic help these are project milestone IDs. In NEXT they look
+        # like composer shortcuts. Keep real, focus-specific hints intact.
+        if getattr(self.session, "next_profile", False) is True:
+            if spec.name == "engine":
+                return spec.help.replace("the F5 router", "the router", 1)
+            if spec.name == "memory":
+                return spec.help.replace(" (F6)", "", 1)
+            if spec.name == "persona":
+                return spec.help.replace(" (F7)", "", 1)
+        return spec.help
+
     def _register_builtin_commands(self) -> None:
         """Collect ``@command``-decorated methods in definition order."""
         seen: set[str] = set()
@@ -355,7 +367,7 @@ class REPLCommandHandler:
                 if spec is None or attr_name in seen:
                     continue
                 seen.add(attr_name)
-                self.registry.register(replace(spec, handler=getattr(self, attr_name)))
+                self.registry.register(replace(spec, handler=getattr(self, attr_name), help=self._builtin_help(spec)))
         from wairu.spec_workflows import WORKFLOWS
         from wairu.specflow import SpecError, SpecSettings
 
