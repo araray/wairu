@@ -127,6 +127,20 @@ recovery. A one-shot command uses `--record-turn` instead.
 [Provider setup](docs/guides/providers-and-secrets.md) ·
 [Terminal guide](docs/guides/terminal.md)
 
+## Watch Wairu NEXT build a ferry clock
+
+`wairu-next` opens in **Minuano** by default. In this 42-second recording,
+OpenAI `gpt-6.2-sol` writes a Python ferry clock, adds midnight tests and
+runs both the suite and the 23:58 example. The live terminal was 123 × 42.
+Typing and waits are shortened. [Read the session in stills](docs/guides/next-live-session.md)
+for the prompt, four approvals, ticket and usage dashboard.
+
+[![Minuano in a live coding session, from the empty composer to a tested Guaíba ferry ticket](docs/guides/next-views/minuano-live/cais-live.gif)](docs/guides/next-live-session.md)
+
+A saved NEXT view takes precedence. Use `/theme minuano --save` to return
+to Minuano on future launches. The regular `wairu` launcher keeps its own
+palette.
+
 ## Follow the team in Wairu NEXT
 
 [![Revoada showing a Swarm at work with one reviewer selected](docs/guides/next-views/roster.png)](docs/guides/next-views.md)

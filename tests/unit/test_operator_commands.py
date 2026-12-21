@@ -132,6 +132,39 @@ async def test_late_model_list_cannot_replace_newer_state(tmp_path, monkeypatch,
     assert {model for snapshot in saved.values() for model in snapshot.ids} == expected
 
 
+@pytest.mark.parametrize("columns", [123, 87, 80, 56])
+async def test_next_help_uses_the_transcript_width(columns, monkeypatch):
+    from io import StringIO
+
+    from rich.console import Console
+
+    from wairu.repl import commands
+
+    stream = StringIO()
+    monkeypatch.setattr(commands, "console", Console(file=stream, width=123))
+    ui = SimpleNamespace(command_help_width=columns)
+    handler = REPLCommandHandler(SimpleNamespace(next_profile=True, _ui=ui))
+    handler.registry.register(CommandSpec(
+        "demo", lambda _: None, aliases=("alias-with-a-very-long-name",),
+        help="Read the [sample] without expanding markup", source="demo[plugin]",
+    ))
+    assert await handler.handle("/help")
+    lines = stream.getvalue().splitlines()
+    assert max(map(len, lines)) == columns
+    start = next(i for i, line in enumerate(lines) if line.startswith("│ /tasks, /task "))
+    end = next(i for i, line in enumerate(lines) if line.startswith("│ /theme "))
+    summary = lines[start:end]
+    if columns < 60:
+        assert "Browse" not in summary[0]
+        assert summary[1].startswith("│ Browse jobs")
+    else:
+        index = summary[0].index("Browse jobs")
+        assert index <= 30
+        assert all(line[1:index].isspace() for line in summary[1:])
+    assert "reviews." in summary[-1]
+    assert "[sample]" in stream.getvalue() and "demo[plugin]" in stream.getvalue()
+
+
 @pytest.mark.parametrize(("name", "milestone"), [("memory", "F6"), ("persona", "F7"), ("engine", "F5")])
 async def test_next_help_distinguishes_milestones_from_shortcuts(name, milestone, capsys):
     from wairu.repl.session import REPLSession

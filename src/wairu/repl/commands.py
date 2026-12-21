@@ -28,7 +28,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
-from rich.console import Console
+from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -536,10 +536,18 @@ class REPLCommandHandler:
             names = ", ".join(f"/{name}" for name in (spec.name, *spec.aliases))
             console.print(Panel(Text(spec.help or "No help available."), title=Text(names), border_style="blue"))
             return True
-        console.print(Panel(self._format_help(), title="Help", border_style="blue"))
+        # Side illustrations leave fewer columns for the transcript than the
+        # terminal reports. Ask the active UI before laying out the panel.
+        columns = None
+        if getattr(self.session, "next_profile", False) is True:
+            width = getattr(getattr(self.session, "_ui", None), "command_help_width", None)
+            if isinstance(width, int) and width > 0:
+                columns = min(width, console.width)
+        body = self._format_help(columns=columns)
+        console.print(Panel(body, title="Help", border_style="blue", width=columns))
         return True
 
-    def _format_help(self) -> str:
+    def _format_help(self, *, columns: int | None = None) -> str | Group:
         """Render the command list (from the registry) plus usage tips."""
         from rich.markup import escape
 
@@ -550,6 +558,14 @@ class REPLCommandHandler:
         width = max((len(label) for label in labels), default=0) + 2
 
         lines = ["[bold]REPL Commands[/bold]", ""]
+        table = None
+        side_by_side = columns is not None and columns >= 60
+        if columns is not None:
+            # Keep descriptions in their own column even for long alias lists.
+            table = Table.grid(padding=(0, 2), expand=True)
+            if side_by_side:
+                table.add_column(width=min(width - 2, 26, columns // 3))
+            table.add_column(ratio=1)
         for spec, label in zip(specs, labels, strict=True):
             summary = spec.help.split("\n", 1)[0]
             if spec.name == "swarm":
@@ -557,9 +573,15 @@ class REPLCommandHandler:
             summary = escape(summary)
             if spec.source != "builtin":
                 summary = f"{summary} [dim](plugin: {escape(spec.source)})[/dim]"
-            lines.append(f"[cyan]{escape(label)}[/cyan]{' ' * (width - len(label))}{summary}")
+            if table is None:
+                lines.append(f"[cyan]{escape(label)}[/cyan]{' ' * (width - len(label))}{summary}")
+            elif side_by_side:
+                table.add_row(Text(label, style="cyan"), summary)
+            else:
+                table.add_row(Text(label, style="cyan"))
+                table.add_row(summary)
 
-        lines += [
+        tips = [
             "",
             "[bold]Tips[/bold]",
             "• Just type normally to chat with the assistant",
@@ -568,8 +590,10 @@ class REPLCommandHandler:
             "• Press Ctrl+D to exit",
         ]
         if getattr(self.session, "next_profile", False) is True:
-            lines.append("• NEXT   Alt+K browses commands · Alt+U opens the usage dashboard")
-        return "\n".join(lines)
+            tips.append("• NEXT   Alt+K browses commands · Alt+U opens the usage dashboard")
+        if table is not None:
+            return Group("\n".join(lines), table, "\n".join(tips))
+        return "\n".join(lines + tips)
 
     @command("quit", aliases=("exit", "q"), options=("--after-turn",),
              help="Exit Wairu. /quit --after-turn waits for the current turn in AVUI.")

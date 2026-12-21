@@ -9,7 +9,7 @@ below and follow the evidence to an answer you can check.
 
 [![From a task to a patch, research report or decision memo](diagrams/harness.svg)](diagrams/README.md)
 
-**Using Wairu NEXT** · [Four terminal views, worker progress and Council polls](guides/next-views.md) · [Maintain a screen or add a theme](guides/next-theme-authoring.md)
+**Using Wairu NEXT** · [Live Minuano session and screenshots](guides/next-live-session.md) · [Four terminal views, worker progress and Council polls](guides/next-views.md) · [Maintain a screen or add a theme](guides/next-theme-authoring.md)
 
 ## Pick a first exercise
 

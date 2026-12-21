@@ -19,7 +19,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 | NEXT composer | Alt+U or `/usage view` | Open a run snapshot. `/status view` starts on page 3. Plain `/usage` and `/status` still write reports. |
 | Activity dashboard | 1–8, ↑↓, Tab, R | Choose Run, Last, Status, Saved, History, Workspace, Latency or Tools. Inspect one value, switch focus or refresh. |
 | Turn history | N, P, Enter, A, C | Older page, newer page, full turn report, pin or release the left turn, compare with the cursor. Esc backs up one level. |
-| NEXT composer | `/theme [NAME] [--save]` | Choose Minuano, Farol, Revoada or Cais. Omit the name to open the picker. |
+| NEXT composer | `/theme [NAME] [--save]` | Minuano is the default. Choose it, Farol, Revoada or Cais. Omit the name to open the picker. `--save` updates only `next_theme` for a NEXT view. |
 | NEXT composer | `/theme motion on` or `/theme motion off` | Set motion. Append `--save` to persist it. |
 | NEXT workspace outside the picker | Alt+V | Cycle illustrated views without submitting a draft. |
 | Active Swarm or recorded batch | F2 from the composer or `/swarm watch BATCH` | Inspect progress and the graph. Alt+P with graph focus changes the split. |

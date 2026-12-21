@@ -1974,6 +1974,10 @@ class WairuAvui:
         return None if self.followup_blocked else self.followups.ready
 
     @property
+    def command_help_width(self):
+        return self.surface.content_rect.size.width
+
+    @property
     def has_waiting_followups(self):
         return bool(self.followups.entries) or self._queue_busy()
 
