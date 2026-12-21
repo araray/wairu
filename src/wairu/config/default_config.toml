@@ -856,6 +856,7 @@ correct_reserved_edit_proposals = false  # Correct an unchanged patch or text-on
 correct_argument_continuation = true  # Correct a text-only reply or unchanged patch when retrying a revision-bound rejected edit.
 anchor_repair_feedback = false  # Give Darwin targeted, revision-pinned read hints after a rejected replacement.
 anchor_repair_retries = 1  # Keep the tool position after this many proven pre-approval anchor rejections when feedback is enabled.
+direct_anchor_repair = true  # Go straight to the next tool decision after a proven, recoverable anchor rejection.
 complete_verified_draft = false  # Let a passing named check complete a required edit after an unmarked worker report.
 finish_after_verified_draft = false  # Finish after all named edits and their check pass, before another model request.
 edit_correction_excerpt_chars = 0  # Total source characters to include with an edit-only decision. Zero disables.

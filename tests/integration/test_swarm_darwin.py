@@ -151,7 +151,7 @@ main()
 """
 
 
-@pytest.mark.parametrize("mode", ["control", "repair", "reopen", "exhausted"])
+@pytest.mark.parametrize("mode", ["control", "repair", "reopen", "exhausted", "deliberated"])
 def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -163,7 +163,8 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
     enabled = mode != "control"
-    completed = mode in {"repair", "reopen"}
+    direct = mode != "deliberated"
+    completed = mode in {"repair", "reopen", "deliberated"}
 
     class Writer:
         def __init__(self):
@@ -174,6 +175,7 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
             decision = sum(bool(request["body"].get("tools")) for request in self.requests)
             if not wire.get("tools"):
                 if enabled and decision == 2:
+                    assert not direct
                     if len(self.requests) == 3:
                         return "Evaluation: Correct the rejection.\nProgress: 20%\nStep_Completed: no"
                     return "Plan:\n1. Correct the rejected replacement.\nReasoning:\nUse both saved pages."
@@ -208,6 +210,7 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
                          '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
                          'max_tool_attempts=2\nreserve_edit_tool_positions=1\nscope_reserved_edit_decisions=true\n'
                          f'anchor_repair_feedback=true\nanchor_repair_retries={int(enabled)}\n'
+                         f'direct_anchor_repair={str(direct).lower()}\n'
                          'edit_correction_excerpt_chars=500\n[wairu.subagents]\nrequired_edit_retry_turns=0\n')
         entry = Path(sys.executable).with_name("wairu")
         wrapper = tmp_path / "cut-anchor-repair"
@@ -234,9 +237,10 @@ def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
             [batch] = command("swarm", "list")
             [recovery] = command("swarm", "recovery", batch["id"])["workers"]
             assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
-            profile.write_text(profile.read_text().replace("anchor_repair_retries=1", "anchor_repair_retries=0"))
+            profile.write_text(profile.read_text().replace("direct_anchor_repair=true", "direct_anchor_repair=false"))
             run = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         assert run["members"][0]["state"] == ("completed" if completed else "failed")
+        assert len(writer.requests) == (3 if not enabled else 4 if direct else 6)
         events = command("swarm", "timeline", run["batch_id"])["worker_events"]
         rejections = [row for row in events if row.get("error_code") == "edit_anchor_mismatch"]
         assert len(rejections) == (2 if mode == "exhausted" else 1)
