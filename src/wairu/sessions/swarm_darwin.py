@@ -51,7 +51,8 @@ from wairu.sessions.swarm_revision_context import render_revision_context, revis
 from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import (
-    TOOL_REJECTED, format_tool_proposal_issue, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
+    TOOL_REJECTED, format_tool_argument_contract, format_tool_proposal_issue, tool_error_summary, tool_outcome_ok,
+    valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.turn_usage import valid_model_usage
@@ -742,7 +743,19 @@ def _unreserved_tool_positions(receipts, binding, *, before=None):
     return max(0, _remaining_tool_positions(receipts, binding, before=before) - binding["edit_tool_reserve"])
 
 
+def _argument_editor_at(receipts, step, operation):
+    editor = receipts.opened.get("darwin_argument_editor")
+    if editor and operation == "cognitive.think" and all(
+        row["darwin_input"]["operation"] != "cognitive.think" or row["darwin_reply"].get("proposal_rejection")
+        for index, row in receipts.steps.items() if index < step
+    ):
+        return editor["tool"]
+    return None
+
+
 def _reserved_edit_decision(receipts, binding, step, operation):
+    if _argument_editor_at(receipts, step, operation):
+        return True
     if operation == "cognitive.think" and receipts.opened.get("darwin_limit_edit_focus") and not any(
         ordinal < step and row["darwin_input"]["operation"] == "cognitive.think"
         for ordinal, row in receipts.steps.items()
@@ -1322,6 +1335,8 @@ def project_phase(receipts, kind, body, sequence=None):
             or not isinstance(context := body.get("darwin_context"), dict) or context.get("tool_count") != len(editors)
         )):
             raise ValueError("Darwin tool catalog differs from the reserved edit authority")
+        if (editor := _argument_editor_at(receipts, step, identity["operation"])) and editors != [editor]:
+            raise ValueError("Darwin argument correction changed its original editor")
         if "darwin_edit_correction_source" in body:
             page = edit_correction_page(receipts, step, binding.get("edit_correction_evidence"), scoped=scoped)
             if page is None or body["darwin_edit_correction_source"] != _edit_correction_record(page):
@@ -1489,6 +1504,26 @@ def darwin_argument_stop(receipts):
 
 def darwin_argument_stop_notice(issue):
     return "Darwin stopped after rejecting an edit or inspection proposal. " + format_tool_proposal_issue(issue)
+
+
+def validate_argument_editor_opening(receipts, db, opening):
+    if "darwin_argument_editor" not in (opening or {}):
+        return
+    editor = opening["darwin_argument_editor"]
+    checkout = receipts.worker.checkout
+    sources = opening.get(OPENING_SOURCE_REVISIONS) or {}
+    if (not isinstance(editor, dict) or editor.keys() != {"tool", "rejection"}
+            or not isinstance(editor["tool"], str) or editor["tool"] not in _WRITE_TOOLS
+            or type(editor["rejection"]) is not int or receipts.iteration < 1
+            or opening.get("darwin_limit_edit_focus") is not True or checkout is None or len(checkout.owned) != 1
+            or len(sources) != 1 or sources.get(checkout.owned[0].as_posix(), "missing") == "missing"):
+        raise ValueError("A focused Darwin argument correction requires an exact owned source and editor")
+    previous = receipts.worker.turn(receipts.iteration - 1)
+    previous.load_in(db)
+    issue = previous.boundary_argument_issue()
+    if (not issue or issue.get("tool") != editor["tool"]
+            or previous.closed.get("darwin_argument_stop_at") != editor["rejection"]):
+        raise ValueError("The focused Darwin editor differs from the preceding terminal rejection")
 
 
 def validate_darwin_argument_stop(receipts, body):
@@ -1906,6 +1941,9 @@ async def run_darwin_worker(dispatcher, receipts):
         td for td, _ in entries if td.name in active_tools and dispatcher._is_tool_allowed(td.name)
     ])
     names = {tool.name for tool in tools}
+    argument_editor = (receipts.opened.get("darwin_argument_editor") or {}).get("tool")
+    if argument_editor and argument_editor not in names:
+        raise UnsettledTurn("tool_denied", "The editor in the saved Darwin argument correction is unavailable")
     if (scope_limit or (scope_edits and binding.get("apply_edit_tool_reserve"))) and not names & _WRITE_TOOLS:
         raise UnsettledTurn("tool_denied", "The required Darwin edit has no authorized editor")
     hooks = dispatcher._hooks
@@ -1956,6 +1994,8 @@ async def run_darwin_worker(dispatcher, receipts):
         return handoff_repair is not None
 
     def select_tool_names(ordinal, _, offered):
+        if editor := _argument_editor_at(receipts, ordinal - 1, "cognitive.think"):
+            return tuple(name for name in offered if name == editor)
         if _reserved_edit_decision(receipts, binding, ordinal - 1, "cognitive.think"):
             return tuple(name for name in offered if name in _WRITE_TOOLS)
         return offered
@@ -2004,6 +2044,9 @@ async def run_darwin_worker(dispatcher, receipts):
                     raise AdviceModelRefused("provider_outcome_unknown")
         recovering = receipts.inflight is not None
         if not recovering:
+            if (_argument_editor_at(receipts, step, request.operation)
+                    and not await asyncio.to_thread(worker.checkout.matches_required_edit_baseline)):
+                raise AdviceModelRefused("history_changed")
             retry = receipts.pending_provider_retry
             if retry and (retry["step"] != step or attempt["darwin_input"] != identity):
                 raise AdviceModelRefused("replay_changed")
@@ -2293,6 +2336,14 @@ async def run_darwin_worker(dispatcher, receipts):
         replay = HostedReplay(save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None)
 
     question, context = receipts.opened["prompt"], receipts.opened["system_prompt"]
+    if argument_editor:
+        schema = next(tool.parameters for tool in tools if tool.name == argument_editor)
+        hint = format_tool_argument_contract(schema)
+        question += (f"\n\nYour first decision is to correct the rejected `{argument_editor}` call. "
+                     "Use the saved numbered source and its exact revision for the authorized edit. "
+                     "After the edit, use the recorded verifier result to report the outcome.")
+        if hint:
+            question += f" {hint}"
     archives = []
     if (history_policy := binding.get("turn_history")) and receipts.iteration:
         from wairu.sessions.swarm_darwin_archive import darwin_turn_history

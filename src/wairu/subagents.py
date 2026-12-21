@@ -774,6 +774,7 @@ class SubagentRunner:
         repair_focus = False
         retrying_boundary_argument = False
         focus_darwin_edit = False
+        darwin_argument_editor = None
         from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS, worker_progress_paths
 
         lite_worker = self._recorded_worker is not None and self._recorded_worker.engine is None
@@ -843,6 +844,7 @@ class SubagentRunner:
                         progress_paths=required_paths,
                         require_unchanged_checkout=require_unchanged_checkout,
                         focus_darwin_edit=focus_darwin_edit,
+                        darwin_argument_editor=darwin_argument_editor,
                         edit_focus_read_rounds=(
                             focus_reads if focused_repair_turn or path_retry_turn
                             or (not required_paths and edit_retries and not edit_recorded) else None
@@ -854,6 +856,7 @@ class SubagentRunner:
                     retrying_boundary_argument = False
                     require_unchanged_checkout = False
                     focus_darwin_edit = False
+                    darwin_argument_editor = None
                     focused_path_retry = False
                 else:
                     turn = await dispatcher.run_turn(
@@ -971,6 +974,13 @@ class SubagentRunner:
                     )
                     if finding_instruction:
                         message = f"{message}\n\n{finding_instruction}"
+                    if (turn.darwin_argument_stop_at is not None and scoped_darwin_continuation and still_needs_edit
+                            and not edit_recorded):
+                        tool = turn.boundary_argument_issue.get("tool")
+                        if tool in WORKTREE_EDITS | {PATCH_FILES} and any(
+                            definition.name == tool for definition, _ in self._tool_entries
+                        ):
+                            darwin_argument_editor = {"tool": tool, "rejection": turn.darwin_argument_stop_at}
                     retrying_boundary_argument = True
                     continue
                 if (
@@ -1255,7 +1265,8 @@ class SubagentRunner:
                                         iteration_limit, assignment, repair_input=None, protocol=None, edit_focus_read_rounds=None,
                                         retrying_boundary_argument=False, previous_edit: bool | None = None,
                                         require_unchanged_checkout: bool = False, focus_darwin_edit: bool = False,
-                                        progress_paths=(), finding_guidance="", repair_required_read=False):
+                                        darwin_argument_editor=None, progress_paths=(), finding_guidance="",
+                                        repair_required_read=False):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -1446,7 +1457,12 @@ class SubagentRunner:
                             )
                         except ValueError as exc:
                             raise UnsettledTurn("history_changed", str(exc)) from exc
-                if (focus_darwin_edit and engine.get("scope_limit_continuation")
+                if darwin_argument_editor and (
+                    len(self._checkout.owned) != 1 or len(darwin_opening_sources or {}) != 1
+                    or (darwin_opening_sources or {}).get(self._checkout.owned[0].as_posix(), "missing") == "missing"
+                ):
+                    darwin_argument_editor = None
+                if ((focus_darwin_edit or darwin_argument_editor) and engine.get("scope_limit_continuation")
                         and (self._checkout.edit_baseline or self._checkout.binding.get("checkpoint"))
                         and await asyncio.to_thread(self._checkout.matches_required_edit_baseline)):
                     from wairu.sessions.swarm_darwin_archive import darwin_turn_history
@@ -1481,6 +1497,7 @@ class SubagentRunner:
                     focused_edit_reminder=(protocol or {}).get("worker_focused_edit_reminder", True),
                     stop_on_unavailable_verifier=(protocol or {}).get("worker_stop_on_unavailable_verifier", True),
                     darwin_limit_edit_focus=scope_darwin_edit,
+                    darwin_argument_editor=darwin_argument_editor if scope_darwin_edit else None,
                     darwin_opening_sources=darwin_opening_sources,
                     required_edit_opening_read_rounds=opening_reads,
                     required_read_tool_repair=require_repair_read and required_reader == "read_file_lines",

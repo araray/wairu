@@ -53,7 +53,9 @@ from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.signals import NEEDS_CLARIFICATION, token_regex, worker_escalation
 from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in
-from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
+from wairu.sessions.swarm_darwin import (
+    member_engine, project_phase, validate_argument_editor_opening, validate_batch_event, validate_darwin_close,
+)
 from wairu.sessions.swarm_darwin_live_sources import (
     ARCHIVE_SOURCE_REFRESH,
     OPENING_SOURCE_REVISIONS,
@@ -987,6 +989,7 @@ class RecordedWorkerTurn(CodingReceipts):
     def load_in(self, db, *, through=None):
         super().load_in(db, through=through)
         self._check_verified_draft_baseline(db, self.opened)
+        validate_argument_editor_opening(self, db, self.opened)
         if self.closed is not None:
             self._check_verified_draft_completion(db, self.closed)
         if self.review_invalidation is None:
@@ -1712,6 +1715,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    focused_batch_anchor_read_retry=True,
                    focused_batch_revision_read_retry=True,
                    required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False, darwin_opening_sources=None,
+                   darwin_argument_editor=None,
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
                    compact_tool_annotations=None, compact_numbered_feedback=None, require_guarded_opening_input=False,
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
@@ -1866,6 +1870,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 ),
             } if self.worker.engine is None else {}),
             **({"darwin_limit_edit_focus": True} if darwin_limit_edit_focus else {}),
+            **({"darwin_argument_editor": darwin_argument_editor} if darwin_argument_editor else {}),
             **({OPENING_SOURCE_REVISIONS: darwin_opening_sources} if darwin_opening_sources is not None else {}),
             **({ARCHIVE_SOURCE_REFRESH: True} if can_refresh_archives(self.worker, darwin_opening_sources) else {}),
             **({"darwin_continuation_admitted": True} if (
@@ -2043,6 +2048,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 before_insert(db)
             if kind == "turn.opened":
                 self._check_verified_draft_baseline(db, body)
+                validate_argument_editor_opening(self, db, body)
                 answer_only = body.get("finding_correction_answer_only", False)
                 if "finding_carry" in body or answer_only:
                     carry, covered = self.finding_correction_in(db, allow_answer_only=answer_only)

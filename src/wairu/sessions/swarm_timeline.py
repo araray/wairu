@@ -470,7 +470,9 @@ def swarm_research_findings_command(arguments, *, conversation):
 
 
 def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
-    from wairu.sessions.swarm_darwin import valid_darwin_budget, valid_darwin_context, valid_darwin_limit_reason
+    from wairu.sessions.swarm_darwin import (
+        valid_darwin_budget, valid_darwin_context, valid_darwin_limit_reason, validate_argument_editor_opening,
+    )
     from wairu.sessions.swarm_draft_checks import (
         base_check_at,
         draft_check_at,
@@ -500,10 +502,18 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     previous_cut = None
     legacy_roster = False
     inherited_instructions = 0
+    argument_editor = None
 
     def bound_rows():
-        nonlocal previous_cut, legacy_roster, inherited_instructions, finding_carry, draft_completion_at
+        nonlocal previous_cut, legacy_roster, inherited_instructions, finding_carry, draft_completion_at, argument_editor
         for row in rows:
+            if row["kind"] == "turn.opened" and "darwin_argument_editor" in row["body"]:
+                generation = max(g for (ordinal, g), start in starts.items()
+                                 if ordinal == worker.member and start["origin"] == worker.origin)
+                replayed = replay_worker_turn(worker, worker_turn.iteration, manifest, generation)
+                validate_argument_editor_opening(replayed, db, row["body"])
+                argument_editor = {**row["body"]["darwin_argument_editor"],
+                                   "source_turn": worker.turn_id(worker_turn.iteration - 1)}
             if row["kind"] == "turn.opened" and isinstance(selection := row["body"].get("inherited_operator_instructions"), list):
                 inherited_instructions = len(selection)
             if row["kind"] == "turn.opened" and "finding_carry" in row["body"]:
@@ -580,6 +590,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed, extra_tool_labels=(INDEX_READER,))
     if inherited_instructions:
         entries[1]["inherited_operator_instruction_count"] = inherited_instructions
+    if argument_editor:
+        entries[1]["darwin_argument_editor"] = argument_editor
     for sequence, reason in limit_reasons.items():
         entries[sequence]["darwin_limit_reason"] = reason
     for sequence, source in darwin_argument_stops.items():
@@ -1245,6 +1257,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Hosted finalization · {reason.replace('_', ' ')}"
     if rejected := entry.get("darwin_argument_stop_at"):
         details += ("\n" if details else "") + f"  Hosted turn closed at rejected proposal #{rejected}"
+    if editor := entry.get("darwin_argument_editor"):
+        details += ("\n" if details else "") + f"  Correct {editor['tool']} from prior turn proposal #{editor['rejection']}"
     if proof := entry.get("verified_draft_completion"):
         details += ("\n" if details else "") + f"  Completed from passing draft check · {proof['check']} · edit #{proof['edit_receipt']}"
     if budget := entry.get("darwin_budget"):

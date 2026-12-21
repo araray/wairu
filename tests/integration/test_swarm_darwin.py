@@ -1131,7 +1131,8 @@ main()
         assert "failed_draft" in member["result"]
 
 
-@pytest.mark.parametrize("boundary", ["rejected-reply", "closed-turn", "legacy-stop", "disabled", "exhausted"])
+@pytest.mark.parametrize("boundary", ["rejected-reply", "closed-turn", "legacy-stop", "disabled", "exhausted",
+                                      "focused-opening", "unproven-source"])
 def test_darwin_recovers_a_terminal_argument_rejection_in_the_original_worktree(tmp_path, boundary):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -1162,15 +1163,19 @@ if boundary == 'legacy-stop':
 original = RecordedWorkerTurn.add
 async def add(self, kind, key, **body):
     await original(self, kind, key, **body)
-    if (self.iteration == 0 and ((boundary in ('closed-turn', 'exhausted') and kind == 'turn.closed'
+    if (self.iteration == 0 and ((boundary in ('closed-turn', 'exhausted', 'unproven-source') and kind == 'turn.closed'
                                   and body.get('darwin_argument_stop_at'))
             or (boundary == 'rejected-reply' and kind == 'attempt.settled' and body.get('darwin_repair_of')
                 and body.get('darwin_proposal_issue')))):
+        os.kill(os.getpid(), signal.SIGKILL)
+    if boundary == 'focused-opening' and kind == 'turn.opened' and body.get('darwin_argument_editor'):
         os.kill(os.getpid(), signal.SIGKILL)
 RecordedWorkerTurn.add = add
 main()
 """)
     wrapper.chmod(0o700)
+    focused = boundary == "focused-opening"
+    unproven = boundary == "unproven-source"
 
     class Writer:
         def __init__(self):
@@ -1183,17 +1188,27 @@ main()
             if phase == 1:
                 return "original-read", "read_file_ranges", {"ranges": [{"path": "state.txt", "offset": 1, "limit": 1}]}
             if phase in (2, 3):
-                assert "1|state=pending" in text
+                if not unproven:
+                    assert "1|state=pending" in text
                 if phase == 3:
                     assert "new_string" in text
                 return f"bad-{phase}", "patch_file", {"path": "state.txt", "old_string": "DO_NOT_ECHO_REJECTED_VALUE"}
-            if phase == 4:
-                assert "new_string" in text and "1|state=pending" in text
+            if focused and phase in (4, 5):
+                assert [tool["function"]["name"] for tool in wire["tools"]] == ["patch_file"]
+                assert "Required `new_string` (string), `old_string` (string), `path` (string)." in text
+                if phase == 4:
+                    return "switched-editor", "edit_file", {"path": "state.txt", "edits": [{"old": "state", "new": "evil"}]}
+            if unproven and phase == 4:
+                assert "read_file_ranges" in [tool["function"]["name"] for tool in wire["tools"]]
+                return "new-read", "read_file_ranges", {"ranges": [{"path": "state.txt", "offset": 1, "limit": 1}]}
+            if phase == (5 if focused or unproven else 4):
+                if not unproven:
+                    assert "new_string" in text and "1|state=pending" in text
                 assert "DO_NOT_ECHO_REJECTED_VALUE" not in text
                 assert (checkout / "state.txt").read_bytes() == pending and not counter.exists()
                 return "corrected", "patch_file", {"path": "state.txt", "old_string": "state=pending",
                                                    "new_string": "state=approved", "expected_revision": byte_revision(pending)}
-            assert phase == 5 and "draft_check" in text and "passed" in text
+            assert phase == (6 if focused or unproven else 5) and "draft_check" in text and "passed" in text
             return "Final Answer: The recorded draft check passed. GOAL_COMPLETE"
 
     with fixture.serve(model := Writer()) as endpoint:
@@ -1207,7 +1222,10 @@ main()
             f'[wairu.subagents]\nmax_iterations_per_child={iterations}\n'
             '[wairu.swarm_darwin]\ncontinue_after_limit=true\nmax_proposal_repairs=1\n'
             'planning_mode="on_failure"\nreflection_mode="on_failure"\n'
+            f'scope_limit_continuation={str(focused or unproven).lower()}\n'
         )
+        if unproven:
+            initial += 'source_live_max_bytes=1\n'
         config.write_text(initial + f"continue_after_argument_rejection={str(boundary != 'disabled').lower()}\n")
 
         def invoke(*args, expected=0, patched=False):
@@ -1219,7 +1237,7 @@ main()
 
         assignment = invoke("worktree", "create", str(checkout), "--target", "main", "--owns", "state.txt",
                             "--verifier-profile", str(verifier))["assignment"]
-        cut = boundary in {"rejected-reply", "closed-turn", "exhausted"}
+        cut = boundary in {"rejected-reply", "closed-turn", "exhausted", "focused-opening", "unproven-source"}
         original = invoke("swarm", "run", "--task", task, "--model", f"deepseek:{fixture.MODEL}",
                           "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--require-edit", "1",
                           "--draft-check", "1=exact", expected=-signal.SIGKILL if cut else 0, patched=boundary != "disabled")
@@ -1230,7 +1248,8 @@ main()
         if boundary == "disabled":
             return
         # An operator change to the profile applies to new assignments only.
-        config.write_text(initial + "continue_after_argument_rejection=false\n")
+        config.write_text(initial.replace("scope_limit_continuation=true", "scope_limit_continuation=false")
+                          + "continue_after_argument_rejection=false\n")
         [batch] = invoke("swarm", "list")
         resumed = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1",
                          expected=1 if boundary == "exhausted" else 0)
@@ -1245,17 +1264,28 @@ main()
         [worker] = resumed["members"]
         assert worker["state"] == "completed" and worker["result"]["worktree_writes"] == 1
         assert worker["result"]["verified_draft"]["state"] == "passed"
-        assert len(model.requests) == 5 and counter.read_text() == "verified\n"
+        assert len(model.requests) == (6 if focused or unproven else 5) and counter.read_text() == "verified\n"
         assert (origin / "state.txt").read_bytes() == pending and (checkout / "state.txt").read_bytes() == done
         [stopped] = [row for row in timeline if "darwin_argument_stop_at" in row]
         rejected = [
             row for row in timeline if row.get("darwin_proposal_rejection") and row["turn_id"] == stopped["turn_id"]
         ]
         assert len(rejected) == 2 and stopped["darwin_argument_stop_at"] == rejected[-1]["sequence"]
+        if focused:
+            [correction] = [row["darwin_argument_editor"] for row in timeline if "darwin_argument_editor" in row]
+            assert correction == {"tool": "patch_file", "rejection": rejected[-1]["sequence"], "source_turn": stopped["turn_id"]}
+            assert [row["darwin_reserved_edit_tools"] for row in timeline if "darwin_reserved_edit_tools" in row] == [
+                ["patch_file"], ["patch_file"],
+            ]
+        else:
+            assert not any("darwin_argument_editor" in row for row in timeline)
         assert "DO_NOT_ECHO_REJECTED_VALUE" not in json.dumps(timeline)
-        assert [row["tool"] for row in timeline if row["kind"] == "tool.result"] == (
-            ["read_file_ranges"] if boundary == "exhausted" else ["read_file_ranges", "patch_file"]
-        )
+        expected_tools = ["read_file_ranges"]
+        if unproven:
+            expected_tools.append("read_file_ranges")
+        if boundary != "exhausted":
+            expected_tools.append("patch_file")
+        assert [row["tool"] for row in timeline if row["kind"] == "tool.result"] == expected_tools
 
 
 @pytest.mark.parametrize("ending", ["ordinary", "step-limit", "unmarked-step-limit", "tool-limit", "operator-blocker",
