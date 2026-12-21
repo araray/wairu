@@ -46,7 +46,7 @@ class Source:
 
 
 SOURCES = {
-    "avui": Source("d895555a952f3561f16db090f1a8b7292b803e60", "python"),
+    "avui": Source("329e74aa0c21b476705d578647d8fcbfce8bbcc3", "python"),
     "confy": Source("ad1349c1fa083f183e2e6947b5928215b78f116a", distribution="namandu-confy"),
     "grimoire": Source("6edae251f8bf0182ab8654b74d023097820b965c", distribution="namandu-grimoire"),
     "llmcore": Source("051b20278e62ddf0dae9d6fffcf8daccc0bf6146",
