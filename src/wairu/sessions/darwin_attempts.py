@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.journal import UninitializedJournal
-from wairu.sessions.provider_failure import valid_provider_failure
+from wairu.sessions.provider_failure import format_provider_failure, valid_provider_failure
 from wairu.sessions.trace_provider import valid_native_input
 from wairu.sessions.usage import nonnegative_usd
 
@@ -53,6 +53,20 @@ async def save_darwin_attempt(writer, number: int, record: dict) -> None:
     await writer.record(str(number), _ATTEMPT, _attempt_fields(record))
 
 
+def ambiguous_darwin_provider_failure(failure):
+    return valid_provider_failure(failure) and (
+        failure["kind"] in {"transport_connection", "transport_timeout", "stream_unconfirmed"}
+        or failure.get("status_source") == "stream"
+    )
+
+
+def format_darwin_attempt_failure(failure):
+    detail = format_provider_failure(failure["diagnosis"])
+    if failure.get("request_not_sent"):
+        detail = "The model request was not sent. " + detail
+    return f"Provider request #{failure['request_sequence']} · {detail}"
+
+
 def _attempt_fields(record: dict) -> dict:
     # Keep typed metadata only. Provider errors and response bodies can carry secrets.
     fields = {}
@@ -61,10 +75,12 @@ def _attempt_fields(record: dict) -> dict:
             fields[key] = value
     if isinstance(phase := record.get("phase"), str) and re.fullmatch(r"[a-z_]{1,40}", phase):
         fields["phase"] = phase
-    if (outcome := record.get("outcome")) in ("completed", "failed", "interrupted"):
+    if (outcome := record.get("outcome")) in ("completed", "failed", "interrupted", "unconfirmed"):
         fields["outcome"] = outcome
     if valid_provider_failure(failure := record.get("failure")):
         fields["failure"] = failure
+    if outcome == "failed" and record.get("request_not_sent") is True and ambiguous_darwin_provider_failure(failure):
+        fields["request_not_sent"] = True
     for key in ("elapsed_ns", "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cache_write_tokens",
                 "cache_write_12h_tokens", "reasoning_tokens"):
         if type(value := record.get(key)) is int and 0 <= value < 2**63:
@@ -125,7 +141,7 @@ def read_fly_attempts(extra: dict, workspace: str, session_id: str) -> dict | No
             raise ValueError(error)
         outcome = row.get("outcome")
         fields = _attempt_fields(row)
-        if (outcome == "started" and number == started) or outcome == "unconfirmed":
+        if outcome == "started" and number == started:
             fields["outcome"] = outcome
         if "outcome" not in fields or row != {"number": number, **fields}:
             raise ValueError(error)
@@ -135,9 +151,10 @@ def read_fly_attempts(extra: dict, workspace: str, session_id: str) -> dict | No
 class FlyDarwinAttempts:
     """Checkpoint each adapter start and its observed usage under the Fly lease."""
 
-    def __init__(self, manager, workspace, session_id, extra=None, *, engine="darwin"):
+    def __init__(self, manager, workspace, session_id, extra=None, *, engine="darwin", recorded_turn=False):
         self._manager = manager
         self._engine = engine
+        self.recorded_turn = recorded_turn
         self._lock = asyncio.Lock()
         self._identity = {"version": 1, "workspace": str(workspace.resolve()), "session": session_id}
         self._snapshot = {**self._identity, "started": 0, "unmetered": 0, "recent": []}

@@ -4,6 +4,7 @@ import json
 
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
+from wairu.sessions.darwin_attempts import format_darwin_attempt_failure
 from wairu.sessions.darwin_shared_review import load_review_turn
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.journal import JournalConflict, contract_digest
@@ -136,6 +137,7 @@ def inspect_darwin_provider_retry(journal, workspace, turn_id):
         "attempt_phase": turn.attempts.get(attempt, {}).get("phase"),
         "authorization": active,
         "retry_at": turn.writer.tail if candidate is not None and not live and active is None else None,
+        **({"provider_failure": failure} if (failure := status.get("provider_failure")) else {}),
         **pending_verifier_job_status(turn),
         **({"last_stale_file_review": stale} if (stale := status.get("last_stale_file_review")) else {}),
         **({"resolvable_shell": shell} if (shell := status.get("resolvable_shell")) else {}),
@@ -182,6 +184,8 @@ def format_darwin_provider_retry(snapshot, *, can_authorize, surface="observer")
         lines.append('Use --unknown "REASON" in place of the result file if the exit is uncertain.')
     if shell := snapshot.get("shell_owner_observation"):
         lines.append(f"Operator shell observation recorded at #{shell['sequence']} · {shell['outcome']}.")
+    if failure := snapshot.get("provider_failure"):
+        lines.append(format_darwin_attempt_failure(failure))
     if attempt := snapshot["unconfirmed_attempt"]:
         phase = f" · {snapshot['attempt_phase']}" if snapshot["attempt_phase"] else ""
         lines.append(f"Model attempt {attempt}{phase} · reply unconfirmed.")

@@ -22,6 +22,7 @@ HOST_STOP_MESSAGES = {
     "operator_pause": "Darwin paused at the operator's request.",
     "provider_resend_changed": "The rebuilt Darwin request differs from the reviewed attempt.",
     "provider_resend_failed": "The authorized Darwin resend failed. Inspect the recorded attempt.",
+    "provider_reply_unconfirmed": "Darwin's model request has no confirmed reply. Inspect turn recovery before resending.",
     "approval_changed": "The saved Darwin approval could not be reopened.",
     "budget_denied": "The workspace budget could not admit the Darwin model phase.",
     "context_input_limit": "Darwin stopped at its configured native input limit.",

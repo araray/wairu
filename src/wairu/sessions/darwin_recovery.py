@@ -6,6 +6,7 @@ import subprocess
 import time
 from datetime import datetime, timezone
 
+from wairu.sessions.darwin_attempts import format_darwin_attempt_failure
 from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
 from wairu.sessions.darwin_verifier_job import (
     VERIFIER_POST_HOOK,
@@ -162,6 +163,8 @@ def format_headless_darwin_recovery(snapshot):
         f"Model {snapshot['provider']}:{snapshot['model']}",
         recovery["detail"],
     ]
+    if failure := snapshot.get("provider_failure"):
+        lines.append(format_darwin_attempt_failure(failure))
     if "verifier_job_state" in snapshot:
         lines.append(format_foreground_job(snapshot["verifier_job_id"], snapshot.get("verifier_job_observation")))
     if budget := snapshot.get("parent_budget_id"):

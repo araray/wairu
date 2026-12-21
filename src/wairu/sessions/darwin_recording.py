@@ -15,6 +15,7 @@ from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pend
 from wairu.sessions.darwin_attempts import (
     INPUT_PREFLIGHT,
     NATIVE_INPUT,
+    ambiguous_darwin_provider_failure,
     format_input_refusal,
     native_context_receipts,
     phase_input_limit,
@@ -1871,6 +1872,7 @@ class DarwinRecording:
             **({"pool_input_exhausted_at": self.input_pool_exhausted} if self.input_pool_exhausted is not None else {}),
             **({"native_input_summary": totals} if (totals := self.native_input_summary()) else {}),
             "pending_provider_at": self.unconfirmed_provider_attempt,
+            **({"provider_failure": failure} if (failure := self.latest_provider_failure()) else {}),
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
             **parent_pool_operator_status(self),
@@ -1963,7 +1965,23 @@ class DarwinRecording:
     @property
     def unconfirmed_provider_attempt(self) -> int | None:
         latest = self.attempts.get(len(self.attempts))
-        return latest["number"] if latest and latest["outcome"] in ("started", "interrupted", "unconfirmed") else None
+        if latest and (
+            latest["outcome"] in ("started", "interrupted", "unconfirmed") or (
+                latest["outcome"] == "failed" and PARENT_SPEND not in self.opening and not latest.get("request_not_sent")
+                and ambiguous_darwin_provider_failure(latest.get("failure"))
+            )
+        ):
+            return latest["number"]
+        return None
+
+    def latest_provider_failure(self) -> dict | None:
+        latest = self.attempts.get(len(self.attempts), {})
+        if self.pending and latest.get("outcome") != "completed" and (failure := latest.get("failure")):
+            number = latest["number"]
+            return {"attempt": number, "request_sequence": self.attempt_sequences[number], "diagnosis": failure,
+                    **{key: latest[key] for key in ("provider", "configured_instance", "model", "phase", "request_not_sent")
+                       if key in latest}}
+        return None
 
     @property
     def pending_shared_provider_retry(self) -> dict | None:
@@ -1998,6 +2016,7 @@ class DarwinRecording:
             raise ValueError(message)
         latest = self.attempts.get(len(self.attempts))
         if (PARENT_SPEND not in self.opening and latest and latest.get("phase") == "response_repair" and latest.get("outcome") == "failed"
+                and self.unconfirmed_provider_attempt is None
                 and self.extra.get("response_repair") and not self.extra.get("structured_outcome")):
             raise ValueError("The recorded Darwin response correction failed. Inspect its provider attempt before starting a new turn.")
 
@@ -2025,7 +2044,7 @@ class DarwinRecording:
     def model_attempts(self):
         from wairu.sessions.darwin_attempts import FlyDarwinAttempts
 
-        return FlyDarwinAttempts(self, Path(self.writer.workspace), self.session_id, self.extra)
+        return FlyDarwinAttempts(self, Path(self.writer.workspace), self.session_id, self.extra, recorded_turn=True)
 
     def _save_input_preflight(self, body, saved, sequence):
         from llmcore.context.recovery import LocalInputLimitRejection

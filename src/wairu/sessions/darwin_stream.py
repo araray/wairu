@@ -447,11 +447,23 @@ class _MeteredDarwinProvider:
                     raise DarwinStop("provider_resend_failed") from exc
                 raise
             finally:
+                require_resend = False
                 try:
                     record = self._usage.observe(provider_name, model, response, instance=self._instance,
                                                  phase=self._phase.replace(".", "_"), elapsed_ns=monotonic_ns() - started, failure=failure,
                                                  has_tool_schemas=bool(kwargs.get("tools")),
                                                  usage_currency=getattr(self._provider, "usage_cost_currency", None))
+                    if checkpoint is not None and checkpoint.recorded_turn:
+                        from llmcore import exceptions
+
+                        from wairu.sessions.darwin_attempts import ambiguous_darwin_provider_failure
+
+                        if ambiguous_darwin_provider_failure(record.get("failure")):
+                            if isinstance(failure, getattr(exceptions, "ProviderRequestNotSent", ())):
+                                record["request_not_sent"] = True
+                            else:
+                                record["outcome"] = "unconfirmed"
+                                require_resend = isinstance(failure, Exception) and not exact_resend
                     if timing is not None:
                         record[NATIVE_STREAM_TIMING] = timing.receipt(confirmed=response is not None and failure is None)
                     if self._native_input is not None:
@@ -480,6 +492,8 @@ class _MeteredDarwinProvider:
                     if checkpoint is not None:
                         raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the Darwin model attempt.") from exc
                     logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
+                if require_resend:
+                    raise DarwinStop("provider_reply_unconfirmed") from failure
 
     async def _guarded_chat(self, model, kwargs, wire, native_budget):
         while True:
@@ -673,6 +687,8 @@ class _MeteredDarwinProvider:
 
 
 async def repair_darwin_answer(adapter, instance, model, usage, request, checkpoint):
+    from llmcore.providers.retry_scope import caller_owns_retries
+
     from wairu.sessions.darwin_response import repair_wire
 
     trace = usage.trace
@@ -685,7 +701,9 @@ async def repair_darwin_answer(adapter, instance, model, usage, request, checkpo
             if (observer := fields.get("attempt_observer")) is not None:
                 observed = ObservationRequest(observer, usage.parent_pool_name, fields.get("attempt_context"))
         transport = _MeteredDarwinProvider(adapter, usage, instance, observed, "response_repair", checkpoint_result=checkpoint)
-        return await transport.chat_completion(model=model, **repair_wire(request))
+        attempts = usage.fly_attempts
+        with caller_owns_retries() if attempts is not None and attempts.recorded_turn else nullcontext():
+            return await transport.chat_completion(model=model, **repair_wire(request))
 
 
 class _MeteredDarwinProviderManager:
@@ -1105,9 +1123,12 @@ class DarwinUsage:
         from wairu.sessions.provider_failure import provider_failure_metadata
 
         refusal = self.input_refusal(failure)
-        self.failure = (provider_failure_metadata(failure, observed_failure=True)
-                        if isinstance(failure, Exception) and refusal is None else None)
-        outcome = "failed" if self.failure or refusal else "interrupted" if failure is not None else "completed"
+        diagnosis = (failure.__cause__ if isinstance(failure, DarwinStop) and failure.reason == "native_stream_unconfirmed"
+                     else failure)
+        self.failure = (provider_failure_metadata(diagnosis, observed_failure=True)
+                        if isinstance(diagnosis, Exception) and refusal is None else None)
+        outcome = ("interrupted" if isinstance(failure, DarwinStop) else
+                   "failed" if self.failure or refusal else "interrupted" if failure is not None else "completed")
         record = {
             "provider": provider, "model": model, "timestamp": datetime.now(timezone.utc).isoformat(),
             "configured_instance": instance, "phase": phase, "elapsed_ns": elapsed_ns,

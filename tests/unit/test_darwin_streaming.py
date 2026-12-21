@@ -232,6 +232,27 @@ async def test_model_checkpoint_failure_fences_the_provider_boundary(tmp_path, f
     assert ledger.unmetered == (failure == "before_return")
 
 
+@pytest.mark.asyncio
+async def test_recorded_darwin_retains_the_adapters_certified_before_send_failure(tmp_path):
+    from llmcore.exceptions import ProviderRequestNotSent
+
+    from wairu.sessions.darwin_attempts import FLY_ATTEMPTS, FlyDarwinAttempts, read_fly_attempts
+    from wairu.sessions.darwin_stream import DarwinUsage, _MeteredDarwinProvider
+
+    storage = SimpleNamespace(checkpoint=AsyncMock())
+    ledger = FlyDarwinAttempts(storage, tmp_path, "darwin", recorded_turn=True)
+    failure = ProviderRequestNotSent("fixture", "transport not available", original_exception=ConnectionError())
+    provider = SimpleNamespace(get_name=lambda: "fixture", chat_completion=AsyncMock(side_effect=failure))
+    bridge = _MeteredDarwinProvider(provider, DarwinUsage(fly_attempts=ledger), "fixture", None, "plan")
+    with pytest.raises(ProviderRequestNotSent):
+        await bridge.chat_completion(model="fixture-model")
+    extra = storage.checkpoint.await_args.kwargs["extra"]
+    [attempt] = read_fly_attempts(extra, str(tmp_path), "darwin")["recent"]
+    assert attempt["outcome"] == "failed" and attempt["request_not_sent"] is True
+    assert attempt["failure"] == {"kind": "transport_connection"}
+    assert extra[FLY_ATTEMPTS]["started"] == provider.chat_completion.await_count == 1
+
+
 # ---------------------------------------------------------------------------
 # Fakes
 # ---------------------------------------------------------------------------

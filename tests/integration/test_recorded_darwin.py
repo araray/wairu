@@ -698,6 +698,76 @@ def test_recorded_darwin_requires_explicit_continuation_after_unconfirmed_send(t
         assert payload["usage"]["unmetered_attempts"] == 1 and not provider.failures
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["live-disconnect", "legacy-failed-receipt"])
+def test_recorded_darwin_requires_consent_after_provider_reads_a_request_and_disconnects(tmp_path, legacy):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+
+    class Disconnect(Script):
+        def answer(self, body):
+            if len(self.requests) == 2:
+                return None
+            if "strategic planning agent" in json.dumps(body["messages"]):
+                return "1. Answer the fixture question."
+            return "Final Answer: The authorized continuation completed."
+
+    with replacement.serve(provider := Disconnect()) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        args = ("--engine", "darwin", "--record-turn", "--output-format", "json", "-p", "Answer the fixture question.")
+        if legacy:
+            program = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+
+init, finish = FlyDarwinAttempts.__init__, FlyDarwinAttempts.finish
+
+def legacy_init(self, *args, **kwargs):
+    init(self, *args, **{**kwargs, 'recorded_turn': False})
+
+async def cut_after_failed_receipt(self, number, record, **kwargs):
+    await finish(self, number, record, **kwargs)
+    if record['outcome'] == 'failed' and record['failure']['kind'] == 'transport_connection':
+        os._exit(76)
+
+FlyDarwinAttempts.__init__ = legacy_init
+FlyDarwinAttempts.finish = cut_after_failed_receipt
+main()
+"""
+            opening = subprocess.run([sys.executable, "-B", "-c", program, "--config", str(profile), *args],
+                                     cwd=workspace, env=env, capture_output=True, text=True, timeout=35)
+            assert opening.returncode == 76, opening.stdout + opening.stderr
+            [saved] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            turn = saved["id"]
+        else:
+            opening = invoke(workspace, env, profile, *args)
+            assert opening.returncode == 1, opening.stdout + opening.stderr
+            payload = json.loads(opening.stdout)
+            assert payload["termination_reason"] == "provider_reply_unconfirmed"
+            assert payload["provider_failure"] == {"kind": "transport_connection"}
+            turn = payload["turn_id"]
+        assert len(provider.requests) == 2
+
+        offer = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
+        assert offer["pending_provider_at"] == 2 and offer["recovery"]["kind"] == "retry_provider"
+        failure = offer["provider_failure"]
+        assert (failure["attempt"], failure["phase"], failure["diagnosis"]) == (2, "think", {"kind": "transport_connection"})
+        guidance = invoke(workspace, env, profile, "turn", "recovery", turn)
+        assert f"Provider request #{failure['request_sequence']}" in guidance.stdout
+        assert "Provider connection failed" in guidance.stdout and "--retry-provider-at 2" in guidance.stdout
+
+        plain = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert plain.returncode == 1 and "--retry-provider-at 2" in plain.stderr and len(provider.requests) == 2
+        resumed = invoke(workspace, env, profile, *offer["recovery"]["command"][3:], "--output-format", "json")
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert json.loads(resumed.stdout)["response"] == "The authorized continuation completed."
+        decisions = [row["body"] for row in provider.requests
+                     if "strategic planning agent" not in json.dumps(row["body"]["messages"])]
+        assert len(decisions) == 2 and decisions[0] == decisions[1] and not provider.failures
+
+
 def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_path):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
