@@ -31,7 +31,7 @@ def test_registry_and_profile_isolation(tmp_path):
         save_theme(path, name, next_profile=True)
         assert profile_theme(path, next_profile=True) == name
         assert profile_theme(path) == "light"
-    assert '# my palette' in path.read_text()
+    assert "# my palette" in path.read_text()
     save_theme(path, "motion off", next_profile=True)
     assert not profile_motion(path)
     for name in THEME_NAMES:
@@ -41,7 +41,9 @@ def test_registry_and_profile_isolation(tmp_path):
     assert parse_theme_command("auto", next_profile=True) == ("terminal", False)
 
 
-@pytest.mark.parametrize("text", ("motion", "motion maybe", "motion on save", "farol --save extra", "unknown"))
+@pytest.mark.parametrize(
+    "text", ("motion", "motion maybe", "motion on save", "farol --save extra", "unknown")
+)
 def test_no_ambiguous_arguments(text):
     with pytest.raises(ValueError):
         parse_theme_command(text, next_profile=True)
