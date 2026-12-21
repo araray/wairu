@@ -131,7 +131,9 @@ recovery. A one-shot command uses `--record-turn` instead.
 
 [![Revoada showing a Swarm at work with one reviewer selected](docs/guides/next-views/roster.png)](docs/guides/next-views.md)
 
-Launch `wairu-next run --tui-backend avui`. Press Alt+V to switch among
+[Install the terminal](docs/guides/getting-started.md#install-the-four-next-views)
+with `python scripts/install_next.py --with-avui`. Open `wairu-next` in that
+environment. Press Alt+V to switch among
 Minuano, Farol, Revoada and Cais. Follow individual workers with F2 during
 a Swarm, or use F5 to inspect a decision and prepare a follow-up poll.
 The [illustrated walkthrough](docs/guides/next-views.md) covers the example

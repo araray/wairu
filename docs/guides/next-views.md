@@ -26,7 +26,7 @@ Press Esc to return through the screens. In chat, `/theme` and `/swarm` are avai
 
 ## Try a view in one minute
 
-Open a project directory and run the NEXT launcher with the AVUI dependency installed.
+[Install the terminal](getting-started.md#install-the-four-next-views) if needed. Open a project directory and run `wairu-next` in an interactive terminal. To select AVUI explicitly, use the following command.
 
 ```sh
 wairu-next run --tui-backend avui
