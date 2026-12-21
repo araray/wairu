@@ -1250,6 +1250,14 @@ class CodingReceipts(JournalWriter):
                 if ("headless_repair_source" not in body or not valid_repair_series(body["headless_repair_series"])
                         or body["headless_repair_series"]["root"] == self.id):
                     raise ValueError("A repair series requires a distinct failed verifier source and valid limits")
+            if "headless_auto_repair" in body:
+                from wairu.sessions.headless_repair import repairable_headless_opening
+                from wairu.sessions.repair_series import valid_auto_repair
+
+                if (self.stream_category != "coding" or self.parent or body.get("parent_session")
+                        or "headless_repair_source" in body or not body.get("required_check")
+                        or not repairable_headless_opening(body) or not valid_auto_repair(body["headless_auto_repair"])):
+                    raise ValueError("Automatic repair requires a standalone Lite turn with a recorded verifier")
             if "headless_repair_additional_edits" in body and (
                 "headless_repair_source" not in body or not valid_edit_paths(body["headless_repair_additional_edits"])
                 or not set(body["headless_repair_additional_edits"]) <= set(body.get("required_edit_paths", ()))

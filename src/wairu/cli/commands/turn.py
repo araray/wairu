@@ -350,18 +350,11 @@ def repair_turn(
     trace_file: Path | None = typer.Option(None, "--trace-file", help="Save a private trace of the new turn."),
 ) -> None:
     """Repair a recorded verifier failure or timeout, with an optional saved series."""
-    from wairu.cli.commands.print_cmd import OUTPUT_FORMATS, _resolve_persona_tool_allow, print_command
+    from wairu.cli.commands.print_cmd import OUTPUT_FORMATS, print_command
     from wairu.cli.headless_jsonl import jsonl_stdout
-    from wairu.cli.headless_repair import repair_turn_options, run_repair_series
-    from wairu.plugins.registry import workspace_plugin_config
-    from wairu.sessions.headless_repair import read_headless_repair, repair_edit_checkpoint_fields
-    from wairu.sessions.hooks import build_hook_runner
-    from wairu.sessions.journal import contract_digest
-    from wairu.sessions.repair_callers import effective_caller_files, repair_caller_seconds
-    from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS, compiler_repair_settings
-    from wairu.sessions.repair_focus import focus_tools, repair_focus_enabled
-    from wairu.sessions.repair_progress import repair_progress_enabled
-    from wairu.sessions.repair_series import read_repair_series
+    from wairu.cli.headless_repair import repair_planner, repair_turn_options, run_repair_series
+    from wairu.sessions.repair_focus import focus_tools
+    from wairu.sessions.repair_series import read_auto_repair, read_repair_series
 
     if output_format not in OUTPUT_FORMATS:
         raise typer.BadParameter("Choose text, json or jsonl for --output-format.")
@@ -372,52 +365,22 @@ def repair_turn(
     try:
         root = UUID(turn_id).hex
         children = read_repair_series(journal, workspace, root)
-        saved = children[-1]["series"] if children else None
+        automatic = read_auto_repair(journal, workspace, root)
+        saved = children[-1]["series"] if children else automatic
         default_limit = saved["limit"] if saved else protocol.get("repair_attempts", 1)
         limit = attempts if attempts is not None else default_limit
         if type(limit) is not int or not 1 <= limit < 2**31:
             raise ValueError("[wairu.protocol].repair_attempts must be a positive 32-bit integer.")
-        focused = repair_focus_enabled(protocol) if focus is None else focus
-        caller_seconds = repair_caller_seconds(protocol) if focused else 0
-        compiler_context = compiler_repair_settings(protocol, byte_override=compiler_source_bytes)
-        regression_feedback = repair_progress_enabled(protocol)
-        revisioned_reads = protocol.get("repair_revisioned_reads", protocol.get("revisioned_file_reads", True))
-        if type(revisioned_reads) is not bool:
-            raise ValueError("[wairu.protocol].repair_revisioned_reads must be a boolean.")
-        files = compiler_files = None
-        if caller_seconds or compiler_context[0]:
-            file_settings = workspace_plugin_config(wairu.get("plugins")).get("files")
-            persona_allow = _resolve_persona_tool_allow(settings.get("early_config"))
-            hooks = build_hook_runner(wairu.get("hooks"))
-            if caller_seconds:
-                files = effective_caller_files(file_settings, persona_allow, hooks)
-            if compiler_context[0]:
-                compiler_files = effective_caller_files(file_settings, persona_allow, hooks, COMPILER_REPAIR_READERS)
-        policy = contract_digest({
-            "instruction": instruction, "diagnostic_bytes": diagnostic_bytes, "require_edit": require_edit or [],
-            "focus": focused, "max_tool_rounds": max_tool_rounds, "compiler_context": compiler_context,
-            "caller_seconds": caller_seconds, "regression_feedback": regression_feedback,
-            "revisioned_reads": revisioned_reads,
-        })
+        prepare, policy = repair_planner(
+            journal, workspace, settings.get("early_config"), instruction=instruction, diagnostic_bytes=diagnostic_bytes,
+            compiler_source_bytes=compiler_source_bytes, require_edit=require_edit, focus=focus,
+            max_tool_rounds=max_tool_rounds,
+        )
         series = {"root": root, "limit": limit, "attempt": 1, "policy": policy}
-        if saved and saved != {**series, "attempt": saved["attempt"]}:
+        if saved and (limit, policy) != (saved["limit"], saved["policy"]):
             raise ValueError("Continue this repair series with the original attempt limit and planning options.")
 
-        def prepare(source, first):
-            repair = read_headless_repair(
-                journal, workspace, source, diagnostic_bytes=diagnostic_bytes, instruction=instruction,
-                regression_feedback=regression_feedback, focus_unchanged_failure=focused,
-                max_tool_rounds=max_tool_rounds, caller_seconds=caller_seconds, files=files,
-                compiler_context=compiler_context, compiler_files=compiler_files,
-                require_edit=require_edit if first else None,
-            )
-            repair.update(repair_edit_checkpoint_fields(protocol, repair["max_tool_rounds"],
-                                                       focus=repair.get("headless_repair_focus")))
-            if revisioned_reads and not repair.get("headless_repair_focus") and "read_file" in repair["tool_scope"]:
-                repair["repair_revisioned_reads"] = True
-            return repair
-
-        if not plan and limit > 1:
+        if not plan and (limit > 1 or automatic):
             raise typer.Exit(run_repair_series(
                 print_command, prepare, journal, workspace, series, children=children, output_format=output_format,
                 config=settings.get("config_path"), early_config=settings.get("early_config"), trace_file=trace_file,
@@ -437,7 +400,7 @@ def repair_turn(
     if plan:
         if selected := repair.get("headless_repair_focus"):
             repair["focused_tools"] = sorted(focus_tools(selected))
-        if limit > 1:
+        if limit > 1 or automatic:
             repair["repair_series"] = {"root_turn_id": root, "limit": limit, "opened": len(children),
                                        **({"latest_turn_id": children[-1]["turn_id"]} if children else {})}
         typer.echo(json.dumps({**repair, "max_tool_rounds": rounds}, ensure_ascii=False, indent=2))

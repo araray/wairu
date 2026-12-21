@@ -485,6 +485,141 @@ next_main()
         assert len(script.requests) == 6 + pinned
 
 
+@pytest.mark.parametrize("case", ["repair", "already-passed", "configured", "disabled", *[
+    pytest.param(case, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"))
+    for case in ("restart", "unconfirmed")
+]])
+def test_headless_automatic_repair_uses_the_root_admission(tmp_path, case):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    target.write_text("new\n" if case == "already-passed" else "old\n")
+    verifier_runs = workspace / "calls.txt"
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'answer = Path("answer.txt").read_text()\n'
+        'with Path("calls.txt").open("a") as log:\n'
+        '    log.write(answer)\n'
+        'if answer != "new\\n":\n'
+        '    raise SystemExit("answer is still old")\n'
+    )
+    check = f"{shlex.quote(sys.executable)} -B verify.py"
+    scope = "edit_file,run_command"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests)
+            if step in (1, 4):
+                if step == 4:
+                    assert [tool["function"]["name"] for tool in body["tools"]] == ["run_command"]
+                return f"verify-{step}", "run_command", {"command": check}
+            if step == 3:
+                text = json.dumps(body["messages"])
+                assert "answer is still old" in text and "Fix the answer and verify it" in text
+                return "fix", "edit_file", {"path": "answer.txt", "edits": [{"old": "old", "new": "new"}]}
+            assert step in (2, 5)
+            return "The verifier passed." if step == 5 or case == "already-passed" else "The verifier failed."
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            "[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"',
+        ).replace('thinking="disabled"\n', ""))
+        entry = Path(sys.executable).with_name("wairu")
+
+        def cli(*args, expected, cut=None):
+            executable = sys.executable if cut else entry
+            code, expired, out, err = fixture.invoke(executable, [*(["-c", cut] if cut else []), *flags[:2], *args],
+                                                      env, workspace, 60)
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return out, err
+
+        limit = 2 if case == "configured" else 0 if case == "disabled" else 1
+        if case in {"configured", "disabled"}:
+            profile.write_text(profile.read_text() + "\nauto_repair_attempts=2\n")
+        run = ("-p", "Fix the answer and verify it.", "--model", f"deepseek:{fixture.MODEL}",
+               "--max-tool-rounds", "2", "--tool-scope", scope, "--allowed-tools", scope, "--require-check", check,
+               *(() if case == "configured" else ("--repair-attempts", str(limit))))
+        if case == "disabled":
+            output, _ = cli(*run, "--output-format", "json", expected=9)
+            result = json.loads(output)
+            assert "repair_series" not in result and result["recovery"]["action"] == "repair"
+            assert len(script.requests) == 2 and verifier_runs.read_text() == "old\n"
+            return
+        if case in {"restart", "unconfirmed"}:
+            cut_event = "turn.closed" if case == "restart" else "attempt.started"
+            cut = f"CUT_EVENT = {cut_event!r}\n" + """
+import os, signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+
+async def add(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == CUT_EVENT and self.opened.get('headless_auto_repair'):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = add
+next_main()
+"""
+            output, _ = cli(*run, "--output-format", "jsonl", expected=-signal.SIGKILL, cut=cut)
+            frames = [json.loads(line) for line in output.splitlines()]
+            [root] = [row["turn_id"] for row in frames if row["type"] == "turn.opened"]
+            if case == "unconfirmed":
+                output, _ = cli("--resume-turn", root, "--output-format", "json", expected=1)
+                result = json.loads(output)
+                assert result["state"] == "provider_outcome_unknown" and result["recovery"]["action"] == "retry_provider"
+                assert result["repair_series"] == {"root_turn_id": root, "limit": 1, "stop": "stopped", "attempts": []}
+                assert not script.requests and not verifier_runs.exists()
+                return
+            assert len(script.requests) == 2 and verifier_runs.read_text() == "old\n"
+            profile.write_text(profile.read_text() + "\nauto_repair_attempts=4\n")
+            _, error = cli("--resume-turn", root, "--repair-attempts", "2", expected=2)
+            assert b"automatic repair limit saved" in error and len(script.requests) == 2
+            output, _ = cli("--resume-turn", root, "--output-format", "jsonl", expected=0)
+            frames = [json.loads(line) for line in output.splitlines()]
+            assert [row["seq"] for row in frames] == list(range(1, len(frames) + 1))
+            assert sum(row["type"] == "result" for row in frames) == 1
+            result = {**frames[-1]["result"], "repair_series": frames[-1]["repair_series"]}
+            assert result["repair_series"]["root_turn_id"] == root
+        else:
+            output, _ = cli(*run, "--output-format", "json", expected=0)
+            result = json.loads(output)
+            root = result["repair_series"]["root_turn_id"]
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        initial = list(journal.replay(str(workspace), "coding", root))
+        admission = initial[0]["body"]["headless_auto_repair"]
+        assert admission["limit"] == limit
+        assert result["repair_series"]["limit"] == limit and result["repair_series"]["stop"] == "passed"
+        if case == "already-passed":
+            assert result["repair_series"]["attempts"] == [] and result["turn_id"] == root
+        else:
+            [child] = result["repair_series"]["attempts"]
+            assert child == {"turn_id": result["turn_id"], "closed": True, "source_turn_id": root}
+            opening = next(journal.replay(str(workspace), "coding", child["turn_id"]))["body"]
+            assert opening["headless_repair_series"] == {**admission, "root": root, "attempt": 1}
+            assert opening["headless_approval_policy"] == initial[0]["body"]["headless_approval_policy"]
+            assert opening["required_check"] == check and opening["headless_route"] == initial[0]["body"]["headless_route"]
+        assert target.read_text() == "new\n" and result["required_check"]["status"] == "passed"
+        executions = "new\n" if case == "already-passed" else "old\nnew\n"
+        requests = 2 if case == "already-passed" else 5
+        assert len(script.requests) == requests and verifier_runs.read_text() == executions
+        output, _ = cli("--resume-turn", root, "--output-format", "json", expected=0)
+        assert json.loads(output) == result and len(script.requests) == requests
+        assert verifier_runs.read_text() == executions and list(journal.replay(str(workspace), "coding", root)) == initial
+
+
 @pytest.mark.parametrize("case", ["pass", "limit", *[
     pytest.param(case, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"))
     for case in ("restart", "unsent-unknown")

@@ -8,8 +8,10 @@ import subprocess
 import sys
 
 from wairu.cli.headless_jsonl import HeadlessJsonl, jsonl_stdout
-from wairu.sessions.repair_series import read_repair_series
+from wairu.sessions.headless_repair import DEFAULT_DIAGNOSTIC_BYTES
+from wairu.sessions.repair_series import read_auto_repair, read_repair_series
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+from wairu.sessions.required_edits import EXIT_REQUIRED_EDIT_MISSING
 
 
 def print_repair_offer(offer):
@@ -18,7 +20,61 @@ def print_repair_offer(offer):
     print(f"Start the repair with {format_command(offer['command'])}", file=sys.stderr)
 
 
-def repair_turn_options(repair, *, output_format, config, early_config, trace_file):
+def repair_planner(journal, workspace, early_config, *, instruction="", diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
+                   compiler_source_bytes=None, require_edit=None, focus=None, max_tool_rounds=None):
+    from wairu.cli.commands.print_cmd import _resolve_persona_tool_allow
+    from wairu.plugins.registry import workspace_plugin_config
+    from wairu.sessions.headless_repair import read_headless_repair, repair_edit_checkpoint_fields
+    from wairu.sessions.hooks import build_hook_runner
+    from wairu.sessions.journal import contract_digest
+    from wairu.sessions.repair_callers import effective_caller_files, repair_caller_seconds
+    from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS, compiler_repair_settings
+    from wairu.sessions.repair_focus import repair_focus_enabled
+    from wairu.sessions.repair_progress import repair_progress_enabled
+
+    wairu = (early_config or {}).get("wairu", {})
+    protocol = wairu.get("protocol") or {}
+    focused = repair_focus_enabled(protocol) if focus is None else focus
+    caller_seconds = repair_caller_seconds(protocol) if focused else 0
+    compiler_context = compiler_repair_settings(protocol, byte_override=compiler_source_bytes)
+    regression_feedback = repair_progress_enabled(protocol)
+    revisioned_reads = protocol.get("repair_revisioned_reads", protocol.get("revisioned_file_reads", True))
+    if type(revisioned_reads) is not bool:
+        raise ValueError("[wairu.protocol].repair_revisioned_reads must be a boolean.")
+    files = compiler_files = None
+    if caller_seconds or compiler_context[0]:
+        file_settings = workspace_plugin_config(wairu.get("plugins")).get("files")
+        persona_allow = _resolve_persona_tool_allow(early_config)
+        hooks = build_hook_runner(wairu.get("hooks"))
+        if caller_seconds:
+            files = effective_caller_files(file_settings, persona_allow, hooks)
+        if compiler_context[0]:
+            compiler_files = effective_caller_files(file_settings, persona_allow, hooks, COMPILER_REPAIR_READERS)
+    policy = contract_digest({
+        "instruction": instruction, "diagnostic_bytes": diagnostic_bytes, "require_edit": require_edit or [],
+        "focus": focused, "max_tool_rounds": max_tool_rounds, "compiler_context": compiler_context,
+        "caller_seconds": caller_seconds, "regression_feedback": regression_feedback,
+        "revisioned_reads": revisioned_reads,
+    })
+
+    def prepare(source, first):
+        repair = read_headless_repair(
+            journal, workspace, source, diagnostic_bytes=diagnostic_bytes, instruction=instruction,
+            regression_feedback=regression_feedback, focus_unchanged_failure=focused,
+            max_tool_rounds=max_tool_rounds, caller_seconds=caller_seconds, files=files,
+            compiler_context=compiler_context, compiler_files=compiler_files,
+            require_edit=require_edit if first else None,
+        )
+        repair.update(repair_edit_checkpoint_fields(protocol, repair["max_tool_rounds"],
+                                                   focus=repair.get("headless_repair_focus")))
+        if revisioned_reads and not repair.get("headless_repair_focus") and "read_file" in repair["tool_scope"]:
+            repair["repair_revisioned_reads"] = True
+        return repair
+
+    return prepare, policy
+
+
+def repair_turn_options(repair, *, output_format, config, early_config, trace_file, key_from_dotenv=None):
     check = repair["check"]
     return dict(
         prompt=repair["prompt"], config=config, early_config=early_config,
@@ -29,58 +85,122 @@ def repair_turn_options(repair, *, output_format, config, early_config, trace_fi
         require_check=check["command"], check_tail_lines=check.get("output_tail_lines"), check_timeout=check.get("timeout"),
         reserve_check_round=True, output_format=output_format,
         trace_file=trace_file, trace_context=trace_file is not None, trace_http=trace_file is not None,
+        **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
+    )
+
+
+def _resume_repair_options(latest, base, trace_file):
+    ordinal = latest["series"]["attempt"]
+    path = (trace_file.with_name(f"{trace_file.stem}.attempt-{ordinal}.resume-{latest['tail']}{trace_file.suffix}")
+            if trace_file is not None and not latest["closed"] else None)
+    return {**base, "prompt": "", "resume_turn": latest["turn_id"], "trace_file": path,
+            "trace_context": path is not None, "trace_http": path is not None}
+
+
+def run_automatic_repair(command, options, attempts):
+    """Wrap an opted-in root or reopen its immutable repair allowance."""
+    from pathlib import Path
+    from uuid import UUID
+
+    from wairu.sessions.journal import default_journal
+
+    early_config = options.get("early_config") or {}
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    root = options.get("resume_turn")
+    if root:
+        root = UUID(root).hex
+        admission = read_auto_repair(journal, workspace, root)
+        limit = admission["limit"] if admission else 0
+        if attempts is not None and attempts != limit:
+            raise ValueError("Resume with the automatic repair limit saved in the original turn.")
+        if not admission:
+            return None
+    else:
+        eligible = bool(options.get("require_check") and not options.get("preview_context"))
+        protocol = early_config.get("wairu", {}).get("protocol") or {}
+        default_limit = protocol.get("auto_repair_attempts", 0) if eligible else 0
+        limit = attempts if attempts is not None else default_limit
+        if type(limit) is not int or not 0 <= limit < 2**31:
+            raise ValueError("[wairu.protocol].auto_repair_attempts must be a nonnegative 32-bit integer.")
+        if not limit:
+            return None
+        if not eligible:
+            raise ValueError("--repair-attempts requires a new Lite prompt with --require-check, or a recorded resume.")
+        admission = None
+
+    prepare, policy = repair_planner(journal, workspace, early_config)
+    if admission and admission["policy"] != policy:
+        raise ValueError("Restore the repair planning settings saved with the original automatic repair turn.")
+    if not admission:
+        admission = {"limit": limit, "policy": policy}
+        options = {**options, "headless_auto_repair": admission}
+    return run_repair_series(
+        command, prepare, journal, workspace, {**admission, "root": root, "attempt": 1}, children=[],
+        output_format=options["output_format"], config=options.get("config"), early_config=early_config,
+        trace_file=options.get("trace_file"), root_options=options,
     )
 
 
 def run_repair_series(command, prepare, journal, workspace, series, *, children, output_format, config,
-                      early_config, trace_file):
-    root, limit = series["root"], series["limit"]
-    base = {"output_format": "jsonl", "config": config, "early_config": early_config}
-    if children:
-        latest = children[-1]
-        ordinal = latest["series"]["attempt"]
-        path = (trace_file.with_name(f"{trace_file.stem}.attempt-{ordinal}.resume-{latest['tail']}{trace_file.suffix}")
-                if trace_file is not None and not latest["closed"] else None)
-        options = {**base, "prompt": "", "resume_turn": latest["turn_id"], "trace_file": path,
-                   "trace_context": path is not None, "trace_http": path is not None}
+                      early_config, trace_file, root_options=None):
+    root, limit = series.get("root"), series["limit"]
+    running_root = root_options is not None
+    base = {"output_format": "jsonl", "config": config, "early_config": early_config,
+            **({"key_from_dotenv": root_options["key_from_dotenv"]}
+               if running_root and root_options.get("key_from_dotenv") is not None else {})}
+    if running_root:
+        options = {**root_options, "output_format": "jsonl"}
+    elif children:
+        options = _resume_repair_options(children[-1], base, trace_file)
     else:
         repair = {**prepare(root, True), "headless_repair_series": series}
         options = repair_turn_options(repair, **base, trace_file=trace_file)
     with jsonl_stdout(write_frames=output_format == "jsonl") as stream:
-        stream.emit("start", mode="repair", root_turn_id=root, max_attempts=limit)
+        stream.emit("start", mode="auto_repair" if running_root else "repair",
+                    **({"root_turn_id": root} if root else {}), max_attempts=limit)
         while True:
             code = stream.execute(command, **options)
             result = stream.payload or {}
-            children = read_repair_series(journal, workspace, root)
+            if running_root and root is None:
+                root = result.get("turn_id") or stream.turn_id
+            children = read_repair_series(journal, workspace, root) if root else []
             latest = children[-1] if children else None
             recovery = result.get("recovery") or {}
-            if stream.broken or code != EXIT_REQUIRED_CHECK_FAILED:
+            if stream.broken or code not in {EXIT_REQUIRED_CHECK_FAILED, EXIT_REQUIRED_EDIT_MISSING}:
                 passed = code == 0 and (result.get("required_check") or {}).get("status") == "passed"
                 stop = "passed" if passed and not stream.broken else "stopped"
                 break
-            if (not latest or not latest["closed"] or recovery.get("action") != "repair"
-                    or recovery["source"]["turn_id"] != latest["turn_id"]
+            source_turn_id = root
+            if not running_root:
+                source_turn_id = latest["turn_id"] if latest and latest["closed"] else None
+            if (not source_turn_id or recovery.get("action") != "repair"
+                    or recovery["source"]["turn_id"] != source_turn_id
                     or any(call.get("approved") is False for call in result.get("tool_calls", ()))):
                 stop = "stopped"
                 break
-            ordinal = latest["series"]["attempt"] + 1
-            if ordinal > limit:
-                stop = "limit_reached"
-                break
-            try:
-                repair = prepare(latest["turn_id"], False)
-                if repair["source"] != recovery["source"]:
-                    raise ValueError("The failed verifier changed after its repair offer.")
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                print(f"The next repair is unavailable. {exc}", file=sys.stderr)
-                stop = "stopped"
-                break
-            repair["headless_repair_series"] = {**series, "attempt": ordinal}
-            path = (trace_file.with_name(f"{trace_file.stem}.attempt-{ordinal}{trace_file.suffix}")
-                    if trace_file is not None else None)
-            options = repair_turn_options(repair, **base, trace_file=path)
-            stream.emit("repair.attempt_finished", repair_turn_id=latest["turn_id"],
-                        attempt=latest["series"]["attempt"], exit_code=code)
+            if running_root and latest:
+                options = _resume_repair_options(latest, base, trace_file)
+            else:
+                ordinal = 1 if running_root else latest["series"]["attempt"] + 1
+                if ordinal > limit:
+                    stop = "limit_reached"
+                    break
+                try:
+                    repair = prepare(source_turn_id, ordinal == 1)
+                    if repair["source"] != recovery["source"]:
+                        raise ValueError("The failed verifier changed after its repair offer.")
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    print(f"The next repair is unavailable. {exc}", file=sys.stderr)
+                    stop = "stopped"
+                    break
+                repair["headless_repair_series"] = {**series, "root": root, "attempt": ordinal}
+                path = (trace_file.with_name(f"{trace_file.stem}.attempt-{ordinal}{trace_file.suffix}")
+                        if trace_file is not None else None)
+                options = repair_turn_options(repair, **base, trace_file=path)
+            if not running_root:
+                stream.emit("repair.attempt_finished", repair_turn_id=latest["turn_id"],
+                            attempt=latest["series"]["attempt"], exit_code=code)
+            running_root = False
             next_stream = HeadlessJsonl(stream.output)
             next_stream.seq, next_stream.broken = stream.seq, stream.broken
             stream = next_stream

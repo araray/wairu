@@ -78,6 +78,14 @@ run_command`). Exit **9** means there is no qualifying pass for the final state.
 inconsistent, superseded). `--reserve-check-round` keeps the last of the six
 rounds for the verifier.
 
+Add `--repair-attempts 2` to that invocation to let Wairu open up to two
+scoped repairs after an eligible verifier failure. The initial turn records
+the limit before dispatch. `--resume-turn` on the original turn continues
+the same series. A passing check ends the run, and an unresolved provider
+request still requires explicit resend approval. Set
+`[wairu.protocol].auto_repair_attempts` to change the default for new
+headless Lite prompts with a required verifier. The default is zero.
+
 An eligible recorded Lite failure also returns a `recovery` object with
 `action: "repair"`. Run `plan_command` to inspect the saved diagnostics and
 scope without a model request, or run `command` to start the repair under

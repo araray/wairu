@@ -7,13 +7,19 @@ from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.tool_inventory_receipts import _event_body
 
 
+def valid_auto_repair(value: object) -> bool:
+    return (isinstance(value, dict) and value.keys() == {"limit", "policy"}
+            and type(value["limit"]) is int and 1 <= value["limit"] < 2**31
+            and isinstance(value["policy"], str) and len(value["policy"]) == 64
+            and all(c in "0123456789abcdef" for c in value["policy"]))
+
+
 def valid_repair_series(value: object) -> bool:
     if not isinstance(value, dict) or value.keys() != {"root", "limit", "attempt", "policy"}:
         return False
     root, limit, attempt, policy = value["root"], value["limit"], value["attempt"], value["policy"]
-    if (not isinstance(root, str) or len(root) != 32 or type(limit) is not int or type(attempt) is not int
-            or not 1 <= attempt <= limit < 2**31 or limit == 1
-            or not isinstance(policy, str) or len(policy) != 64 or any(c not in "0123456789abcdef" for c in policy)):
+    if (not isinstance(root, str) or len(root) != 32 or not valid_auto_repair({"limit": limit, "policy": policy})
+            or type(attempt) is not int or not 1 <= attempt <= limit):
         return False
     try:
         return UUID(root).hex == root
@@ -55,9 +61,36 @@ def read_repair_series(journal, workspace: str, root: str) -> list[dict]:
         return []
 
 
+def auto_repair_in(db, workspace: str, root: str) -> dict | None:
+    row = db.execute(
+        """SELECT e.kind, e.body, e.digest FROM streams s JOIN events e ON e.stream=s.id
+           WHERE s.workspace=? AND s.id=? AND s.category='coding' AND s.parent=''
+             AND e.seq=1 AND e.kind='turn.opened' AND json_type(e.body,'$.headless_auto_repair') IS NOT NULL""",
+        (workspace, root),
+    ).fetchone()
+    if row is None:
+        return None
+    admission = _event_body(row, label="automatic repair opening").get("headless_auto_repair")
+    if not valid_auto_repair(admission):
+        raise ValueError("Invalid recorded automatic repair settings.")
+    return admission
+
+
+def read_auto_repair(journal, workspace: str, root: str) -> dict | None:
+    try:
+        with journal.transaction() as db:
+            return auto_repair_in(db, workspace, UUID(root).hex)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+
+
 def require_repair_series_in(db, workspace: str, series: dict, source: dict) -> None:
     if not valid_repair_series(series):
         raise ValueError("Invalid repair series settings.")
+    admission = auto_repair_in(db, workspace, series["root"])
+    if (admission is not None and admission != {key: series[key] for key in ("limit", "policy")}
+            or admission is None and series["limit"] == 1):
+        raise ValueError("The repair series differs from the automatic repair settings saved at the root.")
     children = repair_series_in(db, workspace, series["root"])
     if children:
         latest = children[-1]

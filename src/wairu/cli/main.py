@@ -20,6 +20,7 @@ Commands:
 
 import logging
 import os
+import sqlite3
 import sys
 from contextlib import nullcontext
 from io import TextIOWrapper
@@ -430,6 +431,10 @@ def main_callback(
         None, "--require-check", metavar="COMMAND",
         help="Require a successful local shell exit for this command. Lite records it. Darwin runs it before publishing.",
     ),
+    repair_attempts: int | None = typer.Option(
+        None, "--repair-attempts", min=0, metavar="COUNT",
+        help="Automatically repair an eligible failed headless Lite check up to COUNT times.",
+    ),
     require_edit: list[str] = typer.Option(
         [], "--require-edit", metavar="PATH", help="Require a settled native edit to this workspace file. Repeat for each file.",
     ),
@@ -552,6 +557,8 @@ def main_callback(
     if require_check is not None:
         if ctx.invoked_subcommand is not None:
             raise typer.BadParameter("Place --require-check after the run subcommand, or use it with --print.")
+    if repair_attempts is not None and (ctx.invoked_subcommand is not None or (print_prompt is None and resume_turn is None)):
+        raise typer.BadParameter("Use --repair-attempts with --print or --resume-turn.")
     if require_edit:
         if ctx.invoked_subcommand is not None:
             raise typer.BadParameter("Place --require-edit after the run subcommand, or use it with --print.")
@@ -687,72 +694,80 @@ def main_callback(
         from wairu.cli.commands.print_cmd import print_command
         from wairu.cli.headless_jsonl import jsonl_stdout
 
+        options = dict(
+            prompt=print_prompt or "",
+            **({"preview_context": True, "context_text": context_text} if preview_context else {}),
+            **({"record_turn": True} if record_turn else {}),
+            **({"pin_task": True} if pin_task else {}),
+            **({"allow_steering": True} if allow_steering else {}),
+            **({"review_tools": True} if review_tools else {}),
+            **({"review_only": review_only} if review_only is not None else {}),
+            **({"tool_scope": tool_scope} if tool_scope is not None else {}),
+            **({"allow_questions": True} if allow_questions else {}),
+            **({"swarm": True} if swarm else {}),
+            **({"swarm_readers": swarm_readers} if swarm_readers is not None else {}),
+            **({"swarm_require_reads": True} if swarm_require_reads else {}),
+            **({"swarm_nested_reviewers": swarm_nested_reviewers} if swarm_nested_reviewers is not None else {}),
+            **({"swarm_nested_depth": swarm_nested_depth} if swarm_nested_depth is not None else {}),
+            **({"swarm_require_nested_reads": True} if swarm_require_nested_reads else {}),
+            **({"swarm_max_batches": swarm_max_batches} if swarm_max_batches is not None else {}),
+            **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),
+            **({"swarm_worker_engine": swarm_worker_engine} if swarm_worker_engine is not None else {}),
+            **({"swarm_required_edits": swarm_require_edit} if swarm_require_edit else {}),
+            **({"swarm_roles": swarm_role} if swarm_role else {}),
+            **({"swarm_route": swarm_route} if swarm_route is not None else {}),
+            **({"swarm_budget": swarm_budget} if swarm_budget is not None else {}),
+            **({"council_preset": council_preset} if council_preset is not None else {}),
+            **({"council_budget": council_budget} if council_budget is not None else {}),
+            **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),
+            **({"scoped_instructions_default": True} if ctx.obj.get("next_profile") else {}),
+            **({"batch_reads_default": True} if ctx.obj.get("next_profile") else {}),
+            **({"resume_turn": resume_turn} if resume_turn is not None else {}),
+            **({"retry_provider_at": retry_provider_at} if retry_provider_at is not None else {}),
+            **({"retry_read_timeout": retry_read_timeout} if retry_read_timeout is not None else {}),
+            **({"budget": budget} if budget is not None else {}),
+            **({"pool": pool} if pool is not None else {}),
+            config=config,
+            provider=provider,
+            model=model,
+            **({"effort": effort} if effort is not None else {}),
+            **({"route": route} if route is not None else {}),
+            **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
+            **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
+            **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
+            output_format=output_format,
+            **({"response_schema_path": response_schema} if response_schema is not None else {}),
+            **({"require_check": require_check} if require_check is not None else {}),
+            **({"require_edit": require_edit} if require_edit else {}),
+            **({"require_findings_path": require_findings} if require_findings is not None else {}),
+            **({"findings_repairs": findings_repairs} if findings_repairs is not None else {}),
+            **({"findings_from_swarm": findings_from_swarm} if findings_from_swarm is not None else {}),
+            **({"reserve_check_round": True} if reserve_check_round else {}),
+            **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
+            **({"check_timeout": check_timeout} if check_timeout is not None else {}),
+            allowed_tools=allowed_tools,
+            permission_mode=permission_mode,
+            image=image,
+            engine=engine,
+            early_config=ctx.obj["early_config"],
+            **({"trace_file": trace_file} if trace_file else {}),
+            **({"trace_context": True} if trace_context else {}),
+            **({"trace_draft": True} if trace_draft else {}),
+            **({"trace_http": True} if trace_http else {}),
+            **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
+            **({"trace_workers": True} if trace_workers else {}),
+            **({"trace_worker_http_bodies": trace_worker_http_bodies} if trace_worker_http_bodies is not None else {}),
+            **({"trace_council": True} if trace_council else {}),
+        )
+        from wairu.cli.headless_repair import run_automatic_repair
+
+        try:
+            automatic = run_automatic_repair(print_command, options, repair_attempts)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if automatic is not None:
+            raise typer.Exit(automatic)
         with jsonl_stdout() if output_format == "jsonl" else nullcontext() as stream:
-            options = dict(
-                prompt=print_prompt or "",
-                **({"preview_context": True, "context_text": context_text} if preview_context else {}),
-                **({"record_turn": True} if record_turn else {}),
-                **({"pin_task": True} if pin_task else {}),
-                **({"allow_steering": True} if allow_steering else {}),
-                **({"review_tools": True} if review_tools else {}),
-                **({"review_only": review_only} if review_only is not None else {}),
-                **({"tool_scope": tool_scope} if tool_scope is not None else {}),
-                **({"allow_questions": True} if allow_questions else {}),
-                **({"swarm": True} if swarm else {}),
-                **({"swarm_readers": swarm_readers} if swarm_readers is not None else {}),
-                **({"swarm_require_reads": True} if swarm_require_reads else {}),
-                **({"swarm_nested_reviewers": swarm_nested_reviewers} if swarm_nested_reviewers is not None else {}),
-                **({"swarm_nested_depth": swarm_nested_depth} if swarm_nested_depth is not None else {}),
-                **({"swarm_require_nested_reads": True} if swarm_require_nested_reads else {}),
-                **({"swarm_max_batches": swarm_max_batches} if swarm_max_batches is not None else {}),
-                **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),
-                **({"swarm_worker_engine": swarm_worker_engine} if swarm_worker_engine is not None else {}),
-                **({"swarm_required_edits": swarm_require_edit} if swarm_require_edit else {}),
-                **({"swarm_roles": swarm_role} if swarm_role else {}),
-                **({"swarm_route": swarm_route} if swarm_route is not None else {}),
-                **({"swarm_budget": swarm_budget} if swarm_budget is not None else {}),
-                **({"council_preset": council_preset} if council_preset is not None else {}),
-                **({"council_budget": council_budget} if council_budget is not None else {}),
-                **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),
-                **({"scoped_instructions_default": True} if ctx.obj.get("next_profile") else {}),
-                **({"batch_reads_default": True} if ctx.obj.get("next_profile") else {}),
-                **({"resume_turn": resume_turn} if resume_turn is not None else {}),
-                **({"retry_provider_at": retry_provider_at} if retry_provider_at is not None else {}),
-                **({"retry_read_timeout": retry_read_timeout} if retry_read_timeout is not None else {}),
-                **({"budget": budget} if budget is not None else {}),
-                **({"pool": pool} if pool is not None else {}),
-                config=config,
-                provider=provider,
-                model=model,
-                **({"effort": effort} if effort is not None else {}),
-                **({"route": route} if route is not None else {}),
-                **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
-                **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
-                **({"tool_schema_budget_override": tool_schema_budget} if tool_schema_budget is not None else {}),
-                output_format=output_format,
-                **({"response_schema_path": response_schema} if response_schema is not None else {}),
-                **({"require_check": require_check} if require_check is not None else {}),
-                **({"require_edit": require_edit} if require_edit else {}),
-                **({"require_findings_path": require_findings} if require_findings is not None else {}),
-                **({"findings_repairs": findings_repairs} if findings_repairs is not None else {}),
-                **({"findings_from_swarm": findings_from_swarm} if findings_from_swarm is not None else {}),
-                **({"reserve_check_round": True} if reserve_check_round else {}),
-                **({"check_tail_lines": check_tail_lines} if check_tail_lines is not None else {}),
-                **({"check_timeout": check_timeout} if check_timeout is not None else {}),
-                allowed_tools=allowed_tools,
-                permission_mode=permission_mode,
-                image=image,
-                engine=engine,
-                early_config=ctx.obj["early_config"],
-                **({"trace_file": trace_file} if trace_file else {}),
-                **({"trace_context": True} if trace_context else {}),
-                **({"trace_draft": True} if trace_draft else {}),
-                **({"trace_http": True} if trace_http else {}),
-                **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
-                **({"trace_workers": True} if trace_workers else {}),
-                **({"trace_worker_http_bodies": trace_worker_http_bodies} if trace_worker_http_bodies is not None else {}),
-                **({"trace_council": True} if trace_council else {}),
-            )
             if stream:
                 code = stream.run(print_command, resume=resume_turn is not None, **options)
             else:

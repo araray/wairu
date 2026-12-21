@@ -185,9 +185,14 @@ def _repair_authority(db, turn_id, opening):
     return route, destination, scope
 
 
+def repairable_headless_opening(opening):
+    return (bool(opening.get("headless_approval_policy")) and not opening.get("attachments")
+            and not (_UNSUPPORTED_CONTRACTS & opening.keys()))
+
+
 def _closed_failure(db, turn):
-    if (turn.interactive or turn.parent or turn.archived or not turn.closed or turn.opened.get("attachments")
-            or not turn.opened.get("headless_approval_policy") or _UNSUPPORTED_CONTRACTS & turn.opened.keys()):
+    if (turn.interactive or turn.parent or turn.archived or not turn.closed
+            or not repairable_headless_opening(turn.opened)):
         raise ValueError("Repair requires a sealed standalone Lite turn with a saved approval policy.")
     check = turn.closed.get("required_check", {})
     sequence = check.get("result_sequence")

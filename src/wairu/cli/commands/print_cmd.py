@@ -315,6 +315,7 @@ def print_command(
     spec_workflow_scope: dict | None = None,
     tool_scope: str | None = None,
     repair_plan: dict | None = None,
+    headless_auto_repair: dict | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -761,6 +762,9 @@ def print_command(
             return EXIT_FATAL
         engine = "lite"
     effective_engine = engine or ("lite" if resume_turn is not None else configured_engine)
+    if headless_auto_repair is not None and effective_engine != "lite":
+        print("Error: Automatic repair requires the Lite engine.", file=sys.stderr)
+        return EXIT_FATAL
     if reserve_check_round and resume_turn is None and (effective_engine != "lite" or max_tool_rounds < 2):
         print("Error: --reserve-check-round requires Lite and at least two tool rounds.", file=sys.stderr)
         return EXIT_FATAL
@@ -1353,6 +1357,7 @@ def print_command(
                 repair_source = (repair_plan["source"] if repair_plan is not None
                                  else receipts.opened.get("headless_repair_source"))
                 repair_series = (repair_plan if repair_plan is not None else receipts.opened).get("headless_repair_series")
+                auto_repair_pin = headless_auto_repair if resume_turn is None else receipts.opened.get("headless_auto_repair")
                 repair_progress = (repair_plan if repair_plan is not None
                                    else receipts.opened).get("headless_repair_progress")
                 repair_destination = (repair_plan if repair_plan is not None
@@ -1389,6 +1394,7 @@ def print_command(
                     **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                     **({"headless_repair_source": repair_source} if repair_source else {}),
                     **({"headless_repair_series": repair_series} if repair_series is not None else {}),
+                    **({"headless_auto_repair": auto_repair_pin} if auto_repair_pin is not None else {}),
                     **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                     **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                     **({"headless_repair_focus": repair_focus} if repair_focus else {}),
@@ -1551,6 +1557,7 @@ def print_command(
                         **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                         **({"headless_repair_source": repair_source} if repair_source else {}),
                         **({"headless_repair_series": repair_series} if repair_series is not None else {}),
+                        **({"headless_auto_repair": headless_auto_repair} if headless_auto_repair is not None else {}),
                         **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                         **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                         **({"headless_repair_focus": repair_focus} if repair_focus else {}),
