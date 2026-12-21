@@ -3913,12 +3913,13 @@ the remaining inspection allowance before running any of the calls.
 Set the reserve to `0` to disable it.
 
 With `narrow_edit_corrections` and `narrow_excess_inspection_corrections`
-enabled, a rejected inspection group gets one editor-only correction
-when the decision already includes numbered source from an owned file.
-The correction uses the saved revision and the original approval path.
-After a successful edit, the next ordinary decision can spend any
-remaining positions on inspection or verification. The Swarm timeline
-records the rejection and the editors offered for correction.
+enabled, the first correction with inspection space left can propose
+a smaller read or an edit. A repeated over-budget proposal gets an
+editor-only correction when the decision includes numbered source from
+an owned file and a proposal retry remains. The correction uses the
+saved revision and original approval path. The next ordinary decision
+can spend its remaining positions on inspection or verification.
+`swarm timeline` records the rejection and the editors offered.
 
 For a Darwin worker with a required edit, `scope_reserved_edit_decisions = true`
 offers the writers when only reserved edit positions remain. Add

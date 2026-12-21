@@ -923,6 +923,8 @@ def test_over_budget_darwin_inspections_narrow_only_after_an_owned_read(tmp_path
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
     editors = {"edit_file", "patch_file", "patch_files"}
+    catalog = editors | {"glob", "grep", "read_file_lines"}
+    edit_phase = 4 if scoped else 3
 
     class Writer:
         def __init__(self):
@@ -934,20 +936,20 @@ def test_over_budget_darwin_inspections_narrow_only_after_an_owned_read(tmp_path
             names = {tool["function"]["name"] for tool in wire.get("tools", [])}
             if phase == 1:
                 return "first-read", "read_file_lines", {"path": read_path}
-            if phase == 2:
-                return [(f"excess-{index}", "glob", {"pattern": f"{index}*"}) for index in range(2)]
-            if phase == 3:
+            if 2 <= phase < edit_phase:
+                assert names == catalog
+                return [(f"excess-{phase}-{index}", "glob", {"pattern": f"{index}*"}) for index in range(2)]
+            if phase == edit_phase:
                 assert "Only 1 tool positions are available for inspections" in wire["messages"][-1]["content"]
-                expected = editors if scoped else editors | {"glob", "grep", "read_file_lines"}
-                assert names == expected
+                assert names == (editors if scoped else catalog)
                 return "edit", "patch_file", {
                     "path": "assigned.txt", "old_string": "pending", "new_string": "done",
                     "expected_revision": byte_revision(source),
                 }
-            if phase == 4:
-                assert names == editors | {"glob", "grep", "read_file_lines"}
+            if phase == edit_phase + 1:
+                assert names == catalog
                 return "verify", "read_file_lines", {"path": "assigned.txt"}
-            assert phase == 5 and not names
+            assert phase == edit_phase + 2 and not names
             return "Final Answer: I verified the new state. GOAL_COMPLETE"
 
     cut = """
@@ -959,7 +961,8 @@ save = RecordedWorkerTurn.add
 async def commit_then_cut(self, kind, key, **body):
     result = await save(self, kind, key, **body)
     rejection = body.get("darwin_reply", {}).get("proposal_rejection") or {}
-    if kind == "attempt.settled" and rejection.get("status") == "tool_attempt_limit":
+    if (kind == "attempt.settled" and rejection.get("status") == "tool_attempt_limit"
+        and rejection.get("allowed_tools")):
         os._exit(76)
     return result
 
@@ -993,7 +996,7 @@ main()
         if scoped:
             code, expired, out, err = fixture.invoke(sys.executable, ["-B", "-c", cut, *flags[:2], *args], env, origin, 65)
             assert not expired and code == 76, (model.failures, out, err)
-            assert len(model.requests) == 2 and (checkout / "assigned.txt").read_bytes() == source
+            assert len(model.requests) == 3 and (checkout / "assigned.txt").read_bytes() == source
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
             [saved] = journal.streams(str(origin), "swarm")
             profile.write_text(config.replace("narrow_excess_inspection_corrections=true",
@@ -1004,11 +1007,13 @@ main()
         assert batch["state"] == "completed", batch
         events = command("swarm", "timeline", batch["batch_id"], "--member", "1")["worker_events"]
 
-    assert len(model.requests) == 5 and not model.failures
+    assert len(model.requests) == edit_phase + 2 and not model.failures
     assert (checkout / "assigned.txt").read_text() == "state=done\n"
-    [rejection] = [row for row in events if row.get("darwin_proposal_rejection")]
-    assert rejection["proposed_tools"] == 0
-    assert set(rejection["darwin_proposal_rejection"].get("allowed_tools", ())) == (editors if scoped else set())
+    rejected = [row for row in events if row.get("darwin_proposal_rejection")]
+    assert len(rejected) == (2 if scoped else 1)
+    assert all(row["proposed_tools"] == 0 for row in rejected)
+    offered = [set(row["darwin_proposal_rejection"].get("allowed_tools", ())) for row in rejected]
+    assert offered == ([set(), editors] if scoped else [set()])
     assert [row["tool"] for row in events if row["kind"] == "tool.result"] == [
         "read_file_lines", "patch_file", "read_file_lines",
     ]

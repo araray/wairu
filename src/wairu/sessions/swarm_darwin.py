@@ -279,7 +279,9 @@ def read_darwin_binding(binding):
             binding["narrow_edit_corrections"] is not True or "edit_tool_reserve" not in binding
         ))
         or ("narrow_excess_inspection_corrections" in binding and (
-            binding["narrow_excess_inspection_corrections"] is not True
+            ((narrow_inspections := binding["narrow_excess_inspection_corrections"]) is not True
+             and narrow_inspections != "repeated")
+            or (narrow_inspections == "repeated" and repairs < 2)
             or not binding.get("narrow_edit_corrections") or not binding.get("revision_context")
         ))
         or ("scope_reserved_edit_decisions" in binding and (
@@ -563,8 +565,8 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         reserve["edit_tool_reserve"] = min(edit_reserve, tool_attempts - 1)
         if narrow and "allowed_tools" in HostedProposalRejection.model_fields:
             reserve["narrow_edit_corrections"] = True
-            if narrow_excess and revision_paths:
-                reserve["narrow_excess_inspection_corrections"] = True
+            if narrow_excess and revision_paths and repairs > 1:
+                reserve["narrow_excess_inspection_corrections"] = "repeated"
         if scope_edits:
             if not _supports_reserved_edit_scope():
                 raise ValueError("The installed llmcore cannot scope Darwin's reserved edit decisions")
@@ -811,13 +813,24 @@ def _exceeds_unreserved(calls, allowance):
     return allowance is not None and sum(call["name"] not in _WRITE_TOOLS for call in calls) > allowance
 
 
-def _narrow_inspection_correction(binding, allowance, attempt):
+def _inspection_budget_message(allowance):
+    return f"Only {allowance} tool positions are available for inspections before the required edit. "
+
+
+def _narrow_inspection_correction(receipts, binding, allowance, attempt):
     if allowance is None or not binding.get("narrow_edit_corrections"):
         return False
     if allowance == 0:
         return True
-    if not binding.get("narrow_excess_inspection_corrections"):
+    if not (policy := binding.get("narrow_excess_inspection_corrections")):
         return False
+    if policy == "repeated":
+        if "darwin_repair_of" not in attempt:
+            return False
+        prior = receipts.steps.get(attempt["step"] - 1, {}).get("darwin_reply", {}).get("proposal_rejection") or {}
+        if (prior.get("status") != "tool_attempt_limit" or prior.get("allowed_tools")
+                or not prior["detail"].startswith(_inspection_budget_message(allowance))):
+            return False
     return any(
         entry["editable"] and any(page["rows"] for page in entry["reads"])
         for entry in attempt.get("darwin_revision_context", {}).get("files", ())
@@ -1443,7 +1456,7 @@ def project_phase(receipts, kind, body, sequence=None):
     ):
         raise ValueError("A rejected Darwin proposal cannot contain callable tools or answer text")
     if allowed_tools and (
-        not _narrow_inspection_correction(binding, unreserved, prior or {})
+        not _narrow_inspection_correction(receipts, binding, unreserved, prior or {})
         or rejection.status != "tool_attempt_limit" or not set(allowed_tools) <= _WRITE_TOOLS
     ):
         raise ValueError("A reduced Darwin correction must preserve the required edit allowance")
@@ -1879,9 +1892,9 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     if _exceeds_unreserved(calls, unreserved):
         allowed_tools = (
             tuple(tool.name for tool in request.tools if tool.name in _WRITE_TOOLS)
-            if _narrow_inspection_correction(receipts.worker.engine, unreserved, attempt) else ()
+            if _narrow_inspection_correction(receipts, receipts.worker.engine, unreserved, attempt) else ()
         )
-        detail = f"Only {unreserved} tool positions are available for inspections before the required edit. "
+        detail = _inspection_budget_message(unreserved)
         detail += (
             "Use the settled evidence and an attached edit tool."
             if allowed_tools else "Use the settled evidence to propose the next edit or select a smaller inspection."
