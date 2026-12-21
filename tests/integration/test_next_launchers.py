@@ -2,6 +2,7 @@
 
 import json
 import shlex
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -168,5 +169,12 @@ def test_both_launchers_show_a_failed_headless_check_in_the_same_workspace(tmp_p
             [("Enter sends", b"/status workspace\r"), ("verification incomplete", b"/theme status\r"),
              ("Theme dark · profile dark", b"/quit\r")], **settings,
         )
+        classic = subprocess.run(
+            [normal, *flags[:2]], cwd=work, env=env, input="/status workspace\n/quit\n",
+            text=True, capture_output=True, timeout=25,
+        )
+        assert classic.returncode == 0, classic.stderr
+        assert "Latest headless turn" in classic.stdout
+        assert "verification incomplete" in classic.stdout
         assert len(script.requests) == 2 and not script.failures
         assert profile.read_bytes() == saved
