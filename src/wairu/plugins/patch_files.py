@@ -50,9 +50,13 @@ _FILE_INSTALL_GUARD = ContextVar("wairu_file_install_guard", default=None)
 class PatchAnchorMismatch(ValueError):
     """A prepared batch has a missing or ambiguous literal replacement."""
 
-    def __init__(self, message: str, read_path: str, locations: tuple[EditReadLocation, ...]):
-        super().__init__(message)
+    def __init__(self, detail: str, read_path: str, path: Path, revision: str,
+                 locations: tuple[EditReadLocation, ...]):
+        super().__init__(f"{path}: {detail}")
+        self.detail = detail
         self.read_path = read_path
+        self.path = path
+        self.revision = revision
         self.locations = locations
 
 
@@ -598,10 +602,10 @@ def _edit_bytes(before, edits, path, read_path):
     rejected = []
     content, _, errors = apply_text_edits(original, edits, rejected_anchors=rejected)
     if errors:
-        message = f"{path}: {errors[0]}"
         if rejected:
-            raise PatchAnchorMismatch(message, read_path, rejected_edit_locations(original, rejected))
-        raise ValueError(message)
+            raise PatchAnchorMismatch(errors[0], read_path, path, byte_revision(before),
+                                      rejected_edit_locations(original, rejected))
+        raise ValueError(f"{path}: {errors[0]}")
     return content.encode("utf-8")
 
 

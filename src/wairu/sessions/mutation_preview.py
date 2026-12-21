@@ -86,15 +86,15 @@ class MutationPreview:
     rejected_anchor: bool = False
 
 
-def edit_rejection_feedback(preview: MutationPreview, path: str) -> str:
+def edit_rejection_reads(path: str, revision: str | None, locations: tuple[EditReadLocation, ...]) -> list[dict]:
     """Give an authorized reader bounded coordinates, never file contents."""
     reads = []
-    for location in preview.edit_locations:
+    for location in locations:
         entry = {
             "edit": location.edit, "basis": location.basis, "line": location.line, "column": location.column,
             "next_read": {
                 "path": path, "offset": location.line, "column_offset": max(0, location.column - 80),
-                "limit": 6, "max_chars": 2048, "expected_revision": preview.revision,
+                "limit": 6, "max_chars": 2048, "expected_revision": revision,
             },
         }
         if location.line > 1:
@@ -102,9 +102,14 @@ def edit_rejection_feedback(preview: MutationPreview, path: str) -> str:
             entry["before_read"] = {
                 "path": path, "offset": offset, "column_offset": 0,
                 "limit": location.line - offset, "max_chars": 768,
-                "expected_revision": preview.revision,
+                "expected_revision": revision,
             }
         reads.append(entry)
+    return reads
+
+
+def edit_rejection_feedback(preview: MutationPreview, path: str) -> str:
+    reads = edit_rejection_reads(path, preview.revision, preview.edit_locations)
     return (
         f"{preview.error}\nRead these candidate locations with read_file_lines. "
         "They are pinned to the file before the rejected batch. "
@@ -322,6 +327,7 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
         return MutationPreview(
             path=str(target), is_creation=not exists, error=error, revision=revision,
             rejected_anchor=anchor_rejected,
+            edit_locations=rejected_edit_locations(current, [(0, arguments["old_string"])]) if anchor_rejected else (),
         )
 
     proposed_bytes = proposed.encode("utf-8")

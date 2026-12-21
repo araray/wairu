@@ -169,6 +169,7 @@ from wairu.sessions.mutation_preview import (
     bind_mutation_revision,
     compute_mutation_preview,
     edit_rejection_feedback,
+    edit_rejection_reads,
     literal_replacement_diff,
     matches_mutation_revision,
     mutation_preview_is_current,
@@ -278,6 +279,7 @@ from wairu.sessions.tool_outcomes import (
     EXPLICIT_EDIT_REPLACEMENT_POLICIES,
     FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES,
+    EDIT_ANCHOR_MISMATCH,
     FOCUSED_ANCHOR_READ,
     BATCH_PATCH_REVISION_POLICIES,
     FOCUSED_PATCH_REVISION_POLICIES,
@@ -8392,6 +8394,27 @@ class ToolDispatcher:
             and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
         )
 
+    def _darwin_anchor_feedback(self, entries, advertised, receipts, step, call, target, revision, locations, error):
+        if not isinstance(receipts, RecordedWorkerTurn) or not (receipts.worker.engine or {}).get("anchor_repair_feedback"):
+            return None
+        checkout = receipts.worker.checkout
+        key = receipts.call_key(step, call["id"])
+        if (not checkout or not checkout.owns(target) or revision in (None, "absent")
+                or key in receipts.requests or key in receipts.approvals or key in receipts.effects
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+                or "read_file_lines" not in (advertised or ()) or not self._focused_edit_reader(entries, receipts)):
+            return None
+        path = target.relative_to(checkout.root).as_posix()
+        message = (
+            f"{error}\nThis call applied no edits. Refresh only {json.dumps(path)} at the intended replacement. "
+            "Reuse any saved numbered window that covers it at the same revision. Otherwise use a small "
+            "read_file_lines window. Copy enough surrounding context to make the replacement anchor unique. "
+            "Keep the other files' edits and revisions when resubmitting an atomic patch."
+        )
+        if reads := edit_rejection_reads(path, revision, locations):
+            message += "\nCandidate reads at the rejected revision:\n" + json.dumps(reads, separators=(",", ":"))
+        return tool_failure(EDIT_ANCHOR_MISMATCH, message)
+
     def _verify_worktree_remainder(self, turn, step, calls, saved, prefix, entries, advertised):
         from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
@@ -9999,6 +10022,11 @@ class ToolDispatcher:
                         feedback = self._focused_edit_feedback(
                             tool_entries, receipts, step, call, exc,
                         ) if tool_source is None else None
+                        if feedback is None and tool_source is None and isinstance(exc, PatchAnchorMismatch):
+                            feedback = self._darwin_anchor_feedback(
+                                tool_entries, advertised_names, receipts, step, call, exc.path, exc.revision,
+                                exc.locations, exc.detail,
+                            )
                         round_results.append({
                             "tool_name": PATCH_FILES, "call_id": call["id"],
                             **(feedback or {"success": False, "result": None, "error": str(exc)}),
@@ -10056,6 +10084,17 @@ class ToolDispatcher:
                     expected_post = preview.proposed_revision
                 unchanged_edit = (expected_post is not None and preview is not None
                                   and expected_post == preview.revision)
+                if preview is not None and preview.rejected_anchor and tool_source is None and local_edit(tool_def):
+                    feedback = self._darwin_anchor_feedback(
+                        tool_entries, advertised_names, receipts, step, call, Path(preview.path), preview.revision,
+                        preview.edit_locations, preview.error,
+                    )
+                    if feedback is not None:
+                        if recorder:
+                            recorder.tool_event("call.blocked", ref)
+                        await self._emit_tool_activity(name, call["arguments"], "error")
+                        round_results.append({"tool_name": name, "call_id": call["id"], **feedback})
+                        continue
                 focused_anchor = (
                     preview is not None and preview.rejected_anchor and isinstance(receipts, RecordedWorkerTurn)
                     and receipts.focused_edit_read_candidate(

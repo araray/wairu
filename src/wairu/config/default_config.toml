@@ -853,6 +853,7 @@ correct_inline_edit_proposals = true  # Keep the narrowed editors after an inlin
 scope_reserved_edit_decisions = false  # Hide inspections before a decision when only reserved edit positions remain.
 correct_reserved_edit_proposals = false  # Correct an unchanged patch or text-only close within a scoped reserved decision.
 correct_argument_continuation = true  # Correct a text-only reply or unchanged patch when retrying a revision-bound rejected edit.
+anchor_repair_feedback = false  # Give Darwin targeted, revision-pinned read hints after a rejected replacement.
 complete_verified_draft = false  # Let a passing named check complete a required edit after an unmarked worker report.
 finish_after_verified_draft = false  # Finish after all named edits and their check pass, before another model request.
 edit_correction_excerpt_chars = 0  # Include one complete verified source window with an edit-only decision when positive.

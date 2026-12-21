@@ -189,6 +189,7 @@ def read_darwin_binding(binding):
         "reuse_numbered_read_probe_bytes",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
+        "anchor_repair_feedback",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
         LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY, VERIFY_RETRY_SOURCES,
     } != set(_ENGINE_ARGS):
@@ -245,6 +246,7 @@ def read_darwin_binding(binding):
         or ("recall_source_reads" in binding and binding["recall_source_reads"] is not True)
         or ("preserve_original_assignment" in binding and binding["preserve_original_assignment"] is not True)
         or ("observe_source_reads" in binding and binding["observe_source_reads"] is not True)
+        or ("anchor_repair_feedback" in binding and binding["anchor_repair_feedback"] is not True)
         or ("max_draft_repair_turns" in binding and (
             type(binding["max_draft_repair_turns"]) is not int or binding["max_draft_repair_turns"] < 1
         ))
@@ -559,6 +561,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     continue_after_arguments = config.get("continue_after_argument_rejection", True)
     if type(continue_after_arguments) is not bool:
         raise ValueError("Set wairu.swarm_darwin.continue_after_argument_rejection to true or false")
+    anchor_feedback = config.get("anchor_repair_feedback", False)
+    if type(anchor_feedback) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.anchor_repair_feedback to true or false")
     scope_limit_continuation = config.get("scope_limit_continuation", False)
     if type(scope_limit_continuation) is not bool:
         raise ValueError("Set wairu.swarm_darwin.scope_limit_continuation to true or false")
@@ -676,6 +681,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"pool_input_fallback": pool_input_policy} if pool_input_policy else {}),
         **({"continue_after_limit": True} if continue_after_limit else {}),
         **({"continue_after_argument_rejection": False} if continue_after_limit and not continue_after_arguments else {}),
+        **({"anchor_repair_feedback": True} if anchor_feedback else {}),
         **({"scope_limit_continuation": True} if scope_limit_continuation else {}),
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),

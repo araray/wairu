@@ -20,6 +20,135 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_darwin import _supports_reserved_edit_scope
 
+
+@pytest.mark.parametrize(("editor", "interrupted"), [
+    ("patch_file", False), ("edit_file", False), ("patch_files", False), ("patch_files", True),
+])
+def test_darwin_reports_revision_pinned_anchor_candidates(tmp_path, editor, interrupted):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    source = "first marker\npending\nsecond marker\npending\n"
+    (origin / "source.txt").write_text(source)
+    (origin / "other.txt").write_text("unchanged\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    expected = byte_revision(source.encode())
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            if phase == 1:
+                return "Plan:\n1. Update the second occurrence.\nReasoning:\nFind a unique anchor."
+            if not wire.get("tools"):
+                return "Evaluation: Keep working from the latest observation.\nProgress: 20%\nStep_Completed: no"
+            decision = sum(bool(request["body"].get("tools")) for request in self.requests)
+            if decision == 1:
+                first = {"path": "source.txt", "expected_revision": expected}
+                edit = {"old": "pending", "new": "done"}
+                if editor == "patch_file":
+                    arguments = {**first, "old_string": "pending", "new_string": "done"}
+                elif editor == "edit_file":
+                    arguments = {**first, "edits": [edit], "atomic": True}
+                else:
+                    arguments = {"files": [
+                        {"path": "other.txt", "expected_revision": byte_revision(b"unchanged\n"),
+                         "edits": [{"old": "unchanged", "new": "candidate"}]},
+                        {**first, "edits": [edit]},
+                    ]}
+                return "ambiguous", editor, arguments
+            if decision == 2:
+                text = "\n".join(message["content"] or "" for message in wire["messages"])
+                history_start = re.search(r'\{\s*"recent_iterations":', text)
+                assert history_start is not None, text[-2000:]
+                history, _ = json.JSONDecoder().raw_decode(text[history_start.start():])
+                result = next(iteration["tool_result"] for iteration in reversed(history["recent_iterations"])
+                              if iteration.get("tool_result"))
+                content = result["calls"][0]["content"] if "calls" in result else result["content"]
+                assert "[edit_anchor_mismatch]" in content
+                assert 'Refresh only "source.txt"' in content
+                assert str(checkout) not in content
+                assert (checkout / "source.txt").read_text() == source
+                assert (checkout / "other.txt").read_text() == "unchanged\n"
+                hints = json.loads(content.split("Candidate reads at the rejected revision:\n", 1)[1])
+                assert [(hint["line"], hint["basis"]) for hint in hints] == [(2, "exact_anchor"), (4, "exact_anchor")]
+                read = hints[1]["before_read"]
+                assert read["expected_revision"] == expected
+                return "reread-target", "read_file_lines", read
+            if decision == 3:
+                return "exact-edit", "patch_file", {
+                    "path": "source.txt", "expected_revision": expected,
+                    "old_string": "second marker\npending", "new_string": "second marker\ndone",
+                }
+            return "Final Answer: Updated the second occurrence. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update({key: os.environ[key] for key in ("PYTHONPATH", "TIKTOKEN_CACHE_DIR") if key in os.environ})
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+                          "\n[wairu.swarm_darwin]\nanchor_repair_feedback=true\n")
+        entry = Path(sys.executable).with_name("wairu")
+        wrapper = tmp_path / "cut-anchor-repair"
+        if interrupted:
+            wrapper.write_text(f"#!{sys.executable}\n" + _CUT_ANCHOR_REPAIR)
+            wrapper.chmod(0o700)
+
+        def command(*args, cut=False):
+            code, expired, stdout, stderr = fixture.invoke(
+                wrapper if cut else entry, [*flags[:2], *args], env, origin, 45,
+            )
+            assert not writer.failures, writer.failures
+            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
+            return None if cut else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main",
+                             "--owns", "source.txt", "--owns", "other.txt")["assignment"]
+        result = command("swarm", "run", "--task", "Change the second marker's pending to done.",
+                         "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}",
+                         "--member-engine", "1=darwin", "--require-edit-path", "1=source.txt", cut=interrupted)
+        if interrupted:
+            assert len(writer.requests) == 2
+            [batch] = command("swarm", "list")
+            config.write_text(config.read_text().replace("anchor_repair_feedback=true", "anchor_repair_feedback=false"))
+            result = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        timeline = command("swarm", "timeline", result["batch_id"])
+        events = timeline["worker_events"]
+        first_result = next(event for event in events if event["kind"] == "tool.result")
+        assert first_result["tool"] == editor and first_result["error_code"] == "edit_anchor_mismatch"
+        assert not any(event["kind"] in {"approval.requested", "approval.decided", "effect.started"}
+                       for event in events if event["sequence"] < first_result["sequence"])
+        assert result["members"][0]["state"] == "completed"
+        assert (checkout / "source.txt").read_text() == source.replace("second marker\npending", "second marker\ndone")
+        assert (checkout / "other.txt").read_text() == "unchanged\n"
+
+
+_CUT_ANCHOR_REPAIR = """
+import os
+import signal
+
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original_add = RecordedWorkerTurn.add
+
+async def add(self, kind, key, **body):
+    result = await original_add(self, kind, key, **body)
+    if kind == "tool.result" and body["result"].get("error_code") == "edit_anchor_mismatch":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+RecordedWorkerTurn.add = add
+main()
+"""
+
+
 _CUT_WORKER = """
 import asyncio
 import os
