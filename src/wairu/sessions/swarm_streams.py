@@ -87,6 +87,7 @@ from wairu.sessions.swarm_findings import (
     valid_finding_report,
 )
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
+from wairu.sessions.swarm_required_paths import reserved_edit_paths, worker_turn_path_images
 from wairu.sessions.swarm_retry import (
     WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, member_can_retry_unknown, parent_retry_admission,
 )
@@ -497,6 +498,7 @@ class RecordedWorkerTurn(CodingReceipts):
     def __init__(self, worker: RecordedWorker, iteration: int) -> None:
         self.worker = worker
         self.iteration = iteration
+        self.prior_required_edit_images = ()
         observer = partial(worker.on_receipt, worker, iteration) if worker.on_receipt is not None else None
         super().__init__(
             worker.journal, worker.workspace, worker.turn_id(iteration), parent=worker.parent, on_receipt=observer,
@@ -1006,6 +1008,7 @@ class RecordedWorkerTurn(CodingReceipts):
             self._record_budget_attempt(body)
 
     def load_in(self, db, *, through=None):
+        self._load_prior_required_edit_images(db)
         super().load_in(db, through=through)
         self._check_verified_draft_baseline(db, self.opened)
         validate_argument_editor_opening(self, db, self.opened)
@@ -1022,6 +1025,21 @@ class RecordedWorkerTurn(CodingReceipts):
         review = json.loads(row["body"]).get("parent_effect", {}).get("review") if row else None
         if not review or self.review_invalidation != review["files"][self.worker.member - 1]:
             raise ValueError("The invalidated read differs from the original workflow approval")
+
+    def _load_prior_required_edit_images(self, db):
+        if not self.iteration or not (paths := reserved_edit_paths(self.worker)):
+            return
+        root = self.worker.checkout.root
+        images = []
+        for iteration in range(self.iteration):
+            prior = self.worker.turn(iteration)
+            prior.prior_required_edit_images = tuple(images)
+            # Apply each prior receipt against the prefix already built in this snapshot.
+            CodingReceipts.load_in(prior, db)
+            if prior.closed is None:
+                raise ValueError("Prior required edits need a settled worker turn")
+            images.extend(worker_turn_path_images(prior, root, paths))
+        self.prior_required_edit_images = tuple(images)
 
     def _check_verified_draft_baseline(self, db, opening):
         if "verified_draft_baseline" not in opening:
@@ -1754,6 +1772,13 @@ class RecordedWorkerTurn(CodingReceipts):
                    focused_edit_reminder=True, stop_on_unavailable_verifier=False) -> None:
         from wairu.sessions.stored_response import stored_response_worker, worker_stored_response_opening
 
+        if self.iteration and reserved_edit_paths(self.worker):
+            def load_prior_edits():
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    self._load_prior_required_edit_images(db)
+
+            await asyncio.to_thread(load_prior_edits)
         stored_response_policy = (await asyncio.to_thread(worker_stored_response_opening, self.worker)
                                   if stored_response_worker(self.worker) else {})
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None

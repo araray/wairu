@@ -1650,6 +1650,121 @@ main()
         assert [row["tool"] for row in timeline if row["kind"] == "tool.result"] == expected_tools
 
 
+
+@pytest.mark.parametrize("mode", ["legacy", "scoped", "resume-next-turn"])
+def test_darwin_keeps_the_reserve_for_a_second_required_file(tmp_path, mode):
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    for name in ("first.txt", "second.txt"):
+        (origin / name).write_text("pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    enabled = mode != "legacy"
+    interrupted = mode == "resume-next-turn"
+    pending_revision = byte_revision(b"pending\n")
+    editors = {"edit_file", "patch_file", "patch_files"}
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            offered = {tool["function"]["name"] for tool in wire.get("tools", ())}
+            if phase == 1:
+                if enabled:
+                    assert 'Required files without a settled net edit: ["first.txt", "second.txt"]' in text
+                return [(f"view-{name}", "read_file_lines", {"path": name, "limit": 1})
+                        for name in ("first.txt", "second.txt")]
+            if phase == 2:
+                return "first", "patch_file", {
+                    "path": "first.txt", "expected_revision": pending_revision, "old_string": "pending", "new_string": "done",
+                }
+            if phase == 3:
+                if not enabled:
+                    assert "read_file_lines" in offered
+                    return "one-last-inspection", "read_file_lines", {"path": "second.txt", "limit": 1}
+                assert offered == editors
+                assert 'Required files without a settled net edit: ["second.txt"]' in text
+                assert "Tool positions available for inspections before the required edit: 0." in text
+                if interrupted:
+                    return "Final Answer: The first file is done. The second still needs an edit."
+            if interrupted and phase == 4:
+                assert "read_file_lines" in offered
+                assert 'Required files without a settled net edit: ["second.txt"]' in text
+                return "second-again", "read_file_lines", {"path": "second.txt", "limit": 1}
+            if enabled and phase == (5 if interrupted else 3):
+                if interrupted:
+                    assert 'Required files without a settled net edit: ["second.txt"]' in text
+                return "second", "patch_file", {
+                    "path": "second.txt", "expected_revision": pending_revision, "old_string": "pending", "new_string": "done",
+                }
+            assert phase == (6 if interrupted else 4)
+            if enabled:
+                assert 'Required files without a settled net edit:' not in text or not offered
+                if interrupted:
+                    assert "Tool positions available for inspections before the required edit:" not in text
+                    assert "read_file_lines" in offered
+            return "Final Answer: The edits are recorded. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+                         '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
+                         'max_tool_attempts=4\nreserve_edit_tool_positions=1\nscope_reserved_edit_decisions=true\n'
+                         f'reserve_until_required_paths_edited={str(enabled).lower()}\n'
+                         f'\n[wairu.subagents]\nrequired_edit_retry_turns={int(interrupted)}\n')
+        entry = Path(sys.executable).with_name("wairu")
+        launcher = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+original = RecordedWorkerTurn.add
+
+async def add(self, kind, key, **body):
+    result = await original(self, kind, key, **body)
+    if self.iteration == 1 and kind == "tool.result" and body["result"]["tool_name"] == "read_file_lines":
+        os._exit(73)
+    return result
+
+RecordedWorkerTurn.add = add
+main()
+"""
+
+        def command(*args, cut=False):
+            prefix = (sys.executable, "-B", "-c", launcher) if cut else (entry,)
+            code, expired, stdout, stderr = fixture.invoke(prefix[0], [*prefix[1:], *flags[:2], *args], env, origin, 50)
+            assert not writer.failures, writer.failures
+            assert not expired and code == (73 if cut else 0), (stdout + stderr).decode(errors="replace")
+            return None if cut else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main",
+                             "--owns", "first.txt", "--owns", "second.txt")["assignment"]
+        run = command("swarm", "run", "--task", "Change both required files from pending to done.",
+                      "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}", "--member-engine", "1=darwin",
+                      "--require-edit-path", "1=first.txt", "--require-edit-path", "1=second.txt", cut=interrupted)
+        if interrupted:
+            assert len(writer.requests) == 4
+            [batch] = command("swarm", "list")
+            profile.write_text(profile.read_text().replace("reserve_until_required_paths_edited=true",
+                                                           "reserve_until_required_paths_edited=false"))
+            run = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        [worker] = run["members"]
+        assert worker["state"] == ("completed" if enabled else "failed")
+        assert worker["result"]["required_edits"]["missing"] == ([] if enabled else ["second.txt"])
+        assert (checkout / "first.txt").read_text() == "done\n"
+        assert (checkout / "second.txt").read_text() == ("done\n" if enabled else "pending\n")
+        assert not fixture.git(origin, "status", "--porcelain")
+
+
 @pytest.mark.parametrize("ending", ["ordinary", "step-limit", "unmarked-step-limit", "tool-limit", "operator-blocker",
                                      "model-claimed-limit", "inspection-only", "historical-archive", "archive-scope-withdrawn",
                                      "refreshed-iteration", "changed-pinned-phase"])

@@ -5,7 +5,11 @@ from types import SimpleNamespace
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
-from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS, worker_progress_paths
+from wairu.sessions.swarm_required_paths import (
+    HOSTED_REQUIRED_PATH_PROGRESS,
+    pending_reserved_edit_paths,
+    worker_progress_paths,
+)
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_read_redirect import (
     NUMBERED_MATCHING,
@@ -16,6 +20,40 @@ from wairu.sessions.swarm_read_redirect import (
     reused_pages_current,
 )
 from wairu.sessions.swarm_worktrees import WorkerCheckout
+
+
+def test_named_darwin_edit_reserve_follows_net_approved_images(tmp_path):
+    checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["app"]},
+                              required_edit_paths=("app/first.py", "app/second.py"))
+    binding = {"apply_edit_tool_reserve": True, "reserve_until_required_paths_edited": True}
+    before, after = byte_revision(b"before\n"), byte_revision(b"after\n")
+    first = {"path": str(tmp_path / "app/first.py"), "before": before, "after": after}
+    turn = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout, engine=binding),
+        prior_required_edit_images=((first, ("prior", 1), 6),),
+        results={}, result_sequences={}, approvals={}, effects={},
+    )
+
+    def add_edit(step, image, *, approved=True):
+        turn.result_sequences[step] = step + 1
+        turn.approvals[step] = {"approved": approved}
+        turn.effects[step] = {"proof": image}
+        turn.results[step] = {"step": step, "executed": True, "result": {
+            "success": True, "tool_name": "patch_file", "result": {"revision": image["after"]},
+        }}
+
+    assert pending_reserved_edit_paths(turn) == ["app/second.py"]
+    second = {**first, "path": str(tmp_path / "app/second.py")}
+    add_edit(0, {**first, "path": str(tmp_path / "app/other.py")})
+    add_edit(1, second, approved=False)
+    assert pending_reserved_edit_paths(turn) == ["app/second.py"]
+    add_edit(2, second)
+    add_edit(3, {**first, "before": after, "after": before})
+    assert pending_reserved_edit_paths(turn, before=2) == ["app/second.py"]
+    assert pending_reserved_edit_paths(turn, before=3) == []
+    assert pending_reserved_edit_paths(turn) == ["app/first.py"]
+    binding.pop("reserve_until_required_paths_edited")
+    assert pending_reserved_edit_paths(turn) is None
 
 
 def test_existing_darwin_path_policy_keeps_its_original_completion_behavior(tmp_path):

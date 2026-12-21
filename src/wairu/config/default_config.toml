@@ -847,6 +847,7 @@ scope_limit_continuation = true  # With owned numbered source, offer editors on 
 show_tool_budget = true  # Include the remaining allowances in each native tool decision.
 show_spend_availability = true  # Include the shared balance observed before a budgeted phase.
 reserve_edit_tool_positions = 1  # Protect native calls for a required edit. Zero disables the reserve.
+reserve_until_required_paths_edited = true  # Keep the reserve until every explicitly required file has a settled net edit.
 narrow_edit_corrections = true  # Show only admitted editors when no inspection positions remain.
 narrow_excess_inspection_corrections = true  # Offer editors after repeated over-budget inspections when an owned read is saved.
 correct_inline_edit_proposals = true  # Keep the narrowed editors after an inline promise or unchanged patch, within the admitted budget.

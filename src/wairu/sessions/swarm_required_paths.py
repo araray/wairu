@@ -2,6 +2,7 @@
 
 import json
 import re
+from itertools import chain
 from pathlib import Path
 
 from wairu.sessions.required_edits import (
@@ -55,6 +56,23 @@ def worker_turn_path_images(turn, root, paths):
     for image, sequence, size in native_edit_images(turn):
         if Path(image["path"]) in admitted:
             yield image, (turn.id, sequence), size
+
+
+def reserved_edit_paths(worker):
+    binding = worker.engine or {}
+    if (worker.checkout is not None and binding.get("apply_edit_tool_reserve")
+            and binding.get("reserve_until_required_paths_edited")):
+        return worker.checkout.required_edit_paths
+    return ()
+
+
+def pending_reserved_edit_paths(turn, *, before=None):
+    paths = reserved_edit_paths(turn.worker)
+    if not paths:
+        return None
+    current = native_edit_images(turn, through_step=None if before is None else before - 1)
+    net = net_native_edits(turn.worker.checkout.root, paths, chain(turn.prior_required_edit_images, current))
+    return [path for path in paths if path not in net]
 
 
 def worker_net_path_edits_in(db, worker, paths, iterations, *, latest=None):

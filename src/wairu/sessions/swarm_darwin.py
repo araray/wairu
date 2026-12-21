@@ -53,6 +53,7 @@ from wairu.sessions.swarm_read_redirect import (
     reused_pages_current,
 )
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
+from wairu.sessions.swarm_required_paths import pending_reserved_edit_paths
 from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import (
@@ -181,6 +182,7 @@ def read_darwin_binding(binding):
     if not isinstance(binding, dict) or set(binding) - {
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
+        "reserve_until_required_paths_edited",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
         "narrow_excess_inspection_corrections", "correct_inline_edit_proposals",
         "correct_argument_continuation",
@@ -292,6 +294,9 @@ def read_darwin_binding(binding):
         or ("apply_edit_tool_reserve" in binding and (
             binding["apply_edit_tool_reserve"] is not True or "edit_tool_reserve" not in binding
         ))
+        or ("reserve_until_required_paths_edited" in binding and (
+            binding["reserve_until_required_paths_edited"] is not True or "edit_tool_reserve" not in binding
+        ))
         or ("narrow_edit_corrections" in binding and (
             binding["narrow_edit_corrections"] is not True or "edit_tool_reserve" not in binding
         ))
@@ -379,6 +384,7 @@ def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations)
     if "edit_tool_reserve" in engine and required_edit:
         engine["apply_edit_tool_reserve"] = True
     if not required_edit:
+        engine.pop("reserve_until_required_paths_edited", None)
         engine.pop("correct_reserved_edit_proposals", None)
         engine.pop("correct_inline_edit_proposals", None)
         engine.pop("correct_argument_continuation", None)
@@ -490,6 +496,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     edit_reserve = config.get("reserve_edit_tool_positions", 0)
     if type(edit_reserve) is not int or edit_reserve < 0:
         raise ValueError("Set wairu.swarm_darwin.reserve_edit_tool_positions to a nonnegative integer")
+    reserve_required_paths = config.get("reserve_until_required_paths_edited", True)
+    if type(reserve_required_paths) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.reserve_until_required_paths_edited to true or false")
     narrow = config.get("narrow_edit_corrections", False)
     if type(narrow) is not bool:
         raise ValueError("Set wairu.swarm_darwin.narrow_edit_corrections to true or false")
@@ -607,6 +616,8 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     reserve = {}
     if repairs and edit_reserve and type(tool_attempts) is int and tool_attempts > 1:
         reserve["edit_tool_reserve"] = min(edit_reserve, tool_attempts - 1)
+        if reserve_required_paths:
+            reserve["reserve_until_required_paths_edited"] = True
         if narrow and "allowed_tools" in HostedProposalRejection.model_fields:
             reserve["narrow_edit_corrections"] = True
             if narrow_excess and revision_paths and repairs > 1:
@@ -832,11 +843,14 @@ def _remaining_tool_positions(receipts, binding, *, before=None):
 
 
 def _unreserved_tool_positions(receipts, binding, *, before=None):
-    if not binding.get("apply_edit_tool_reserve") or any(
+    if not binding.get("apply_edit_tool_reserve"):
+        return None
+    pending = pending_reserved_edit_paths(receipts, before=before)
+    if pending == [] or (pending is None and any(
         (before is None or row["step"] < before) and row["executed"]
         and (name := row["result"]["tool_name"]) in _WRITE_TOOLS and tool_outcome_ok(name, row["result"])
         for row in receipts.results.values()
-    ):
+    )):
         return None
     return max(0, _remaining_tool_positions(receipts, binding, before=before) - binding["edit_tool_reserve"])
 
@@ -964,7 +978,7 @@ def _reserved_edit_correction(receipts, request, attempt, calls, text, *, inline
 
 def _phase_input(
     request, evidence, revisions, binding, redirected, budget, unreserved, edit_page=None, available=None,
-    *, reduced_history=False,
+    *, pending_edits=None, reduced_history=False,
 ):
     messages = list(request.messages)
     if not messages or messages[-1].role != "user":
@@ -993,6 +1007,8 @@ def _phase_input(
         prompt += f"\n\nShared spending available at preparation · {format_usd(available)}. Check funds at dispatch."
     if unreserved is not None:
         prompt += f"\n\nTool positions available for inspections before the required edit: {unreserved}."
+    if pending_edits:
+        prompt += "\n\nRequired files without a settled net edit: " + json.dumps(pending_edits, ensure_ascii=True)
     if edit_page:
         guidance = binding["edit_correction_evidence"]["guidance"]["text"]
         prompt += "\n\n" + guidance + "\n" + json.dumps(edit_page, ensure_ascii=True, sort_keys=True)
@@ -2348,6 +2364,7 @@ async def run_darwin_worker(dispatcher, receipts):
                     verify_now=True, scoped=scoped,
                 )
             unreserved = _unreserved_tool_positions(receipts, binding) if request.tools else None
+            pending_edits = pending_reserved_edit_paths(receipts) if request.tools else None
             available = None
             if binding.get("show_spend_availability"):
                 if retry:
@@ -2356,7 +2373,7 @@ async def run_darwin_worker(dispatcher, receipts):
                     balance = await asyncio.to_thread(guard.ledger.status, guard.budget)
                     available = balance["available"]
             original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page,
-                                    available=available, reduced_history=context_retry is not None)
+                                    available=available, pending_edits=pending_edits, reduced_history=context_retry is not None)
             reads = []
             if observe_reads:
                 try:
