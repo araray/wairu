@@ -21,7 +21,7 @@ def print_repair_offer(offer):
 
 
 def repair_planner(journal, workspace, early_config, *, instruction="", diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
-                   compiler_source_bytes=None, python_source_bytes=None, require_edit=None, focus=None,
+                   compiler_source_bytes=None, python_source_bytes=None, saved_read_bytes=None, require_edit=None, focus=None,
                    max_tool_rounds=None, expected_policy=None):
     from wairu.cli.commands.print_cmd import _resolve_persona_tool_allow
     from wairu.plugins.registry import workspace_plugin_config
@@ -33,6 +33,7 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
     from wairu.sessions.repair_focus import repair_focus_enabled
     from wairu.sessions.repair_progress import repair_progress_enabled
     from wairu.sessions.repair_python_context import PYTHON_REPAIR_READERS, python_repair_settings
+    from wairu.sessions.repair_saved_reads import repair_reader_policies, saved_repair_read_settings
 
     wairu = (early_config or {}).get("wairu", {})
     protocol = wairu.get("protocol") or {}
@@ -40,6 +41,7 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
     caller_seconds = repair_caller_seconds(protocol) if focused else 0
     compiler_context = compiler_repair_settings(protocol, byte_override=compiler_source_bytes)
     python_context = python_repair_settings(protocol, byte_override=python_source_bytes)
+    saved_read_context = saved_repair_read_settings(protocol, byte_override=saved_read_bytes)
     regression_feedback = repair_progress_enabled(protocol)
     revisioned_reads = protocol.get("repair_revisioned_reads", protocol.get("revisioned_file_reads", True))
     if type(revisioned_reads) is not bool:
@@ -51,13 +53,18 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
         "revisioned_reads": revisioned_reads,
     }
     legacy_policy = contract_digest(policy_fields)
-    if expected_policy == legacy_policy and python_source_bytes is None:
-        python_context, policy = (0, 0), legacy_policy
+    python_policy_fields = {**policy_fields, "python_context": python_context}
+    python_policy = contract_digest(python_policy_fields)
+    if expected_policy == legacy_policy and python_source_bytes is None and saved_read_bytes is None:
+        python_context, saved_read_context, policy = (0, 0), (0, 0), legacy_policy
+    elif expected_policy == python_policy and saved_read_bytes is None:
+        saved_read_context, policy = (0, 0), python_policy
     else:
-        policy = contract_digest({**policy_fields, "python_context": python_context})
-    files = compiler_files = python_files = None
-    if caller_seconds or compiler_context[0] or python_context[0]:
-        file_settings = workspace_plugin_config(wairu.get("plugins")).get("files")
+        policy = contract_digest({**python_policy_fields, "saved_read_context": saved_read_context})
+    files = compiler_files = python_files = read_policies = None
+    if caller_seconds or compiler_context[0] or python_context[0] or saved_read_context[0]:
+        plugins = workspace_plugin_config(wairu.get("plugins"))
+        file_settings = plugins.get("files")
         persona_allow = _resolve_persona_tool_allow(early_config)
         hooks = build_hook_runner(wairu.get("hooks"))
         if caller_seconds:
@@ -66,6 +73,8 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
             compiler_files = effective_caller_files(file_settings, persona_allow, hooks, COMPILER_REPAIR_READERS)
         if python_context[0]:
             python_files = effective_caller_files(file_settings, persona_allow, hooks, PYTHON_REPAIR_READERS)
+        if saved_read_context[0]:
+            read_policies = repair_reader_policies(plugins, persona_allow, hooks)
 
     def prepare(source, first):
         repair = read_headless_repair(
@@ -74,6 +83,7 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
             max_tool_rounds=max_tool_rounds, caller_seconds=caller_seconds, files=files,
             compiler_context=compiler_context, compiler_files=compiler_files,
             python_context=python_context, python_files=python_files,
+            saved_read_context=saved_read_context, read_policies=read_policies,
             require_edit=require_edit if first else None,
         )
         repair.update(repair_edit_checkpoint_fields(protocol, repair["max_tool_rounds"],

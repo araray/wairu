@@ -14,6 +14,117 @@ import pytest
 from wairu.sessions.journal import SessionJournal
 
 
+def test_repair_reuses_only_current_native_reads_from_its_ancestors(tmp_path):
+    from benchmarks import replacement as fixture
+
+    if not hasattr(signal, "SIGKILL"):
+        pytest.skip("requires POSIX process kill")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    rules = workspace / "rules.md"
+    rules_text = "The correct label is READY.\n"
+    rules.write_text(rules_text)
+    (workspace / "stale.md").write_text("Obsolete source from the initial turn.\n")
+    (workspace / "metadata.txt").write_text("First row\nThe stable range.\n")
+    report = workspace / "report.py"
+    report.write_text('LABEL = "BUSY"\n')
+    (workspace / "verify.py").write_text('from report import LABEL\nassert LABEL == "READY"\n')
+    command = f"{shlex.quote(sys.executable)} -B verify.py"
+    tools = "read_file,read_file_lines,read_file_ranges,edit_file,run_command"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            if request == 1:
+                return [("rules", "read_file", {"path": "rules.md"}),
+                        ("stale", "read_file", {"path": "stale.md"}),
+                        ("report", "read_file_lines", {"path": "report.py", "limit": 1}),
+                        ("range", "read_file_ranges", {"ranges": [{"path": "metadata.txt", "offset": 2, "limit": 1}]})]
+            if request in (2, 4, 7):
+                return f"verify-{request}", "run_command", {"command": command}
+            if request == 6:
+                text = json.dumps(body["messages"])
+                assert "saved_current_reads" in text and rules_text.strip() in text
+                assert "Obsolete source" not in text and '1|LABEL =' in text
+                assert "2|The stable range." in text and "First row" not in text
+                return "repair", "edit_file", {"path": "report.py", "edits": [{"old": "BUSY", "new": "READY"}]}
+            assert request in (3, 5, 8)
+            return "The verifier passed." if request == 8 else "The verifier failed."
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        profile = Path(flags[1])
+        profile_text = (profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
+                        .replace('thinking="disabled"\n', "") + "\nrevisioned_file_reads=false\n"
+                        "\n[wairu.plugins.files]\nbatch_reads=true\n")
+        profile.write_text(profile_text)
+        entry = Path(sys.executable).with_name("wairu")
+
+        def run(*args, expected=0, cut=None):
+            executable = sys.executable if cut else entry
+            code, expired, out, err = fixture.invoke(
+                executable, [*(["-c", cut] if cut else []), *flags[:2], *args], env, workspace, 75,
+            )
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return json.loads(out) if out else {}, err
+
+        initial, _ = run("-p", "Read the rules and verify the report.", "--model", f"deepseek:{fixture.MODEL}",
+                         "--record-turn", "--output-format", "json", "--tool-scope", tools, "--allowed-tools", tools,
+                         "--require-check", command, "--max-tool-rounds", "4", expected=9)
+        failed, _ = run("turn", "repair", initial["turn_id"], "--saved-read-bytes", "0", "--output-format", "json", expected=9)
+        (workspace / "stale.md").write_text("Updated outside the previous turn.\n")
+        args = ("turn", "repair", failed["turn_id"], "--require-edit", "report.py", "--output-format", "json")
+        planned, _ = run(*args, "--plan")
+        expected_rows = {"rules.md": "read_file", "report.py": "read_file_lines", "metadata.txt": "read_file_ranges"}
+        assert {row["path"]: row["tool"] for row in planned["headless_repair_saved_reads"]} == expected_rows
+        assert {row["turn_id"] for row in planned["headless_repair_saved_reads"]} == {initial["turn_id"]}
+        disabled, _ = run(*args, "--saved-read-bytes", "0", "--plan")
+        assert "headless_repair_saved_reads" not in disabled and len(script.requests) == 5
+        profile.write_text(profile_text + "\n[wairu.plugins.shell]\nmax_read_size=8\n")
+        restricted, _ = run(*args, "--plan")
+        assert {row["path"] for row in restricted["headless_repair_saved_reads"]} == {"report.py", "metadata.txt"}
+        profile.write_text(profile_text)
+
+        cut = """
+import os, signal
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import main
+
+original = print_cmd._open_headless_turn
+
+async def open_turn(receipts, opening, **options):
+    await original(receipts, opening, **options)
+    if opening.get('headless_repair_saved_reads'):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+print_cmd._open_headless_turn = open_turn
+main()
+"""
+        run(*args, cut=cut, expected=-signal.SIGKILL)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [child] = [row for row in journal.streams(str(workspace), "coding")
+                   if row["id"] not in {initial["turn_id"], failed["turn_id"]}]
+        resume = ("--resume-turn", child["id"], "--output-format", "json")
+        rules.write_text("Operator updated the expected label.\n")
+        changed, _ = run(*resume, expected=1)
+        assert changed["state"] == "repair_source_changed" and len(script.requests) == 5
+        rules.write_text(rules_text)
+        profile.write_text(profile_text + "\n[wairu.plugins.shell]\nmax_read_size=8\n")
+        restricted, _ = run(*resume, expected=1)
+        assert restricted["state"] in {"repair_source_changed", "contract_changed"}
+        assert len(script.requests) == 5
+        profile.write_text(profile_text)
+        repaired, _ = run(*resume)
+        assert repaired["required_check"]["status"] == "passed" and len(script.requests) == 8
+        assert report.read_text() == 'LABEL = "READY"\n'
+
+
 @pytest.mark.parametrize("reader_granted", [True, False], ids=["granted", "withheld"])
 def test_python_repair_reuses_the_exact_failed_declaration(tmp_path, reader_granted):
     from benchmarks import replacement as fixture

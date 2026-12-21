@@ -1279,6 +1279,14 @@ class CodingReceipts(JournalWriter):
                         or not valid_caller_revisions(body["headless_repair_python_sources"])
                         or not PYTHON_REPAIR_READERS <= set(body["headless_tool_scope"])):
                     raise ValueError("Python repair sources require a failed verifier and an admitted numbered reader")
+            if "headless_repair_saved_reads" in body:
+                from wairu.sessions.repair_saved_reads import valid_repair_read_pins
+
+                pins = body["headless_repair_saved_reads"]
+                if ("headless_repair_source" not in body or not valid_repair_read_pins(pins)
+                        or not {row["tool"] for row in pins} <= set(body["headless_tool_scope"])
+                        or any(row["turn_id"] == self.id for row in pins)):
+                    raise ValueError("Saved repair reads require admitted readers and recorded ancestor receipts")
             if "repair_revisioned_reads" in body and (
                 body["repair_revisioned_reads"] is not True or "headless_repair_source" not in body
                 or "headless_repair_focus" in body or "read_file" not in body["headless_tool_scope"]

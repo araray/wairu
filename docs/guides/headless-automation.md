@@ -101,6 +101,12 @@ also allow it. Set `--python-source-bytes 0` on `turn repair` to omit
 the excerpts. `[wairu.protocol].repair_python_source_bytes` sets the
 default and `repair_python_source_radius` sets the fallback window.
 
+Repairs can also carry forward approved file reads from earlier attempts
+when the current files match the saved revisions. Inspect them with
+`turn repair TURN --plan`. Set `--saved-read-bytes 0` to omit them for
+one repair, or set `[wairu.protocol].repair_saved_read_bytes` and
+`repair_saved_read_turns` in the profile.
+
 For unattended repair, use the failed turn ID with a fixed attempt limit.
 The default is one repair. `[wairu.protocol].repair_attempts` can set a
 different default for a new series.

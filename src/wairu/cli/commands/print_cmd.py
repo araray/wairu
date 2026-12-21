@@ -973,8 +973,13 @@ def print_command(
             from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
             guidance = (workspace_instructions or {}).get("text")
-            required = f"{guidance}\n\n{resolved_prompt}" if guidance else resolved_prompt
-            if len(required.encode()) > MAX_GUIDANCE_BYTES:
+            available = MAX_GUIDANCE_BYTES - (len(guidance.encode()) + 2 if guidance else 0)
+            if len(resolved_prompt.encode()) > available and (repair_plan or {}).get("headless_repair_saved_reads"):
+                from wairu.sessions.headless_repair import omit_saved_repair_reads
+
+                repair_plan = omit_saved_repair_reads(repair_plan)
+                resolved_prompt = repair_plan["prompt"]
+            if len(resolved_prompt.encode()) > available:
                 raise ValueError("The task and opening project guidance exceed the native request guidance limit")
         headless_context = None
         headless_compaction = None
@@ -1369,6 +1374,9 @@ def print_command(
                 repair_python_sources = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "headless_repair_python_sources",
                 )
+                repair_saved_reads = (repair_plan if repair_plan is not None else receipts.opened).get(
+                    "headless_repair_saved_reads",
+                )
                 repair_additional_edits = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "headless_repair_additional_edits",
                 )
@@ -1403,6 +1411,7 @@ def print_command(
                     **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                     **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
                     **({"headless_repair_python_sources": repair_python_sources} if repair_python_sources else {}),
+                    **({"headless_repair_saved_reads": repair_saved_reads} if repair_saved_reads else {}),
                     **({"headless_repair_additional_edits": repair_additional_edits} if repair_additional_edits else {}),
                     **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                     **revisioned_reads,
@@ -1567,6 +1576,7 @@ def print_command(
                         **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                         **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
                         **({"headless_repair_python_sources": repair_python_sources} if repair_python_sources else {}),
+                        **({"headless_repair_saved_reads": repair_saved_reads} if repair_saved_reads else {}),
                         **({"headless_repair_additional_edits": repair_additional_edits} if repair_additional_edits else {}),
                         **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                         **revisioned_reads,
@@ -1848,7 +1858,7 @@ async def _finish_headless_pause(receipts, recorder, stream, output_format):
     return EXIT_HEADLESS_PAUSED
 
 
-async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any], *, files=None) -> None:
+async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any], *, files=None, read_policies=None) -> None:
     from wairu.sessions.turn_steering import install_steering_inbox
 
     if "required_check" in opening:
@@ -1885,7 +1895,7 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any],
         from wairu.sessions.headless_repair import require_repair_source_in
 
         def validate_repair_source(db):
-            require_repair_source_in(db, receipts, opening, files=files)
+            require_repair_source_in(db, receipts, opening, files=files, read_policies=read_policies)
             if opening.get("headless_steering"):
                 install_steering_inbox(db, headless=True)
 
@@ -2189,6 +2199,14 @@ async def _run_headless(
             )
             if opening_to_record is not None:
                 opening_to_record["private_council_scope"] = council_source.recorded_scope()
+        pending_opening = opening_to_record or (receipts.opened if receipts and not receipts.steps else {})
+        saved_reads = (pending_opening or {}).get("headless_repair_saved_reads")
+        open_options = {}
+        if saved_reads:
+            from wairu.sessions.repair_saved_reads import repair_read_scope, repair_reader_policies, saved_repair_reads_current
+
+            read_policies = repair_reader_policies(plugin_config, persona_tool_allow, hooks)
+            open_options["read_policies"] = read_policies
         if opening_to_record is not None:
             if input_limit := opening_to_record.get("pool_input_limit"):
                 opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore, input_limit=input_limit)
@@ -2200,9 +2218,8 @@ async def _run_headless(
 
                 readers = CALLER_READERS if caller_revisions else COMPILER_REPAIR_READERS
                 files = effective_caller_files((plugin_config or {}).get("files"), persona_tool_allow, hooks, readers)
-                await _open_headless_turn(receipts, opening_to_record, files=files)
-            else:
-                await _open_headless_turn(receipts, opening_to_record)
+                open_options["files"] = files
+            await _open_headless_turn(receipts, opening_to_record, **open_options)
         if (receipts and not receipts.steps
                 and (python_sources := receipts.opened.get("headless_repair_python_sources"))):
             from wairu.sessions.repair_callers import caller_sources_current, effective_caller_files, repair_reads_admitted
@@ -2216,6 +2233,13 @@ async def _run_headless(
                                                    files.get("allowed_dirs", ()))):
                 raise UnsettledTurn("repair_source_changed", "The Python repair source or its read scope changed. "
                                    "Preview a new repair from the failed verifier.")
+        if saved_reads:
+            opening = receipts.opened
+            scope = repair_read_scope(opening["headless_tool_scope"], opening.get("headless_repair_focus"))
+            if not await asyncio.to_thread(saved_repair_reads_current, receipts.workspace, saved_reads,
+                                           scope, opening, read_policies):
+                raise UnsettledTurn("repair_source_changed", "A saved repair read or its scope changed. "
+                                    "Preview a new repair from the failed verifier.")
         if receipts and recorder and receipts.opened:
             from wairu.sessions.trace_catalog import index_capture
 
