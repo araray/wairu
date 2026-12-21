@@ -130,6 +130,7 @@ class Screen:
 
 # Stable AVUI identifiers. The same body, focus and command handlers serve every theme.
 SCREENS = {
+    "command-browser": Screen("Command browser", SEARCH),
     "home": Screen("Welcome", START),
     "chat": Screen("Conversation", CHAT),
     "side-conversation": Screen("Side conversation", CHAT),
