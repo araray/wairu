@@ -58,21 +58,42 @@ def test_textual_available_reports_false_when_absent():
         assert _textual_available() is False
 
 
-def test_import_wairu_cli_works_without_textual():
+@contextlib.contextmanager
+def _fresh_cli_without_textual():
+    """Isolate the CLI package and restore both the import cache and its parent."""
+    import wairu
+
+    def take_cli_modules():
+        return {name: sys.modules.pop(name) for name in tuple(sys.modules)
+                if name == "wairu.cli" or name.startswith("wairu.cli.")}
+
     with _textual_absent():
-        # Force a fresh import of the CLI surface while textual is blocked;
-        # if anything imported textual eagerly this would raise.
-        for name in ("wairu.cli.main", "wairu.cli.commands.run", "wairu.cli"):
-            sys.modules.pop(name, None)
-        main_mod = importlib.import_module("wairu.cli.main")
+        saved = take_cli_modules()
+        parent = vars(wairu).pop("cli", None)
+        try:
+            yield importlib.import_module("wairu.cli.main")
+        finally:
+            take_cli_modules()
+            sys.modules.update(saved)
+            if parent is None:
+                vars(wairu).pop("cli", None)
+            else:
+                wairu.cli = parent
+
+
+def test_import_wairu_cli_works_without_textual():
+    from wairu.cli.commands import run
+    import wairu
+
+    with _fresh_cli_without_textual() as main_mod:
         assert hasattr(main_mod, "app")
         assert "textual" not in sys.modules
 
+    assert wairu.cli.commands.run is run is importlib.import_module("wairu.cli.commands.run")
+
 
 def test_run_help_works_without_textual():
-    with _textual_absent():
-        sys.modules.pop("wairu.cli.main", None)
-        main_mod = importlib.import_module("wairu.cli.main")
+    with _fresh_cli_without_textual() as main_mod:
         result = CliRunner().invoke(main_mod.app, ["run", "--help"])
         assert result.exit_code == 0
         assert "--tui" in Text.from_ansi(result.stdout).plain
@@ -91,6 +112,8 @@ async def test_tui_launch_degrades_to_repl_with_message(capsys):
         fake_session.run = AsyncMock()
         fake_session.cleanup = AsyncMock()
         fake_session.startup_route_notice = ""
+        fake_session.startup_credential_missing = False
+        fake_session.has_turn_to_resume = False
 
         # Replace the session class so no real llmcore/config work happens.
         original = run_mod.REPLSession

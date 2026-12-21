@@ -127,6 +127,18 @@ recovery. A one-shot command uses `--record-turn` instead.
 [Provider setup](docs/guides/providers-and-secrets.md) ·
 [Terminal guide](docs/guides/terminal.md)
 
+## Follow the team in Wairu NEXT
+
+[![Revoada showing a Swarm at work with one reviewer selected](docs/guides/next-views/roster.png)](docs/guides/next-views.md)
+
+Launch `wairu-next run --tui-backend avui`. Press Alt+V to switch among
+Minuano, Farol, Revoada and Cais. Follow individual workers with F2 during
+a Swarm, or use F5 to inspect a decision and prepare a follow-up poll.
+The [illustrated walkthrough](docs/guides/next-views.md) covers the example
+above, saved preferences, motion and the review before a vote.
+Open the [offline gallery](docs/guides/next-views/gallery/index.html)
+from a checkout to compare 16 screens in all four views.
+
 ## What if the question has no test suite?
 
 A public library can add six opening hours a week. Should it open on

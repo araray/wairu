@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Wairu NEXT · Terminal proofs</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --accent: #eaff70;
+        --ink: #eef3fe;
+        --quiet: #a5afc1;
+        --bg: #0b0e16;
+        --line: #31394c;
+        font:
+          15px/1.48 "JetBrains Mono",
+          Consolas,
+          monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+      }
+      header,
+      main,
+      footer {
+        max-width: 1540px;
+        margin: auto;
+        padding: 0 30px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin: 22px auto 20px;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      .logo {
+        display: flex;
+        align-items: center;
+        gap: 13px;
+        font:
+          bold 23px/1 "JetBrains Mono",
+          monospace;
+        letter-spacing: -0.06em;
+      }
+      .mark {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+      }
+      .mark i {
+        background: var(--accent);
+        width: 7px;
+        height: 24px;
+      }
+      .mark i:nth-child(2) {
+        height: 12px;
+      }
+      .mark i:nth-child(3) {
+        height: 18px;
+      }
+      .mark i:nth-child(4) {
+        height: 9px;
+      }
+      b {
+        color: var(--accent);
+      }
+      .tag {
+        font:
+          500 12px/1.25 "JetBrains Mono",
+          monospace;
+        color: var(--quiet);
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+      }
+      .themes {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      button,
+      a,
+      select {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+      }
+      button,
+      select {
+        background: transparent;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        padding: 8px 13px;
+        font-size: 13px;
+        text-align: left;
+      }
+      button:hover,
+      a:hover {
+        color: var(--accent);
+        border-color: currentColor;
+      }
+      button:focus-visible,
+      a:focus-visible {
+        outline: 2px solid #fff;
+        outline-offset: 2px;
+      }
+      .themes button i {
+        background: var(--spot);
+        width: 10px;
+        height: 10px;
+        display: inline-block;
+      }
+      .themes [aria-pressed="true"] {
+        background: #202535;
+        color: var(--spot);
+        border-color: var(--spot);
+      }
+      main {
+        display: grid;
+        grid-template-columns: 234px minmax(0, 1fr);
+        gap: 22px;
+      }
+      nav {
+        border-top: 1px solid var(--line);
+        padding-top: 10px;
+      }
+      nav button {
+        width: 100%;
+        border-color: transparent;
+        padding: 6px 9px;
+        gap: 12px;
+      }
+      nav span {
+        color: var(--quiet);
+        font-size: 11px;
+      }
+      nav .tag {
+        display: block;
+        padding: 12px 10px 6px;
+      }
+      nav button[aria-pressed="true"] {
+        background: var(--accent);
+        color: #131928;
+        font-weight: 750;
+      }
+      nav button[aria-pressed="true"] span {
+        color: #323543;
+      }
+      section {
+        min-width: 0;
+      }
+      .bar,
+      .tools,
+      footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .bar {
+        border-top: 1px solid var(--line);
+        padding: 12px 0;
+      }
+      .tools {
+        gap: 8px;
+      }
+      .tools button {
+        padding: 4px 9px;
+      }
+      a {
+        color: var(--quiet);
+        font-size: 12px;
+        text-decoration: underline;
+        text-underline-offset: 4px;
+      }
+      #photo {
+        width: 100%;
+        height: auto;
+        display: block;
+        object-fit: contain;
+        max-height: calc(100vh - 250px);
+        min-height: 150px;
+        background: #070911;
+        outline: 1px solid var(--line);
+        border-radius: 4px;
+      }
+      #full {
+        display: block;
+      }
+      #caption {
+        margin: 12px 0 0;
+        display: grid;
+        gap: 7px;
+      }
+      h1 {
+        font:
+          650 20px/1.2 "JetBrains Mono",
+          monospace;
+        letter-spacing: -0.04em;
+        margin: 0;
+      }
+      p {
+        font:
+          16px/1.43 system-ui,
+          sans-serif;
+        color: #c5cde0;
+        margin: 0;
+        max-width: 92ch;
+      }
+      footer {
+        margin: 23px auto;
+        padding-top: 14px;
+        border-top: 1px solid var(--line);
+        color: var(--quiet);
+        font-size: 12px;
+      }
+      kbd {
+        color: var(--ink);
+        background: #232a3c;
+        padding: 2px 6px;
+        border-radius: 3px;
+      }
+      @media (max-height: 825px) and (min-width: 920px) {
+        nav button {
+          padding: 4px 7px;
+        }
+        nav .tag {
+          padding: 6px 8px 3px;
+        }
+        header {
+          margin: 12px auto 10px;
+        }
+      }
+      @media (max-width: 919px) {
+        header,
+        main,
+        footer {
+          padding-left: 14px;
+          padding-right: 14px;
+        }
+        main {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 6px;
+        }
+        nav {
+          display: flex;
+          gap: 4px;
+          overflow: auto;
+          padding: 8px 0;
+        }
+        nav button {
+          flex: none;
+          width: auto;
+          white-space: nowrap;
+        }
+        nav .tag {
+          display: none;
+        }
+        .themes {
+          gap: 5px;
+        }
+        .themes button {
+          padding: 6px 8px;
+          gap: 4px;
+          font-size: 12px;
+        }
+        #photo {
+          min-height: 0;
+          max-height: none;
+        }
+        .bar {
+          gap: 5px;
+        }
+        .tools button {
+          padding: 3px 8px;
+        }
+        .tag {
+          font-size: 10px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="logo">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>WAIRU <b>NEXT</b>
+        <span class="tag">Terminal proofs</span>
+      </div>
+      <div class="themes" role="group" aria-label="Theme"></div>
+    </header>
+    <main>
+      <nav aria-label="Screens"></nav>
+      <section>
+        <div class="bar">
+          <span class="tag" id="info"></span>
+          <div class="tools">
+            <a id="link">Open full size</a><button id="prev" aria-label="Previous screen">↑</button
+            ><button id="next" aria-label="Next screen">↓</button>
+          </div>
+        </div>
+        <a id="full"><img id="photo" width="1200" height="720" alt="" /></a>
+        <div id="caption" aria-live="polite">
+          <h1></h1>
+          <p></p>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <div><kbd>←</kbd> <kbd>→</kbd> Theme &nbsp; <kbd>↑</kbd> <kbd>↓</kbd> Screen</div>
+      <div>AVUI terminal captures · Sample journal and scripted workers · 21 Dec 2026</div>
+    </footer>
+    <script>
+      const themes = ["minuano", "farol", "revoada", "cais"],
+        colors = ["#ffac68", "#ff9782", "#eaff70", "#76f9fe"];
+      const scenes = [
+        [
+          "home",
+          "Welcome",
+          "Open a new session. The shortcuts occupy empty transcript space until the first message arrives.",
+          "Session",
+        ],
+        [
+          "conversation",
+          "Conversation",
+          "Compare the two midnight examples. Speaker color, timestamps and the unsent question remain legible across the four layouts.",
+        ],
+        [
+          "approval",
+          "Review a change",
+          "The owner still has to decide. Opening this review or switching views leaves the approval unanswered.",
+        ],
+        [
+          "compact",
+          "80-column review",
+          "The same request at 80 × 24. The illustration gives way to the path, evidence and available answers.",
+        ],
+        [
+          "swarm",
+          "Assignments",
+          "Each assignment has an individual scope. Read the selected worker’s access and expected output before launch.",
+          "Swarm",
+        ],
+        [
+          "roster",
+          "Live progress",
+          "Trace member 2 from the progress grid to the selected graph node. Revoada also highlights its bird. The waiting member has a distinct phase.",
+        ],
+        [
+          "progress",
+          "Twelve members",
+          "Alt+P expands the board. All twelve current assignments count. The nested historical node beneath worker 1 is excluded.",
+        ],
+        [
+          "disconnected",
+          "Lost refresh",
+          "The board withdraws live counts when the journal cannot be refreshed. The retained graph is the last observation.",
+        ],
+        [
+          "council",
+          "Decision history",
+          "F5 opens saved decisions. Enter a memo and select its follow-up row to reach polls, workgroups and requests.",
+          "Council",
+        ],
+        [
+          "polls",
+          "Named polls",
+          "Read the original seal, child ID and independent voters. Enter opens that child’s decision. B opens its ballots.",
+        ],
+        [
+          "tally",
+          "Sealed ballots",
+          "B opens the selected child’s recorded votes. Read the outcome and objections below the bars.",
+        ],
+        [
+          "groups",
+          "Workgroups",
+          "This roster was appointed for a later vote. Review the recorded revision and origins of its members.",
+        ],
+        [
+          "requests",
+          "Evidence requests",
+          "An empty request list is a valid journal response. An unavailable journal has a separate failure state.",
+        ],
+        [
+          "records",
+          "Parent records",
+          "Inspect receipts, sealed ballots, audits and usage on the original Council.",
+        ],
+        [
+          "form",
+          "Compose a poll",
+          "Tab between the inputs and use F2 to toggle reuse of previously scoped grants. Enter previews the plan.",
+        ],
+        [
+          "preview",
+          "Review before launch",
+          "Verify the voter routes and source counts. S stages the reviewed command. Submitting it from chat can incur charges.",
+        ],
+      ];
+      const $ = (s) => document.querySelector(s),
+        hash = location.hash.slice(1).split("/");
+      let t = themes.indexOf(hash[0]),
+        s = scenes.findIndex((row) => row[0] === hash[1]);
+      if (t < 0) t = 2;
+      if (s < 0) s = 5;
+      themes.forEach((name, i) => {
+        const b = document.createElement("button");
+        b.style.setProperty("--spot", colors[i]);
+        b.innerHTML = "<i></i>" + name[0].toUpperCase() + name.slice(1);
+        b.onclick = () => {
+          t = i;
+          paint();
+        };
+        $(".themes").append(b);
+      });
+      scenes.forEach((row, i) => {
+        if (row[3]) {
+          const title = document.createElement("span");
+          title.className = "tag";
+          title.textContent = row[3];
+          $("nav").append(title);
+        }
+        const b = document.createElement("button");
+        b.innerHTML = "<span>" + String(i + 1).padStart(2, "0") + "</span>" + row[1];
+        b.onclick = () => {
+          s = i;
+          paint();
+        };
+        $("nav").append(b);
+      });
+      function paint() {
+        t = (t + themes.length) % themes.length;
+        s = (s + scenes.length) % scenes.length;
+        const row = scenes[s],
+          file = themes[t] + "-" + row[0] + ".png";
+        document.documentElement.style.setProperty("--accent", colors[t]);
+        let mark = (sel, k) =>
+          document
+            .querySelectorAll(sel)
+            .forEach((b, i) => b.setAttribute("aria-pressed", String(i === k)));
+        mark("nav button", s);
+        mark(".themes button", t);
+        $("#photo").src = file;
+        $("#photo").alt = themes[t] + " · " + row[1];
+        $("#link").href = $("#full").href = file;
+        $("#info").textContent =
+          themes[t] +
+          "   /   " +
+          (row[0] === "compact" ? "80 × 24" : "120 × 36") +
+          "   /   " +
+          (s + 1) +
+          " of " +
+          scenes.length;
+        $("h1").textContent = row[1];
+        $("p").textContent = row[2];
+        history.replaceState(null, "", "#" + themes[t] + "/" + row[0]);
+        if (innerWidth < 920)
+          $("nav button[aria-pressed=true]").scrollIntoView({
+            block: "nearest",
+            inline: "nearest",
+          });
+      }
+      $("#prev").onclick = () => {
+        s--;
+        paint();
+      };
+      $("#next").onclick = () => {
+        s++;
+        paint();
+      };
+      window.onkeydown = (e) => {
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
+        switch (e.key) {
+          case "ArrowLeft":
+            t--;
+            break;
+          case "ArrowRight":
+            t++;
+            break;
+          case "ArrowDown":
+            s++;
+            break;
+          case "ArrowUp":
+            s--;
+            break;
+          default:
+            return;
+        }
+        e.preventDefault();
+        paint();
+      };
+      paint();
+    </script>
+  </body>
+</html>

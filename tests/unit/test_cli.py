@@ -191,6 +191,7 @@ class TestRunCommand:
         assert result.exit_code == 0, result.output
         run.assert_awaited_once()
         options = run.await_args.kwargs
+        assert options["next_profile"] is True
         assert options["engine"] == engine and options.get("record_turns", False) is recorded
         assert not options.get("launch_avui") and not options.get("launch_textual")
         if "--provider" in flags:
@@ -237,6 +238,7 @@ class TestRunCommand:
 
         assert result.exit_code == 0, result.output
         run.assert_awaited_once()
+        assert not run.await_args.kwargs.get("next_profile")
         assert run.await_args.kwargs.get("record_turns", False) is recorded
         if "--budget" in flags:
             assert run.await_args.kwargs["budget"] == "workspace"
