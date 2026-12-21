@@ -6,10 +6,13 @@ import hashlib
 import os
 import stat
 
+from wairu.plugins.patch_files import PATCH_FILES
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_edit_evidence import _affected_images
 from wairu.sessions.swarm_revision_context import _REVISION, _read_pages, _relative_path
-from wairu.sessions.swarm_worktrees import WORKTREE_SEARCHES
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
+from wairu.sessions.tool_outcomes import EDIT_ANCHOR_MISMATCH
 
 DIRECTIVE = (
     "All proposed numbered reads match saved pages at the current file revisions. "
@@ -61,8 +64,36 @@ def _request_key(checkout, arguments, equivalent):
     return contract_digest({"path": path, **coordinates})
 
 
+def _settled_edit_targets(receipts, ordinal, call):
+    """Return known changed paths, or None when the effect scope is uncertain."""
+    tool = call["name"]
+    if tool not in WORKTREE_EDITS and tool != PATCH_FILES:
+        return None
+    key = receipts.call_key(ordinal, call["id"])
+    saved = receipts.results.get(key, {})
+    result = saved.get("result", {})
+    if saved.get("pending") is not None or result.get("tool_name") != tool:
+        return None
+    effect = receipts.effects.get(key)
+    if (key not in receipts.effects and result.get("error_code") == EDIT_ANCHOR_MISMATCH and saved.get("executed") is False
+            and result.get("success") is False and key not in receipts.approvals and key not in receipts.requests):
+        return set()
+    payload = result.get("result")
+    if (saved.get("executed") is not True or result.get("success") is not True or not isinstance(payload, dict)
+            or payload.get("error") or (tool == PATCH_FILES and payload.get("status") != "applied")):
+        return None
+    images = list(_affected_images(tool, (effect or {}).get("proof") or {}, payload))
+    checkout = receipts.worker.checkout
+    if not images or any(not observed or not checkout.owns(checkout.root / image["path"])
+                         for image, observed in images):
+        return None
+    return {_relative_path(checkout, image["path"]) for image, _ in images}
+
+
 def _saved_pages(receipts, step, equivalent):
     pages = {}
+    checkout = receipts.worker.checkout
+    retain = (receipts.worker.engine or {}).get("retain_numbered_reads_after_edit")
     for ordinal, model in receipts.steps.items():
         if ordinal >= step:
             break
@@ -71,12 +102,19 @@ def _saved_pages(receipts, step, equivalent):
             if tool in WORKTREE_SEARCHES:
                 continue
             if tool not in READERS:
-                pages.clear()
+                targets = _settled_edit_targets(receipts, ordinal, call) if retain else None
+                if targets is None:
+                    pages.clear()
+                elif targets:
+                    pages = {key: saved for key, saved in pages.items()
+                             if _relative_path(checkout, saved[1]["path"]) not in targets}
                 continue
             result_key = receipts.call_key(ordinal, call["id"])
             settled = receipts.results.get(result_key, {})
             result = settled.get("result", {})
             payload = result.get("result")
+            if retain and settled.get("darwin_reused_read") and result.get("success") is True:
+                continue
             if (settled.get("executed") is not True or result.get("success") is not True
                     or not isinstance(payload, dict)):
                 pages.clear()
@@ -85,13 +123,13 @@ def _saved_pages(receipts, step, equivalent):
             if len(requests) != len(observed):
                 continue
             for index, (request, page) in enumerate(zip(requests, observed, strict=True)):
-                selector = _request_key(receipts.worker.checkout, request, equivalent)
+                selector = _request_key(checkout, request, equivalent)
                 if selector is None:
                     continue
                 key = tool, selector
                 revision = page.get("revision")
                 if (page.get("error") or not isinstance(revision, str) or not _REVISION.fullmatch(revision)
-                        or not _relative_path(receipts.worker.checkout, page.get("path"))):
+                        or not _relative_path(checkout, page.get("path"))):
                     pages.pop(key, None)
                 else:
                     pages[key] = ((receipts.result_sequences[result_key], index), page)

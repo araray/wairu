@@ -187,6 +187,7 @@ def read_darwin_binding(binding):
         "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "focus_draft_repair_paths",
         "reuse_numbered_read_probe_bytes",
+        "retain_numbered_reads_after_edit",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
         "anchor_repair_feedback",
@@ -263,6 +264,10 @@ def read_darwin_binding(binding):
         or ("reuse_numbered_read_probe_bytes" in binding and (
             type(binding["reuse_numbered_read_probe_bytes"]) is not int
             or binding["reuse_numbered_read_probe_bytes"] < 1 or descriptor["native_calls_per_reply"] < 2
+        ))
+        or ("retain_numbered_reads_after_edit" in binding and (
+            binding["retain_numbered_reads_after_edit"] is not True
+            or not (binding.get("read_redirect") or binding.get("reuse_numbered_read_probe_bytes"))
         ))
         or ("phase_steering" in binding and binding["phase_steering"] is not True)
         or ("show_spend_availability" in binding and binding["show_spend_availability"] is not True)
@@ -583,6 +588,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     probe_bytes = config.get("redirect_read_probe_bytes", 0)
     excerpt_chars = config.get("redirect_read_excerpt_chars", 0)
     reuse_probe_bytes = config.get("reuse_numbered_read_probe_bytes", 0)
+    retain_numbered_reads = config.get("retain_numbered_reads_after_edit", True)
+    if type(retain_numbered_reads) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.retain_numbered_reads_after_edit to true or false")
     if any(type(value) is not int or value < 0 for value in (probe_bytes, excerpt_chars, reuse_probe_bytes)):
         raise ValueError("Set the Darwin read reuse and redirect budgets to nonnegative integers")
     if reuse_probe_bytes:
@@ -688,6 +696,8 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
         **({"focus_draft_repair_paths": True} if focus_draft_paths and draft_repair_turns else {}),
         **({"reuse_numbered_read_probe_bytes": reuse_probe_bytes} if reuse_probe_bytes and batch_limit > 1 else {}),
+        **({"retain_numbered_reads_after_edit": True}
+           if retain_numbered_reads and (read_redirect or (reuse_probe_bytes and batch_limit > 1)) else {}),
         **({"complete_verified_draft": True} if complete_verified else {}),
         **({"finish_after_verified_draft": True} if finish_verified else {}),
         **reserve,

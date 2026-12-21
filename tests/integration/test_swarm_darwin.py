@@ -3523,6 +3523,87 @@ main()
         assert (checkout / "state.txt").read_bytes() == original.replace(b"pending", b"changed" if stale else b"done")
 
 
+
+def test_darwin_keeps_an_unmodified_sibling_read_after_a_patch(tmp_path):
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    for name in ("first.txt", "second.txt"):
+        (origin / name).write_text("state=pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    expected = byte_revision(b"state=pending\n")
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            if phase in (1, 3):
+                files = ("first.txt", "second.txt") if phase == 1 else ("second.txt", "first.txt")
+                return [(f"inspect-{phase}-{index}", "read_file_lines", {"path": name, "limit": 1})
+                        for index, name in enumerate(files)]
+            if phase == 2:
+                return "edit-first", "patch_files", {"files": [{
+                    "path": "first.txt", "expected_revision": expected,
+                    "edits": [{"old": "state=pending", "new": "state=done"}],
+                }]}
+            if phase == 4:
+                history = re.search(r'\{\s*"recent_iterations":', text)
+                assert history
+                observations, _ = json.JSONDecoder().raw_decode(text[history.start():])
+                calls = observations["recent_iterations"][-1]["tool_result"]["calls"]
+                assert [call["provider_call_id"] for call in calls] == ["inspect-3-0", "inspect-3-1"]
+                assert "1|state=pending" in calls[0]["content"] and "1|state=done" in calls[1]["content"]
+                assert "patch_file" in {tool["function"]["name"] for tool in wire["tools"]}
+                return "edit-second", "patch_file", {
+                    "path": "second.txt", "expected_revision": expected,
+                    "old_string": "state=pending", "new_string": "state=done",
+                }
+            assert phase == 5
+            return "Final Answer: Both assigned files are done. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        with Path(flags[1]).open("a") as profile:
+            profile.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+                          '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
+                          'max_tool_attempts=5\nreuse_numbered_read_probe_bytes=4096\n')
+
+        def command(*args):
+            code, expired, stdout, stderr = fixture.invoke(
+                Path(sys.executable).with_name("wairu"), [*flags[:2], *args], env, origin, 45,
+            )
+            assert not writer.failures, writer.failures
+            assert not expired and code == 0, (stdout + stderr).decode(errors="replace")
+            return json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main",
+                             "--owns", "first.txt", "--owns", "second.txt")["assignment"]
+        report = command("swarm", "run", "--task", "Read and update both assigned files.",
+                         "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}",
+                         "--member-engine", "1=darwin", "--require-edit-path", "1=first.txt",
+                         "--require-edit-path", "1=second.txt")
+        [worker] = report["members"]
+        assert worker["state"] == "completed" and len(writer.requests) == 5
+        assert worker["engine_policy"]["retain_numbered_reads_after_edit"] is True
+        timeline = command("swarm", "timeline", report["batch_id"])
+        results = [event for event in timeline["worker_events"] if event["kind"] == "tool.result"]
+        assert [(event["tool"], event["outcome"]) for event in results] == [
+            ("read_file_lines", "succeeded"), ("read_file_lines", "succeeded"), ("patch_files", "succeeded"),
+            ("read_file_lines", "reused"), ("read_file_lines", "succeeded"), ("patch_file", "succeeded"),
+        ]
+        assert results[3]["darwin_reused_read"] == [{"receipt": results[1]["sequence"], "range": 0}]
+        assert all((checkout / name).read_text() == "state=done\n" for name in ("first.txt", "second.txt"))
+        assert not fixture.git(origin, "status", "--porcelain")
+
+
 @pytest.mark.parametrize("boundary", [
     "after-first", "after-first-drift", "second-post-image", "all-results", "all-results-drift",
     "failed-read", "invalid-args", "reverted", "repair-cut", "repair-unknown",

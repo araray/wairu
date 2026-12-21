@@ -213,7 +213,7 @@ def test_mixed_read_reuse_checks_file_revision_and_never_reuses_partial_rows(tmp
     }
     first = {"name": "read_file_lines", "id": "first", "arguments": {"path": path.name, "limit": 3}}
     turn = SimpleNamespace(
-        worker=SimpleNamespace(checkout=checkout), steps={0: {"calls": [first]}},
+        worker=SimpleNamespace(checkout=checkout, engine={}), steps={0: {"calls": [first]}},
         results={(0, "first"): {"executed": True, "result": {"success": True, "file_page": True, "result": page}}},
         result_sequences={(0, "first"): 4}, call_key=lambda step, call: (step, call),
     )
@@ -237,3 +237,56 @@ def test_mixed_read_reuse_checks_file_revision_and_never_reuses_partial_rows(tmp
     path.write_bytes(b"one\nsix\nthree\n")
     assert not reused_pages_current(turn, repeated, pages, reader, 256)
     assert find_mixed_read_reuse(turn, 1, [repeated, remaining], readers, 256) == {}
+
+def test_numbered_reuse_after_an_edit_keeps_only_confirmed_unmodified_paths(tmp_path):
+    names = ("source.txt", "sibling.txt", "fresh.txt")
+    for name in names:
+        (tmp_path / name).write_text("original\n")
+    checkout = WorkerCheckout(SimpleNamespace(check_worker_checkout=lambda _: None), {
+        "path": str(tmp_path), "owned_paths": list(names),
+    })
+    revision = byte_revision(b"original\n")
+    read_calls = [{"name": "read_file_lines", "id": name, "arguments": {"path": name, "limit": 1}}
+                  for name in names]
+    edit = {"name": "patch_files", "id": "edit", "arguments": {"files": []}}
+    edit_key = 1, "edit"
+    image = {"path": str(tmp_path / names[0]), "before": revision, "after": byte_revision(b"edited\n")}
+    turn = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout, engine={"retain_numbered_reads_after_edit": True}),
+        steps={0: {"calls": read_calls[:2]}, 1: {"calls": [edit]}},
+        results={(0, name): {"executed": True, "result": {"success": True, "file_page": True, "result": {
+            "path": str(tmp_path / name), "revision": revision, "offset": 1, "limit": 1,
+            "total_lines": 1, "lines": ["1|original"], "truncated": False,
+        }}} for name in names[:2]},
+        result_sequences={(0, name): index for index, name in enumerate(names[:2], 4)},
+        call_key=lambda step, call: (step, call),
+        effects={edit_key: {"proof": {"patch_files": {"files": [image]}}}},
+        approvals={}, requests={},
+    )
+    result = {"tool_name": "patch_files", "success": True,
+              "result": {"status": "applied", "files": [{**image, "state": "after"}]}}
+    turn.results[edit_key] = {"executed": True, "pending": None, "result": result}
+    readers = {"read_file_lines": SimpleNamespace(max_read_size=256, allowed_dirs=[str(tmp_path)])}
+
+    # An earlier revision can reappear on disk. A published patch still retires its path's earlier receipt.
+    reusable = find_mixed_read_reuse(turn, 2, read_calls, readers, 256)
+    assert reusable == {"sibling.txt": [[5, 0]]}
+    [page] = reused_numbered_pages(turn, 2, read_calls[1], reusable["sibling.txt"])
+    assert page["revision"] == revision and page["lines"] == ["1|original"]
+
+    (tmp_path / names[1]).write_text("external change\n")
+    assert find_mixed_read_reuse(turn, 2, read_calls, readers, 256) == {}
+    (tmp_path / names[1]).write_text("original\n")
+    result["result"]["status"] = "stopped"
+    assert find_mixed_read_reuse(turn, 2, read_calls, readers, 256) == {}
+
+    turn.effects.clear()
+    turn.results[edit_key] = {"executed": False, "pending": None, "result": {
+        "tool_name": "patch_files", "success": False, "error_code": "edit_anchor_mismatch",
+    }}
+    assert find_mixed_read_reuse(turn, 2, read_calls, readers, 256) == {"source.txt": [[4, 0]], "sibling.txt": [[5, 0]]}
+    turn.approvals[edit_key] = {"approved": False}
+    assert find_mixed_read_reuse(turn, 2, read_calls, readers, 256) == {}
+    turn.approvals.clear()
+    turn.worker.engine.clear()
+    assert find_mixed_read_reuse(turn, 2, read_calls, readers, 256) == {}
