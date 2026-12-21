@@ -2762,6 +2762,165 @@ def test_worktree_file_admission_recovers_only_its_original_approved_write(tmp_p
             assert len(script.requests) == 2
 
 
+@pytest.mark.parametrize("boundary", ["single-stop-first", "group-stop-first", "group-install-first"])
+def test_managed_file_install_and_operator_stop_share_the_publication_boundary(tmp_path, boundary):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.patch_undo import PatchUndo
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    filenames = ("first.txt", "second.txt")
+    for name in filenames:
+        (origin / name).write_text("original\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
+    revision = byte_revision(b"original\n")
+    install_first = boundary == "group-install-first"
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert len(self.requests) == 1
+            if boundary.startswith("single"):
+                return "write", "patch_file", {"path": filenames[0], "expected_revision": revision,
+                                               "old_string": "original", "new_string": "edited"}
+            return "write", "patch_files", {"files": [
+                {"path": name, "expected_revision": revision, "edits": [{"old": "original", "new": "edited"}]}
+                for name in filenames
+            ]}
+
+    writer_gate = """
+import os
+import time
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.plugins import patch_files
+
+gates = Path(os.environ['WAIRU_TEST_INSTALL_GATES'])
+install_first = os.environ['WAIRU_TEST_INSTALL_ORDER'] == 'group-install-first'
+
+def wait_for(name):
+    until = time.monotonic() + 45
+    while not (gates / name).exists():
+        if time.monotonic() >= until:
+            raise AssertionError(name)
+        time.sleep(0.01)
+
+original_publish = patch_files._Target.publish
+original_replace = patch_files.os.replace
+
+def replace_file(source, dest, *args, **kwargs):
+    if Path(source).name.startswith('.wairu-patch-') and Path(dest).name == 'first.txt':
+        (gates / 'writer-ready').touch()
+        wait_for('release-install')
+    return original_replace(source, dest, *args, **kwargs)
+
+def publish(self, staged, *, create):
+    if self.path.name != 'first.txt':
+        return original_publish(self, staged, create=create)
+    if not install_first:
+        (gates / 'writer-ready').touch()
+        wait_for('release-install')
+    original_publish(self, staged, create=create)
+    if install_first:
+        (gates / 'file-published').touch()
+        wait_for('release-writer')
+        os._exit(74)
+
+patch_files._Target.publish = publish
+if install_first:
+    patch_files.os.replace = replace_file
+main()
+"""
+    stop_gate = """
+import os
+from contextlib import contextmanager
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions import swarm_control
+
+original = swarm_control._stop_transaction
+@contextmanager
+def observe_stop(journal):
+    Path(os.environ['WAIRU_TEST_INSTALL_GATES'], 'stop-ready').touch()
+    with original(journal) as admitted:
+        yield admitted
+
+swarm_control._stop_transaction = observe_stop
+main()
+"""
+    script = Writer()
+    cli = Path(sys.executable).with_name("wairu")
+    with fixture.serve(script) as endpoint, ThreadPoolExecutor(max_workers=2) as pool:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        env.update(WAIRU_TEST_INSTALL_GATES=str(tmp_path), WAIRU_TEST_INSTALL_ORDER=boundary)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+
+        def run(*args):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 55)
+            assert code == 0 and not expired, (output, error)
+            return json.loads(output)
+
+        def wait_for(name):
+            deadline = time.monotonic() + 40
+            while not (tmp_path / name).exists() and time.monotonic() < deadline:
+                time.sleep(0.025)
+            assert (tmp_path / name).exists(), name
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main",
+                         "--owns", filenames[0], "--owns", filenames[1])["assignment"]
+        writer = pool.submit(fixture.invoke, sys.executable, [
+            "-B", "-c", writer_gate, *flags[:2], "swarm", "run", "--task", "Edit the assigned source.",
+            "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}",
+        ], env, origin, 85)
+        try:
+            wait_for("writer-ready")
+            [batch] = run("swarm", "list")
+            stopping = pool.submit(fixture.invoke, sys.executable, [
+                "-B", "-c", stop_gate, *flags[:2], "swarm", "stop", batch["id"], "--generation", "1", "--member", "1",
+            ], env, origin, 55)
+            wait_for("stop-ready")
+            if install_first:
+                with sqlite3.connect(journal.path, timeout=0) as db:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        db.execute("BEGIN IMMEDIATE")
+                assert not stopping.done()
+                assert all((checkout / name).read_text() == "original\n" for name in filenames)
+                (tmp_path / "release-install").touch()
+                wait_for("file-published")
+            stopped, expired, output, error = stopping.result(timeout=55)
+            assert (stopped, expired) == (0, False), (output, error)
+        finally:
+            (tmp_path / "release-install").touch()
+            (tmp_path / "release-writer").touch()
+        code, expired, output, error = writer.result(timeout=85)
+        assert not expired and not script.failures and len(script.requests) == 1, (output, error, script.failures)
+        assert all((origin / name).read_text() == "original\n" for name in filenames)
+        assert (checkout / filenames[1]).read_text() == "original\n"
+        if install_first:
+            assert code == 74 and (checkout / filenames[0]).read_text() == "edited\n"
+            [stream] = journal.streams(str(origin), "swarm-turn")
+            events = list(journal.replay(str(origin), "swarm-turn", stream["id"]))
+            [effect] = [event["body"]["proof"]["patch_files"] for event in events if event["kind"] == "effect.started"]
+            assert not any(event["kind"] == "tool.result" for event in events)
+            observed = PatchUndo(journal, checkout).observe(effect, lambda path, **_: Path(path), cleanup_stages=False)
+            assert {Path(row["path"]).name: row["state"] for row in observed} == {
+                filenames[0]: "after", filenames[1]: "before",
+            }
+        else:
+            assert (checkout / filenames[0]).read_text() == "original\n"
+            [member] = run("swarm", "status", batch["id"])["members"]
+            assert member["state"] in {"cancelled", "stop_unconfirmed"} and member["stop_requested_at"] > 0
+
+
 @pytest.mark.parametrize(("finish", "cutoffs"), [("length", 1), ("length", 2), ("content_filter", 1)])
 def test_buffered_worker_redrafts_only_a_tool_group_cut_at_its_output_limit(tmp_path, monkeypatch, finish, cutoffs):
     import llmcore

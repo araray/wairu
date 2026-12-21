@@ -9,7 +9,7 @@ import os
 import re
 import stat
 from collections.abc import Set
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -44,6 +44,7 @@ _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
 _FILE_PUBLICATION = ContextVar("wairu_file_publication", default=None)
 _DIRECTORY_RETRY_GUARD = ContextVar("wairu_directory_retry_guard", default=None)
 _FILE_STAGE_GATE = ContextVar("wairu_file_stage_gate", default=None)
+_FILE_INSTALL_GUARD = ContextVar("wairu_file_install_guard", default=None)
 
 
 class PatchAnchorMismatch(ValueError):
@@ -118,9 +119,10 @@ class PreparedFile:
 
 
 class _Target:
-    def __init__(self, path: Path, parent: int | None):
+    def __init__(self, path: Path, parent: int | None, *, stop: Event | None = None):
         self.path = path
         self.parent = parent
+        self.stop = stop
 
     def name(self, name: str):
         return str(self.path.parent / name) if self.parent is None else name
@@ -200,7 +202,8 @@ class _Target:
         if edit.after is None:
             self.require_before(edit)
             args = {"dir_fd": self.parent} if self.parent is not None else {}
-            os.unlink(self.name(self.path.name), **args)
+            with _fenced_file_install(self.stop):
+                os.unlink(self.name(self.path.name), **args)
             self.sync_parent()
             return
         data, info = self.snapshot(staged)
@@ -215,10 +218,12 @@ class _Target:
         if create:
             stat_args = {"dir_fd": self.parent} if self.parent is not None else {}
             identity = os.stat(self.name(staged), follow_symlinks=False, **stat_args)
-            os.link(self.name(staged), self.name(self.path.name), follow_symlinks=False, **args)
+            with _fenced_file_install(self.stop):
+                os.link(self.name(staged), self.name(self.path.name), follow_symlinks=False, **args)
             self.remove_stage(staged, identity)
         else:
-            os.replace(self.name(staged), self.name(self.path.name), **args)
+            with _fenced_file_install(self.stop):
+                os.replace(self.name(staged), self.name(self.path.name), **args)
         self.sync_parent()
 
     def sync_parent(self):
@@ -385,6 +390,23 @@ def admit_file_stage(gate):
         _FILE_STAGE_GATE.reset(token)
 
 
+@contextmanager
+def guard_file_install(guard):
+    token = _FILE_INSTALL_GUARD.set(guard)
+    try:
+        yield
+    finally:
+        _FILE_INSTALL_GUARD.reset(token)
+
+
+@contextmanager
+def _fenced_file_install(stop):
+    guard = _FILE_INSTALL_GUARD.get()
+    with guard() if guard is not None else nullcontext():
+        _check_file_stop(stop)
+        yield
+
+
 def _check_file_stop(stop: Event | None):
     if stop is not None and stop.is_set():
         raise InterruptedError("Patch stopped")
@@ -450,7 +472,7 @@ async def write_revision_when_ready(path: Path, data: bytes, expected: str, *, c
 def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False, stop: Event | None = None) -> str:
     """Write a file, staging and rechecking revision-bound updates before publication."""
     if not expected:
-        if _FILE_STAGE_GATE.get() is not None or _FILE_PUBLICATION.get() is not None:
+        if any(scope.get() is not None for scope in (_FILE_STAGE_GATE, _FILE_PUBLICATION, _FILE_INSTALL_GUARD)):
             raise ValueError("The approved file write requires its original revision")
         with _patch_directories({_absolute_patch_path(path).parent}):
             _check_file_stop(stop)
@@ -464,9 +486,17 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
     create = expected == "absent"
     with _patch_directories({_absolute_patch_path(path).parent}), ExitStack() as cleanup:
         _check_file_stop(stop)
-        parents = _open_write_parents({path.parent}, cleanup, create=create and create_parents)
+        directories = {path.parent}
+        parents = _open_write_parents(
+            directories, cleanup, allow_missing=directories if create and create_parents else frozenset(),
+        )
+        missing_parent = not parents
+        if missing_parent:
+            _enter_file_stage(stop)
+            with _fenced_file_install(stop):
+                parents = _open_write_parents(directories, cleanup, create=True)
         revision = byte_revision(data)
-        target = _Target(path, parents[path.parent])
+        target = _Target(path, parents[path.parent], stop=stop)
         publication = _FILE_PUBLICATION.get()
         staged = _stage_name(publication.token if publication is not None else uuid4().hex, 0)
         with target.open_file() as (source, before):
@@ -475,7 +505,8 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
             mode = stat.S_IMODE(before.st_mode) if before is not None else None
             if before is not None:
                 target.require_writable(before)
-            _enter_file_stage(stop)
+            if not missing_parent:
+                _enter_file_stage(stop)
             staged_mode = stat.S_IMODE(target.stage_bytes(staged, data, mode, cleanup, source=source).st_mode)
             with target.open_file(staged) as (image, staged_info):
                 if _stream_revision(image) != revision or stat.S_IMODE(staged_info.st_mode) != staged_mode:
@@ -742,7 +773,7 @@ def _inspect_targets(manifest: list[dict], token: str | None, resolve, *, size_l
 
 
 def apply_prepared_files(
-    plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, on_staged=None, before_install=None,
+    plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, on_staged=None,
     record_removal=None, resume=False,
 ) -> dict:
     """Stage all images, then install individually with last-moment checks."""
@@ -773,18 +804,17 @@ def apply_prepared_files(
                         elif not edit.create_parents:
                             raise StalePatchTarget(f"Patch parent disappeared: {edit.path.parent}")
                     _enter_file_stage(stop)
-                    if before_install is not None:
-                        before_install()
                     for edit in plan:
                         if edit.path.parent in missing:
                             _check_file_stop(stop)
                             _path(resolve, str(edit.path))
-                    parents.update(_open_write_parents(missing, stack, create=True))
+                    with _fenced_file_install(stop):
+                        parents.update(_open_write_parents(missing, stack, create=True))
                 targets = []
                 for edit, path in zip(plan, paths, strict=True):
                     if stop.is_set():
                         raise InterruptedError("Patch stopped")
-                    target = _Target(path, parents[path.parent])
+                    target = _Target(path, parents[path.parent], stop=stop)
                     unchanged = resume and target.read() == (edit.after, edit.post_mode if edit.after is not None else None)
                     if not unchanged:
                         target.require_before(edit)
@@ -821,8 +851,6 @@ def apply_prepared_files(
                             if (data != post.after or stat.S_IMODE(info.st_mode) != post.post_mode
                                     or (post.staged_identity is not None and _publication_identity(info) != post.staged_identity)):
                                 raise ValueError(f"Move destination changed before removing {edit.path}: {edit.move_to}")
-                        if before_install is not None:
-                            before_install()
                         target.install(_stage_name(token, index), edit)
                         if installed is not None:
                             installed[index] = edit.staged_identity or True

@@ -100,6 +100,17 @@ def test_pinned_creation_does_not_overwrite_a_competing_file(tmp_path, monkeypat
     assert not list(target.parent.glob(".wairu-patch-*"))
 
 
+def test_single_file_creation_checks_admission_before_creating_parents(tmp_path):
+    path = tmp_path / "new" / "nested" / "document"
+
+    def refuse_stage():
+        raise InterruptedError("Owner stopped the file effect")
+
+    with patch_files.admit_file_stage(refuse_stage), pytest.raises(InterruptedError, match="Owner stopped"):
+        patch_files.write_revision(path, b"proposed", "absent", create_parents=True)
+    assert not (tmp_path / "new").exists()
+
+
 @pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="Requires directory descriptors")
 def test_pinned_write_flushes_new_directory_entries_and_each_publication(tmp_path, monkeypatch):
     path = tmp_path / "new" / "nested" / "document"

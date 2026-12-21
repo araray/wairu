@@ -77,8 +77,8 @@ from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, MCPToolUnavailable, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import (
-    PatchAnchorMismatch, PatchRevisionRequired, PatchSourceRevisions, guard_directory_retry, observe_file_publication,
-    observe_write_images,
+    PatchAnchorMismatch, PatchRevisionRequired, PatchSourceRevisions, guard_directory_retry, guard_file_install,
+    observe_file_publication, observe_write_images,
 )
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, StaleProposalRevision, ambiguous_replacement_error
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX, read_path_hint_scope
@@ -10662,6 +10662,10 @@ class ToolDispatcher:
             if file_effect is None and record_foreground_start is None and not (stage_page_read or pair_whole_file_read):
                 trace_effect_start()
             file_stage = file_effect.stage(trace_effect_start) if file_effect is not None else nullcontext()
+            install_guard = (
+                receipts.worker.fence_file_install
+                if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout else None
+            )
             logger.info("Executing tool %s", tool_def.name)
             activity_started_ns = time.perf_counter_ns()
             activity_arguments = execution_arguments if tool_source is None else call["arguments"]
@@ -10682,11 +10686,13 @@ class ToolDispatcher:
                 if tool_source is None and capture_edit is None else None
             )
             if batch is not None:
-                before_install = receipts.worker.check_patch_install if isinstance(receipts, RecordedWorkerTurn) else None
                 coding_turn = receipts.id if receipts.stream_category == "coding" else None
-                with guard_directory_retry(partial(_can_retry_patch_directory, receipts)), file_stage:
-                    payload = await batch.commit(plan, token, receipts.journal, before_install=before_install,
-                                                 coding_turn=coding_turn)
+                with (
+                    guard_directory_retry(partial(_can_retry_patch_directory, receipts)),
+                    file_stage,
+                    guard_file_install(install_guard),
+                ):
+                    payload = await batch.commit(plan, token, receipts.journal, coding_turn=coding_turn)
                 exec_result = {"success": True, "result": payload}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
@@ -10765,7 +10771,13 @@ class ToolDispatcher:
             elif tool_source is None and local_edit(tool_def):
                 retry_guard = partial(_can_retry_patch_directory, receipts) if receipts else None
                 images = observe_write_images(capture_edit) if capture_edit is not None else nullcontext()
-                with guard_directory_retry(retry_guard), images, file_stage, observe_file_publication(publication):
+                with (
+                    guard_directory_retry(retry_guard),
+                    images,
+                    file_stage,
+                    observe_file_publication(publication),
+                    guard_file_install(install_guard),
+                ):
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif self.reference_dirs and tool_source is None and (
                 _foreground_file_read(tool_def) or _is_builtin_range_reader(tool_def)

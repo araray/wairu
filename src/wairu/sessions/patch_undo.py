@@ -224,7 +224,7 @@ class PatchUndo:
         with self.journal.transaction(write=True) as db:
             db.execute("DELETE FROM patch_undo_groups WHERE token=? AND workspace=?", (token, self.workspace))
 
-    def apply(self, plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, before_install=None,
+    def apply(self, plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *,
               darwin_turn=None, coding_turn=None, resume=False) -> dict:
         with self.claim():
             recorded = False
@@ -249,7 +249,7 @@ class PatchUndo:
                     raise ValueError("The patch's removal receipt could not be saved") from exc
 
             payload = apply_prepared_files(
-                plan, token, resolve, stop, on_staged=record, before_install=before_install, record_removal=record_removal,
+                plan, token, resolve, stop, on_staged=record, record_removal=record_removal,
             )
             if recorded and payload["status"] == "stopped" and all(row["state"] == "before" for row in payload["files"]):
                 self.discard(token)

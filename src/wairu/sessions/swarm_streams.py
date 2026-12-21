@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -265,12 +265,17 @@ class RecordedWorker:
         if self.checkout:
             self.checkout.check_before_dispatch(self.workspace, self.parent, self.batch, self.member, self.origin)
 
-    def check_patch_install(self) -> None:
+    @contextmanager
+    def fence_file_install(self):
+        """Serialize the final local mutation with durable worker controls."""
         try:
-            with self.journal.transaction() as db:
+            with self.journal.transaction(write=True) as db:
                 self.require_current(db)
+                yield
         except StopBeforeDispatch as exc:
             raise InterruptedError("The worktree worker was stopped") from exc
+        except sqlite3.Error as exc:
+            raise OSError("Could not verify the worktree writer before installing the file") from exc
 
     def require_current(self, db, *, publishing_saved_reply=False) -> None:
         admission = _scope(db, self.workspace, self.parent, self.batch, require_steering=False)
