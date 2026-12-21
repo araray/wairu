@@ -153,3 +153,61 @@ def test_editable_research_probe_accepts_unicode_temp_paths(tmp_path, monkeypatc
     monkeypatch.setattr(tempfile, "tempdir", str(directory))
 
     assert _host_research()
+
+
+@pytest.mark.parametrize(("arguments", "branch"), [
+    ([], None),
+    (["--with-avui"], "main"),
+    (["--avui-branch", "topic/ui"], "topic/ui"),
+])
+def test_editable_installer_adds_only_the_requested_terminal(monkeypatch, tmp_path, arguments, branch):
+    from scripts import install_next
+
+    commands = []
+    checkouts = {}
+    probes = []
+    python = tmp_path / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    python.with_name("wairu-next.exe" if os.name == "nt" else "wairu-next").touch()
+
+    def clone(git, name, revision, path, **kwargs):
+        checkouts[name] = revision
+        path.mkdir()
+        (path / "pyproject.toml").write_text(f'[project]\nname = "{name}"', encoding="utf-8")
+
+    monkeypatch.setattr(sys, "argv", ["install_next.py", str(tmp_path), *arguments])
+    monkeypatch.setattr(install_next, "run", lambda command: commands.append(command))
+    monkeypatch.setattr(install_next, "checkout", clone)
+    monkeypatch.setattr(install_next, "virtualenv_python", lambda _: python)
+    monkeypatch.setattr(install_next, "check_runtime", lambda python, *, avui: probes.append(avui))
+    assert install_next.main() == 0
+    assert checkouts.get("avui") == branch
+    install, = (cmd for cmd in commands if "install" in cmd)
+    assert (str(tmp_path / "avui" / "python") in install) == bool(branch)
+    assert str(tmp_path / "avui") not in install
+    assert probes == [bool(branch)]
+
+
+def test_terminal_editable_probe_checks_the_picker(monkeypatch):
+    from wairu import preview_check
+
+    monkeypatch.setattr(preview_check, "_terminal", lambda: True)
+    monkeypatch.setattr(preview_check, "_next_views", lambda: False)
+    report = preview_check.preview_report(editable=True, avui=True)
+    assert "avui" in report["packages"]
+    assert "semantiscan" not in report["packages"]
+    assert report["capabilities"]["avui_workflow"]["status"] == "available"
+    assert report["capabilities"]["avui_next_views"]["status"] == "unavailable"
+    assert report["ready"] is False
+
+
+def test_terminal_install_checks_the_avui_profile(monkeypatch):
+    def probe(command, **kwargs):
+        assert command[-2:] == ["--editable", "--avui"]
+        report = {"ready": True, "packages": {"avui": "0.0.0"},
+                  "capabilities": {"avui_next_views": {"status": "available"}}}
+        return subprocess.CompletedProcess(command, 0, json.dumps(report), "")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    check_runtime(Path(sys.executable), avui=True)

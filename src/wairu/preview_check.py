@@ -213,6 +213,31 @@ def _terminal() -> bool:
                 and inspector.app.theme is theme)
 
 
+def _next_views() -> bool:
+    """Exercise the actual picker. AVUI builds with different behavior share a version."""
+    from avui import Application
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Point, Rect, Size
+
+    from wairu.repl.appearance import NEXT_VIEWS
+    from wairu.tui.theme_view import ThemeController, ThemePicker
+    from wairu.tui.views.design import VIEWS
+
+    if tuple(VIEWS) != NEXT_VIEWS:
+        return False
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "profile.toml"
+        path.write_text('[wairu.interactive]\nnext_theme="farol"\n', encoding="utf-8")
+        backend = HeadlessBackend(HeadlessConfig(Size(120, 36)))
+        app = Application(id="wairu-views", backend=backend)
+        controller = ThemeController(app, path, next_profile=True)
+        for name in NEXT_VIEWS:
+            controller.preview(name)
+        choices = ThemePicker(controller, lambda *_: None).choices
+        choices.arrange(Rect(Point(0, 0), Size(80, len(controller.names))))
+        return choices.cursor_key == "farol" and choices.visible_range.first == 0
+
+
 def _indexed_evidence() -> bool:
     from chromadb import PersistentClient
     from semantiscan import read_exact_chunks, search_exact_chunks, verify_exact_generation
@@ -339,13 +364,15 @@ def _probe(check: Callable[[], bool]) -> dict[str, str]:
         return {"status": "unavailable", "reason": type(exc).__name__}
 
 
-def preview_report(*, editable: bool = False, index_evidence: bool = False) -> dict:
+def preview_report(*, editable: bool = False, index_evidence: bool = False, avui: bool = False) -> dict:
     packages = {}
     distributions = {}
     conflicts = {}
     required = EDITABLE_DISTRIBUTIONS if editable else DISTRIBUTIONS
     if editable and index_evidence:
         required += ("semantiscan",)
+    if editable and avui:
+        required += ("avui",)
     for name in required:
         aliases = (name, f"namandu-{name}") if name in RENAMED_DISTRIBUTIONS else (name,)
         installed = {}
@@ -383,10 +410,11 @@ def preview_report(*, editable: bool = False, index_evidence: bool = False) -> d
             indexed_opening_context=_indexed_opening_context,
             persona_memory=_persona_memory,
         )
+    if avui or not editable:
+        checks.update(avui_workflow=_terminal, avui_next_views=_next_views)
     if not editable:
         checks.update(
             native_openai_sdk=_native_sdk,
-            avui_workflow=_terminal,
             mcp_sdk=_mcp,
             acp_editor=_acp_editor,
             managed_docker=_managed_docker,
@@ -408,8 +436,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--editable", action="store_true", help="Check the four-repository editable profile")
     parser.add_argument("--index-evidence", action="store_true", help="Require Semantiscan in the editable profile")
+    parser.add_argument("--avui", action="store_true", help="Require the NEXT terminal in the editable profile")
     args = parser.parse_args()
-    report = preview_report(editable=args.editable, index_evidence=args.index_evidence)
+    report = preview_report(editable=args.editable, index_evidence=args.index_evidence, avui=args.avui)
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["ready"] else 1
 
