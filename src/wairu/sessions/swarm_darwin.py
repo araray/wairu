@@ -181,6 +181,7 @@ def read_darwin_binding(binding):
         "narrow_excess_inspection_corrections",
         "correct_argument_continuation",
         "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
+        "focus_draft_repair_paths",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
@@ -295,6 +296,9 @@ def read_darwin_binding(binding):
         ))
         or ("complete_verified_draft" in binding and binding["complete_verified_draft"] is not True)
         or ("finish_after_verified_draft" in binding and binding["finish_after_verified_draft"] is not True)
+        or ("focus_draft_repair_paths" in binding and (
+            binding["focus_draft_repair_paths"] is not True or "max_draft_repair_turns" not in binding
+        ))
         or ("edit_correction_evidence" in binding and (
             not (binding.get("narrow_edit_corrections") or binding.get("scope_reserved_edit_decisions"))
             or not _valid_edit_correction_evidence(binding["edit_correction_evidence"])
@@ -361,6 +365,8 @@ def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations)
     if not (checked and required_edit):
         engine.pop("complete_verified_draft", None)
         engine.pop("finish_after_verified_draft", None)
+    if not (checked and required_edit and repair_turns):
+        engine.pop("focus_draft_repair_paths", None)
     return engine
 
 
@@ -450,6 +456,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     draft_repair_turns = config.get("max_draft_repair_turns", 0)
     if type(draft_repair_turns) is not int or draft_repair_turns < 0:
         raise ValueError("Set wairu.swarm_darwin.max_draft_repair_turns to a nonnegative integer")
+    focus_draft_paths = config.get("focus_draft_repair_paths", False)
+    if type(focus_draft_paths) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.focus_draft_repair_paths to true or false")
     skip_failed_synthesis = config.get("skip_failed_draft_synthesis", False)
     if type(skip_failed_synthesis) is not bool:
         raise ValueError("Set wairu.swarm_darwin.skip_failed_draft_synthesis to true or false")
@@ -646,6 +655,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
+        **({"focus_draft_repair_paths": True} if focus_draft_paths and draft_repair_turns else {}),
         **({"complete_verified_draft": True} if complete_verified else {}),
         **({"finish_after_verified_draft": True} if finish_verified else {}),
         **reserve,
@@ -732,6 +742,8 @@ def validate_member_engines(opened, worktrees, routes):
             "draft_check_feedback" not in engine or engine["max_draft_repair_turns"] >= opened["policy"]["iterations"]
         ):
             raise ValueError("Darwin draft repairs require a checked writer and a remaining turn allowance")
+        if "focus_draft_repair_paths" in engine and ordinal not in required_edit_members(opened):
+            raise ValueError("Focused Darwin draft repair requires an admitted required edit")
         if bool(engine.get("apply_edit_tool_reserve")) != (
             "edit_tool_reserve" in engine and ordinal in required_edit_members(opened)
         ):

@@ -1077,8 +1077,17 @@ class SubagentRunner:
                 result.summary = completion if complete else text.strip()
                 repair_input = turn.draft_repair
                 repair_focus = turn.focus_draft_repair
+                guidance = _focused_edit_guidance(focus_reads) if repair_focus else ""
+                if recorded_path_progress and pending_paths and engine.get("focus_draft_repair_paths"):
+                    from wairu.sessions.required_edits import edit_reminder
+
+                    guidance = (
+                        edit_reminder(pending_paths)
+                        + " This is a continuation. Reuse the saved source and inspect only what the pending edits "
+                          "or verifier diagnostics still require."
+                    )
                 message = draft_repair_prompt(
-                    repair_input, guidance=_focused_edit_guidance(focus_reads) if repair_focus else "",
+                    repair_input, guidance=guidance,
                 )
                 if self._recorded_worker.engine is not None or repair_input["evidence"]["state"] == "timed_out":
                     message = f"{self._initial_message(description)}\n\n{message}"

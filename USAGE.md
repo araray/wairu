@@ -3921,6 +3921,12 @@ saved revision and original approval path. The next ordinary decision
 can spend its remaining positions on inspection or verification.
 `swarm timeline` records the rejection and the editors offered.
 
+On a checked Darwin draft retry, `focus_draft_repair_paths` uses the
+worker's settled edits to name outstanding `--require-edit-path` files.
+The retry retains the assignment and verifier diagnostics. It uses the
+saved sources first and can still inspect or repair other authorized
+files when the verifier points to them.
+
 For a Darwin worker with a required edit, `scope_reserved_edit_decisions = true`
 offers the writers when only reserved edit positions remain. Add
 `correct_reserved_edit_proposals = true` and keep `max_proposal_repairs`

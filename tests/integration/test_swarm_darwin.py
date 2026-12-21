@@ -2664,11 +2664,13 @@ main()
 @pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",
                                      "recover-failed", "recover-passed", "tool-limit-auto-repair", "tool-limit-host-handoff",
                                      "tool-limit-timeout-handoff", "tool-limit-profile-handoff",
+                                     "tool-limit-required-path-handoff",
                                      "context-failed", "context-passed"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
     timed_out = boundary == "tool-limit-timeout-handoff"
     multiple_checks = boundary == "tool-limit-profile-handoff"
-    host_handoff = boundary == "tool-limit-host-handoff" or timed_out or multiple_checks
+    named_paths = boundary == "tool-limit-required-path-handoff"
+    host_handoff = boundary == "tool-limit-host-handoff" or timed_out or multiple_checks or named_paths
     if host_handoff:
         import inspect
 
@@ -2679,6 +2681,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
+    if named_paths:
+        (origin / "second.txt").write_text("pending\n")
     fixture.git(origin, "init", "-qb", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
@@ -2689,6 +2693,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         f"with Path({str(counter)!r}).open('a') as output:\n    output.write(text + '\\n')\n"
         + ("if text == 'incomplete':\n    print('source.txt:1: expected verified', flush=True)\n    time.sleep(30)\n"
            if timed_out else "")
+        + ("if Path('second.txt').read_text().strip() == 'ready' and text == 'incomplete':\n"
+           "    raise SystemExit(0)\n" if named_paths else "")
         + "if text != 'verified':\n    print('Expected the text verified.')\n"
         + ("    print('source.txt:1: candidate failure')\n" if multiple_checks else "")
         + "    raise SystemExit(9)\n"
@@ -2742,6 +2748,9 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                     assert '"lines": ["1|incomplete"]' in text
                 else:
                     assert "The selected verifier still fails" in text and "Expected the text verified." in text
+                if named_paths:
+                    assert 'The host has no settled net edit for ["second.txt"]' in text
+                    assert "This is a continuation. Reuse the saved source" in text
                 if multiple_checks:
                     assert '"additional_diagnostics"' in text and '"name": "acceptance"' in text
                     assert '"name": "acceptance", "source_excerpts":' in text and '1|incomplete' in text
@@ -2766,8 +2775,15 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                     assert "passed" in text
                     return "Final Answer: The draft passed after repair. GOAL_COMPLETE"
                 if phase == 7:
-                    return "read-for-repair", "read_file_lines", {"path": "source.txt"}
+                    return "read-for-repair", "read_file_lines", {"path": "second.txt" if named_paths else "source.txt"}
                 if phase == 8:
+                    if named_paths:
+                        revision = byte_revision(b"pending\n")
+                        assert revision in text
+                        return "finish-second-file", "patch_file", {
+                            "path": "second.txt", "old_string": "pending", "new_string": "ready",
+                            "expected_revision": revision,
+                        }
                     revision = byte_revision(b"incomplete\n")
                     if revision not in text:
                         raise ValueError("The repair decision is missing the checked-out source revision")
@@ -2852,7 +2868,7 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
-        cut_point = ("tool-limit-host-handoff" if timed_out or multiple_checks else
+        cut_point = ("tool-limit-host-handoff" if timed_out or multiple_checks or named_paths else
                      "transcript" if limited and not auto_repair else boundary)
         env.update(DARWIN_DRAFT_CUT=cut_point,
                    DARWIN_DRAFT_COUNT=str(counter))
@@ -2865,6 +2881,7 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                 stream.write("\n[wairu.swarm_darwin]\n"
                              f"max_tool_attempts={3 if failed_check else 4}\nrepeated_read_excerpt_chars=5\n"
                              f"max_draft_repair_turns={int(auto_repair)}\n"
+                             f"focus_draft_repair_paths={json.dumps(named_paths)}\n"
                              f"skip_failed_draft_synthesis={json.dumps(host_handoff)}\n"
                              "redirect_read_probe_bytes=0\n")
             if context_stop:
@@ -2881,7 +2898,9 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             ).decode(errors="replace")
             return None if cut else json.loads(stdout)
 
-        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
+        owned = ("--owns", "second.txt") if named_paths else ()
+        required = ("--require-edit-path", "1=source.txt", "--require-edit-path", "1=second.txt") if named_paths else ()
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", *owned,
                              "--verifier-profile", str(profile))["assignment"]
         budget_args = ()
         if context_stop:
@@ -2892,7 +2911,7 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         launch = command("swarm", "run", "--task", "Deliver the verified source", "--model", f"deepseek:{fixture.MODEL}",
                          "--worktree", f"1={assignment}", "--member-engine", "1=darwin",
                          "--draft-check", "1=@all" if multiple_checks else "1=candidate",
-                         "--check-base", *budget_args, cut=not context_stop)
+                         "--check-base", *required, *budget_args, cut=not context_stop)
         assert counter.read_text().splitlines() == (
             ["original", "incomplete"] if boundary in ("check", "recover-failed", "context-failed") or failed_check
             else ["original", "incomplete", "verified"]
@@ -3037,7 +3056,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             config.write_text(config.read_text().replace(
                 "repeated_read_excerpt_chars=5", "repeated_read_excerpt_chars=0\nfinalize_on_tool_limit=false",
             ).replace("max_draft_repair_turns=1", "max_draft_repair_turns=0")
-                .replace("skip_failed_draft_synthesis=true", "skip_failed_draft_synthesis=false"))
+                .replace("skip_failed_draft_synthesis=true", "skip_failed_draft_synthesis=false")
+                .replace("focus_draft_repair_paths=true", "focus_draft_repair_paths=false"))
         roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "1",
                          expected_exit=1 if failed_check and not auto_repair else 0)
         [member] = roster["members"]
@@ -3046,9 +3066,12 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             assert member["state"] == "completed" and result["iterations"] == 2
             assert member["engine_policy"]["max_draft_repair_turns"] == 1
             assert result["worktree_writes"] == 2 and result["verified_draft"]["state"] == "passed"
-            assert counter.read_text().splitlines() == ["original", "incomplete", "verified"]
+            assert counter.read_text().splitlines() == ["original", "incomplete", "incomplete" if named_paths else "verified"]
             assert len(writer.requests) == (7 if multiple_checks else 8 if host_handoff else 9)
-            assert (checkout / "source.txt").read_text() == "verified\n"
+            assert (checkout / "source.txt").read_text() == ("incomplete\n" if named_paths else "verified\n")
+            if named_paths:
+                assert (checkout / "second.txt").read_text() == "ready\n"
+                assert result["required_edits"]["status"] == "passed"
             timeline = command("swarm", "timeline", batch["id"], "--member", "1")
             [handoff] = [event for event in timeline["worker_events"] if "draft_repair" in event]
             repair = handoff["draft_repair"]
