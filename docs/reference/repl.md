@@ -8,6 +8,19 @@ one command. Command names are case insensitive. Availability depends on
 the engine, client, enabled integrations and current turn. Plugins can add
 commands. For shell syntax, see the [CLI](cli.md).
 
+## NEXT views and team navigation
+
+[Illustrated key guide](../guides/next-views.md) · [Full poll syntax](../COUNCIL_POLLS.md)
+
+| Context | Input | Effect |
+|---|---|---|
+| NEXT composer | `/theme [NAME] [--save]` | Choose minuano, farol, revoada or cais or open the picker without arguments. |
+| NEXT composer | `/theme motion on` or `/theme motion off` | Set motion. Append `--save` to persist it. |
+| NEXT workspace outside the picker | Alt+V | Cycle illustrated views without submitting a draft. |
+| Active Swarm or recorded batch | F2 from the composer or `/swarm watch BATCH` | Inspect progress and the graph. Alt+P with graph focus changes the split. |
+| Council memo | Polls · workgroups · evidence requests | Browse the parent and child records. Direct entry uses `/council polls PARENT`, `/council workgroups PARENT` or `/council requests PARENT`. |
+| Council browser | 1–4, R, N | Switch tabs, refresh, prepare a vote. In the form F2 toggles evidence reuse. Enter previews. S in the preview stages for review in chat. |
+
 ## Function keys in the wairu-next composer
 
 When the AVUI chat composer has focus, F5 opens council history, F6 opens

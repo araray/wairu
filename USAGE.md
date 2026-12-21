@@ -14223,6 +14223,20 @@ to restore the previous palette.
 with `--config`. In the classic REPL, `/theme NAME --save` prints the command
 to open AVUI with that profile.
 
+### Wairu NEXT views
+
+Use `wairu-next run --tui-backend avui`. The NEXT picker adds `minuano`,
+`farol`, `revoada` and `cais`. Try Alt+V in an inspector, or enter
+`/theme revoada --save` from chat. `/theme motion off --save` freezes
+the artwork. NEXT writes `next_theme` and `next_motion` under
+`[wairu.interactive]`. The shared `theme` remains the fallback.
+
+F2 follows the active Swarm. Alt+P in the graph changes the progress
+layout. F5 opens Council history. Choose a memo and its follow-up row to
+read polls, workgroups, evidence requests and records. A poll preview
+can be staged with S. Review it before pressing Enter in the composer.
+The [illustrated manual](docs/guides/next-views.md) includes both workflows.
+
 ### Other command forms
 
 ```
