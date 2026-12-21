@@ -360,6 +360,7 @@ class WairuAvui:
         self.swarm_picker = None
         self.recovery_view = None
         self.council_retry_view = None
+        self.council_desk = None
         self.council_history = None
         self.artifact_browser = None
         self.artifact_library = None
@@ -1120,6 +1121,18 @@ class WairuAvui:
                 done(False, "Close the current inspection before opening council history")
                 return
             self.inspection = asyncio.create_task(self._open_council_history(whole_workspace=bool(args)))
+        elif (self.stage is not None and token == "council" and len(command.split()) == 3
+              and command.split()[1] in {"polls", "workgroups", "requests"} and not command.split()[2].startswith("-")):
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection before opening Council records")
+                return
+            _, tab, parent = command.split()
+            try:
+                parent = UUID(parent).hex
+            except ValueError:
+                done(False, "Enter the full parent Council ID")
+                return
+            asyncio.get_running_loop().call_soon(self._open_council_desk, parent, tab)
         elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "diff"],
                                      ["/council", "compare"], ["/council", "rank"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
@@ -1500,6 +1513,9 @@ class WairuAvui:
         done(False, message)
 
     def _interrupt_foreground(self):
+        if self.council_desk is not None:
+            asyncio.get_running_loop().call_soon(self.council_desk.back)
+            return True
         if self.theme_picker is not None:
             asyncio.get_running_loop().call_soon(self.theme_picker.restore)
             return True
@@ -2066,7 +2082,7 @@ class WairuAvui:
                                                 self.settings_view, self.theme_picker, self.swarm_picker, self.recovery_view,
                                                 self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
-                                                self.swarm_roster, self.council_history, self.artifact_browser,
+                                                self.swarm_roster, self.council_history, self.council_desk, self.artifact_browser,
                                                 self.artifact_library, self.followup_editor, self.followup_manager, self.goal_queue,
                                                 self.approval_view))
 
@@ -5201,6 +5217,54 @@ class WairuAvui:
         self.composer.move_document_edge(True)
         return "Council discussion added to the draft · Enter sends"
 
+    def _open_council_followups(self, history, memo):
+        asyncio.get_running_loop().call_soon(self._open_council_desk, memo["source"]["id"], "polls", history)
+
+    def _open_council_desk(self, parent, tab, history=None):
+        from wairu.tui.council_desk import CouncilDesk
+
+        if self._closing or self.stage is None or self.council_desk is not None:
+            return
+        if history is None:
+            if self._inspection_open():
+                return
+        elif (self.council_history is not history or not history.memo
+              or history.memo["source"]["id"] != parent or self.surface.children[-1] is not history):
+            return
+        view = CouncilDesk(self.session, parent, tab, self._close_council_desk)
+        self._mount_view(view, view.choices, covered=history)
+        self.council_desk = view
+
+    def _close_council_desk(self, view, command):
+        tree, history = self.surface.tree, self.council_history
+        if self._closing or tree is None or self.council_desk is not view:
+            return
+        if command is not None:
+            if view.mode != "preview" or command != view.command or str(Path.cwd().resolve()) != view.workspace:
+                view.hint.set_text("Review expired. Open the poll again.")
+                return
+            if self.composer.value or self.composer.submission_pending or self.composer.editor_active:
+                view.hint.set_text("Draft preserved. Clear your composer before staging a poll.")
+                return
+            self.composer.set_text(command)
+            if self.composer.value != command:
+                self.composer.set_text("")
+                view.hint.set_text("Command exceeds composer limits. Shorten the poll.")
+                return
+            self.composer.move_document_edge(True)
+        self.council_desk = None
+        if history is None:
+            self._unmount_view(view)
+        else:
+            tree.unmount(view.identifier)
+            self._show_top_view()
+            history.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(history.selection, "return-to-council-memo")
+            if command is not None:
+                self._close_council_history(history, None)
+        if command is not None:
+            self.notices.announce("Poll staged · review then Enter to launch")
+
     def _open_council_history_from_draft(self):
         if self._closing or self._inspection_open() or self.composer.submission_pending or self.composer.editor_active:
             return
@@ -5292,6 +5356,7 @@ class WairuAvui:
                     preview_plan=preview_plan if can_plan else None,
                     stage_plan=stage_plan if can_plan else None, accept_plan=accept_plan if can_plan else None,
                     reuse_roster=reuse_roster, open_evidence=open_evidence, read_audits=read_audits,
+                    open_followups=self._open_council_followups if self.stage is not None else None,
                 )
                 self._mount_view(view, view.selection)
                 self.council_history = view

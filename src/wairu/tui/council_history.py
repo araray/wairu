@@ -22,7 +22,7 @@ from wairu.tui.trace_browser import TraceEntryList
 class CouncilHistory(Stack):
     def __init__(self, page, *, scope, read_page, read_memo, compare, add_to_draft, close,
                  preview_plan=None, stage_plan=None, accept_plan=None, reuse_roster=None,
-                 open_evidence=None, read_audits=None):
+                 open_evidence=None, read_audits=None, open_followups=None):
         self.read_page, self.read_memo = read_page, read_memo
         self.add_to_draft, self.close = add_to_draft, close
         self.scope = scope
@@ -30,6 +30,7 @@ class CouncilHistory(Stack):
         self.preview_plan, self.stage_plan, self.accept_plan = preview_plan, stage_plan, accept_plan
         self.reuse_roster = reuse_roster
         self.open_evidence = open_evidence
+        self.open_followups = open_followups
         self.read_audits = read_audits
         self.audits = []
         self.audit_source = None
@@ -189,6 +190,8 @@ class CouncilHistory(Stack):
             self.add_to_draft(self, self.memo)
         elif key == "reuse-roster":
             self.reuse_roster(self, self.memo)
+        elif key == "followups" and self.open_followups:
+            self.open_followups(self, self.memo)
         elif key == "ballots":
             self._show_ballots(len(self.memo["rounds"]))
         elif key == "audit-source":
@@ -289,6 +292,8 @@ class CouncilHistory(Stack):
             )
         if memo["rounds"] and not self.audits:
             rows.append({"id": "ballots", "label": "Inspect sealed ballots"})
+        if self.open_followups:
+            rows.append({"id": "followups", "label": "Polls · workgroups · evidence requests"})
         rows.append({"id": "back", "label": "Back" if self.linked_from else "Back to decisions"})
         self._show_details("Council decision memo", self.memo_text + summary, rows, "Tab to scroll memo · Esc goes back")
 

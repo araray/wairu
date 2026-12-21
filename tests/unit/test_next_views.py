@@ -263,3 +263,110 @@ async def test_revoada_pages_live_members_and_omits_historical_nodes(tmp_path):
     finally:
         host.app.stop(reason="test complete")
         await run
+
+
+async def test_poll_desk_stages_only_the_reviewed_electorate(tmp_path, monkeypatch):
+    import shlex
+
+    from wairu.cli.commands import council
+    from wairu.tui import council_desk as desk
+
+    parent = "a" * 32
+    calls = []
+
+    def records(workspace, identifier, tab):
+        assert identifier == parent
+        return (
+            [desk.Entry("Tide readers   ·   revision 3", "Recorded seats", group="tides")]
+            if tab == "workgroups"
+            else []
+        )
+
+    async def preview(**opts):
+        assert opts["preview_only"] is True
+        calls.append(opts)
+        return {
+            "poll": {
+                "sha256": "f" * 64,
+                "parent": parent,
+                "seal": 19,
+                "name": opts["name"],
+                "workgroup": {"name": "tides", "revision": 3},
+                "budget": None,
+                "voters": [{"name": seat, "target": "sul:coder"} for seat in ("pilot", "reader")],
+            },
+            "question": opts["question"],
+            "options": opts["option"],
+            "source_grants": {},
+            "council_id": "b" * 32,
+        }
+
+    monkeypatch.setattr(desk, "read_entries", records)
+    monkeypatch.setattr(council, "poll_options", preview)
+    host, backend, press = terminal(tmp_path / "prefs.toml")
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "MINUANO" in backend.plain_text())
+        host.composer.set_text(f"/council polls {parent}")
+        assert host.composer.submit()
+        await wait_for(lambda: host.council_desk is not None)
+        view = host.council_desk
+        await wait_for(lambda: view.task is None and "No polls" in backend.plain_text())
+        press("2")
+        await wait_for(lambda: view.task is None and "Recorded seats" in backend.plain_text())
+        press("n")
+        await wait_for(lambda: view.mode == "edit")
+        assert host.surface.tree.focused_widget is view.fields[0]
+        press("Enter")
+        await wait_for(lambda: "2 to 12" in backend.plain_text())
+        assert not calls and not view.command
+        press("Tab")
+        await wait_for(lambda: host.surface.tree.focused_widget is view.fields[1])
+        press("F2")
+        await wait_for(lambda: view.reuse)
+        assert host.surface.tree.focused_widget is view.fields[1]
+        for field, value in zip(
+            view.fields, ("late", "What's next?", "Start today | Wait for dawn", ""), strict=True
+        ):
+            field.set_value(value)
+        press("Enter")
+        await wait_for(lambda: view.mode == "preview" and "revision 3" in backend.plain_text())
+        assert calls[0]["workgroup"] == "tides" and calls[0]["reuse_evidence"]
+        assert host.stage.snapshot().screen == SCREENS["council-preview"]
+        press("Alt+V")
+        await wait_for(lambda: "FAROL" in backend.plain_text())
+        press("Esc")
+        await wait_for(lambda: view.mode == "edit")
+        assert view.fields[1].value == "What's next?" and view.command is None
+        press("Enter")
+        await wait_for(lambda: view.mode == "preview" and view.task is None)
+        host.composer.set_text("other draft")
+        press("s")
+        await wait_for(lambda: "Draft preserved" in backend.plain_text())
+        assert host.composer.value == "other draft"
+        host.composer.set_text("")
+        press("s")
+        await wait_for(lambda: host.council_desk is None)
+        tokens = shlex.split(host.composer.value)
+        assert tokens == [
+            "/council",
+            "poll",
+            parent,
+            "late",
+            "--question=What's next?",
+            "--option=Start today",
+            "--option=Wait for dawn",
+            "--workgroup=tides",
+            "--reuse-evidence",
+            "--expect-plan",
+            "f" * 64,
+        ]
+        verb, ctx = council._council_context(tokens[1:])
+        with ctx:
+            assert verb == "poll" and ctx.params["expected_plan"] == "f" * 64
+            assert list(ctx.params["option"]) == ["Start today", "Wait for dawn"]
+        assert host.surface.tree.focused_widget is host.composer
+        assert len(calls) == 2
+    finally:
+        host.app.stop(reason="test complete")
+        await run

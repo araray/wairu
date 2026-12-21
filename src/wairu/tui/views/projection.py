@@ -34,6 +34,17 @@ def _safe(value):
 def _active_screen(host):
     if len(host.surface.children) > 3:
         top = host.surface.children[-1]
+        if top.identifier == "council-desk":
+            return SCREENS["council-" + (top.tab if top.mode == "browse" else top.mode)]
+        if top.identifier == "council-history":
+            if top.comparing:
+                return SCREENS["council-comparison"]
+            if top.ballot_round is not None:
+                return SCREENS["council-ballots"]
+            if top.plan is not None or top.choosing_option:
+                return SCREENS["council-plan"]
+            if top.memo is not None:
+                return SCREENS["council-memo"]
         screen = SCREENS.get(top.identifier, DETAIL)
         if top.identifier == "swarm-inspector" and len(top.children) > 1:
             return SCREENS.get(top.children[-1].identifier, screen)
