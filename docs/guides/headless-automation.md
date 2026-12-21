@@ -107,6 +107,11 @@ when the current files match the saved revisions. Inspect them with
 one repair, or set `[wairu.protocol].repair_saved_read_bytes` and
 `repair_saved_read_turns` in the profile.
 
+Later repair requests keep the original task and failure details in
+pinned guidance. The source excerpts stay in the opening history.
+Set `[wairu.protocol].repair_compact_guidance = false` for new repairs
+that should repeat the full excerpts in pinned guidance.
+
 For unattended repair, use the failed turn ID with a fixed attempt limit.
 The default is one repair. `[wairu.protocol].repair_attempts` can set a
 different default for a new series.

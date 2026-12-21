@@ -14,7 +14,8 @@ import pytest
 from wairu.sessions.journal import SessionJournal
 
 
-def test_repair_reuses_only_current_native_reads_from_its_ancestors(tmp_path):
+@pytest.mark.parametrize("rolling", [False, True], ids=["full-history", "compacted-history"])
+def test_repair_reuses_only_current_native_reads_from_its_ancestors(tmp_path, rolling):
     from benchmarks import replacement as fixture
 
     if not hasattr(signal, "SIGKILL"):
@@ -27,7 +28,8 @@ def test_repair_reuses_only_current_native_reads_from_its_ancestors(tmp_path):
     (workspace / "stale.md").write_text("Obsolete source from the initial turn.\n")
     (workspace / "metadata.txt").write_text("First row\nThe stable range.\n")
     report = workspace / "report.py"
-    report.write_text('LABEL = "BUSY"\n')
+    suffix = "# " + "historical read evidence " * 320 + "\n" if rolling else ""
+    report.write_text('LABEL = "BUSY"\n' + suffix)
     (workspace / "verify.py").write_text('from report import LABEL\nassert LABEL == "READY"\n')
     command = f"{shlex.quote(sys.executable)} -B verify.py"
     tools = "read_file,read_file_lines,read_file_ranges,edit_file,run_command"
@@ -44,16 +46,28 @@ def test_repair_reuses_only_current_native_reads_from_its_ancestors(tmp_path):
                         ("stale", "read_file", {"path": "stale.md"}),
                         ("report", "read_file_lines", {"path": "report.py", "limit": 1}),
                         ("range", "read_file_ranges", {"ranges": [{"path": "metadata.txt", "offset": 2, "limit": 1}]})]
-            if request in (2, 4, 7):
+            if request in (2, 4, 8):
                 return f"verify-{request}", "run_command", {"command": command}
             if request == 6:
                 text = json.dumps(body["messages"])
                 assert "saved_current_reads" in text and rules_text.strip() in text
                 assert "Obsolete source" not in text and '1|LABEL =' in text
                 assert "2|The stable range." in text and "First row" not in text
+                return "inspect-report", "read_file_lines", {"path": "report.py"}
+            if request == 7:
+                messages = body["messages"]
+                guidance = messages[-1]["content"]
+                assert "Read the rules and verify the report." in guidance
+                assert "check_result_at" in guidance and "rules.md" in guidance
+                assert "Quoted source was included in the opening history" in guidance
+                assert rules_text.strip() not in guidance and '2|The stable range.' not in guidance
+                copies = json.dumps(messages).count(rules_text.strip())
+                assert copies <= 1 if rolling else copies == 1
                 return "repair", "edit_file", {"path": "report.py", "edits": [{"old": "BUSY", "new": "READY"}]}
-            assert request in (3, 5, 8)
-            return "The verifier passed." if request == 8 else "The verifier failed."
+            assert request in (3, 5, 9)
+            if request == 9:
+                assert "Read the rules and verify the report." in body["messages"][-1]["content"]
+            return "The verifier passed." if request == 9 else "The verifier failed."
 
     with fixture.serve(script := Script()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -63,6 +77,8 @@ def test_repair_reuses_only_current_native_reads_from_its_ancestors(tmp_path):
         profile_text = (profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
                         .replace('thinking="disabled"\n', "") + "\nrevisioned_file_reads=false\n"
                         "\n[wairu.plugins.files]\nbatch_reads=true\n")
+        if rolling:
+            profile_text += "\n[wairu.compaction]\nrepair_history_bytes=2048\nkeep_recent=2\n"
         profile.write_text(profile_text)
         entry = Path(sys.executable).with_name("wairu")
 
@@ -84,6 +100,7 @@ def test_repair_reuses_only_current_native_reads_from_its_ancestors(tmp_path):
         expected_rows = {"rules.md": "read_file", "report.py": "read_file_lines", "metadata.txt": "read_file_ranges"}
         assert {row["path"]: row["tool"] for row in planned["headless_repair_saved_reads"]} == expected_rows
         assert {row["turn_id"] for row in planned["headless_repair_saved_reads"]} == {initial["turn_id"]}
+        assert planned["headless_repair_guidance"] == 1
         disabled, _ = run(*args, "--saved-read-bytes", "0", "--plan")
         assert "headless_repair_saved_reads" not in disabled and len(script.requests) == 5
         profile.write_text(profile_text + "\n[wairu.plugins.shell]\nmax_read_size=8\n")
@@ -120,9 +137,30 @@ main()
         assert restricted["state"] in {"repair_source_changed", "contract_changed"}
         assert len(script.requests) == 5
         profile.write_text(profile_text)
+
+        cut_after_feedback = """
+import os, signal
+from wairu.cli.main import main
+from wairu.sessions.tool_dispatch import ToolDispatcher
+
+original = ToolDispatcher._chat_recorded
+
+async def chat(self, receipts, step, *args, **options):
+    if step == 1 and receipts.opened.get('headless_repair_guidance'):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return await original(self, receipts, step, *args, **options)
+
+ToolDispatcher._chat_recorded = chat
+main()
+"""
+        run(*resume, cut=cut_after_feedback, expected=-signal.SIGKILL)
+        assert len(script.requests) == 6
         repaired, _ = run(*resume)
-        assert repaired["required_check"]["status"] == "passed" and len(script.requests) == 8
-        assert report.read_text() == 'LABEL = "READY"\n'
+        assert repaired["required_check"]["status"] == "passed" and len(script.requests) == 9
+        assert report.read_text() == 'LABEL = "READY"\n' + suffix
+        if rolling:
+            events = list(journal.replay(str(workspace), "coding", child["id"]))
+            assert any(row["kind"] == "context.headless_compacted" for row in events)
 
 
 @pytest.mark.parametrize("reader_granted", [True, False], ids=["granted", "withheld"])

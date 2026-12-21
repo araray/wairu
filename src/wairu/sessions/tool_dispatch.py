@@ -6572,6 +6572,10 @@ class ToolDispatcher:
                 raise UnsettledTurn("context_recovery_unavailable", "Preserving the headless task requires llmcore request guidance")
             if step:
                 original = receipts.opened["prompt"]
+                if receipts.opened.get("headless_repair_guidance"):
+                    from wairu.sessions.headless_repair import repair_continuation_guidance
+
+                    original = repair_continuation_guidance(original)
                 guidance = options.get("request_guidance")
                 combined = f"{guidance}\n\n{original}" if guidance else original
                 if len(combined.encode()) <= MAX_GUIDANCE_BYTES:

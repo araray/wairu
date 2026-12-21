@@ -1377,6 +1377,7 @@ def print_command(
                 repair_saved_reads = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "headless_repair_saved_reads",
                 )
+                repair_guidance = (repair_plan if repair_plan is not None else receipts.opened).get("headless_repair_guidance")
                 repair_additional_edits = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "headless_repair_additional_edits",
                 )
@@ -1412,6 +1413,7 @@ def print_command(
                     **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
                     **({"headless_repair_python_sources": repair_python_sources} if repair_python_sources else {}),
                     **({"headless_repair_saved_reads": repair_saved_reads} if repair_saved_reads else {}),
+                    **({"headless_repair_guidance": repair_guidance} if repair_guidance else {}),
                     **({"headless_repair_additional_edits": repair_additional_edits} if repair_additional_edits else {}),
                     **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                     **revisioned_reads,
@@ -1577,6 +1579,7 @@ def print_command(
                         **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
                         **({"headless_repair_python_sources": repair_python_sources} if repair_python_sources else {}),
                         **({"headless_repair_saved_reads": repair_saved_reads} if repair_saved_reads else {}),
+                        **({"headless_repair_guidance": repair_guidance} if repair_guidance else {}),
                         **({"headless_repair_additional_edits": repair_additional_edits} if repair_additional_edits else {}),
                         **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                         **revisioned_reads,

@@ -25,7 +25,7 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
                    max_tool_rounds=None, expected_policy=None):
     from wairu.cli.commands.print_cmd import _resolve_persona_tool_allow
     from wairu.plugins.registry import workspace_plugin_config
-    from wairu.sessions.headless_repair import read_headless_repair, repair_edit_checkpoint_fields
+    from wairu.sessions.headless_repair import REPAIR_GUIDANCE_VERSION, read_headless_repair, repair_edit_checkpoint_fields
     from wairu.sessions.hooks import build_hook_runner
     from wairu.sessions.journal import contract_digest
     from wairu.sessions.repair_callers import effective_caller_files, repair_caller_seconds
@@ -46,6 +46,9 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
     revisioned_reads = protocol.get("repair_revisioned_reads", protocol.get("revisioned_file_reads", True))
     if type(revisioned_reads) is not bool:
         raise ValueError("[wairu.protocol].repair_revisioned_reads must be a boolean.")
+    compact_guidance = protocol.get("repair_compact_guidance", True)
+    if type(compact_guidance) is not bool:
+        raise ValueError("[wairu.protocol].repair_compact_guidance must be a boolean.")
     policy_fields = {
         "instruction": instruction, "diagnostic_bytes": diagnostic_bytes, "require_edit": require_edit or [],
         "focus": focused, "max_tool_rounds": max_tool_rounds, "compiler_context": compiler_context,
@@ -55,12 +58,17 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
     legacy_policy = contract_digest(policy_fields)
     python_policy_fields = {**policy_fields, "python_context": python_context}
     python_policy = contract_digest(python_policy_fields)
+    saved_read_policy_fields = {**python_policy_fields, "saved_read_context": saved_read_context}
+    saved_read_policy = contract_digest(saved_read_policy_fields)
     if expected_policy == legacy_policy and python_source_bytes is None and saved_read_bytes is None:
         python_context, saved_read_context, policy = (0, 0), (0, 0), legacy_policy
     elif expected_policy == python_policy and saved_read_bytes is None:
         saved_read_context, policy = (0, 0), python_policy
+    elif expected_policy == saved_read_policy:
+        policy = saved_read_policy
     else:
-        policy = contract_digest({**python_policy_fields, "saved_read_context": saved_read_context})
+        policy = contract_digest({**saved_read_policy_fields, "compact_guidance": compact_guidance})
+    uses_compact_guidance = compact_guidance and policy not in {legacy_policy, python_policy, saved_read_policy}
     files = compiler_files = python_files = read_policies = None
     if caller_seconds or compiler_context[0] or python_context[0] or saved_read_context[0]:
         plugins = workspace_plugin_config(wairu.get("plugins"))
@@ -88,6 +96,8 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
         )
         repair.update(repair_edit_checkpoint_fields(protocol, repair["max_tool_rounds"],
                                                    focus=repair.get("headless_repair_focus")))
+        if uses_compact_guidance:
+            repair["headless_repair_guidance"] = REPAIR_GUIDANCE_VERSION
         if revisioned_reads and not repair.get("headless_repair_focus") and "read_file" in repair["tool_scope"]:
             repair["repair_revisioned_reads"] = True
         return repair

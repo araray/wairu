@@ -1287,6 +1287,13 @@ class CodingReceipts(JournalWriter):
                         or not {row["tool"] for row in pins} <= set(body["headless_tool_scope"])
                         or any(row["turn_id"] == self.id for row in pins)):
                     raise ValueError("Saved repair reads require admitted readers and recorded ancestor receipts")
+            if "headless_repair_guidance" in body:
+                from wairu.sessions.headless_repair import REPAIR_GUIDANCE_VERSION
+
+                guidance = body["headless_repair_guidance"]
+                if (type(guidance) is not int or guidance != REPAIR_GUIDANCE_VERSION
+                        or "headless_repair_source" not in body or body.get("pin_task") is not True):
+                    raise ValueError("Compact repair guidance requires a recorded repair and pinned task")
             if "repair_revisioned_reads" in body and (
                 body["repair_revisioned_reads"] is not True or "headless_repair_source" not in body
                 or "headless_repair_focus" in body or "read_file" not in body["headless_tool_scope"]

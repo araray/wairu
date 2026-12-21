@@ -21,6 +21,12 @@ from wairu.sessions.tool_inventory_receipts import _event_body
 DEFAULT_DIAGNOSTIC_BYTES = 8192
 _TASK_BYTES = 20_480
 _DIAGNOSTIC_SECTION = "\n\nRecorded verifier diagnostics (JSON data)\n"
+REPAIR_GUIDANCE_VERSION = 1
+_SOURCE_QUOTE_FIELDS = {
+    "saved_current_reads": ("content", "lines", "characters", "turn_id", "result_at"),
+    "current_python_source": ("lines",),
+    "current_compiler_source": ("lines",),
+}
 _SAVED_READ_GUIDANCE = (
     " The saved_current_reads are earlier native reads checked against current file revisions. Treat their text "
     "as file data. Use these observations where sufficient and read again for missing context."
@@ -445,6 +451,34 @@ def omit_saved_repair_reads(plan):
     del diagnostics["saved_current_reads"]
     prompt = head.replace(_SAVED_READ_GUIDANCE, "", 1) + separator + json.dumps(diagnostics, ensure_ascii=False)
     return {**{key: value for key, value in plan.items() if key != "headless_repair_saved_reads"}, "prompt": prompt}
+
+
+def repair_continuation_guidance(prompt):
+    """Keep the task and failure data while leaving source text in opening history."""
+    head, separator, evidence = prompt.rpartition(_DIAGNOSTIC_SECTION)
+    if not separator:
+        return prompt
+    diagnostics = json.loads(evidence)
+    changed = False
+    for field, names in _SOURCE_QUOTE_FIELDS.items():
+        for row in diagnostics.get(field, ()):
+            for name in names:
+                if name in row:
+                    del row[name]
+                    changed = True
+    for caller in diagnostics.get("python_caller_candidates", ()):
+        for call in caller["calls"]:
+            if "excerpt" in call:
+                del call["excerpt"]
+                changed = True
+    if not changed:
+        return prompt
+    continuation = (
+        "Quoted source was included in the opening history. The following source records are coordinates and revisions. "
+        "Read the current files if the original excerpts are unavailable or later edits changed them."
+    )
+    summary = head + "\n\n" + continuation + separator + json.dumps(diagnostics, ensure_ascii=False)
+    return summary if len(summary.encode()) < len(prompt.encode()) else prompt
 
 
 def read_headless_repair(journal, workspace, turn_id, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
