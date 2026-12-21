@@ -151,6 +151,102 @@ main()
 """
 
 
+@pytest.mark.parametrize("mode", ["control", "repair", "reopen", "exhausted"])
+def test_darwin_can_repair_an_anchor_at_its_last_tool_position(tmp_path, mode):
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    before = {"first.txt": "state=pending\n", "second.txt": "first marker\npending\nsecond marker\npending\n"}
+    after = {"first.txt": "state=done\n", "second.txt": "first marker\npending\nsecond marker\ndone\n"}
+    for name, text in before.items():
+        (origin / name).write_text(text)
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    enabled = mode != "control"
+    completed = mode in {"repair", "reopen"}
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            decision = sum(bool(request["body"].get("tools")) for request in self.requests)
+            if not wire.get("tools"):
+                if enabled and decision == 2:
+                    if len(self.requests) == 3:
+                        return "Evaluation: Correct the rejection.\nProgress: 20%\nStep_Completed: no"
+                    return "Plan:\n1. Correct the rejected replacement.\nReasoning:\nUse both saved pages."
+                return "Final Answer: The recorded edits are settled. GOAL_COMPLETE"
+            if decision == 1:
+                return "source", "read_file_ranges", {"ranges": [{"path": name, "limit": 4} for name in before]}
+            assert decision in {2, 3}
+            assert {tool["function"]["name"] for tool in wire["tools"]} <= {"patch_files", "patch_file", "edit_file"}
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            assert "Native tool positions remaining: 1" in text
+            assert all((checkout / name).read_text() == original for name, original in before.items())
+            if decision == 3:
+                assert enabled
+                assert '[edit_anchor_mismatch]' in text and 'Candidate anchor locations at the rejected revision:' in text
+                assert '4|pending' in text and '3|second marker' in text
+                assert '"next_read"' not in text
+            old = "second marker\npending" if decision == 3 and completed else "pending"
+            change = "resolved" if decision == 3 and mode == "exhausted" else "done"
+            edits = [{"old": "state=pending", "new": "state=done"}, {"old": old, "new": old.replace("pending", change)}]
+            return f"patch-{decision}", "patch_files", {"files": [
+                {"path": name, "expected_revision": byte_revision(before[name].encode()), "edits": [edit]}
+                for name, edit in zip(before, edits, strict=True)
+            ]}
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update({key: os.environ[key] for key in ("PYTHONPATH", "TIKTOKEN_CACHE_DIR") if key in os.environ})
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\nbatch_reads=true\n'
+                         '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
+                         'max_tool_attempts=2\nreserve_edit_tool_positions=1\nscope_reserved_edit_decisions=true\n'
+                         f'anchor_repair_feedback=true\nanchor_repair_retries={int(enabled)}\n'
+                         'edit_correction_excerpt_chars=500\n[wairu.subagents]\nrequired_edit_retry_turns=0\n')
+        entry = Path(sys.executable).with_name("wairu")
+        wrapper = tmp_path / "cut-anchor-repair"
+        if mode == "reopen":
+            wrapper.write_text(f"#!{sys.executable}\n" + _CUT_ANCHOR_REPAIR)
+            wrapper.chmod(0o700)
+
+        def command(*args, cut=False):
+            code, expired, stdout, stderr = fixture.invoke(
+                wrapper if cut else entry, [*flags[:2], *args], env, origin, 75,
+            )
+            assert not writer.failures, writer.failures
+            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
+            return None if cut else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "first.txt",
+                             "--owns", "second.txt")["assignment"]
+        run = command("swarm", "run", "--task", "Change the first file's state and the second marked state to done.",
+                      "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}", "--member-engine",
+                      "1=darwin", "--require-edit-path", "1=first.txt", "--require-edit-path", "1=second.txt",
+                      cut=mode == "reopen")
+        if mode == "reopen":
+            assert len(writer.requests) == 2
+            [batch] = command("swarm", "list")
+            [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+            assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
+            profile.write_text(profile.read_text().replace("anchor_repair_retries=1", "anchor_repair_retries=0"))
+            run = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        assert run["members"][0]["state"] == ("completed" if completed else "failed")
+        events = command("swarm", "timeline", run["batch_id"])["worker_events"]
+        rejections = [row for row in events if row.get("error_code") == "edit_anchor_mismatch"]
+        assert len(rejections) == (2 if mode == "exhausted" else 1)
+        assert not [row for row in events if row["kind"] in {"approval.decided", "effect.started"}
+                    and row.get("tool") == "patch_files" and row["sequence"] < rejections[-1]["sequence"]]
+        assert len([row for row in events if row["kind"] == "tool.result" and row.get("tool") == "read_file_ranges"]) == 1
+        assert all((checkout / name).read_text() == text for name, text in (after if completed else before).items())
+        assert not fixture.git(origin, "status", "--porcelain")
+
+
 _CUT_WORKER = """
 import asyncio
 import os

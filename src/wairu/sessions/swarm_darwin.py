@@ -59,8 +59,8 @@ from wairu.sessions.swarm_required_paths import pending_reserved_edit_paths
 from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import (
-    TOOL_REJECTED, format_tool_argument_contract, format_tool_proposal_issue, tool_error_summary, tool_outcome_ok,
-    valid_tool_proposal_issue,
+    EDIT_ANCHOR_MISMATCH, TOOL_REJECTED, format_tool_argument_contract, format_tool_proposal_issue, tool_error_summary,
+    tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.turn_usage import valid_model_usage
@@ -196,7 +196,7 @@ def read_darwin_binding(binding):
         "retain_numbered_reads_after_edit",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
-        "anchor_repair_feedback",
+        "anchor_repair_feedback", "anchor_repair_retries",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
         LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY, VERIFY_RETRY_SOURCES,
     } != set(_ENGINE_ARGS):
@@ -254,6 +254,10 @@ def read_darwin_binding(binding):
         or ("preserve_original_assignment" in binding and binding["preserve_original_assignment"] is not True)
         or ("observe_source_reads" in binding and binding["observe_source_reads"] is not True)
         or ("anchor_repair_feedback" in binding and binding["anchor_repair_feedback"] is not True)
+        or ("anchor_repair_retries" in binding and (
+            type(binding["anchor_repair_retries"]) is not int or binding["anchor_repair_retries"] < 1
+            or not binding.get("anchor_repair_feedback")
+        ))
         or ("max_draft_repair_turns" in binding and (
             type(binding["max_draft_repair_turns"]) is not int or binding["max_draft_repair_turns"] < 1
         ))
@@ -592,6 +596,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     anchor_feedback = config.get("anchor_repair_feedback", False)
     if type(anchor_feedback) is not bool:
         raise ValueError("Set wairu.swarm_darwin.anchor_repair_feedback to true or false")
+    anchor_retries = config.get("anchor_repair_retries", 1)
+    if type(anchor_retries) is not int or anchor_retries < 0:
+        raise ValueError("Set wairu.swarm_darwin.anchor_repair_retries to a nonnegative integer")
     scope_limit_continuation = config.get("scope_limit_continuation", False)
     if type(scope_limit_continuation) is not bool:
         raise ValueError("Set wairu.swarm_darwin.scope_limit_continuation to true or false")
@@ -720,6 +727,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"continue_after_limit": True} if continue_after_limit else {}),
         **({"continue_after_argument_rejection": False} if continue_after_limit and not continue_after_arguments else {}),
         **({"anchor_repair_feedback": True} if anchor_feedback else {}),
+        **({"anchor_repair_retries": anchor_retries} if anchor_feedback and anchor_retries else {}),
         **({"scope_limit_continuation": True} if scope_limit_continuation else {}),
         **({"phase_steering": True} if phase_steering else {}),
         **({"show_spend_availability": True} if guarded and show_spend else {}),
@@ -753,6 +761,11 @@ def admit_workflow_darwin_binding(client, config, runtime):
 def require_darwin_descriptor(client, binding):
     if not _supports_darwin_workers(client):
         raise ValueError("The installed llmcore cannot reopen this Darwin worker")
+    if binding.get("anchor_repair_retries"):
+        from llmcore.agents.cognitive.hosted_replay import HostedReplay
+
+        if "retry_rejected_tool" not in HostedReplay.__dataclass_fields__:
+            raise ValueError("Darwin anchor repair retries require llmcore with rejected tool position recovery")
     if binding.get("workflow_reader") and (
         getattr(client, "supports_saved_guarded_streams", False) is not True
         or "observe_tool_results" not in inspect.signature(client.chat).parameters
@@ -855,12 +868,33 @@ def valid_darwin_limit_reason(reason):
     return isinstance(reason, str) and reason in _LIMIT_FINALIZATIONS
 
 
+def unapplied_anchor_rejection(receipts, step, call):
+    if call["name"] not in _WRITE_TOOLS:
+        return False
+    key = receipts.call_key(step, call["id"])
+    saved = receipts.results.get(key, {})
+    result = saved.get("result", {})
+    return (
+        saved.get("executed") is False and saved.get("pending") is None
+        and result.get("tool_name") == call["name"] and result.get("success") is False
+        and result.get("error_code") == EDIT_ANCHOR_MISMATCH
+        and key not in receipts.approvals and key not in receipts.requests and key not in receipts.effects
+    )
+
+
 def _remaining_tool_positions(receipts, binding, *, before=None):
     consumed = sum(
         len(row["calls"]) - len(row.get("darwin_reply", {}).get("reused_call_ids", ()))
         for step, row in receipts.steps.items() if before is None or step < before
     )
-    return binding["max_tool_attempts"] - consumed
+    retries = binding.get("anchor_repair_retries", 0)
+    if not retries:
+        return binding["max_tool_attempts"] - consumed
+    rejected = sum(
+        len(row["calls"]) == 1 and unapplied_anchor_rejection(receipts, step, row["calls"][0])
+        for step, row in receipts.steps.items() if before is None or step < before
+    )
+    return binding["max_tool_attempts"] - consumed + min(retries, rejected)
 
 
 def _fully_reused_read_batch(phase):
@@ -2731,10 +2765,18 @@ async def run_darwin_worker(dispatcher, receipts):
             for proposal, result, outcome in zip(proposals, results, outcomes, strict=True)
         )
 
-    replay = HostedReplay(save, prior, effect)
+    def retry_rejected_tool(request):
+        step, proposal = matches_request(request)
+        return unapplied_anchor_rejection(receipts, step, proposal)
+
+    recovered_positions = {}
+    if retries := binding.get("anchor_repair_retries"):
+        recovered_positions = {"max_rejected_tool_retries": retries, "retry_rejected_tool": retry_rejected_tool}
+    replay = HostedReplay(save, prior, effect, **recovered_positions)
     if descriptor["native_calls_per_reply"] > 1:
         replay = HostedReplay(
             save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None,
+            **recovered_positions,
             **({"reuse_effect": reuse_effect} if binding.get("reuse_numbered_read_probe_bytes") else {}),
         )
 

@@ -71,7 +71,7 @@ from wairu.sessions.swarm_peer_wakes import (
 )
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
-from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
+from wairu.sessions.swarm_darwin import member_engine, unapplied_anchor_rejection, validate_member_engines
 from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_search_archive import READ_WORKER_SEARCH
@@ -140,7 +140,7 @@ from wairu.sessions.swarm_worktrees import (
     worker_settlement,
     worktree_progress,
 )
-from wairu.sessions.tool_outcomes import EDIT_ANCHOR_MISMATCH, TOOL_REJECTED
+from wairu.sessions.tool_outcomes import TOOL_REJECTED
 
 if TYPE_CHECKING:
     from wairu.subagents import SubagentResult
@@ -1191,10 +1191,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                 if (last["kind"] == "tool.result" and len(calls) == 1 and worker.engine.get("anchor_repair_feedback")
                         and not (turn.effects.keys() - turn.results.keys())):
                     key = turn.call_key(step, calls[0]["id"])
-                    saved = turn.results.get(key, {})
-                    if (turn.result_sequences.get(key) == turn.tail and saved.get("executed") is False
-                            and saved.get("pending") is None and key not in (turn.effects.keys() | turn.approvals.keys())
-                            and key not in turn.requests and saved["result"].get("error_code") == EDIT_ANCHOR_MISMATCH):
+                    if turn.result_sequences.get(key) == turn.tail and unapplied_anchor_rejection(turn, step, calls[0]):
                         return {"dispatch_state": SAVED_DARWIN_PHASE}
                 if (calls and worker.engine.get("recall_source_reads")
                         and not (turn.effects.keys() - turn.results.keys())

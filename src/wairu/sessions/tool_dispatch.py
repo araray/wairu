@@ -8405,6 +8405,22 @@ class ToolDispatcher:
                 or "read_file_lines" not in (advertised or ()) or not self._focused_edit_reader(entries, receipts)):
             return None
         path = target.relative_to(checkout.root).as_posix()
+        attempt = receipts.provider_attempt or {}
+        if (receipts.worker.engine.get("anchor_repair_retries") and attempt.get("step") == step
+                and attempt.get("darwin_reserved_edit_tools")):
+            message = (
+                f"{error}\nThis call applied no edits. Correct the rejected replacement in {json.dumps(path)} "
+                "using the saved numbered rows at this revision. Use surrounding context to make the anchor unique. "
+                "Keep the other files' edits and revisions when resubmitting an atomic patch. "
+                "Report missing source if the saved rows do not cover the intended change."
+            )
+            if locations:
+                coordinates = [{"edit": item.edit, "basis": item.basis, "line": item.line, "column": item.column}
+                               for item in locations]
+                message += "\nCandidate anchor locations at the rejected revision:\n" + json.dumps(
+                    coordinates, separators=(",", ":"),
+                )
+            return tool_failure(EDIT_ANCHOR_MISMATCH, message)
         message = (
             f"{error}\nThis call applied no edits. Refresh only {json.dumps(path)} at the intended replacement. "
             "Reuse any saved numbered window that covers it at the same revision. Otherwise use a small "
