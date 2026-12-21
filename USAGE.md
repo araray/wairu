@@ -12906,8 +12906,9 @@ range per rejected source. The corrected patch still goes through ordinary
 approval and applies as a batch. Set `focused_batch_revision_read_retry = false`
 under `[wairu.protocol]` to keep single-source recovery for new turns.
 
-After a grouped refresh, the next Lite worker proposal uses the refreshed
-revisions and keeps every file in the original group. The other entries
+After a focused reread for a grouped patch, the next Lite worker
+proposal uses the refreshed revisions and keeps every file in the
+original group. The other entries
 keep their original edits and revisions. Set `focused_patch_repair_scope = false`
 under `[wairu.protocol]` to use the ordinary correction catalog on new turns.
 

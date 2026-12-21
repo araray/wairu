@@ -816,6 +816,12 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("host_tool_validation") not in BATCH_PATCH_REVISION_POLICIES
             ):
                 raise ValueError("A revision-bound patch correction requires batched Lite revision recovery")
+            if "focused_single_patch_repair_scope" in body and (
+                body["focused_single_patch_repair_scope"] is not True or self.worker.engine is not None
+                or self.worker.checkout is None
+                or not (body.get("focused_revision_read_retry") or body.get("focused_batch_anchor_read_retry"))
+            ):
+                raise ValueError("A single-source patch correction requires an admitted Lite worktree reread")
             if "focus_failed_draft" in body and (
                 body["focus_failed_draft"] is not True or self.worker.engine is not None
                 or self.worker.checkout is None or self.worker.draft_check is None
@@ -1574,38 +1580,52 @@ class RecordedWorkerTurn(CodingReceipts):
                                                          after_review=after_review) else ()
 
     def settled_focused_patch_read(self, step: int) -> tuple[str, ...]:
-        """Return the saved scope of a completed batched revision read."""
+        """Return the saved scope of a completed native patch reread."""
         paths = self.focused_edit_read_paths(step)
-        if len(paths) < 2:
+        if not paths:
             return ()
-        calls = self.steps.get(step, {}).get("calls", ())
-        if len(calls) != 1 or calls[0]["name"] != "read_file_ranges":
-            return ()
-        key = self.call_key(step, calls[0]["id"])
-        saved = self.results.get(key, {})
-        if (
-            saved.get("executed") and saved.get("result", {}).get("success") is True
-            and self.effects.get(key, {}).get("proof") == {"local_read": True}
+        single = len(paths) == 1
+        if single and (
+            self.opened.get("focused_single_patch_repair_scope") is not True
+            or self.steps[step - 1]["calls"][0]["name"] != PATCH_FILES
         ):
-            return paths
-        return ()
+            return ()
+        name = "read_file_lines" if single else "read_file_ranges"
+        calls = self.steps.get(step, {}).get("calls", ())
+        if len(calls) != 1 or calls[0]["name"] != name:
+            return ()
+        [call] = calls
+        key = self.call_key(step, call["id"])
+        saved = self.results.get(key, {})
+        result = saved.get("result", {})
+        if (saved.get("executed") is not True or result.get("success") is not True
+                or result.get("tool_name") != name or saved.get("pending") is not None):
+            return ()
+        if single:
+            return paths if result.get("file_page") is True and call["arguments"].get("path") == paths[0] else ()
+        return paths if self.effects.get(key, {}).get("proof") == {"local_read": True} else ()
 
     def refreshed_patch_scope(self, step: int) -> tuple[dict[str, dict], dict[str, str] | None] | None:
         """Recover the original group and fresh revisions for the next edit decision."""
-        if not self.opened.get("focused_patch_repair_scope") or step < 2:
+        if step < 2 or not (
+            self.opened.get("focused_patch_repair_scope") or self.opened.get("focused_single_patch_repair_scope")
+        ):
             return None
         read_step = step - 1
         while (self.steps.get(read_step, {}).get("tool_rejection") or {}).get("repair") is True:
             read_step -= 1
         paths = self.settled_focused_patch_read(read_step)
-        if not paths:
+        if not paths or (len(paths) > 1 and not self.opened.get("focused_patch_repair_scope")):
             return None
         [patch] = self.steps[read_step - 1]["calls"]
         [read] = self.steps[read_step]["calls"]
         original = {file["path"]: file for file in patch["arguments"]["files"]}
         saved = self.results[self.call_key(read_step, read["id"])]["result"].get("result")
-        pages = saved.get("results") if isinstance(saved, dict) else None
-        ranges = read["arguments"]["ranges"]
+        if len(paths) == 1:
+            pages, ranges = [saved], [read["arguments"]]
+        else:
+            pages = saved.get("results") if isinstance(saved, dict) else None
+            ranges = read["arguments"]["ranges"]
         if not isinstance(pages, list) or len(pages) != len(ranges) or len(pages) != len(paths):
             return original, None
         revisions = {}
@@ -2061,6 +2081,11 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"focused_review_read_retry": True} if validation_policy in FOCUSED_PATCH_REVISION_POLICIES else {}),
             **({"focused_patch_repair_scope": True} if (
                 focused_patch_repair_scope and validation_policy in BATCH_PATCH_REVISION_POLICIES
+            ) else {}),
+            **({"focused_single_patch_repair_scope": True} if (
+                focused_patch_repair_scope and focused_edits
+                and self.worker.engine is None and self.worker.checkout is not None
+                and (focused_revision_read_retry or (focused_anchor_read_retry and focused_batch_anchor_read_retry))
             ) else {}),
             **({"focus_failed_draft": True} if (
                 self.worker.engine is None and self.worker.checkout is not None and self.worker.draft_check is not None
