@@ -78,6 +78,13 @@ run_command`). Exit **9** means there is no qualifying pass for the final state.
 inconsistent, superseded). `--reserve-check-round` keeps the last of the six
 rounds for the verifier.
 
+An eligible recorded Lite failure also returns a `recovery` object with
+`action: "repair"`. Run `plan_command` to inspect the saved diagnostics and
+scope without a model request, or run `command` to start the repair under
+the original verifier and approvals. Both arrays are ready to pass to a
+subprocess from the original workspace. Text output prints the commands
+to stderr.
+
 To require a change to the implementation, add `--require-edit src/parser.py`
 on Lite. A shell redirect does not count. Wairu checks the final bytes
 against the saved native edit. A missing edit returns **11**. Read

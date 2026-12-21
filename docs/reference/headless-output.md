@@ -46,6 +46,7 @@ Conditional fields (present only when they apply):
 | `completion_issue` | `empty_response` or `empty_tool_synthesis`. Pairs with exit 8. |
 | `required_edits` | Lite `--require-edit` verdict. `status` is `passed` or `missing`. Each confirmed entry in `edits` has a `path` and `result_sequence`. Check `missing` and any `unconfirmed` paths before starting another run. |
 | `required_check` | Result of `--require-check`: status, command digest, shell receipt sequence and exit code when available. |
+| `recovery` | With `action: "repair"`, an eligible failed Lite check exposes its closing and verifier receipts in `source`. `plan_command` and `command` are argument arrays for inspecting and starting the repair from the same workspace and profile. |
 | `structured_response`, `response_validation` | Present with `--response-schema`. |
 | `verified_completion` | A stalled turn whose verifier evidence shows completion; exits 0. |
 | `iterations`, `terminal_mode`, `termination_reason` | Darwin turns (`--engine darwin`). Reasons include `model_attempt_limit`, `deadline`, `limits_unavailable`, `operator_interrupt`. |
@@ -157,7 +158,7 @@ Notes:
 | 6 | `stalled` | Coding loop stopped repeated or unchanged tool work (`tool_stop`). | `wairu trace loops --turn TURN_ID`. |
 | 7 | `invalid_tool_proposal` | Model kept proposing malformed tool calls. | Change model or route; inspect `wairu turn tools TURN_ID`. |
 | 8 | `incomplete` | Saved answer is incomplete (output limit, blank synthesis). | Raise `max_output_tokens` or rerun. |
-| 9 | `required_check_failed` | `--require-check` lacks a qualifying successful exit. | Read `required_check`. |
+| 9 | `required_check_failed` | `--require-check` lacks a qualifying successful exit. | Read `required_check` and any `recovery` offer. |
 | 10 | `paused` | A recorded headless turn paused (`wairu turn pause`). | `wairu --resume-turn TURN_ID`. |
 | 11 | `required_edit_missing` | A named file lacks a confirmed native change. | Compare `required_edits.missing` with `turn diff` and the live file. A reverted change or a shell-only write cannot satisfy the requirement. |
 | 12 | `required_findings_missing` | The answer missed one or more checks in `--require-findings`. | Inspect `result.required_findings.report.findings` for missing citations, unavailable source lines, and value mismatches. |

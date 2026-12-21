@@ -373,6 +373,11 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         if source_path := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = source_path
         profile = Path(flags[1])
+        if route_type == "pinned-legacy-reads":
+            with_space = profile.with_name("repair profile.toml")
+            profile.rename(with_space)
+            profile = with_space
+            flags[1] = str(profile)
         if route_type != "unproven":
             profile.write_text(profile.read_text().replace(
                 "[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"',
@@ -389,7 +394,8 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         extra = ["--model", f"deepseek:{fixture.MODEL}"] if pinned else ["--tool-scope", tools]
         output, _ = run(["-p", "Fix the answer and verify it.", "--record-turn", "--output-format", "json",
                          "--allowed-tools", tools, "--require-check", command, "--max-tool-rounds", "5", *extra], 9)
-        original = json.loads(output)["turn_id"]
+        failed = json.loads(output)
+        original = failed["turn_id"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         before = list(journal.replay(str(workspace), "coding", original))
         opening = before[0]["body"]
@@ -397,12 +403,27 @@ def test_repair_an_ordinary_required_check_failure(tmp_path, route_type):
         assert ("headless_route" in opening) is pinned
         assert ("headless_tool_scope" in opening) is not pinned
         if route_type == "unproven":
+            assert "recovery" not in failed
+            _, error = run(["--resume-turn", original], 9)
+            assert b"Start the repair" not in error
             _, error = run(["turn", "repair", original, "--plan"], 2)
             assert b"verified buffered destination" in error and len(script.requests) == 3
             return
 
         output, _ = run(["turn", "repair", original, "--plan"], 0)
         plan = json.loads(output)
+        expected_command = ["wairu", *flags[:2], "turn", "repair", original]
+        offer = failed["recovery"]
+        assert offer == {"action": "repair", "source": plan["source"], "command": expected_command,
+                         "plan_command": [*expected_command, "--plan"]}
+        [closed] = [row["body"] for row in before if row["kind"] == "turn.closed"]
+        assert closed == {key: value for key, value in failed.items() if key != "recovery"}
+        output, _ = run(["--resume-turn", original, "--output-format", "jsonl"], 9)
+        last = json.loads(output.splitlines()[-1])
+        assert last["type"] == "result" and last["replayed"] is True and last["result"] == failed
+        _, error = run(["--resume-turn", original], 9)
+        assert shlex.join(offer["plan_command"]).encode() in error
+        assert shlex.join(offer["command"]).encode() in error
         assert plan["max_tool_rounds"] == 5
         assert set(plan["tool_scope"]) == repair_scope
         assert plan["route"] == opening.get("headless_route")
@@ -454,6 +475,7 @@ next_main()
             output, _ = run([*repair, "--output-format", "json"], 0)
         result = json.loads(output)
         assert result["required_check"]["status"] == "passed" and target.read_text() == "new\n"
+        assert "recovery" not in result
         child = next(journal.replay(str(workspace), "coding", result["turn_id"]))["body"]
         assert child["headless_repair_source"] == plan["source"] and child["headless_tool_scope"] == plan["tool_scope"]
         assert child.get("repair_revisioned_reads", False) is revisioned

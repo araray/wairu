@@ -38,9 +38,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shlex
 import signal
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -1269,7 +1271,7 @@ def print_command(
                         recorder.receipt("turn.replayed", receipts.tail)
                     if stream:
                         stream.replayed = True
-                    exit_code = _emit_headless(receipts.closed, output_format, stream,
+                    exit_code = _emit_headless(receipts.closed, output_format, stream, receipts=receipts, config=config,
                                                empty_catalog_rejection=_empty_catalog_rejection(receipts))
                     return exit_code
                 if key_from_dotenv is not None and ("headless_route" not in receipts.opened or receipts.budget_id):
@@ -2777,7 +2779,7 @@ async def _run_headless(
                     try:
                         return await _publish_headless_result(
                             turn, receipts, llmcore, session_id, dispatcher.session_id,
-                            response_schema=response_schema, output_format=output_format, stream=stream,
+                            response_schema=response_schema, output_format=output_format, stream=stream, config=config,
                         )
                     except SteeringAdvanced as exc:
                         if last_conflict == receipts.tail:
@@ -2878,18 +2880,20 @@ async def _recover_headless_locally(
             return await _publish_headless_result(
                 outcome, receipts, store, session_id, session_id,
                 response_schema=response_schema, output_format=output_format, stream=stream, check_charge=check_charge,
+                config=config,
             )
         except SteeringAdvanced:
             return None
 
 
 async def _publish_headless_result(
-    turn, receipts, llmcore, session_id, usage_session, *, response_schema, output_format, stream, check_charge=None,
+    turn, receipts, llmcore, session_id, usage_session, *, response_schema, output_format, stream, config=None,
+    check_charge=None,
 ):
     from wairu.repl.session import clean_assistant_text
 
     if receipts and receipts.local_stall_at is not None:
-        return await _finish_headless_stall(receipts, output_format, stream)
+        return await _finish_headless_stall(receipts, output_format, stream, config=config)
     if response_schema and turn.structured_output is None:
         raise ValueError("The structured turn produced no validated outcome")
     text = turn.response_text.strip() if turn.response_text else ""
@@ -2932,11 +2936,11 @@ async def _publish_headless_result(
                     and not answer.get("response_validation", {}).get("reason"):
                 payload["verified_completion"] = marker
             await _record_headless_result(receipts, payload, **({"check_charge": check_charge} if check_charge else {}))
-    return _emit_headless(payload, output_format, stream,
+    return _emit_headless(payload, output_format, stream, receipts=receipts, config=config,
                           empty_catalog_rejection=_empty_catalog_rejection(receipts))
 
 
-async def _finish_headless_stall(receipts, output_format, stream):
+async def _finish_headless_stall(receipts, output_format, stream, *, config=None):
     from wairu.sessions.turn_usage import settled_model_tokens
 
     stop = receipts.local_stall_at
@@ -2959,7 +2963,7 @@ async def _finish_headless_stall(receipts, output_format, stream):
     if receipts.truncated_tool_stream:
         payload.update(truncated_tool_stream=True, output_truncated=True)
     await _record_headless_result(receipts, payload)
-    return _emit_headless(payload, output_format, stream)
+    return _emit_headless(payload, output_format, stream, receipts=receipts, config=config)
 
 
 def _provider_retry_offer(receipts) -> dict[str, str | int] | None:
@@ -2993,6 +2997,24 @@ def _provider_retry_hint(turn_id, through_seq: int) -> str:
         f"  wairu --resume-turn {turn_id} --retry-provider-at {through_seq}\n"
         f"Resending may incur a second provider charge."
     )
+
+
+def _failed_check_repair_offer(receipts: CodingReceipts, config: Path | None) -> dict[str, Any] | None:
+    """Project the same admitted repair source used by turn recovery and repair."""
+    from wairu.sessions.headless_repair import repair_source_in
+
+    try:
+        with receipts.journal.transaction() as db:
+            db.execute("BEGIN")
+            source = repair_source_in(db, receipts)
+    except (OSError, ValueError, sqlite3.Error):
+        logger.debug("Repair offer lookup failed after the required check")
+        return None
+    if source is None:
+        return None
+    command = ["wairu", *(["--config", str(config)] if config is not None else []),
+               "turn", "repair", source["turn_id"]]
+    return {"action": "repair", "source": source, "command": command, "plan_command": [*command, "--plan"]}
 
 
 async def _record_headless_result(receipts, payload, *, check_charge=None):
@@ -3066,7 +3088,7 @@ def _empty_catalog_rejection(receipts) -> bool:
 
 def _emit_headless(
     payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None,
-    *, empty_catalog_rejection: bool = False,
+    *, empty_catalog_rejection: bool = False, receipts: CodingReceipts | None = None, config: Path | None = None,
 ) -> int:
     from wairu.spec_verification import spec_completion_failed, spec_completion_notices
     from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_COVERAGE, coverage_notices
@@ -3094,6 +3116,13 @@ def _emit_headless(
         detail = (required_check_summary(check) if check.get("unconfirmed_edit_inputs") or check.get("reconfirmed_edit_inputs")
                   else check["status"].replace("_", " "))
         print(f"Required shell check {detail}.", file=sys.stderr)
+        if (receipts is not None and check["status"] in {"failed", "timed_out"}
+                and (offer := _failed_check_repair_offer(receipts, config)) is not None):
+            payload = {**payload, "recovery": offer}
+            if output_format == "text":
+                format_command = subprocess.list2cmdline if os.name == "nt" else shlex.join
+                print(f"Inspect the repair with {format_command(offer['plan_command'])}", file=sys.stderr)
+                print(f"Start the repair with {format_command(offer['command'])}", file=sys.stderr)
     if spec_check is not None:
         for notice in spec_completion_notices(spec_check, show_tasks=output_format == "text",
                                               show_verdict=not check or check["status"] == "passed"):
