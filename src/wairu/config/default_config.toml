@@ -239,6 +239,10 @@ repl_record_verifier = false
 
 # Persist the whole interactive Darwin turn, including approved native effects.
 repl_record_turns = false
+# Verify an authorized planning or decision resend against its original request.
+# repl_pin_provider_requests = true
+# Limit the pending request stored in the private journal. Zero uses only the fingerprint.
+# repl_provider_retry_bytes = 2097152
 # Carry recent dialogue into recorded Darwin turns and carry recorded Darwin replies back to Lite.
 # Set either value to zero to disable this context on new turns.
 repl_history_turns = 6
