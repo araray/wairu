@@ -549,6 +549,9 @@ def test_headless_automatic_repair_uses_the_root_admission(tmp_path, case):
         run = ("-p", "Fix the answer and verify it.", "--model", f"deepseek:{fixture.MODEL}",
                "--max-tool-rounds", "2", "--tool-scope", scope, "--allowed-tools", scope, "--require-check", check,
                *(() if case == "configured" else ("--repair-attempts", str(limit))))
+        if case == "repair":
+            _, error = cli(*run, "--output-format", "yaml", expected=2)
+            assert b"Choose text, json or jsonl" in error and not script.requests
         if case == "disabled":
             output, _ = cli(*run, "--output-format", "json", expected=9)
             result = json.loads(output)

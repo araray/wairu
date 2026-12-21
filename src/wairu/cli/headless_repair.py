@@ -105,8 +105,11 @@ def run_automatic_repair(command, options, attempts):
     from wairu.sessions.journal import default_journal
 
     early_config = options.get("early_config") or {}
-    journal, workspace = default_journal(), str(Path.cwd().resolve())
     root = options.get("resume_turn")
+    eligible = bool(options.get("require_check") and not options.get("preview_context"))
+    if not root and attempts is None and not eligible:
+        return None
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
     if root:
         root = UUID(root).hex
         admission = read_auto_repair(journal, workspace, root)
@@ -116,9 +119,9 @@ def run_automatic_repair(command, options, attempts):
         if not admission:
             return None
     else:
-        eligible = bool(options.get("require_check") and not options.get("preview_context"))
-        protocol = early_config.get("wairu", {}).get("protocol") or {}
-        default_limit = protocol.get("auto_repair_attempts", 0) if eligible else 0
+        settings = early_config.get("wairu")
+        protocol = settings.get("protocol") if isinstance(settings, dict) else None
+        default_limit = protocol.get("auto_repair_attempts", 0) if eligible and isinstance(protocol, dict) else 0
         limit = attempts if attempts is not None else default_limit
         if type(limit) is not int or not 0 <= limit < 2**31:
             raise ValueError("[wairu.protocol].auto_repair_attempts must be a nonnegative 32-bit integer.")
@@ -128,6 +131,8 @@ def run_automatic_repair(command, options, attempts):
             raise ValueError("--repair-attempts requires a new Lite prompt with --require-check, or a recorded resume.")
         admission = None
 
+    if options["output_format"] not in {"text", "json", "jsonl"}:
+        raise ValueError("Choose text, json or jsonl for --output-format.")
     prepare, policy = repair_planner(journal, workspace, early_config)
     if admission and admission["policy"] != policy:
         raise ValueError("Restore the repair planning settings saved with the original automatic repair turn.")
