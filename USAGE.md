@@ -16140,8 +16140,10 @@ Wairu keeps the original tool scope when present. For an opening without
 an explicit scope, it keeps the local file tools and verifier available
 in the settled requests. The repair inherits the approval policy and
 exact verifier. Individual approvals belong to their own turn. The
-opening identifies the source turn and verifier receipt. A normal
-`--resume-turn` reopens the new repair if it is interrupted.
+opening identifies the source turn and verifier receipt. Run the same
+`turn repair` command to reopen its saved attempt after interruption.
+This includes the default one-attempt repair. You can also reopen the
+child directly with `--resume-turn CHILD_ID`.
 
 Add `--require-edit PATH` to require a settled native edit in the repair
 alongside any outstanding paths from the original turn. Repeat the option

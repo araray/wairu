@@ -353,12 +353,13 @@ def repair_turn(
     output_format: str = typer.Option("text", "--output-format", help="Use text, json or jsonl."),
     trace_file: Path | None = typer.Option(None, "--trace-file", help="Save a private trace of the new turn."),
 ) -> None:
-    """Repair a recorded verifier failure or timeout, with an optional saved series."""
+    """Repair a recorded verifier failure or timeout in a saved series."""
     from wairu.cli.commands.print_cmd import OUTPUT_FORMATS, print_command
-    from wairu.cli.headless_jsonl import jsonl_stdout
-    from wairu.cli.headless_repair import repair_planner, repair_turn_options, run_repair_series
+    from wairu.cli.headless_repair import repair_planner, run_repair_series
+    from wairu.sessions.headless_compaction import headless_compaction_policy, repair_compaction_settings
     from wairu.sessions.repair_focus import focus_tools
     from wairu.sessions.repair_series import read_auto_repair, read_repair_series
+    from wairu.sessions.required_edits import last_edit_recovery_fields
 
     if output_format not in OUTPUT_FORMATS:
         raise typer.BadParameter("Choose text, json or jsonl for --output-format.")
@@ -385,41 +386,24 @@ def repair_turn(
         if saved and (limit, policy) != (saved["limit"], saved["policy"]):
             raise ValueError("Continue this repair series with the original attempt limit and planning options.")
 
-        if not plan and (limit > 1 or automatic):
+        if not plan:
             raise typer.Exit(run_repair_series(
                 print_command, prepare, journal, workspace, series, children=children, output_format=output_format,
                 config=settings.get("config_path"), early_config=settings.get("early_config"), trace_file=trace_file,
             ))
         repair = prepare(root, True)
         rounds = repair["max_tool_rounds"]
-        if plan:
-            from wairu.sessions.headless_compaction import headless_compaction_policy, repair_compaction_settings
-            from wairu.sessions.required_edits import last_edit_recovery_fields
-
-            compaction = wairu.get("compaction")
-            repair["headless_compaction"] = headless_compaction_policy(repair_compaction_settings(compaction))
-            if repair["required_edits"] and not repair.get("headless_repair_focus"):
-                repair.update(last_edit_recovery_fields(protocol, reserves_check=True, rounds=rounds))
+        compaction = wairu.get("compaction")
+        repair["headless_compaction"] = headless_compaction_policy(repair_compaction_settings(compaction))
+        if repair["required_edits"] and not repair.get("headless_repair_focus"):
+            repair.update(last_edit_recovery_fields(protocol, reserves_check=True, rounds=rounds))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    if plan:
-        if selected := repair.get("headless_repair_focus"):
-            repair["focused_tools"] = sorted(focus_tools(selected))
-        if limit > 1 or automatic:
-            repair["repair_series"] = {"root_turn_id": root, "limit": limit, "opened": len(children),
-                                       **({"latest_turn_id": children[-1]["turn_id"]} if children else {})}
-        typer.echo(json.dumps({**repair, "max_tool_rounds": rounds}, ensure_ascii=False, indent=2))
-        return
-    options = repair_turn_options(
-        repair, output_format=output_format, config=settings.get("config_path"),
-        early_config=settings.get("early_config"), trace_file=trace_file,
-    )
-    if output_format == "jsonl":
-        with jsonl_stdout() as stream:
-            code = stream.run(print_command, resume=False, **options)
-    else:
-        code = print_command(**options)
-    raise typer.Exit(code)
+    if selected := repair.get("headless_repair_focus"):
+        repair["focused_tools"] = sorted(focus_tools(selected))
+    repair["repair_series"] = {"root_turn_id": root, "limit": limit, "opened": len(children),
+                               **({"latest_turn_id": children[-1]["turn_id"]} if children else {})}
+    typer.echo(json.dumps(repair, ensure_ascii=False, indent=2))
 
 
 @app.command("restore-repair")

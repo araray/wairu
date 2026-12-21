@@ -254,10 +254,12 @@ def run_repair_series(command, prepare, journal, workspace, series, *, children,
             result = {**result, "turn_id": stream.turn_id}
         print(json.dumps({**result, "repair_series": summary}, ensure_ascii=False))
     else:
-        if stream.payload and (response := stream.payload.get("response")):
-            print(response)
+        from wairu.cli.commands.print_cmd import render_headless_response
+
         if (offer := (stream.payload or {}).get("recovery")) and offer.get("action") == "repair":
             print_repair_offer(offer)
+        if stream.payload is not None:
+            render_headless_response(stream.payload)
         if children:
             print(f"Repair attempts opened {len(children)} of {limit}. Latest turn {children[-1]['turn_id']}.",
                   file=sys.stderr)

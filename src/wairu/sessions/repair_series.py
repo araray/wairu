@@ -88,8 +88,7 @@ def require_repair_series_in(db, workspace: str, series: dict, source: dict) -> 
     if not valid_repair_series(series):
         raise ValueError("Invalid repair series settings.")
     admission = auto_repair_in(db, workspace, series["root"])
-    if (admission is not None and admission != {key: series[key] for key in ("limit", "policy")}
-            or admission is None and series["limit"] == 1):
+    if admission is not None and admission != {key: series[key] for key in ("limit", "policy")}:
         raise ValueError("The repair series differs from the automatic repair settings saved at the root.")
     children = repair_series_in(db, workspace, series["root"])
     if children:

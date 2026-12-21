@@ -3143,6 +3143,22 @@ def _empty_catalog_rejection(receipts) -> bool:
     )
 
 
+def render_headless_response(payload: dict[str, Any]) -> None:
+    response = payload.get("response")
+    if response is None or payload.get("response_validation", {}).get("status") == "invalid_response":
+        return
+    print(response)
+    if limit := payload.get("tool_round_limit_reached"):
+        print(tool_limit_notice(limit), file=sys.stderr)
+    turn_id = payload.get("turn_id")
+    if payload.get("tool_stop") in TOOL_STALL_CONTINUATIONS and isinstance(turn_id, str):
+        try:
+            coordinate = uuid.UUID(turn_id).hex
+        except ValueError:
+            return
+        print(f"Saved tool results · wairu trace loops --turn {coordinate} --tree", file=sys.stderr)
+
+
 def _emit_headless(
     payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None,
     *, empty_catalog_rejection: bool = False, receipts: CodingReceipts | None = None, config: Path | None = None,
@@ -3196,18 +3212,8 @@ def _emit_headless(
         stream.payload = payload
     elif output_format == "json":
         print(json.dumps(payload, ensure_ascii=False))
-    elif not invalid:
-        print(payload["response"])
-        if limit := payload.get("tool_round_limit_reached"):
-            print(tool_limit_notice(limit), file=sys.stderr)
-        turn_id = payload.get("turn_id")
-        if payload.get("tool_stop") in TOOL_STALL_CONTINUATIONS and isinstance(turn_id, str):
-            try:
-                coordinate = uuid.UUID(turn_id).hex
-            except ValueError:
-                pass
-            else:
-                print(f"Saved tool results · wairu trace loops --turn {coordinate} --tree", file=sys.stderr)
+    else:
+        render_headless_response(payload)
     if invalid:
         return EXIT_INVALID_RESPONSE
     if payload.get("output_truncated"):

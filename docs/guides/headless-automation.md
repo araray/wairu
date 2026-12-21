@@ -123,9 +123,12 @@ wairu turn repair TURN --attempts 3 --max-tool-rounds 6 --output-format jsonl
 Each attempt uses the recorded task, route, approval policy and verifier.
 Wairu stops on a verified pass, the attempt limit, or a boundary that
 requires an operator decision. Run the same command after interruption
-to continue the saved series. Its limit and planning options are pinned.
-An uncertain provider request still goes through explicit recovery on the
-reported child turn.
+to continue the saved series, including when you used the default one
+attempt. Its limit and planning options are pinned. A closed child
+replays its result without rerunning the verifier. An uncertain provider
+request goes through explicit recovery on the reported child turn.
+Use that child ID as the source if you want to start another repair
+after exhausting the limit on a failed verifier.
 
 To require a change to the implementation, add `--require-edit src/parser.py`
 on Lite. A shell redirect does not count. Wairu checks the final bytes

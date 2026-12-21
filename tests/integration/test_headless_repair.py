@@ -127,7 +127,7 @@ main()
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [child] = [row for row in journal.streams(str(workspace), "coding")
                    if row["id"] not in {initial["turn_id"], failed["turn_id"]}]
-        resume = ("--resume-turn", child["id"], "--output-format", "json")
+        resume = args
         rules.write_text("Operator updated the expected label.\n")
         changed, _ = run(*resume, expected=1)
         assert changed["state"] == "repair_source_changed" and len(script.requests) == 5
@@ -157,6 +157,10 @@ main()
         assert len(script.requests) == 6
         repaired, _ = run(*resume)
         assert repaired["required_check"]["status"] == "passed" and len(script.requests) == 9
+        assert repaired["turn_id"] == child["id"]
+        assert repaired["repair_series"]["attempts"] == [
+            {"turn_id": child["id"], "closed": True, "source_turn_id": failed["turn_id"]}
+        ]
         assert report.read_text() == 'LABEL = "READY"\n' + suffix
         if rolling:
             events = list(journal.replay(str(workspace), "coding", child["id"]))
@@ -903,7 +907,7 @@ next_main()
 
 @pytest.mark.parametrize("case", ["pass", "limit", *[
     pytest.param(case, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"))
-    for case in ("restart", "unsent-unknown")
+    for case in ("restart", "unsent-unknown", "single")
 ]])
 def test_bounded_repair_series_resumes_only_its_recorded_child(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -955,8 +959,8 @@ def test_bounded_repair_series_resumes_only_its_recorded_child(tmp_path, case):
         ).replace('thinking="disabled"\n', ""))
         entry = Path(sys.executable).with_name("wairu")
 
-        def cli(*args, expected, cut=None):
-            executable = sys.executable if cut else entry
+        def cli(*args, expected, cut=None, launcher=entry):
+            executable = sys.executable if cut else launcher
             code, expired, out, err = fixture.invoke(executable, [*(["-c", cut] if cut else []), *flags[:2], *args],
                                                       env, workspace, 60)
             assert code == expected and not expired and not script.failures, (out, err, script.failures)
@@ -968,15 +972,15 @@ def test_bounded_repair_series_resumes_only_its_recorded_child(tmp_path, case):
         root = json.loads(original)["turn_id"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         before = list(journal.replay(str(workspace), "coding", root))
-        limit = 2 if case == "limit" else 3
+        limit = {"single": 1, "limit": 2}.get(case, 3)
         if case == "pass":
             profile.write_text(profile.read_text() + f"\nrepair_attempts={limit}\n")
         run = ("turn", "repair", root, "--max-tool-rounds", "2", "--require-edit", "answer.txt")
-        bounded = run if case == "pass" else (*run, "--attempts", str(limit))
+        bounded = run if case in {"pass", "single"} else (*run, "--attempts", str(limit))
         preview, _ = cli(*bounded, "--plan", expected=0)
         assert json.loads(preview)["repair_series"] == {"root_turn_id": root, "limit": limit, "opened": 0}
         assert len(script.requests) == 2
-        if case in {"restart", "unsent-unknown"}:
+        if case in {"restart", "unsent-unknown", "single"}:
             cut = f"CASE = {case!r}\n" + """
 import os, signal
 from wairu.cli.main import next_main
@@ -987,7 +991,7 @@ original = CodingReceipts.add
 async def add(self, kind, key, **body):
     await original(self, kind, key, **body)
     series = (self.opened or {}).get('headless_repair_series', {})
-    if (CASE == 'restart' and series.get('attempt') == 1 and kind == 'turn.closed') or (
+    if (CASE in {'restart', 'single'} and series.get('attempt') == 1 and kind == 'turn.closed') or (
         CASE == 'unsent-unknown' and series.get('attempt') == 2 and kind == 'attempt.started'
     ):
         os.kill(os.getpid(), signal.SIGKILL)
@@ -999,7 +1003,7 @@ next_main()
             cut_frames = [json.loads(line) for line in output.splitlines()]
             opened_id = [row["turn_id"] for row in cut_frames if row["type"] == "turn.opened"][-1]
             assert len(script.requests) == 5 and target.read_text() == "partial\n"
-            if case == "restart":
+            if case in {"restart", "single"}:
                 stale = """
 from wairu.cli.main import next_main
 from wairu.sessions import repair_series
@@ -1021,6 +1025,28 @@ next_main()
             _, error = cli(*run, "--attempts", "4", expected=2)
             assert b"original attempt limit" in error and len(script.requests) == 5
             profile.write_text(profile.read_text() + "\nrepair_attempts=4\n")
+            if case == "single":
+                output, _ = cli(*run, "--attempts", "1", "--output-format", "json", expected=9)
+                result = json.loads(output)
+                assert result["turn_id"] == opened_id
+                assert result["repair_series"] == {
+                    "root_turn_id": root, "limit": 1, "stop": "limit_reached",
+                    "attempts": [{"turn_id": opened_id, "source_turn_id": root, "closed": True}],
+                }
+                replay, _ = cli(*run, "--output-format", "json", expected=9)
+                assert json.loads(replay) == result
+                text, stderr = cli(*run, expected=9)
+                assert b"The verifier failed." in text and b"Repair attempts opened 1 of 1" in stderr
+                replay, _ = cli(*run, "--output-format", "jsonl", expected=9,
+                                launcher=entry.with_name("wairu-next"))
+                frames = [json.loads(line) for line in replay.splitlines()]
+                assert sum(row["type"] == "result" for row in frames) == 1
+                assert frames[-1]["replayed"] and frames[-1]["result"]["turn_id"] == opened_id
+                assert frames[-1]["repair_series"] == result["repair_series"]
+                assert len(script.requests) == 5 and counter.read_text().splitlines() == ["old", "partial"]
+                assert list(journal.replay(str(workspace), "coding", root)) == before
+                assert {row["id"] for row in journal.streams(str(workspace), "coding")} == {root, opened_id}
+                return
             output, _ = cli(*run, "--output-format", "jsonl", expected=1 if case == "unsent-unknown" else 0)
             frames = [json.loads(line) for line in output.splitlines()]
             assert [row["seq"] for row in frames] == list(range(1, len(frames) + 1))
