@@ -843,12 +843,15 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
     model = Writer()
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
         with profile.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
             stream.write(f"\n[wairu.swarm_darwin]\nmax_tool_attempts={2 if narrow else 3}\nreserve_edit_tool_positions=1\n")
             stream.write(f"edit_correction_excerpt_chars={excerpt_chars}\n")
             stream.write(f"scope_reserved_edit_decisions={json.dumps(prescoped)}\n")
+            stream.write("narrow_excess_inspection_corrections=true\n")
 
         def command(*args):
             code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 75)
@@ -894,6 +897,121 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         assert set(packet) == {"receipt", "range", "rows", "content_sha256"}
     else:
         assert not packets
+
+
+@pytest.mark.parametrize(
+    ("enabled", "read_path", "scoped"),
+    [
+        (True, "assigned.txt", True),
+        (False, "assigned.txt", False),
+        (True, "reference.txt", False),
+    ],
+    ids=["resume-editor-correction", "disabled", "read-only-evidence"],
+)
+def test_over_budget_darwin_inspections_narrow_only_after_an_owned_read(tmp_path, enabled, read_path, scoped):
+    from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
+
+    if "allowed_tools" not in HostedProposalRejection.model_fields:
+        pytest.skip("requires the hosted correction tool subset")
+    entry = Path(sys.executable).with_name("wairu")
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    source = b"state=pending\n"
+    (origin / "assigned.txt").write_bytes(source)
+    (origin / "reference.txt").write_text("Reference\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    editors = {"edit_file", "patch_file", "patch_files"}
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            names = {tool["function"]["name"] for tool in wire.get("tools", [])}
+            if phase == 1:
+                return "first-read", "read_file_lines", {"path": read_path}
+            if phase == 2:
+                return [(f"excess-{index}", "glob", {"pattern": f"{index}*"}) for index in range(2)]
+            if phase == 3:
+                assert "Only 1 tool positions are available for inspections" in wire["messages"][-1]["content"]
+                expected = editors if scoped else editors | {"glob", "grep", "read_file_lines"}
+                assert names == expected
+                return "edit", "patch_file", {
+                    "path": "assigned.txt", "old_string": "pending", "new_string": "done",
+                    "expected_revision": byte_revision(source),
+                }
+            if phase == 4:
+                assert names == editors | {"glob", "grep", "read_file_lines"}
+                return "verify", "read_file_lines", {"path": "assigned.txt"}
+            assert phase == 5 and not names
+            return "Final Answer: I verified the new state. GOAL_COMPLETE"
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+save = RecordedWorkerTurn.add
+async def commit_then_cut(self, kind, key, **body):
+    result = await save(self, kind, key, **body)
+    rejection = body.get("darwin_reply", {}).get("proposal_rejection") or {}
+    if kind == "attempt.settled" and rejection.get("status") == "tool_attempt_limit":
+        os._exit(76)
+    return result
+
+RecordedWorkerTurn.add = commit_then_cut
+main()
+"""
+    model = Writer()
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        config = profile.read_text() + (
+            f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+            "\n[wairu.swarm_darwin]\nplanning_mode=\"on_failure\"\nreflection_mode=\"on_failure\"\n"
+            "max_tool_attempts=3\nreserve_edit_tool_positions=1\nrevision_context_paths=2\n"
+            "max_proposal_repairs=2\nfinalize_on_tool_limit=true\n"
+            f"narrow_excess_inspection_corrections={json.dumps(enabled)}\n"
+        )
+        profile.write_text(config)
+
+        def command(*args):
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 65)
+            assert not expired and code == 0, (model.failures, out, err)
+            return json.loads(out)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt")
+        args = ("swarm", "run", "--task", "Update and verify the assigned state", "--worktree",
+                f"1={assignment['assignment']}", "--member-engine", "1=darwin",
+                "--model", f"deepseek:{fixture.MODEL}", "--require-edit", "1")
+        if scoped:
+            code, expired, out, err = fixture.invoke(sys.executable, ["-B", "-c", cut, *flags[:2], *args], env, origin, 65)
+            assert not expired and code == 76, (model.failures, out, err)
+            assert len(model.requests) == 2 and (checkout / "assigned.txt").read_bytes() == source
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            [saved] = journal.streams(str(origin), "swarm")
+            profile.write_text(config.replace("narrow_excess_inspection_corrections=true",
+                                              "narrow_excess_inspection_corrections=false"))
+            batch = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1")
+        else:
+            batch = command(*args)
+        assert batch["state"] == "completed", batch
+        events = command("swarm", "timeline", batch["batch_id"], "--member", "1")["worker_events"]
+
+    assert len(model.requests) == 5 and not model.failures
+    assert (checkout / "assigned.txt").read_text() == "state=done\n"
+    [rejection] = [row for row in events if row.get("darwin_proposal_rejection")]
+    assert rejection["proposed_tools"] == 0
+    assert set(rejection["darwin_proposal_rejection"].get("allowed_tools", ())) == (editors if scoped else set())
+    assert [row["tool"] for row in events if row["kind"] == "tool.result"] == [
+        "read_file_lines", "patch_file", "read_file_lines",
+    ]
 
 
 @pytest.mark.parametrize("proposal", ["identical-group", "promise", "explicit-blocker"])

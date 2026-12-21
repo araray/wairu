@@ -3912,6 +3912,14 @@ successful write. A decision that proposes too many inspections returns
 the remaining inspection allowance before running any of the calls.
 Set the reserve to `0` to disable it.
 
+With `narrow_edit_corrections` and `narrow_excess_inspection_corrections`
+enabled, a rejected inspection group gets one editor-only correction
+when the decision already includes numbered source from an owned file.
+The correction uses the saved revision and the original approval path.
+After a successful edit, the next ordinary decision can spend any
+remaining positions on inspection or verification. The Swarm timeline
+records the rejection and the editors offered for correction.
+
 For a Darwin worker with a required edit, `scope_reserved_edit_decisions = true`
 offers the writers when only reserved edit positions remain. Add
 `correct_reserved_edit_proposals = true` and keep `max_proposal_repairs`

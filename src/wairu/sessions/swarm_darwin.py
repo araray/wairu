@@ -178,6 +178,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
+        "narrow_excess_inspection_corrections",
         "correct_argument_continuation",
         "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
@@ -276,6 +277,10 @@ def read_darwin_binding(binding):
         ))
         or ("narrow_edit_corrections" in binding and (
             binding["narrow_edit_corrections"] is not True or "edit_tool_reserve" not in binding
+        ))
+        or ("narrow_excess_inspection_corrections" in binding and (
+            binding["narrow_excess_inspection_corrections"] is not True
+            or not binding.get("narrow_edit_corrections") or not binding.get("revision_context")
         ))
         or ("scope_reserved_edit_decisions" in binding and (
             binding["scope_reserved_edit_decisions"] is not True or "edit_tool_reserve" not in binding
@@ -457,6 +462,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     narrow = config.get("narrow_edit_corrections", False)
     if type(narrow) is not bool:
         raise ValueError("Set wairu.swarm_darwin.narrow_edit_corrections to true or false")
+    narrow_excess = config.get("narrow_excess_inspection_corrections", False)
+    if type(narrow_excess) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.narrow_excess_inspection_corrections to true or false")
     scope_edits = config.get("scope_reserved_edit_decisions", False)
     if type(scope_edits) is not bool:
         raise ValueError("Set wairu.swarm_darwin.scope_reserved_edit_decisions to true or false")
@@ -555,6 +563,8 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         reserve["edit_tool_reserve"] = min(edit_reserve, tool_attempts - 1)
         if narrow and "allowed_tools" in HostedProposalRejection.model_fields:
             reserve["narrow_edit_corrections"] = True
+            if narrow_excess and revision_paths:
+                reserve["narrow_excess_inspection_corrections"] = True
         if scope_edits:
             if not _supports_reserved_edit_scope():
                 raise ValueError("The installed llmcore cannot scope Darwin's reserved edit decisions")
@@ -799,6 +809,19 @@ def _reserved_edit_decision(receipts, binding, step, operation):
 
 def _exceeds_unreserved(calls, allowance):
     return allowance is not None and sum(call["name"] not in _WRITE_TOOLS for call in calls) > allowance
+
+
+def _narrow_inspection_correction(binding, allowance, attempt):
+    if allowance is None or not binding.get("narrow_edit_corrections"):
+        return False
+    if allowance == 0:
+        return True
+    if not binding.get("narrow_excess_inspection_corrections"):
+        return False
+    return any(
+        entry["editable"] and any(page["rows"] for page in entry["reads"])
+        for entry in attempt.get("darwin_revision_context", {}).get("files", ())
+    )
 
 
 def _identical_edits(edits):
@@ -1420,7 +1443,7 @@ def project_phase(receipts, kind, body, sequence=None):
     ):
         raise ValueError("A rejected Darwin proposal cannot contain callable tools or answer text")
     if allowed_tools and (
-        not binding.get("narrow_edit_corrections") or unreserved != 0
+        not _narrow_inspection_correction(binding, unreserved, prior or {})
         or rejection.status != "tool_attempt_limit" or not set(allowed_tools) <= _WRITE_TOOLS
     ):
         raise ValueError("A reduced Darwin correction must preserve the required edit allowance")
@@ -1856,7 +1879,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     if _exceeds_unreserved(calls, unreserved):
         allowed_tools = (
             tuple(tool.name for tool in request.tools if tool.name in _WRITE_TOOLS)
-            if unreserved == 0 and receipts.worker.engine.get("narrow_edit_corrections") else ()
+            if _narrow_inspection_correction(receipts.worker.engine, unreserved, attempt) else ()
         )
         detail = f"Only {unreserved} tool positions are available for inspections before the required edit. "
         detail += (
