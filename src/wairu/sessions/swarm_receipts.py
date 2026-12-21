@@ -1491,6 +1491,7 @@ def _mark_pending_guarded_replies(
             if staged := ledger.native_request_reply_state_in(
                 db, worker.budget, worker.owner(generation), turn_id, attempt["seq"],
             ):
+                member.pop("pending_guarded_reply", None)
                 member["dispatch_state"] = SAVED_ACCOUNTING_REPLY
                 if "settled" in staged.values():
                     member["saved_reply_charge_settled"] = True
