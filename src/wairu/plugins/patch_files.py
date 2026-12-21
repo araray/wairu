@@ -692,7 +692,7 @@ def _publication_identity(info: os.stat_result | None) -> tuple[int, int, int, i
 
 def inspect_single_publication(path: Path, revision: str, token: str, identity, *,
                                before: str | None = None, before_bytes: int | None = None,
-                               after_bytes: int | None = None):
+                               after_bytes: int | None = None, cleanup_stages: bool = True):
     """Inspect an interrupted single-file publication through stable file handles."""
     with _patch_directories({_absolute_patch_path(path).parent}, wait=True), _open_target(
         path, allow_missing_parent=True,
@@ -703,13 +703,17 @@ def inspect_single_publication(path: Path, revision: str, token: str, identity, 
         with target.open_file() as (file, info):
             size = info.st_size if info is not None else None
             observed = None
-            if file is None or after_bytes is None or size in (before_bytes, after_bytes):
+            within_limit = after_bytes is None and (cleanup_stages or size is None or size <= MAX_BYTES)
+            if file is None or within_limit or size in (before_bytes, after_bytes):
                 observed = _stream_revision(file, size=size)
             state = None
             if observed == revision:
                 state = "confirmed" if identity is not None and identity == _publication_identity(info) else "unconfirmed"
             elif before is not None and observed == before:
                 state = "before"
+        if not cleanup_stages:
+            target.check_parent()
+            return state
         stage = _stage_name(token, 0)
         with target.open_file(stage) as (file, info):
             cleanup = (file is not None and (identity is None or identity == _publication_identity(info))

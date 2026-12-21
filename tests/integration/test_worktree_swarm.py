@@ -2762,7 +2762,7 @@ def test_worktree_file_admission_recovers_only_its_original_approved_write(tmp_p
             assert len(script.requests) == 2
 
 
-@pytest.mark.parametrize("boundary", ["single-stop-first", "group-stop-first", "group-install-first"])
+@pytest.mark.parametrize("boundary", ["single-stop-first", "group-stop-first", "single-install-first", "group-install-first"])
 def test_managed_file_install_and_operator_stop_share_the_publication_boundary(tmp_path, boundary):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -2778,7 +2778,8 @@ def test_managed_file_install_and_operator_stop_share_the_publication_boundary(t
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
     revision = byte_revision(b"original\n")
-    install_first = boundary == "group-install-first"
+    install_first = boundary.endswith("install-first")
+    grouped = boundary.startswith("group")
 
     class Writer:
         def __init__(self):
@@ -2803,7 +2804,7 @@ from wairu.cli.main import main
 from wairu.plugins import patch_files
 
 gates = Path(os.environ['WAIRU_TEST_INSTALL_GATES'])
-install_first = os.environ['WAIRU_TEST_INSTALL_ORDER'] == 'group-install-first'
+install_first = os.environ['WAIRU_TEST_INSTALL_ORDER'].endswith('install-first')
 
 def wait_for(name):
     until = time.monotonic() + 45
@@ -2898,6 +2899,11 @@ main()
                 wait_for("file-published")
             stopped, expired, output, error = stopping.result(timeout=55)
             assert (stopped, expired) == (0, False), (output, error)
+            if install_first:
+                active = run("swarm", "recovery", batch["id"], "--member", "1")
+                [member] = active["workers"]
+                assert "coordinator_active" in active["blockers"]
+                assert member["state"] == "stop_requested" and "file_observations" not in member
         finally:
             (tmp_path / "release-install").touch()
             (tmp_path / "release-writer").touch()
@@ -2909,12 +2915,45 @@ main()
             assert code == 74 and (checkout / filenames[0]).read_text() == "edited\n"
             [stream] = journal.streams(str(origin), "swarm-turn")
             events = list(journal.replay(str(origin), "swarm-turn", stream["id"]))
-            [effect] = [event["body"]["proof"]["patch_files"] for event in events if event["kind"] == "effect.started"]
+            [effect] = [event for event in events if event["kind"] == "effect.started"]
             assert not any(event["kind"] == "tool.result" for event in events)
-            observed = PatchUndo(journal, checkout).observe(effect, lambda path, **_: Path(path), cleanup_stages=False)
-            assert {Path(row["path"]).name: row["state"] for row in observed} == {
-                filenames[0]: "after", filenames[1]: "before",
-            }
+            if grouped:
+                observed = PatchUndo(journal, checkout).observe(
+                    effect["body"]["proof"]["patch_files"], lambda path, **_: Path(path), cleanup_stages=False,
+                )
+                assert {Path(row["path"]).name: row["state"] for row in observed} == {
+                    filenames[0]: "after", filenames[1]: "before",
+                }
+            affected = filenames if grouped else filenames[:1]
+
+            def recovery_files():
+                report = run("swarm", "recovery", batch["id"], "--member", "1")
+                [member] = report["workers"]
+                assert member["state"] == "stop_unconfirmed" and member["action"] is None
+                [operation] = member["file_observations"]
+                assert operation["turn_id"] == stream["id"] and operation["sequence"] == effect["seq"]
+                assert operation["tool"] == ("patch_files" if grouped else "patch_file")
+                return {row["path"]: row["state"] for row in operation["files"]}
+
+            stages = sorted(checkout.glob(".wairu-patch-*"))
+            assert bool(stages) == grouped
+            expected = {name: "before" for name in affected}
+            expected[filenames[0]] = "installed"
+            assert recovery_files() == expected
+            assert sorted(checkout.glob(".wairu-patch-*")) == stages
+            status, expired, output, error = fixture.invoke(
+                cli, [*flags[:2], "swarm", "recovery", batch["id"], "--member", "1", "--text"], env, origin, 30,
+            )
+            assert status == 0 and not expired, error
+            assert b"first.txt \xc2\xb7 verified installed image" in output
+            replacement = checkout / "owner-copy"
+            replacement.write_text("edited\n")
+            replacement.replace(checkout / filenames[0])
+            expected[filenames[0]] = "unconfirmed"
+            assert recovery_files() == expected
+            fixture.git(checkout, "switch", "--detach")
+            assert recovery_files() == dict.fromkeys(affected, "unavailable")
+            assert len(script.requests) == 1
         else:
             assert (checkout / filenames[0]).read_text() == "original\n"
             [member] = run("swarm", "status", batch["id"])["members"]

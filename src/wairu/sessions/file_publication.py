@@ -70,7 +70,7 @@ class FilePublication:
         row = cls._row(db, workspace, token)
         return row["turn"] if row is not None else None
 
-    def inspect(self):
+    def inspect(self, *, cleanup_stages: bool = True):
         with self.journal.transaction() as db:
             row = self._row(db, self.workspace, self.token)
             sizes = None
@@ -80,7 +80,8 @@ class FilePublication:
                 sizes = db.execute("SELECT before_bytes, after_bytes FROM single_file_publication_sizes WHERE token=?",
                                    (self.token,)).fetchone()
         identity = None
-        before = before_bytes = None
+        before = None if cleanup_stages else self.before
+        before_bytes = None
         after_bytes = self.after_bytes
         if sizes is not None:
             before_bytes, after_bytes = sizes
@@ -99,7 +100,8 @@ class FilePublication:
             if value is not None:
                 identity = tuple(value)
         return inspect_single_publication(self.path, self.after, self.token, identity,
-                                          before=before, before_bytes=before_bytes, after_bytes=after_bytes)
+                                          before=before, before_bytes=before_bytes, after_bytes=after_bytes,
+                                          cleanup_stages=cleanup_stages)
 
     @staticmethod
     def _valid_size(value):

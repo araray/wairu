@@ -72,6 +72,12 @@ _BLOCKERS = {
     "tower": "Open the Tower roster to recover these writers.",
     "owner_unavailable": "This batch has no local recovery entry point.",
 }
+_FILE_OBSERVATIONS = {
+    "before": "matches the original image",
+    "installed": "verified installed image",
+    "unconfirmed": "publication unconfirmed",
+    "unavailable": "checkout or evidence unavailable",
+}
 
 
 def _worker_action(roster, member, *, findings_required=False):
@@ -477,6 +483,15 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         blockers.append("owner_unavailable")
     choices, alternate_drafts, withdrawals = [], [], []
     if "coordinator_active" not in blockers:
+        stopped = {worker["ordinal"]: worker["generation"] for worker in workers
+                   if worker["state"] == "stop_unconfirmed" and roster["members"][worker["ordinal"] - 1].get("worktree")}
+        if stopped:
+            from wairu.sessions.swarm_file_effects import stopped_file_effects
+
+            observations = stopped_file_effects(journal, workspace, batch, cursor, stopped)
+            for worker in workers:
+                if observed := observations.get(worker["ordinal"]):
+                    worker["file_observations"] = observed
         for worker in workers:
             member = roster["members"][worker["ordinal"] - 1]
             context_stop = bool(worker.get("inspect_context"))
@@ -679,6 +694,10 @@ def format_swarm_recovery(report: dict) -> str:
             lines.append(f"  {format_provider_failure(failure['diagnosis'])}")
         if tools := worker.get("tools_used"):
             lines.append(f"  Tools executed · {clip_swarm_text(', '.join(tools), 512)}")
+        for effect in worker.get("file_observations", ()):
+            lines.append(f"  Current file observations · {effect['tool']} · effect #{effect['sequence']}")
+            lines.extend(f"    {clip_swarm_text(image['path'], 512)} · {_FILE_OBSERVATIONS[image['state']]}"
+                         for image in effect["files"])
         if stop := worker.get("context_stop"):
             limit = stop["retry_budget"]
             lines.append(f"  Model step {stop['step'] + 1} · receipt #{stop['sequence']}"

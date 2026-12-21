@@ -1932,6 +1932,8 @@ def read_swarm(
             raise ValueError("Unknown swarm state transition")
     if controls:
         stops = member_stops(journal, workspace, batch)
+        if stops and state == "open" and inspect_interrupted and not reconcile_stops:
+            reconcile_stops = not JournalWriter(journal, workspace, opened["session_id"], "swarm", batch).claimed()
         for member in members:
             for prior in member.get("history", []):
                 requested_at = stops.get((prior["generation"], member["ordinal"]))

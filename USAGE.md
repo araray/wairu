@@ -2281,6 +2281,13 @@ Add `--text` for the terminal view. In the conversation that submitted a
 background Swarm, the report gives `/swarm retry` and `/swarm settle` commands
 you can run there. Inspect the report again after recovery advances the roster.
 
+If a managed writer stops before saving its file-tool result, recovery can
+show each affected path's current state once the coordinator has exited.
+It identifies verified installed images, files that match the original
+image, and files whose publication is unconfirmed. The report includes the
+effect's journal sequence. Viewing it leaves the checkout and receipts alone
+and requires no model call.
+
 After a recorded Lite parent receives its result, restore the original
 Swarm grant in that conversation. The recovery report offers `/swarm
 resume` for unfinished workers. In the owning AVUI roster, select a worker
