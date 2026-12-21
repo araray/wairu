@@ -1202,6 +1202,14 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                     and turn.inflight is None
                     and not (turn.cancelled or turn.pending_provider_retry or turn.archive_request or turn.context_retry_stop)):
                 try:
+                    if (worker.engine is None and last["kind"] == "attempt.settled"
+                            and turn.step_sequences.get(step) == turn.tail
+                            and step + 1 < turn.ordinary_tool_round_limit
+                            and not (turn.effects.keys() - turn.results.keys())
+                            and not (reply := turn.steps[step])["calls"]
+                            and (reply.get("tool_rejection") or {}).get("repair") is True
+                            and (scope := turn.refreshed_patch_scope(step + 1)) is not None and scope[1]):
+                        return {"dispatch_state": SAVED_ARGUMENT_REPAIR}
                     if last["kind"] == "tool.result" and settled_draft_feedback_in(db, turn, step):
                         return {"dispatch_state": SAVED_DRAFT_FEEDBACK}
                     if turn.darwin_worktree_recovery_prefix(step) is not None:

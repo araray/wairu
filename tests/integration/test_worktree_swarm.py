@@ -1452,6 +1452,7 @@ def test_focused_lite_writer_corrects_a_progress_only_reply_in_the_same_turn(tmp
     "restart", "patch", "different-path", "disabled",
     "stale-single", "stale-batch", "stale-restart", "stale-disabled",
     "stale-batch-single-read-restart", "stale-batch-single-drop-restart", "stale-batch-single-drift-restart",
+    "stale-batch-single-correction-restart", "stale-batch-single-correction-drift-restart",
     "stale-batch-single-legacy-restart",
     "batch-anchor", "batch-anchor-ambiguous", "batch-anchor-restart", "batch-anchor-disabled",
     "batch-anchor-line-restart", "batch-anchor-line-installed-restart", "batch-anchor-line-read-restart",
@@ -1459,6 +1460,7 @@ def test_focused_lite_writer_corrects_a_progress_only_reply_in_the_same_turn(tmp
     "zero-missing-restart", "zero-missing-disabled", "zero-missing-different-path", "zero-missing-unowned",
     "zero-blob-revision",
     "zero-multi-revision-restart", "zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart",
+    "zero-multi-revision-correction-restart",
     "zero-multi-revision-keep-sibling-restart", "zero-multi-revision-drop-sibling-restart",
     "zero-multi-revision-unscoped-sibling-restart",
     "zero-multi-revision-applied-restart", "zero-multi-revision-applied-drift-restart",
@@ -1493,7 +1495,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     read_restart = check_sibling or case in {"zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart"}
     single_read_restart = case.startswith("stale-batch-single-") or case == "batch-anchor-line-read-restart"
     single_drop = case == "stale-batch-single-drop-restart"
-    single_drift = case == "stale-batch-single-drift-restart"
+    correction_restart = case.endswith(("-correction-restart", "-correction-drift-restart"))
+    single_drift = case in {"stale-batch-single-drift-restart", "stale-batch-single-correction-drift-restart"}
     single_legacy = case == "stale-batch-single-legacy-restart"
     reject_incomplete = single_drop or reject_sibling_drop
     projected_guidance = case == "zero-multi-revision-read-restart"
@@ -1645,6 +1648,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     assert set(catalog) == {"patch_files"}
                     assert patch_schema["minItems"] == patch_schema["maxItems"] == 2
                     assert patch_schema["items"]["properties"]["path"]["enum"] == ["other.txt", "assigned.txt"]
+                    if correction_restart:
+                        return "incomplete", "patch_files", {"files": [assigned_edit(read["revision"])]}
                     if single_drop:
                         return "fixed", "patch_files", {"files": [assigned_edit(read["revision"])]}
                 if multi_revision:
@@ -1655,6 +1660,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     assert first["lines"] == ["1|Another file in the ordinary workspace."]
                     assert second["lines"] == ["2|Exact existing anchor."]
                     corrected = [{**other_edit, "expected_revision": first["revision"]}, assigned_edit(second["revision"])]
+                    if correction_restart:
+                        return "incomplete", "patch_files", {"files": corrected[1:]}
                     if check_sibling and not unscoped_sibling:
                         files = catalog["patch_files"]["properties"]["files"]
                         assert set(catalog) == {"patch_files"}
@@ -1678,6 +1685,23 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     return "fixed", "patch_files", {"files": [other_edit, edit]}
                 return "fixed", "patch_file", {"path": "assigned.txt", "old_string": "Exact existing anchor.",
                                                "new_string": "Updated anchor.", "expected_revision": read["revision"]}
+            if correction_restart and step == 6:
+                assert not fixture.native_feedback(messages, "incomplete")
+                assert set(catalog) == {"patch_files"}
+                files = catalog["patch_files"]["properties"]["files"]
+                assert files["minItems"] == files["maxItems"] == 2
+                assert files["items"]["properties"]["path"]["enum"] == ["other.txt", "assigned.txt"]
+                read = json.loads(fixture.native_feedback(messages, "reopened")[-1][1])
+                if multi_revision:
+                    first, second = read["results"]
+                    return "fixed", "patch_files", {"files": [
+                        {**other_edit, "expected_revision": first["revision"]}, assigned_edit(second["revision"]),
+                    ]}
+                return revision_edit("fixed", read["revision"])
+            if correction_restart and step == 7:
+                result = json.loads(fixture.native_feedback(messages, "fixed")[-1][1])
+                assert result["status"] == "applied"
+                return "Updated both files. GOAL_COMPLETE"
             if partial_twice and step == 7:
                 assert json.loads(fixture.native_feedback(messages, "finish-partial")[-1][1])["status"] == "applied"
                 return "Updated the remaining file. GOAL_COMPLETE"
@@ -1749,6 +1773,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 cut_env = {"CUT_PATCH_STATUS": cut}
             elif cut in {"partial", "installed"}:
                 cut_env = {"CUT_NATIVE_PATCH_INSTALL": "1" if cut == "partial" else "2"}
+            elif cut == "argument":
+                cut_env = {"CUT_TOOL_CORRECTION": "1"}
             code, expired, output, error = fixture.invoke(
                 host, [*flags[:2], *args], {**env, **cut_env}, origin, 60,
             )
@@ -1766,7 +1792,9 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
         repair = "focused_revision_read" if stale else "focused_anchor_read"
         restart = case.endswith("restart")
         cut, cut_step = (repair, 3)
-        if read_restart:
+        if correction_restart:
+            cut, cut_step = "argument", 5
+        elif read_restart:
             cut, cut_step = "read_file_ranges", 4
         elif single_read_restart:
             cut, cut_step = "read_file_lines", 4
@@ -1782,7 +1810,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             updated = profile.read_text().replace(f"{option}=true", f"{option}=false")
             if unscoped_sibling or single_legacy:
                 updated = updated.replace("focused_patch_repair_scope=false", "focused_patch_repair_scope=true")
-            elif check_sibling or single_read_restart:
+            elif check_sibling or single_read_restart or correction_restart:
                 updated = updated.replace("[wairu.protocol]\n", "[wairu.protocol]\nfocused_patch_repair_scope=false\n")
             if line_patch or case == "batch-anchor-restart":
                 updated = updated.replace(f"revisioned_line_patches={str(line_catalog).lower()}",
@@ -1796,6 +1824,11 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             _, [batch], _ = cli("swarm", "list")
             _, recovery, _ = cli("swarm", "recovery", batch["id"])
             assert recovery["workers"][0]["retry_unknown"] is False
+            if correction_restart:
+                assert recovery["workers"][0]["action"] == "resume", recovery
+                assert "saved argument correction" in recovery["workers"][0]["reason"], recovery
+                assert (checkout / "other.txt").read_text() == other_text
+                assert (checkout / "assigned.txt").read_text() == assigned_text
             if read_restart:
                 code, _, error = cli("swarm", "steer", batch["id"], operator_notice, "--member", "1",
                                      "--generation", "1", "--parent", recovery["session_id"])
@@ -1891,7 +1924,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             return
         complete = not disabled and not different_path and not unowned
         assert member["state"] == ("completed" if complete else "failed")
-        assert len(script.requests) == (6 if complete else 5 if different_path else 4) - phase_offset
+        expected_requests = 7 if correction_restart else 6 if complete else 5 if different_path else 4
+        assert len(script.requests) == expected_requests - phase_offset
         assert (checkout / "assigned.txt").read_text().splitlines()[1] == (
             "Updated anchor." if complete else "Exact existing anchor."
         )
@@ -1920,6 +1954,14 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             other_text.replace("Another file", "Updated file") if complete and batch_edit else other_text
         ) + (drift if multi_revision else "")
         assert (origin / "other.txt").read_text() == other_text
+        if correction_restart:
+            journal = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
+            with sqlite3.connect(journal) as db:
+                approvals = db.execute("SELECT json_extract(body, '$.call_id') FROM events WHERE kind='approval.decided'").fetchall()
+                results = db.execute("SELECT json_extract(body, '$.result.call_id') FROM events WHERE kind='tool.result' "
+                                     "AND json_extract(body, '$.executed')=1").fetchall()
+            assert approvals == [("fixed",)]
+            assert results == ([] if zero_opening else [("opening",)]) + [("reopened",), ("fixed",)]
         if read_restart:
             session = tmp_path / "sessions" / f"{member['result']['session_id']}.json"
             saved = json.loads(session.read_text())
