@@ -35,7 +35,13 @@ from wairu.sessions.swarm_streams import (
 )
 from wairu.sessions.swarm_findings import finding_counts, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_submissions import admitted_draft_check, operator_admission
-from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees, required_edit_baseline, required_edit_members
+from wairu.sessions.swarm_worktrees import (
+    WorkerCheckout,
+    member_worktrees,
+    recorded_worktree_restart,
+    required_edit_baseline,
+    required_edit_members,
+)
 from wairu.sessions.tool_inventory_receipts import (
     TOOL_OUTPUT_PAGE,
     ToolReceiptNotFound,
@@ -105,11 +111,13 @@ def _batch_timeline(rows, opening, batch):
                 entry["retry_unknown_members"] = allowed
             if timeout := worker_retry_timeout(body, opening):
                 entry["retry_read_timeout"] = timeout
-            if "restart_members" in body:
+            if "restart_members" in body or "worktree_restart" in body:
                 from wairu.sessions.swarm_retry import resumed_fresh_members
 
                 checkpoint = opening.get("worker_checkpoint", {})
                 entry["restart_members"] = sorted(resumed_fresh_members(body, checkpoint.get("version")))
+                if restart := recorded_worktree_restart(opening, body, member_worktrees(opening)):
+                    entry["worktree_restart"] = {**restart, "origin": generation}
             if "owner_recovery" in body:
                 from wairu.sessions.swarm_retry import validate_owner_recovery
 
@@ -1197,7 +1205,10 @@ def format_swarm_batch_entry(entry, parent):
         if timeout := entry.get("retry_read_timeout"):
             lines.append(f"  HTTP read timeout · {timeout['seconds']} s · member {timeout['member']} · "
                          f"original attempt #{timeout['attempt_sequence']}")
-        if entry["restart"]:
+        if restart := entry.get("worktree_restart"):
+            lines.append(f"  Member {restart['member']} starts on the current checkout · origin {restart['origin']} · "
+                         f"previous origin {restart['previous_origin']}")
+        elif entry["restart"]:
             lines.append("  Selected workers restart with a new stream origin")
         elif members := entry.get("restart_members"):
             lines.append("  Fresh worker origins · " + ", ".join(map(str, members)))

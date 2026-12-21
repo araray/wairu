@@ -7357,6 +7357,11 @@ main()
                     assert saved["stream_origin"] == 4
                     assert any((entry.get("result") or {}).get("recovery_state") == "worker_retry_source_changed"
                                for entry in saved["history"])
+                    timeline = run("swarm", "timeline", batch["id"])
+                    [projection] = [event["worktree_restart"] for event in timeline["batch_events"]
+                                    if "worktree_restart" in event]
+                    assert projection == {"member": 1, "previous_origin": 1, "origin": 4,
+                                          "checkpoint": saved["restart_checkpoint"]}
                     assert len(worker.requests) == 5 and (checkout / "source.txt").read_text() == delivered
                     assert (origin / "source.txt").read_text() == original
                     return
