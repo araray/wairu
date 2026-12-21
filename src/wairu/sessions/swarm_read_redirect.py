@@ -106,8 +106,10 @@ def valid_edit_anchor_source(receipts, step, saved):
         return False
     arguments = call["arguments"]
     files = arguments.get("files") if call["name"] == PATCH_FILES else [arguments]
+    target = checkout.root / path
     return isinstance(files, list) and any(
-        _relative_path(checkout, file.get("path")) == path
+        (relative := _relative_path(checkout, file.get("path"))) is not None
+        and checkout.root / relative == target
         and ((expected := file.get("expected_revision")) in (None, "")
              or (isinstance(expected, str) and canonical_file_revision(expected) == revision))
         for file in files if isinstance(file, dict)

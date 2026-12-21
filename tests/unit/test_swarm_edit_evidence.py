@@ -1,5 +1,6 @@
 """Keep the latest receipt-backed observation per managed path."""
 
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -150,6 +151,26 @@ def test_edit_correction_preserves_disjoint_anchor_windows_and_the_sibling_share
         restore_edit_correction_windows(turn, 4, policy, record, scoped=True, readers=readers)
     saved["result"][EDIT_ANCHOR_SOURCE]["path"] = "sibling.txt"
     assert not valid_edit_anchor_source(turn, 1, saved)
+
+
+def test_edit_anchor_source_accepts_windows_paths_with_different_spelling_case():
+    root = PureWindowsPath("C:/repo/worker")
+    revision = byte_revision(b"line\n")
+    checkout = SimpleNamespace(root=root, owns=lambda path: path == root / "App/Source.py")
+    call = {"id": "rejected", "name": "patch_file", "arguments": {
+        "path": "app/source.py", "expected_revision": revision,
+    }}
+    receipts = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout, engine={"edit_correction_evidence": {"anchor_windows": 2}}),
+        steps={0: {"calls": [call]}}, call_key=lambda step, call_id: (step, call_id), approvals={}, requests={}, effects={},
+    )
+    saved = {"executed": False, "pending": None, "result": {
+        "tool_name": "patch_file", "call_id": "rejected", "success": False, "error_code": "edit_anchor_mismatch",
+        EDIT_ANCHOR_SOURCE: {"path": "App/Source.py", "revision": revision, "lines": [1]},
+    }}
+    assert valid_edit_anchor_source(receipts, 0, saved)
+    call["arguments"]["path"] = "C:/other/worker/App/Source.py"
+    assert not valid_edit_anchor_source(receipts, 0, saved)
 
 
 def test_named_darwin_edit_reserve_follows_net_approved_images(tmp_path):
