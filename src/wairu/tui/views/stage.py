@@ -90,12 +90,25 @@ def _picture(painter, area, pic, background, *, x=0, y=0, width=None, height=Non
     """A pair of vertical pixels shares one upper-half-block cell. Batch equal runs."""
     width = width or pic.w
     height = height or (pic.h + 1) // 2
+    # Resize only the landscape. The fixed strip is vertically centered and
+    # cropped, so every stroke survives even in the four-row chat banner.
+    fixed = min(pic.fixed_left, width)
+    columns = range(fixed, width)
+    source = [fixed + (i - fixed) * (pic.w - fixed) // (width - fixed) for i in columns]
+
+    def scanline(y):
+        row = pic.arr[y * pic.h // (height * 2)]
+        free = [row[i] for i in source]
+        if not fixed:
+            return free
+        native_y = y + (pic.h - height * 2) // 2
+        left = pic.arr[native_y][:fixed] if 0 <= native_y < pic.h else [None] * fixed
+        return left + free
+
     for j in range(height):
-        upper = pic.arr[2 * j * pic.h // (height * 2)]
-        lower = pic.arr[(2 * j + 1) * pic.h // (height * 2)]
         pairs = (
-            (upper[i * pic.w // width] or background, lower[i * pic.w // width] or background)
-            for i in range(width)
+            (fg or background, bg or background)
+            for fg, bg in zip(scanline(2 * j), scanline(2 * j + 1), strict=True)
         )
         column = area.origin.x + x
         for (fg, bg), run in groupby(pairs):
