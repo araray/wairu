@@ -14,7 +14,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 
 | Context | Input | Effect |
 |---|---|---|
-| NEXT composer | `/theme [NAME] [--save]` | Choose minuano, farol, revoada or cais or open the picker without arguments. |
+| NEXT composer | `/theme [NAME] [--save]` | Choose Minuano, Farol, Revoada or Cais. Omit the name to open the picker. |
 | NEXT composer | `/theme motion on` or `/theme motion off` | Set motion. Append `--save` to persist it. |
 | NEXT workspace outside the picker | Alt+V | Cycle illustrated views without submitting a draft. |
 | Active Swarm or recorded batch | F2 from the composer or `/swarm watch BATCH` | Inspect progress and the graph. Alt+P with graph focus changes the split. |
