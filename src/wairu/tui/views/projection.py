@@ -81,25 +81,17 @@ def _roster(roster):
     if roster.read_error or not roster.last_roster:
         return "Roster unavailable", ()
     view = roster.last_roster
-    node = roster.graph.selected_node
-    # History nodes are children of a worker. Only direct children of the batch
-    # represent current members. The roster's visible ordinal anchors each bird.
-    members = []
-    focus = 0
-    for row in view["nodes"]:
-        if row["parent"] != view["batch_id"]:
-            continue
-        number, _, _ = row["label"].partition(" · ")
-        if not number.isascii() or not number.isdigit() or len(number) > 6:
-            continue
-        selected = node is not None and node.task_id == row["id"]
-        if selected:
-            focus = len(members)
-        members.append(Member(int(number), _safe(row["state"]), selected))
+    rows = roster.progress_grid.rows if roster.progress_grid is not None else ()
+    key = roster.graph.tree_view.cursor_key
+    focus = next((i for i, row in enumerate(rows) if row.key == key), 0)
     start = focus // 4 * 4
-    return f"Generation {view['generation']} · {len(members)} members", tuple(
-        members[start : start + 4]
+    # Use the canonical batch/member key. Labels can contain arbitrary task text.
+    members = tuple(
+        Member(number, row.phase, row.key == key)
+        for row in rows[start : start + 4]
+        if (number := roster._member_ordinal(row.key)) is not None
     )
+    return f"Generation {view['generation']} · {len(rows)} members", members
 
 
 def _context(host, screen):

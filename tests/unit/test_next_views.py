@@ -206,7 +206,7 @@ def sample_roster():
     for i, (label, state) in enumerate(members, start=1):
         nodes.append(
             {
-                "id": f"worker-{i}",
+                "id": f"ferry/{i}",
                 "label": f"{i} · {label}",
                 "state": state,
                 "parent": "ferry",
@@ -215,10 +215,10 @@ def sample_roster():
         )
     nodes.append(
         {
-            "id": "worker-1/log",
+            "id": "ferry/1/log",
             "label": "Generation 1",
             "state": "completed",
-            "parent": "worker-1",
+            "parent": "ferry/1",
             "detail": "Previous work",
         }
     )
@@ -251,13 +251,23 @@ async def test_revoada_pages_live_members_and_omits_historical_nodes(tmp_path):
         await wait_for(lambda: "Generation 2 · 5 members" in backend.plain_text())
         await wait_for(lambda: "1/5 settled" in backend.plain_text())
         assert "1 working" in backend.plain_text() and "3 queued" in backend.plain_text()
+        roster.graph.tree_view.move_cursor_edge(False)
+        roster.graph.tree_view.move_cursor(2)
+        await wait_for(
+            lambda: (
+                "▸ 2 · Check the midnight" in backend.plain_text()
+                and ">2 started" in backend.plain_text()
+            )
+        )
         await host.theme.select("motion off")
         press("Alt+P")
         await wait_for(lambda: roster.progress_grid.mode == 1)
         roster.graph.tree_view.move_cursor_edge(True)
         await wait_for(lambda: ">5 queued" in backend.plain_text())
+        await wait_for(lambda: "▸ 5 · Check the return trip" in backend.plain_text())
         assert host.stage.snapshot().members[0].number == 5
         roster.read_error = True
+        await wait_for(lambda: "Live progress unavailable" in backend.plain_text())
         assert host.stage.snapshot().members == ()
         assert host.stage.snapshot().detail == "Roster unavailable"
     finally:

@@ -64,6 +64,7 @@ class ProgressGrid(Stack):
         self.roster = roster
         self.rows = ()
         self.generation = None
+        self.cursor = None
         self.mode = 0
         self.height = 0
         self.columns = 1
@@ -74,6 +75,13 @@ class ProgressGrid(Stack):
         self.rows = workers(view)
         self.generation = view["generation"]
         self.mark_invalidated(InvalidationClass.ARRANGE)
+
+    def follow_cursor(self):
+        # The tree can repaint one row without invalidating its parent.
+        cursor = self.roster.graph.tree_view.cursor_key, self.roster.read_error
+        if cursor != self.cursor:
+            self.cursor = cursor
+            self.mark_content_paint_invalidated()
 
     def cycle(self):
         self.mode = (self.mode + 1) % 3
@@ -131,7 +139,7 @@ class ProgressGrid(Stack):
         settled = sum(counts[key] for key in FINAL.values())
         prefix = f"SWARM   G{self.generation}   {settled}/{len(self.rows)} settled"
         if len(self.rows) > per_page:
-            prefix += f"   {start + 1}–{min(start + per_page, len(self.rows))}"
+            prefix += f"   {start + 1}-{min(start + per_page, len(self.rows))}"
         write(0, 0, prefix, accent)
         summary = "   ".join(
             f"{counts[key]} {key}"
@@ -149,7 +157,7 @@ class ProgressGrid(Stack):
             write(x, y, ("▸ " if focused else "  ") + row.label, title, span - 1)
             glyph = {
                 "done": "■■■",
-                "stopped": "×  ",
+                "stopped": "x  ",
                 "failed": "!  ",
                 "working": "■■·",
                 "waiting": "■··",

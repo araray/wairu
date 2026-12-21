@@ -2965,6 +2965,8 @@ class WairuAvui:
             self._show_live_activity()
             if self.stage is not None and self.stage.mounted:
                 self.stage.refresh_context()
+                if self.swarm_roster is not None and self.swarm_roster.progress_grid is not None:
+                    self.swarm_roster.progress_grid.follow_cursor()
             swarm = self._active_swarm() if self.swarm_roster is None else None
             refresh = getattr(swarm, "active_progress", None)
             try:
