@@ -8,6 +8,22 @@ one command. Command names are case insensitive. Availability depends on
 the engine, client, enabled integrations and current turn. Plugins can add
 commands. For shell syntax, see the [CLI](cli.md).
 
+## Function keys in the wairu-next composer
+
+When the AVUI chat composer has focus, F5 opens council history, F6 opens
+the model picker and F7 opens tasks. To inspect long-term memory, enter
+`/memory`. To show the current persona, enter `/persona`.
+
+| Focus | F5 | F6 | F7 |
+|---|---|---|---|
+| Chat composer | Council history | Models | Tasks |
+| Swarm assignment draft | Reload the selected preset | Browse presets when available | Follow the draft’s displayed actions |
+
+A focused dialog has its own shortcuts. Return to the composer to use its
+keys. For example, `/help swarm` describes the draft’s preset controls.
+The older F5, F6 and F7 labels in the classic engine, memory and persona
+help refer to project milestones. They do not assign keys to these commands.
+
 ## Choose by intent
 
 | You want to… | Try this sequence |
@@ -75,7 +91,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 | `/logout` | — | Clear the session and vault keys for a provider. `/logout` [INSTANCE] |
 | `/lsp` | — | Query the configured language server for a workspace file |
 | `/mcp` | — | Inspect the MCP servers enabled in this conversation |
-| `/memory` | — | Inspect long-term memory (F6) |
+| `/memory` | — | Inspect long-term memory |
 | `/model` | `/models` | Choose a provider, model and reasoning effort |
 
 [Index ↑](#alphabetical-index)
@@ -89,7 +105,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 | `/open` | — | Open a workspace file in the local AVUI editor. `/open` PATH [LINE] |
 | `/participants` | — | Invite and address read-only personas in this conversation |
 | `/permission` | — | Inspect or change tool approval for this terminal conversation |
-| `/persona` | — | Show, switch, or clear the active persona (F7) |
+| `/persona` | — | Show, switch, or clear the active persona |
 | `/plan` | — | Review a recorded session plan with `/plan` on, show, accept or revise |
 | `/provider` | `/providers` | Choose a provider, with key setup for missing credentials |
 | `/queue` | — | Manage waiting follow-ups. `/queue` [list\|manage\|add TEXT\|pause\|resume\|remove ID\|move ID POSITION\|edit ID [TEXT]]. In AVUI, `/queue` manage opens the queue and `/queue` edit ID opens the editor |
