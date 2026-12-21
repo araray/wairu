@@ -22,6 +22,8 @@ from wairu.sessions.worktree_read_context import native_numbered_pages
 LIVE_SOURCE_LIMITS = "live_source_limits"
 LIVE_SOURCE_OWNED_FIRST = "source_live_prefer_owned_paths"
 LIVE_SOURCE_RECEIPT = "darwin_live_source_revisions"
+VERIFY_RETRY_SOURCES = "verify_retry_source_revisions"
+WORKER_RETRY_SOURCE_CHANGED = "worker_retry_source_changed"
 OPENING_SOURCE_REVISIONS = "darwin_opening_source_revisions"
 ARCHIVE_SOURCE_REFRESH = "darwin_archive_source_refresh"
 ARCHIVED_GREP_SOURCE_POLICY = "retire_archived_grep_sources"
@@ -190,7 +192,7 @@ class WorktreeHistorySources:
         except (OSError, RuntimeError, ValueError):
             return False
 
-    def _check(self, step):
+    def _check(self, step, paths=None):
         checks = LiveSourceChecks(self.root, self._limits, self._allowed)
         revisions = {}
         grep_paths = self._archived_grep if step else self._follow_grep
@@ -200,11 +202,21 @@ class WorktreeHistorySources:
         if worker.engine.get(LIVE_SOURCE_OWNED_FIRST):
             sources = sorted(sources, key=lambda source: not worker.checkout.owns(self.root / source[1]))
         for name, path in sources:
-            if path not in revisions and name in self._readers:
+            if (paths is None or path in paths) and path not in revisions and name in self._readers:
                 revision = checks.revision(name, path)
                 if revision != "unavailable":
                     revisions[path] = revision
         return revisions
+
+    def changed_retry_source(self, step, saved):
+        if not saved:
+            return None
+        current = self._check(step, paths=saved)
+        for path, expected in sorted(saved.items()):
+            observed = current.get(path, "unavailable")
+            if observed != expected:
+                return path, observed if observed in {"missing", "unavailable"} else "changed"
+        return None
 
     async def prepare(self, ordinal):
         step = ordinal - 1

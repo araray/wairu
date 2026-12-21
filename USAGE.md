@@ -12671,8 +12671,16 @@ the settings it started with.
 Before a new Darwin worker decision, Wairu checks previously delivered
 numbered reads against the admitted worktree. Changed files get
 revision-checked reread cursors, and removed files get missing markers.
-When you explicitly retry an admitted request, Wairu uses its recorded
-source revisions to rebuild the input. In `[wairu.swarm_darwin]`,
+An explicit resend rebuilds the input from its recorded source revisions.
+After checking for a saved reply, Wairu rechecks those same files before
+another provider request. If a sampled file changed, disappeared or
+became unavailable, `wairu swarm recovery BATCH` names the path. Restore
+the recorded revision and use the displayed resume command. The worker
+keeps its existing resend permission and settled tool receipts. Set
+`verify_retry_source_revisions = false` in `[wairu.swarm_darwin]` to use
+the earlier behavior for new workers.
+
+In `[wairu.swarm_darwin]`,
 `source_live_max_bytes` and `source_live_max_paths` bound each check.
 Either value can be zero to disable live checks on new workers.
 Darwin checks files the worktree assignment allows it to edit first.

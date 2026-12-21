@@ -1366,12 +1366,13 @@ main()
 
 @pytest.mark.parametrize("ending", ["ordinary", "step-limit", "unmarked-step-limit", "tool-limit", "operator-blocker",
                                      "model-claimed-limit", "inspection-only", "historical-archive", "archive-scope-withdrawn",
-                                     "refreshed-iteration"])
+                                     "refreshed-iteration", "changed-pinned-phase"])
 def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(tmp_path, ending):
     continuation_at_limit = ending in {"step-limit", "unmarked-step-limit", "tool-limit"}
     should_escalate = ending in {"operator-blocker", "model-claimed-limit"}
     withdraw_scope = ending == "archive-scope-withdrawn"
-    refreshed = ending == "refreshed-iteration"
+    block_changed_retry = ending == "changed-pinned-phase"
+    refreshed = ending == "refreshed-iteration" or block_changed_retry
     archive = ending == "historical-archive" or withdraw_scope or refreshed
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
@@ -1417,7 +1418,8 @@ main()
     original_revision = byte_revision(b"state=pending\n")
     revised_revision = byte_revision(b"state=reviewed\n")
     decision_revision = byte_revision(b"state=revised-again\n") if refreshed else revised_revision
-    latest_revision = byte_revision(b"state=checked-after-retry\n") if refreshed else revised_revision
+    latest_text = "state=revised-again" if block_changed_retry else "state=checked-after-retry"
+    latest_revision = byte_revision(f"{latest_text}\n".encode()) if refreshed else revised_revision
 
     class Writer:
         def __init__(self):
@@ -1430,6 +1432,10 @@ main()
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             phase = len(self.requests)
             assert assignment_text in text
+            if block_changed_retry:
+                assert (checkout / "source.txt").read_text() != "state=checked-after-retry\n", (
+                    "An authorized retry reached the provider after a pinned source changed."
+                )
             if phase >= 4 and not archive:
                 assert "Settled evidence from the preceding Darwin turn:" in text
                 if continuation_at_limit:
@@ -1475,7 +1481,7 @@ main()
                     assert "1|state=pending" not in text
                     if refreshed:
                         seen = (decision_revision in text, latest_revision in text, revised_revision in text)
-                        assert seen == (True, False, False), "The new decision offered the cursor pinned by the earlier plan"
+                        assert seen == (True, block_changed_retry, False), "The decision offered the pinned cursor"
                     return "archive-list", "read_worker_history", {"iteration": 0, "path": "source.txt"}
                 if phase == 6:
                     assert original_revision in text and "1|state=pending" not in text
@@ -1487,7 +1493,7 @@ main()
                     assert original_revision in text and (latest_revision in text) == refreshed
                     return "current-file", "read_file_lines", {"path": "source.txt"}
                 if phase == 8:
-                    current = "state=checked-after-retry" if refreshed else "state=reviewed"
+                    current = latest_text if refreshed else "state=reviewed"
                     assert f"1|{current}" in text and latest_revision in text
                     return "finish-edit", "patch_file", {
                         "path": "source.txt", "old_string": current, "new_string": "state=approved",
@@ -1524,6 +1530,8 @@ main()
         with config.open("a") as stream:
             stream.write("\n[wairu.swarm_darwin]\ncontinue_after_limit=true\nscope_limit_continuation=true\n")
             stream.write(f"retire_stale_tool_sources={str(refreshed).lower()}\n")
+            if refreshed and not block_changed_retry:
+                stream.write("verify_retry_source_revisions=false\n")
             stream.write(f"turn_history_bytes={0 if archive and not refreshed else 8192}\n")
             if archive:
                 stream.write("recall_source_reads=true\n")
@@ -1561,6 +1569,8 @@ main()
         config.write_text(config.read_text().replace("turn_history_bytes=8192", "turn_history_bytes=0")
                           .replace("recall_source_reads=true", "recall_source_reads=false")
                           .replace("continue_after_limit=true", "continue_after_limit=false"))
+        if block_changed_retry:
+            config.write_text(config.read_text().replace("[wairu.swarm_darwin]\n", "[wairu.swarm_darwin]\nverify_retry_source_revisions=false\n"))
         if archive:
             (checkout / "source.txt").write_text("state=reviewed\n")
             [original_read] = [event for event in command("swarm", "timeline", batch["id"], "--member", "1")["worker_events"]
@@ -1581,7 +1591,20 @@ main()
             env.pop("CUT_AFTER_DARWIN_NEXT_START")
             assert len(writer.requests) == 4
             (checkout / "source.txt").write_text("state=checked-after-retry\n")
-            report = command("swarm", "resume", batch["id"], "--generation", "3", "--member", "1", "--retry-unknown")
+            if block_changed_retry:
+                blocked = command("swarm", "resume", batch["id"], "--generation", "3", "--member", "1",
+                                  "--retry-unknown", expected=1)
+                [stopped] = blocked["members"]
+                assert stopped["result"]["recovery_state"] == "worker_retry_source_changed"
+                assert len(writer.requests) == 4
+                [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+                assert recovery["action"] == "resume" and not recovery["retry_unknown"]
+                assert "source.txt" in recovery["reason"] and "changed" in recovery["reason"]
+                assert len(writer.requests) == 4 and (checkout / "source.txt").read_text() == "state=checked-after-retry\n"
+                (checkout / "source.txt").write_text(f"{latest_text}\n")
+                report = command("swarm", "resume", batch["id"], "--generation", "4", "--member", "1")
+            else:
+                report = command("swarm", "resume", batch["id"], "--generation", "3", "--member", "1", "--retry-unknown")
             turns = (list(journal.replay(str(origin), "swarm-turn", row["id"]))
                      for row in journal.streams(str(origin), "swarm-turn"))
             [events] = [turn for turn in turns if "darwin_opening_source_revisions" in turn[0]["body"]]
@@ -1633,7 +1656,7 @@ main()
         (0, "read_file_ranges"), *additional, (1, "read_file_lines" if inspection_only else "patch_file"),
     ]
     reasons = [row["darwin_limit_reason"] for row in timeline["worker_events"] if "darwin_limit_reason" in row]
-    expected = {"ordinary": [], "historical-archive": [], "refreshed-iteration": [], "step-limit": ["forced_finalize"] * 2, "unmarked-step-limit": ["forced_finalize"] * 2,
+    expected = {"ordinary": [], "historical-archive": [], "refreshed-iteration": [], "changed-pinned-phase": [], "step-limit": ["forced_finalize"] * 2, "unmarked-step-limit": ["forced_finalize"] * 2,
                 "inspection-only": ["forced_finalize"] * 2,
                 "tool-limit": ["tool_attempt_limit"] * 2}
     assert reasons == expected[ending]

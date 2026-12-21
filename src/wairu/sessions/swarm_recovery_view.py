@@ -9,6 +9,7 @@ from uuid import UUID
 
 from wairu.sessions.context_retry_evidence import format_context_retry_stop
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.swarm_darwin_live_sources import WORKER_RETRY_SOURCE_CHANGED
 from wairu.sessions.swarm_findings import member_finding_policy
 from wairu.sessions.swarm_receipts import (
     operator_settlement_command,
@@ -168,7 +169,12 @@ def _worker_action(roster, member, *, findings_required=False):
     changes = result.get("replay_changes") if result.get("recovery_state") == "provider_retry_changed" else None
     labels = replay_change_labels(changes)
     restart_reason = fresh_reader_reason(roster, member)
-    if labels:
+    if result.get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED:
+        action = "resume"
+        reason = (result.get("error") or "A verified source changed before resend.").removeprefix(
+            f"{WORKER_RETRY_SOURCE_CHANGED}: "
+        )
+    elif labels:
         action = "restart" if restart_reason else "resume"
         reason = f"The authorized resend differs in {labels}. Restore the original values to retry."
         if restart_reason:

@@ -836,6 +836,7 @@ retire_stale_tool_sources = true  # Require hosted history projection for new Da
 retire_grep_sources = true  # Recheck matched files when live worktree checks are enabled.
 retire_archived_grep_sources = true  # Recheck grep matches carried from earlier turns and assignments.
 source_live_prefer_owned_paths = true  # Spend the live check budget on assigned files first.
+verify_retry_source_revisions = true  # Recheck saved worktree revisions before an exact provider resend.
 # Cap each live worktree check for new Darwin writers. Zero disables live checks.
 # source_live_max_bytes = 8388608
 # source_live_max_paths = 64

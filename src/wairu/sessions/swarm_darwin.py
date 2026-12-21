@@ -34,6 +34,8 @@ from wairu.sessions.swarm_darwin_live_sources import (
     LIVE_SOURCE_OWNED_FIRST,
     LIVE_SOURCE_RECEIPT,
     OPENING_SOURCE_REVISIONS,
+    VERIFY_RETRY_SOURCES,
+    WORKER_RETRY_SOURCE_CHANGED,
     WorktreeHistorySources,
     valid_live_source_receipt,
 )
@@ -182,7 +184,7 @@ def read_darwin_binding(binding):
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
-        LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY,
+        LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY, VERIFY_RETRY_SOURCES,
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -213,7 +215,8 @@ def read_darwin_binding(binding):
             or descriptor.get("project_history_results") is not True
         ))
         or any(binding[key] is not True or LIVE_SOURCE_LIMITS not in binding
-               for key in (GREP_SOURCE_POLICY, LIVE_SOURCE_OWNED_FIRST, ARCHIVED_GREP_SOURCE_POLICY) if key in binding)
+               for key in (GREP_SOURCE_POLICY, LIVE_SOURCE_OWNED_FIRST, ARCHIVED_GREP_SOURCE_POLICY, VERIFY_RETRY_SOURCES)
+               if key in binding)
         or (ARCHIVED_GREP_SOURCE_POLICY in binding and GREP_SOURCE_POLICY not in binding)
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
@@ -427,6 +430,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     prefer_owned = config.get(LIVE_SOURCE_OWNED_FIRST, True)
     if type(prefer_owned) is not bool:
         raise ValueError(f"Set wairu.swarm_darwin.{LIVE_SOURCE_OWNED_FIRST} to true or false")
+    verify_retry_sources = config.get(VERIFY_RETRY_SOURCES, True)
+    if type(verify_retry_sources) is not bool:
+        raise ValueError(f"Set wairu.swarm_darwin.{VERIFY_RETRY_SOURCES} to true or false")
     batch_limit = config.get("max_calls_per_reply", 1)
     if type(batch_limit) is not int or batch_limit < 1:
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
@@ -614,6 +620,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({LIVE_SOURCE_LIMITS: scope_limits} if scope_limits else {}),
+        **({VERIFY_RETRY_SOURCES: True} if scope_limits and verify_retry_sources else {}),
         **({LIVE_SOURCE_OWNED_FIRST: True} if scope_limits and prefer_owned else {}),
         **({GREP_SOURCE_POLICY: True} if scope_limits and retire_grep else {}),
         **({ARCHIVED_GREP_SOURCE_POLICY: True} if scope_limits and retire_grep and retire_archived_grep else {}),
@@ -2180,6 +2187,15 @@ async def run_darwin_worker(dispatcher, receipts):
                     admission["owner_retry_sequence"] = retry["sequence"]
                 if context_retry is not None:
                     admission["darwin_context_retry"] = context_retry
+                if retry and live_sources is not None and binding.get(VERIFY_RETRY_SOURCES):
+                    changed = await asyncio.to_thread(live_sources.changed_retry_source, step, attempt[LIVE_SOURCE_RECEIPT])
+                    if changed:
+                        path, state = changed
+                        local_failure = UnsettledTurn(
+                            WORKER_RETRY_SOURCE_CHANGED,
+                            f"Source {path!r} was {state} before provider resend. Restore its recorded revision in the worktree.",
+                        )
+                        raise AdviceModelRefused(local_failure.state)
                 try:
                     await receipts.add(
                         "attempt.started", f"{step}-after-{retry['sequence']}" if retry else str(step),
