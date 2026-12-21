@@ -1011,7 +1011,10 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
         assert "tool_proposal_rejections" not in usage
     else:
         [attempt] = rejected
-        assert not scopes
+        assert scopes == ([editors] if narrow else [])
+        if narrow:
+            [correction] = [event for event in events if "darwin_reserved_edit_tools" in event]
+            assert correction["darwin_repair_of"] == attempt["step"] + 1
         assert attempt["darwin_proposal_rejection"]["status"] == "tool_attempt_limit"
         assert attempt["darwin_proposal_rejection"].get("allowed_tools", []) == (editors if narrow else [])
         assert attempt["proposed_tools"] == 0
