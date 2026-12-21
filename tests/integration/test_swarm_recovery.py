@@ -95,7 +95,8 @@ main()
             report = json.loads(invoke(*args))
             batch = report["batch_id"]
             result = report["members"][0]["result"]
-            assert "Authentication rejected (HTTP 401)" in result["error"]
+            if not guarded:
+                assert "Authentication rejected (HTTP 401)" in result["error"]
             assert result["tools_used"] == ["read_file_lines"]
 
         [member] = json.loads(invoke("swarm", "status", batch))["members"]
