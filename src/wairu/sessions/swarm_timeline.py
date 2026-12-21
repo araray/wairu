@@ -83,6 +83,7 @@ def _batch_timeline(rows, opening, batch):
     size = len(opening["items"])
     generation = 1
     admitted = dict.fromkeys(range(1, size + 1), 1)
+    writer_origins = {}
     results, starts = {}, {}
     entries = []
     for row in rows:
@@ -118,6 +119,7 @@ def _batch_timeline(rows, opening, batch):
                 entry["restart_members"] = sorted(resumed_fresh_members(body, checkpoint.get("version")))
                 if restart := recorded_worktree_restart(opening, body, member_worktrees(opening)):
                     entry["worktree_restart"] = {**restart, "origin": generation}
+                    writer_origins[restart["member"]] = generation
             if "owner_recovery" in body:
                 from wairu.sessions.swarm_retry import validate_owner_recovery
 
@@ -136,6 +138,9 @@ def _batch_timeline(rows, opening, batch):
                 raise ValueError("Swarm member receipt is outside the admitted roster")
             entry["member"] = ordinal
             if kind == "member.started":
+                writer_origin = writer_origins.get(ordinal)
+                if writer_origin is not None and body.get("stream_origin") != writer_origin:
+                    raise ValueError("The managed writer started outside its restarted origin")
                 if "deadline" in body:
                     deadline = body["deadline"]
                     if type(deadline) not in (int, float) or not 0 < deadline < 253402300800:
@@ -145,7 +150,8 @@ def _batch_timeline(rows, opening, batch):
                     origin = body["stream_origin"]
                     if (
                         type(origin) is not int or not 1 <= origin <= generation
-                        or (origin != generation and starts.get((ordinal, origin), {}).get("origin") != origin)
+                        or (origin != generation and origin != writer_origin
+                            and starts.get((ordinal, origin), {}).get("origin") != origin)
                     ):
                         raise ValueError("Invalid recorded worker origin")
                     entry["origin"] = origin
@@ -214,6 +220,7 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
     worktrees = member_worktrees(manifest) or [None] * size
     sources = continuation_records(manifest)
     roles = manifest_roles(manifest) or [None] * size
+    started_origins = {(ordinal, entry["origin"]) for (ordinal, _), entry in starts.items() if "origin" in entry}
     turns = []
     for row in db.execute(
         """SELECT s.id, e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
@@ -229,7 +236,7 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
         if (
             not all(type(value) is int for value in (ordinal, origin, iteration))
             or iteration < 0 or not 1 <= ordinal <= size
-            or starts.get((ordinal, origin), {}).get("origin") != origin
+            or (ordinal, origin) not in started_origins
         ):
             raise ValueError("Worker turn has no matching swarm admission")
         forked = ordinal <= len(sources) if sources else bool(manifest.get("fork"))
