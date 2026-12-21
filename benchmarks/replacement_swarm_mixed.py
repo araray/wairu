@@ -276,6 +276,12 @@ def run_wairu(command, env, root, workspace, script, timeout):
                     raise ValueError("Cold inspection sent an unapproved request")
                 peer.send(f"/swarm recover {batch} --generation 1 --member 2 --retry-unknown\r".encode())
             peer.terminal(MIXED_FINAL.encode())
+            # The answer can appear in a streaming delta before its turn closes.
+            deadline = time.monotonic() + timeout
+            while not turns("show", turn)["closed"]:
+                if peer.process.poll() is not None or time.monotonic() >= deadline:
+                    raise TimeoutError("Wairu did not commit the recovered parent answer")
+                time.sleep(.05)
         expected_requests = 2 if script.cut == "crash-with-sibling" else 1
         if len(script.requests) != before_resume + expected_requests:
             raise ValueError("Recovery reissued a stopped or settled worker")
