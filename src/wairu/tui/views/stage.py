@@ -204,13 +204,16 @@ class Scene(Widget):
         facts = self.snapshot()
         pattern = facts.screen.pattern
         if view.illustration is not None:
-            _picture(painter, area, _pixels("farol", self.pose), bg, x=2, y=1)
+            _picture(
+                painter, area, _pixels(self.name, self.pose), bg, x=2, y=1, width=32, height=14
+            )
             _text(painter, area, 2, 16, view.caption, view.alternate, bg, True, width=32)
         else:
             # The field guide is ornamental. A roster replaces it with actual
             # member numbers and states, including the current cursor page.
             roster = facts.members
-            title = "REVOADA    /    SWARM" if roster else "REVOADA    /    FIELD GUIDE"
+            section = "SWARM" if roster else "FIELD GUIDE"
+            title = f"{self.name.upper()}    /    {section}"
             _text(painter, area, 2, 1, title, view.alternate, bg, True)
             for slot in range(len(roster) if roster else 4):
                 member = roster[slot] if roster else None

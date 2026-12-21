@@ -109,6 +109,32 @@ def terminal(path):
     return host, backend, press
 
 
+async def test_new_margin_uses_registered_artwork_and_caption(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from wairu.tui.views.stage import _pixels
+
+    poses = []
+
+    def draw(phase):
+        poses.append(phase)
+        return artwork.Pixel(32, 27)
+
+    monkeypatch.setitem(VIEWS, "porto", replace(VIEWS["farol"], illustration=draw, caption="Porto"))
+    host, backend, _ = terminal(tmp_path / "prefs.toml")
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "MINUANO" in backend.plain_text())
+        host.stage.present("porto", False)
+        await wait_for(lambda: "Porto" in backend.plain_text() and "PORTO" in backend.plain_text())
+        assert poses == [0.0]
+        assert not host.stage.scene.timer
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+        _pixels.cache_clear()
+
+
 async def test_alt_v_cycles_inside_real_inspectors_without_moving_selection(tmp_path):
     host, backend, press = terminal(tmp_path / "prefs.toml")
     task = asyncio.create_task(host.run(draft="Review the crossing"))

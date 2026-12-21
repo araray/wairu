@@ -47,4 +47,3 @@ def test_no_ambiguous_arguments(text):
         parse_theme_command(text, next_profile=True)
     with pytest.raises(ValueError):
         parse_theme_command(text)
-
