@@ -132,11 +132,12 @@ async def test_activity_uses_real_history_and_compares_across_pages(tmp_path, mo
     journal = SessionJournal(tmp_path / "journal")
     monkeypatch.setattr("wairu.tui.views.activity.default_journal", lambda: journal)
     monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
-    left = await add_turn(journal, tmp_path, 20)
-    monkeypatch.setattr("wairu.tui.views.activity.HISTORY_LIMIT", 2)
-    right = await add_turn(journal, tmp_path, 400)
-    await add_turn(journal, tmp_path, 999, parent="other")
-    await add_turn(journal, tmp_path, 800, source="locally estimated")
+    async with journal.retain_wal():
+        left = await add_turn(journal, tmp_path, 20)
+        monkeypatch.setattr("wairu.tui.views.activity.HISTORY_LIMIT", 2)
+        right = await add_turn(journal, tmp_path, 400)
+        await add_turn(journal, tmp_path, 999, parent="other")
+        await add_turn(journal, tmp_path, 800, source="locally estimated")
     async with opened(tmp_path) as (host, backend, press, type_text):
         host.session.get_session_info = lambda: {"session_id": "owner"}
         tally = UsageTally()
