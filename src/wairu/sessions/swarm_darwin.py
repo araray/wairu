@@ -1882,7 +1882,7 @@ async def run_darwin_worker(dispatcher, receipts):
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedProposalRejection, HostedReplay
     from llmcore.agents.cognitive.hosted_tools import HostedToolDeferred
     from llmcore.context.recovery import ContextRequestRejected, ContextRetryRefused
-    from llmcore.exceptions import RequiredContextOverflow
+    from llmcore.exceptions import LLMCoreError, RequiredContextOverflow
     from llmcore.models import ToolResult
     from llmcore.usage import ChatUsage
 
@@ -2242,6 +2242,13 @@ async def run_darwin_worker(dispatcher, receipts):
                     not_sent=True, code="retry_refused", reason="The shortened Darwin request was refused before dispatch.",
                 )
             raise AdviceModelRefused("context_recovery_stopped") from None
+        except LLMCoreError as exc:
+            from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata
+
+            if not (failure := provider_failure_metadata(exc)):
+                raise
+            local_failure = UnsettledTurn("host_dispatch_failed", format_provider_failure(failure))
+            raise AdviceModelRefused(local_failure.state) from None
         recovered_phase = recovering
         return reply
 

@@ -73,6 +73,8 @@ def _worker_action(roster, member, *, findings_required=False):
     from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS
 
     row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
+    if failure := member.get("provider_failure"):
+        row["provider_failure"] = failure
     if member.get("retained_completion"):
         return {**row, "action": None, "retry_unknown": False,
                 "reason": "The finished worker's exact result is saved. It can be published offline."}
@@ -211,7 +213,7 @@ def _worker_action(roster, member, *, findings_required=False):
     elif buffered_attempt or result.get("recovery_state") == "provider_outcome_unknown":
         action = "resume"
         pending_buffered = bool(roster.get("worker_checkpoint"))
-        reason = "The provider reply is unconfirmed. Check for the saved reply before authorizing another send."
+        reason = "Check for a saved model reply before authorizing another send."
     elif (member.get("result") or {}).get("recovery_state") == WORKER_FEEDBACK_PENDING:
         action = "resume"
         reason = "The worker saved its reads before the journal became busy. Resume to deliver that feedback."
@@ -360,7 +362,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         batch = UUID(batch).hex
     except ValueError:
         raise ValueError("Use a complete swarm batch ID.") from None
-    roster = read_swarm(journal, workspace, batch, inspect_interrupted=True)
+    roster = read_swarm(journal, workspace, batch, inspect_interrupted=True, include_provider_failures=True)
     generation, cursor, owner = roster["generation"], roster["through_seq"], roster["session_id"]
     selected = set(members)
     if len(selected) != len(members) or selected - {worker["ordinal"] for worker in roster["members"]}:
@@ -591,6 +593,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
 
 
 def format_swarm_recovery(report: dict) -> str:
+    from wairu.sessions.provider_failure import format_provider_failure
     from wairu.sessions.swarm_view import clip_swarm_text
 
     lines = [f"Swarm recovery · {report['batch_id']} · generation {report['generation']} · journal #{report['through_seq']}"]
@@ -607,10 +610,15 @@ def format_swarm_recovery(report: dict) -> str:
         lines.append(f"Use the current revision with wairu goal run AT --session {session}.")
     for worker in report["workers"]:
         action = f" · {worker['action']}" if worker["action"] else ""
-        pending = " · provider reply unconfirmed" if _can_check_saved_reply(worker) else ""
+        pending = " · no confirmed model reply" if _can_check_saved_reply(worker) else ""
         unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{pending}{unknown}")
         lines.append(f"  {worker['reason']}")
+        if failure := worker.get("provider_failure"):
+            route = f" · {failure['instance']}:{failure['model']}" if "instance" in failure and "model" in failure else ""
+            lines.append(f"  Provider request{route} · g{failure['generation']} · model step {failure['step'] + 1}"
+                         f" · receipt #{failure['attempt_sequence']} in turn {failure['turn_id']}")
+            lines.append(f"  {format_provider_failure(failure['diagnosis'])}")
         if tools := worker.get("tools_used"):
             lines.append(f"  Tools executed · {clip_swarm_text(', '.join(tools), 512)}")
         if stop := worker.get("context_stop"):

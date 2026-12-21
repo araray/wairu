@@ -49,6 +49,7 @@ from wairu.plugins.line_reader import compact_numbered_feedback_from_config
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.correlation import correlation_scope, current_correlation_id
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
+from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata
 from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.signals import (
     GOAL_COMPLETE as _COMPLETE_MARKER,
@@ -878,15 +879,16 @@ class SubagentRunner:
                 break
             except Exception as e:
                 turns += 1
-                pending_error = str(e)
-                result.error = str(e)
+                failure = provider_failure_metadata(e) if self._recorded_worker else None
+                pending_error = format_provider_failure(failure) if failure else str(e)
+                result.error = pending_error
                 if self._recorded_worker:
                     await self._retain_interrupted_tools(result, turns - 1)
                     if status := getattr(e, "state", None):
                         if status == RANKED_SEARCH_REVOKED:
                             result.error = status
                             break
-                        result.error = f"{status}: {e}"
+                        result.error = f"{status}: {pending_error}"
                         if status == "provider_retry_changed":
                             result.replay_changes = getattr(e, "replay_changes", ())
                         if (

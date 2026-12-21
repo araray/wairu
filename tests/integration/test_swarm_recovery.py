@@ -24,6 +24,94 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
+@pytest.mark.parametrize(("engine", "cut"), [("lite", False), ("darwin", False), ("lite", True)])
+def test_swarm_reports_the_failed_provider_request_from_its_receipt(tmp_path, engine, cut):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+
+    private_detail = "fixture-only private provider detail"
+
+    class RejectedRequest(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "read-notes", "read_file_lines", {"path": "notes.txt"}
+            return fixture.HttpFailure(401, {"message": private_detail, "code": "invalid_api_key"})
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "notes.txt").write_text("Saved evidence.\n")
+    fixture.git(workspace, "init", "-qb", "main")
+    fixture.git(workspace, "add", ".")
+    fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+
+    with fixture.serve(script := RejectedRequest()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        config = Path(flags[1])
+        config.write_text(config.read_text().replace('thinking="disabled"', 'thinking="disabled"\nmax_retries=0')
+                          + f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+                          + '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n')
+
+        def invoke(*args, expected=0, program=None):
+            entry, prefix = ((sys.executable, ["-B", "-c", program]) if program
+                             else (Path(sys.executable).with_name("wairu"), []))
+            code, expired, out, err = fixture.invoke(entry, [*prefix, *flags[:2], *args], env, workspace, 65)
+            assert not expired and code == expected and not script.failures, (out, err, script.failures)
+            assert private_detail.encode() not in out + err
+            return out
+
+        args = ["swarm", "run", "--task", "Read the notes and report the evidence.", "--model", f"deepseek:{fixture.MODEL}"]
+        if engine == "darwin":
+            assignment = json.loads(invoke("worktree", "create", str(tmp_path / "worker"), "--target", "main",
+                                           "--owns", "notes.txt"))["assignment"]
+            args.extend(["--worktree", f"1={assignment}", "--member-engine", "1=darwin"])
+        if cut:
+            invoke(*args, expected=76, program="""
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+original = SwarmReceipts.member_event
+async def cut(self, ordinal, result, **options):
+    if result is not None:
+        os._exit(76)
+    await original(self, ordinal, result, **options)
+
+SwarmReceipts.member_event = cut
+main()
+""")
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            [entry] = journal.streams(str(workspace), "swarm")
+            batch = entry["id"]
+        else:
+            report = json.loads(invoke(*args))
+            batch = report["batch_id"]
+            result = report["members"][0]["result"]
+            assert "Authentication rejected (HTTP 401)" in result["error"]
+            assert result["tools_used"] == ["read_file_lines"]
+
+        [member] = json.loads(invoke("swarm", "status", batch))["members"]
+        assert member["state"] == ("started" if cut else "failed")
+        failure = member["provider_failure"]
+        assert failure["diagnosis"] == {"kind": "authentication", "status_code": 401}
+        assert (failure["generation"], failure["step"], failure["instance"], failure["model"], failure["outcome"]) == (
+            1, 1, "deepseek", fixture.MODEL, "failed",
+        )
+        [worker] = json.loads(invoke("swarm", "recovery", batch))["workers"]
+        assert worker["provider_failure"] == failure
+        recovery = invoke("swarm", "recovery", batch, "--text")
+        assert b"Authentication rejected (HTTP 401)" in recovery and failure["turn_id"].encode() in recovery
+
+        timeline = json.loads(invoke("swarm", "timeline", batch, "--member", "1"))
+        [receipt] = [event for event in timeline["worker_events"]
+                     if event.get("provider_diagnostics", {}).get("failure")]
+        assert (receipt["turn_id"], receipt["sequence"], receipt["step"], receipt["provider_diagnostics"]["failure"]) == (
+            failure["turn_id"], failure["attempt_sequence"], failure["step"], failure["diagnosis"],
+        )
+        assert len(script.requests) == 2
+
+
 def test_operator_resumes_a_saved_worker_and_grants_resend_only_to_its_sibling(tmp_path):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script

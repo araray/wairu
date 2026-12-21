@@ -1264,6 +1264,54 @@ def _mark_saved_worker_requests(
                     member.update(projection)
 
 
+def _mark_worker_provider_failures(journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees):
+    from wairu.sessions.recorded_provider import provider_outcomes_in
+
+    candidates = [member for member in members if member["state"] in {"started", "failed"} and "stream_origin" in member]
+    if not candidates:
+        return
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        for member in candidates:
+            ordinal = member["ordinal"]
+            latest = db.execute(
+                """SELECT s.id,json_extract(o.body,'$.worker.iteration') AS iteration
+                   FROM streams s JOIN events o ON o.stream=s.id AND o.seq=1 AND o.kind='turn.opened'
+                   WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+                     AND json_extract(o.body,'$.worker.batch')=? AND json_extract(o.body,'$.worker.member')=?
+                     AND json_extract(o.body,'$.worker.origin')=?
+                   ORDER BY iteration DESC LIMIT 1""",
+                (workspace, opened["session_id"], batch, ordinal, member["stream_origin"]),
+            ).fetchone()
+            if not latest or type(latest["iteration"]) is not int or latest["iteration"] < 0:
+                continue
+            worker = recorded_worker_for_inspection(
+                journal, workspace, batch, opened, member, routes[ordinal - 1] if routes else None,
+                source_count, compaction, worktrees[ordinal - 1] if worktrees else None,
+            )
+            turn = worker.turn(latest["iteration"])
+            if turn.id != latest["id"]:
+                continue
+            try:
+                turn.load_in(db)
+            except (KeyError, TypeError, ValueError):
+                continue
+            attempt = turn.provider_attempt
+            if (not attempt or turn.closed or turn.cancelled or turn.archived or turn.archive_request
+                    or turn.inflight != attempt["step"] or attempt["step"] in turn.steps
+                    or type(generation := attempt.get("worker_generation")) is not int
+                    or not worker.origin <= generation <= worker.generation):
+                continue
+            outcome = provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"])
+            if outcome and (diagnosis := outcome.get("failure")):
+                last_route = outcome["routes"][-1] if outcome["routes"] else {}
+                member["provider_failure"] = {
+                    "turn_id": turn.id, "step": attempt["step"], "attempt_sequence": attempt["sequence"],
+                    "generation": generation, "diagnosis": diagnosis,
+                    **{key: last_route[key] for key in ("instance", "model", "outcome") if key in last_route},
+                }
+
+
 def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_count):
     candidates = [
         member for member in members
@@ -1525,7 +1573,7 @@ def _unadmitted_review_resend(journal, workspace, batch, budget, event, members)
 
 def read_swarm(
     journal: SessionJournal, workspace: str, batch: str, *, reconcile_stops: bool = False,
-    include_result_sequences: bool = False, inspect_interrupted: bool = False,
+    include_result_sequences: bool = False, inspect_interrupted: bool = False, include_provider_failures: bool = False,
 ) -> dict[str, Any]:
     """Project persisted evidence. A started member can still have an unknown outcome."""
     events = list(journal.replay(workspace, "swarm", batch))
@@ -1832,6 +1880,8 @@ def read_swarm(
         _mark_pending_guarded_replies(
             journal, workspace, batch, opened, members, routes, len(sources), inspect_interrupted=inspect_interrupted,
         )
+    if include_provider_failures:
+        _mark_worker_provider_failures(journal, workspace, batch, opened, members, routes, len(sources), compaction, worktrees)
     if opened.get("steering") == 1:
         messages = message_receipts(journal, workspace, batch)
         accepts_messages = state == "open"

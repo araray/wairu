@@ -343,7 +343,7 @@ def _submit_operator(
         if not operator_manifest(journal, workspace, submission.batch, submission=submission):
             raise ValueError(result.get("error", "Swarm submission was refused"))
         reused = result.get("reused", False) or "batch_id" not in result
-    report = read_swarm(journal, workspace, submission.batch)
+    report = read_swarm(journal, workspace, submission.batch, include_provider_failures=True)
     return {**report, "submission_reused": reused}
 
 
@@ -916,7 +916,7 @@ def status(batch_id: str) -> None:
     """Show the last committed state and result for every member in item order."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        roster = read_swarm(journal, workspace, batch_id)
+        roster = read_swarm(journal, workspace, batch_id, include_provider_failures=True)
         if any(member.get("required_reads") for member in roster["members"]):
             from wairu.sessions.swarm_watch import observe_swarm_workers
 
