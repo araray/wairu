@@ -402,9 +402,11 @@ main()
         assert len(script.requests) == 2 and not script.failures
 
 
-@pytest.mark.parametrize("mode", ["edit", "move-delete", "nested-create", "line-range-resume"])
-def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mode):
-    pytest.importorskip("avui")
+@pytest.mark.parametrize("mode", ["edit", "move-delete", "nested-create", "line-range-resume", "line-range-classic"])
+def test_terminal_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mode):
+    classic = mode == "line-range-classic"
+    if not classic:
+        pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -416,7 +418,7 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
 
     move_and_delete = mode == "move-delete"
     create_nested = mode == "nested-create"
-    resume_lines = mode == "line-range-resume"
+    resume_lines = mode in {"line-range-resume", "line-range-classic"}
     root = tmp_path / "checkout"
     root.mkdir()
     first_before = b"old first\r\nold first\r\n" if resume_lines else b"old first\n"
@@ -448,7 +450,7 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
             if step in (0, 1):
                 name = ("first", "second")[step]
                 return name, "read_file_lines", {"path": f"{name}.txt"}
-            if step == 2:
+            if step == 2 or (resume_lines and step == 3):
                 files = []
                 for name in ("first", "second"):
                     declaration, reply = fixture.native_feedback(messages, name)
@@ -462,11 +464,24 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                     files[1]["delete"] = True
                 if create_nested:
                     files.append({"path": expected_paths[-1], "expected_revision": "absent", "content": "new third\n"})
+                if resume_lines and step == 2:
+                    return "ambiguous", "patch_files", {"files": files}
                 if resume_lines:
+                    declaration, reply = fixture.native_feedback(messages, "ambiguous")
+                    assert declaration == ("call", "patch_files") and reply[0] == "reply"
+                    assert "not unique" in reply[1] and "No edits were applied" in reply[1]
+                    candidates = json.loads(reply[1].splitlines()[-1])
+                    assert [row["line"] for row in candidates] == [1, 2]
+                    assert all(row["next_read"]["path"] == "first.txt"
+                               and row["next_read"]["expected_revision"] == files[0]["expected_revision"]
+                               for row in candidates)
+                    assert (root / "first.txt").read_bytes() == first_before
+                    assert (root / "second.txt").read_bytes() == b"old second\n"
+                    row = candidates[1]["line"]
                     files[0].pop("edits")
-                    files[0]["line_edits"] = [{"start_line": 2, "end_line": 2, "lines": ["new first"]}]
+                    files[0]["line_edits"] = [{"start_line": row, "end_line": row, "lines": ["new first"]}]
                 return "review", "patch_files", {"files": files}
-            assert step == 3
+            assert step == (4 if resume_lines else 3)
             declaration, reply = fixture.native_feedback(messages, "review")
             assert declaration == ("call", "patch_files") and reply[0] == "reply"
             report = json.loads(reply[1])
@@ -477,17 +492,21 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
     script = Script()
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
-        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         entry = Path(sys.executable).with_name("wairu")
         config = tmp_path / "wairu.toml"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        command = [str(entry), "--config", str(config), "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui"]
+        command = [str(entry), "--config", str(config), "run", "--engine", "lite", "--record-turns"]
+        command += ["--no-tui"] if classic else ["--tui-backend", "avui"]
         launch = [*command, "--provider", "deepseek", "--model", fixture.MODEL, "--session", "patch-review"]
+        approval_prompt = b"Approve patch_files?" if classic else b"/deny 1"
+        ready = b"wairu [" if classic else b"turn 1"
         with ExitStack() as peers:
             peer = peers.enter_context(Peer(launch, env, root, 55, tmp_path / "patch.log"))
-            peer.terminal(b"Enter sends")
+            peer.terminal(ready if classic else b"Enter sends")
             peer.send(b"Read both files and propose a single patch.\r")
-            peer.terminal(b"/deny 1")
+            peer.terminal(approval_prompt)
             transcript = (tmp_path / "patch.log").read_bytes()
             assert b"+new first" in transcript
             if move_and_delete:
@@ -504,6 +523,10 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 turn = CodingReceipts(journal, str(root), stream["id"], parent="patch-review")
                 turn.load()
                 assert turn.opened["revisioned_line_patches"] is True
+                failed = turn.call_key(2, "ambiguous")
+                assert turn.results[failed]["result"]["error_code"] == "edit_anchor_mismatch"
+                assert turn.results[failed]["executed"] is False
+                assert failed not in turn.requests and failed not in turn.effects
                 [approval] = turn.pending_approval_requests()
                 assert "+new first\r\n" in approval["diff"]
                 requests = len(script.requests)
@@ -511,13 +534,13 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 with config.open("a") as profile:
                     profile.write("revisioned_line_patches = false\n")
                 peer = peers.enter_context(Peer([*command, "--resume-turn", turn.id], env, root, 55, tmp_path / "resume.log"))
-                peer.terminal(b"/deny 1")
+                peer.terminal(approval_prompt)
                 turn.load()
                 assert list(turn.pending_approval_requests()) == [approval]
                 assert len(script.requests) == requests
-            peer.send(b"/allow 1\r")
+            peer.send(b"y\r" if classic else b"/allow 1\r")
             peer.terminal(b"Both reviewed edits were installed.")
-            peer.terminal(b"turn 1")
+            peer.terminal(ready)
             assert new_path.read_bytes() == first_after and new_path.stat().st_mode & 0o777 == 0o751
             if move_and_delete:
                 assert not (root / "first.txt").exists() and not (root / "second.txt").exists()
@@ -556,7 +579,7 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 peer.terminal(f"Reverted patch across {len(expected_paths)} files.".encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
-    assert script.step == 4 and not script.failures
+    assert script.step == (5 if resume_lines else 4) and not script.failures
     assert (root / "first.txt").read_bytes() == first_before
     assert (root / "second.txt").read_text() == "old second\n"
     assert not nested.exists()

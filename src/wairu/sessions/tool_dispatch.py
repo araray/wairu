@@ -8395,6 +8395,27 @@ class ToolDispatcher:
             return preview.error
         return edit_rejection_feedback(preview, arguments["path"])
 
+    def _lite_patch_anchor_feedback(self, entries, advertised, receipts, batch, error):
+        if (not isinstance(receipts, CodingReceipts) or not batch.line_edits
+                or not error.path.is_relative_to(batch.workspace) or "read_file_lines" not in (advertised or ())):
+            return None
+        reader, source = self._resolve_tool("read_file_lines", entries)
+        if (not _direct_numbered_reader(reader, source, worker=False)
+                or reader.handler.__self__ is not batch.files or not self._tool_is_advertisable(reader)
+                or not self._local_read_eligible(reader, source, receipts)
+                or not {"expected_revision", "column_offset", "max_chars"} <= reader.parameters.keys()):
+            return None
+        path = error.path.relative_to(batch.workspace).as_posix()
+        message = (
+            f"{error.detail}\nNo edits were applied. Repair {json.dumps(path)} at revision {error.revision}. "
+            "Use the numbered source already seen at that revision, or request a small read_file_lines window. "
+            "Supply either a unique literal anchor or line_edits with the intended inclusive row range. "
+            "Keep the other files' edits and revisions when resubmitting the group."
+        )
+        if reads := edit_rejection_reads(path, error.revision, error.locations):
+            message += "\nCandidate reads at the rejected revision:\n" + json.dumps(reads, separators=(",", ":"))
+        return tool_failure(EDIT_ANCHOR_MISMATCH, message)
+
     def _focused_edit_reader(self, entries, receipts):
         reader, source = self._resolve_tool("read_file_lines", entries)
         return (
@@ -10070,6 +10091,10 @@ class ToolDispatcher:
                                 tool_entries, advertised_names, receipts, step, call, exc.path, exc.revision,
                                 exc.locations, exc.detail,
                             )
+                            if feedback is None and editor_mode is None:
+                                feedback = self._lite_patch_anchor_feedback(
+                                    tool_entries, advertised_names, receipts, batch, exc,
+                                )
                         round_results.append({
                             "tool_name": PATCH_FILES, "call_id": call["id"],
                             **(feedback or {"success": False, "result": None, "error": str(exc)}),
