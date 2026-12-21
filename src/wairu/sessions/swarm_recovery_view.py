@@ -367,17 +367,18 @@ def _checked_draft_recovery(journal, workspace, batch, member, worker):
             "command": command + destination}
 
 
-def _changed_pending_writer_checkout(journal, workspace, batch, owner, opening, member):
-    ordinal, origin = member["ordinal"], member["stream_origin"]
-    with journal.transaction() as db:
-        if writer_origin_has_turn(db, workspace, owner, batch, ordinal, origin):
-            return False
+def _writer_restart_checkout(journal, workspace, batch, owner, opening, member, *, replacing):
+    ordinal = member["ordinal"]
+    if replacing:
+        with journal.transaction() as db:
+            if writer_origin_has_turn(db, workspace, owner, batch, ordinal, member["stream_origin"]):
+                return None
     try:
         binding = member_worktrees(opening)[ordinal - 1]
         current = Worktrees(journal, Path(workspace)).worker_checkpoint(binding)
     except (ValueError, OSError):
-        return False
-    return current != member["restart_checkpoint"]
+        return None
+    return current if not replacing or current != member["restart_checkpoint"] else None
 
 
 def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conversation: str | None = None) -> dict:
@@ -501,11 +502,18 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                                             "sequence": sequence, "retry_unknown": False, "command": command})
     if operation and not blockers:
         refreshable = set()
+        writer_checkouts = {}
         if opening and not opening.get("continuations") and not opening.get("parent_effect"):
             for worker in workers:
                 member = roster["members"][worker["ordinal"] - 1]
-                if (can_refresh_writer_restart(member) and can_restart_changed_writer(roster, member)
-                        and _changed_pending_writer_checkout(journal, workspace, batch, owner, opening, member)):
+                if not can_restart_changed_writer(roster, member):
+                    continue
+                replacing = can_refresh_writer_restart(member)
+                checkout = _writer_restart_checkout(journal, workspace, batch, owner, opening, member, replacing=replacing)
+                if checkout is None:
+                    continue
+                writer_checkouts[worker["ordinal"]] = checkout
+                if replacing:
                     refreshable.add(worker["ordinal"])
                     worker["reason"] = "The checkout changed after restart admission. No worker turn has opened in that origin."
 
@@ -538,13 +546,13 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
                 })
 
-        def command_for(ordinals, fresh, unknown, *, retry_unknown_members=()):
+        def command_for(ordinals, fresh, unknown, *, retry_unknown_members=(), checkout_sha256=None):
             if headless_parent and not resume_after_parent_result:
                 selection = swarm_recovery_command("", batch, generation, cursor, ordinals, fresh, unknown,
                                                    retry_unknown_members=retry_unknown_members).strip()
                 return f"{operation} {shlex.quote(selection)}"
             return swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown,
-                                          retry_unknown_members=retry_unknown_members)
+                                          retry_unknown_members=retry_unknown_members, checkout_sha256=checkout_sha256)
 
         for action, unknown in (("resume", False), ("resume", True), ("restart", False), ("restart", True)):
             matches = [worker for worker in workers if worker["ordinal"] not in refreshable and worker["action"] == action and (
@@ -576,21 +584,18 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 })
         for worker in workers:
             member = roster["members"][worker["ordinal"] - 1]
-            if worker["ordinal"] in refreshable:
+            if checkout := writer_checkouts.get(worker["ordinal"]):
                 members = [worker["ordinal"]]
-                choices.append({"action": "refresh_restart_checkout", "members": members, "retry_unknown": False,
-                                "superseded_origin": member["stream_origin"],
-                                "command": command_for(members, members, False)})
-            elif (opening and not opening.get("continuations") and not opening.get("parent_effect")
-                    and not can_refresh_writer_restart(member)
-                    and can_restart_changed_writer(roster, member)):
-                members = [worker["ordinal"]]
+                digest = checkout["content_sha256"]
+                replacing = worker["ordinal"] in refreshable
                 carried = sum(message["state"] == "delivered" for message in member.get("messages", ()))
-                queued = sum(message["state"] == "parked" for message in member.get("messages", ()))
-                choices.append({"action": "restart_from_current", "members": members, "retry_unknown": False,
+                queued = sum(message["state"] in {"parked", "queued"} for message in member.get("messages", ()))
+                choices.append({"action": "refresh_restart_checkout" if replacing else "restart_from_current",
+                                "members": members, "retry_unknown": False, "checkout": checkout,
+                                **({"superseded_origin": member["stream_origin"]} if replacing else {}),
                                 **({"carried_operator_instructions": carried} if carried else {}),
                                 **({"queued_operator_instructions": queued} if queued else {}),
-                                "command": command_for(members, members, False)})
+                                "command": command_for(members, members, False, checkout_sha256=digest)})
             if worker.get("replay_changes") and worker["action"] == "restart":
                 members = [worker["ordinal"]]
                 choices.append({"action": "resume", "after_restore": True, "members": members, "retry_unknown": True,
@@ -699,14 +704,15 @@ def format_swarm_recovery(report: dict) -> str:
     for choice in report["choices"]:
         if choice.get("after_restore"):
             lines.append("Restore the recorded settings before authorizing this resend. Another charge is possible.")
-        elif choice["action"] == "restart_from_current":
-            lines.append("Start a fresh writer on the current checkout. This can make and charge for new provider requests.")
+        elif choice["action"] in {"restart_from_current", "refresh_restart_checkout"}:
+            if choice["action"] == "refresh_restart_checkout":
+                lines.append(f"Replace the checkout for unused origin {choice['superseded_origin']} with the reviewed files.")
+            else:
+                lines.append("Start a fresh writer on the reviewed checkout. New provider requests may incur a charge.")
             if count := choice.get("carried_operator_instructions"):
                 lines.append(f"Confirmed operator instructions carried into the new assignment · {count}")
             if count := choice.get("queued_operator_instructions"):
                 lines.append(f"Operator instructions waiting in the inbox · {count}")
-        elif choice["action"] == "refresh_restart_checkout":
-            lines.append(f"Replace the checkout for unused origin {choice['superseded_origin']} and start a fresh writer.")
         elif choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "settle":

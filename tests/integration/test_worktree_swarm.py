@@ -7129,8 +7129,8 @@ main()
                                      "grep-native", "grep-literal", "grep-exact-retry",
                                      "blocked-current", "blocked-literal", "grep-blocked-retry",
                                      "blocked-restart", "blocked-restart-required", "blocked-restart-steered",
-                                     "blocked-restart-refresh"])
-def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storage):
+                                     "blocked-restart-refresh", "blocked-restart-background"])
+def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storage, monkeypatch):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
 
@@ -7145,6 +7145,7 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
     guarded_replay = "blocked" in storage
     fresh_restart = storage.startswith("blocked-restart")
     refresh_restart = storage == "blocked-restart-refresh"
+    background_restart = storage == "blocked-restart-background"
     require_path = storage == "blocked-restart-required" or refresh_restart
     steer_restart = storage == "blocked-restart-steered" or refresh_restart
     confirmed_instruction = "Keep the operator row in any edits."
@@ -7303,9 +7304,54 @@ main()
         if require_path:
             launch += ("--require-edit-path", "1=source.txt")
         opening_cut = f"FIRST_OPERATOR = {confirmed_instruction if steer_restart else None!r}\nCUT = ('tool.result', 1)\n"
-        code, expired, output, error = fixture.invoke(
-            sys.executable, ["-B", "-c", opening_cut + stop, *flags[:2], *launch], env, origin, 75,
-        )
+        if background_restart:
+            import asyncio
+            from wairu.repl.swarm_launch import retry_operator_swarm
+            from wairu.sessions.journal import default_journal
+            from wairu.sessions.process_jobs import MAX_JOB_WAIT_SECONDS, PAGE_BYTES, ProcessJobs, wait_for_jobs
+            from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+            from wairu.sessions.swarm_submissions import OperatorSubmission, read_submission
+
+            for key, value in env.items():
+                monkeypatch.setenv(key, value)
+            monkeypatch.chdir(origin)
+            journal = default_journal()
+            jobs = ProcessJobs(journal, origin, "owner")
+            manifest = tmp_path / "background.json"
+            manifest.write_text(json.dumps({
+                "description": "Inspect the assigned workspace.", "prompt_template": "{{item}}",
+                "items": ["Inspect the assigned workspace."], "model": f"deepseek:{fixture.MODEL}",
+                "member_worktrees": [assignment],
+            }))
+            nonce = uuid.uuid4().hex
+            submission = OperatorSubmission.bind(str(origin), nonce, read_submission(manifest), None)
+            job = jobs.start(
+                [sys.executable, "-B", "-c", opening_cut + stop, *flags[:2], "swarm", "run",
+                 "--manifest", str(manifest), "--request-id", nonce, "--expected-submission", submission.sha256],
+                swarm_review={"batch": submission.batch, "sha256": submission.sha256},
+            )["job_id"]
+
+            def wait(job_id):
+                for _ in range(8):
+                    done = asyncio.run(wait_for_jobs(jobs, [job_id], MAX_JOB_WAIT_SECONDS))
+                    if not done["timed_out"]:
+                        break
+                return (done["jobs"][0]["returncode"], done["timed_out"],
+                        jobs.read(job_id, "stdout", 0, PAGE_BYTES)[1], jobs.read(job_id, "stderr", 0, PAGE_BYTES)[1])
+
+            def background_retry(command):
+                previous = {row["id"] for row in jobs.list()}
+                assert command.startswith("/swarm retry ")
+                notice = retry_operator_swarm(command.split(maxsplit=2)[2], owner="owner", config_path=Path(flags[1]))
+                [current] = [row["id"] for row in jobs.list() if row["id"] not in previous]
+                assert current in notice
+                return wait(current)
+
+            code, expired, output, error = wait(job)
+        else:
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", opening_cut + stop, *flags[:2], *launch], env, origin, 75,
+            )
         assert (code, expired, len(worker.requests)) == (74, False, 2), (output, error, worker.failures)
         if storage == "deleted":
             (checkout / "source.txt").unlink()
@@ -7338,6 +7384,28 @@ main()
                 assert len(worker.requests) == 2 and (checkout / "source.txt").read_text() == latest
                 if fresh_restart:
                     [choice] = [c for c in report["choices"] if c["action"] == "restart_from_current"]
+                    assert choice["checkout"]["content_sha256"] in choice["command"]
+                    if background_restart:
+                        old_choice, = [c for c in read_swarm_recovery(journal, str(origin), batch["id"],
+                                                                    conversation="owner")["choices"]
+                                       if c["action"] == "restart_from_current"]
+                        owner_edit = "Another owner edit after the background restart was reviewed\n"
+                        (checkout / "source.txt").write_text(latest + owner_edit)
+                        code, expired, output, error = background_retry(old_choice["command"])
+                        assert (code, expired, len(worker.requests)) == (2, False, 2), (output, error)
+                        assert b"checkout changed since review" in error.lower()
+                        refreshed = read_swarm_recovery(journal, str(origin), batch["id"], conversation="owner")
+                        [choice] = [c for c in refreshed["choices"] if c["action"] == "restart_from_current"]
+                        assert choice["checkout"] != old_choice["checkout"]
+                        assert refreshed["through_seq"] == report["through_seq"]
+                        code, expired, output, error = background_retry(choice["command"])
+                        assert (code, expired, len(worker.requests), worker.failures) == (0, False, 5, []), (output, error)
+                        [saved] = json.loads(output)["members"]
+                        assert saved["state"] == "completed" and saved["restart_checkpoint"] == choice["checkout"]
+                        assert saved["id"] == blocked["members"][0]["id"]
+                        assert (checkout / "source.txt").read_text() == delivered + owner_edit
+                        assert (origin / "source.txt").read_text() == original
+                        return
                     if steer_restart:
                         assert choice["carried_operator_instructions"] == choice["queued_operator_instructions"] == 1
                     restart = choice["command"].split()[1:]
@@ -7386,8 +7454,9 @@ main()
                     additional_edits = ""
                     if refresh_restart:
                         before_edit = "Change after restart admission\n"
+                        reviewed_edit = "Change after reviewing the replacement checkout\n"
                         during_start = "Change before the writer opened a turn\n"
-                        additional_edits = before_edit + during_start
+                        additional_edits = before_edit + reviewed_edit + during_start
                         (checkout / "source.txt").write_text(latest + before_edit)
                         refused, expired, output, error = fixture.invoke(cli, [*flags[:2], *restart], env, origin, 75)
                         assert refused == 2 and not expired and len(worker.requests) == 2, (output, error)
@@ -7397,8 +7466,16 @@ main()
                             offered = run("swarm", "recovery", batch["id"])
                             [choice] = [c for c in offered["choices"] if c["action"] == "refresh_restart_checkout"]
                             assert choice["superseded_origin"] == previous_origin and not choice["retry_unknown"]
+                            assert choice["checkout"]["content_sha256"] in choice["command"]
                             return choice["command"].split()[1:]
 
+                        stale_review = refresh_command(4)
+                        (checkout / "source.txt").write_text(latest + before_edit + reviewed_edit)
+                        code, expired, output, error = fixture.invoke(cli, [*flags[:2], *stale_review], env, origin, 75)
+                        assert (code, expired, len(worker.requests)) == (2, False, 2), (output, error)
+                        assert b"checkout changed since review" in error.lower()
+                        fresh_review = refresh_command(4)
+                        assert fresh_review[:-1] == stale_review[:-1] and fresh_review[-1] != stale_review[-1]
                         drift = """
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorker
@@ -7415,7 +7492,7 @@ main()
 """
                         code, expired, output, error = fixture.invoke(
                             sys.executable, ["-B", "-c", f"LATE_EDIT = {during_start!r}\n" + drift, *flags[:2],
-                                             *refresh_command(4)], env, origin, 75,
+                                             *fresh_review], env, origin, 75,
                         )
                         assert (code, expired, len(worker.requests)) == (1, False, 2), (output, error, worker.failures)
                         [stopped] = json.loads(output)["members"]

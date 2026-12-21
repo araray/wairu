@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import time
 from uuid import UUID
 
@@ -56,7 +57,7 @@ SCOPED_OWNER_RECOVERY = 2
 
 
 def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_restart_members: bool = False,
-                        allow_unknown_members: bool = False) -> dict:
+                        allow_unknown_members: bool = False, allow_checkout: bool = False) -> dict:
     options = {}
     members = []
     restart_members = []
@@ -70,6 +71,8 @@ def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_
             options["retry_unknown"] = True
         elif flag == "--restart" and "restart" not in options:
             options["restart"] = True
+        elif flag == "--checkout-sha256" and allow_checkout and "checkout_sha256" not in options:
+            options["checkout_sha256"] = next(it, "")
         elif (flag == "--member" or (flag == "--restart-member" and allow_restart_members)
               or (flag == "--retry-unknown-member" and allow_unknown_members)
               or (flag in numbers and numbers[flag] not in options)):
@@ -96,7 +99,22 @@ def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_
         options["retry_unknown_members"] = retry_unknown_members
     if "reviewed_at" in options and not (members and "generation" in options):
         raise ValueError("Use --at with the reviewed --generation and at least one --member.")
+    if "checkout_sha256" in options:
+        validate_restart_checkout(
+            options["checkout_sha256"], options.get("generation"), options.get("reviewed_at"), members,
+            fresh_worker_selection(members, options.get("restart", False), restart_members),
+            options.get("retry_unknown") or retry_unknown_members,
+        )
     return options
+
+
+def validate_restart_checkout(checkout_sha256, generation, cursor, members, fresh, resend):
+    if checkout_sha256 is None:
+        return
+    if not isinstance(checkout_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", checkout_sha256):
+        raise ValueError("--checkout-sha256 requires the checkout fingerprint shown by swarm recovery.")
+    if generation is None or cursor is None or len(members or ()) != 1 or set(members) != set(fresh) or resend:
+        raise ValueError("--checkout-sha256 requires one reviewed member restart without resend authorization.")
 
 
 def fresh_worker_selection(members, restart, restart_members) -> set[int]:
@@ -141,13 +159,16 @@ def member_can_retry_unknown(admission, member):
     return admission.get("retry_unknown") is True or member in admission.get("retry_unknown_members", ())
 
 
-def swarm_recovery_command(operation, batch, generation, cursor, members, fresh, retry_unknown, *, retry_unknown_members=()):
+def swarm_recovery_command(operation, batch, generation, cursor, members, fresh, retry_unknown, *,
+                           retry_unknown_members=(), checkout_sha256=None):
     command = f"{operation} {batch} --generation {generation} --at {cursor}"
     command += "".join(f" --member {ordinal}" for ordinal in members)
     if fresh:
         command += " --restart" if len(fresh) == len(members) else "".join(
             f" --restart-member {ordinal}" for ordinal in fresh
         )
+    if checkout_sha256 is not None:
+        command += f" --checkout-sha256 {checkout_sha256}"
     if retry_unknown:
         return command + " --retry-unknown"
     return command + "".join(f" --retry-unknown-member {ordinal}" for ordinal in retry_unknown_members)

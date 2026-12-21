@@ -116,6 +116,7 @@ from wairu.sessions.swarm_retry import (
     retry_candidate,
     select_retry_members,
     unknown_retry_selection,
+    validate_restart_checkout,
 )
 from wairu.sessions.swarm_roles import (
     WORKTREE_ROLE,
@@ -3031,6 +3032,7 @@ class LocalSwarm:
         retry_request: dict | None = None,
         restart: bool = False,
         restart_members: list[int] | None = None,
+        checkout_sha256: str | None = None,
         workflow_effect: dict | None = None,
         workflow_resend: dict | None = None,
         nested_effect: dict | None = None,
@@ -3139,6 +3141,8 @@ class LocalSwarm:
                         or checkpoint["readers"] != reader_catalog(scoped)):
                         raise ValueError("The buffered worker session store or reader catalog changed")
                 fresh_members = fresh_worker_selection(members, restart, restart_members)
+                validate_restart_checkout(checkout_sha256, generation, reviewed_at, members, fresh_members,
+                                          retry_unknown or retry_members)
                 if (restart or fresh_members) and (not checkpoint or generation is None or not members or retry_request or attached):
                     raise ValueError("A fresh worker restart requires the buffered checkpoint profile, generation and individual members")
                 if "reader_catalog" in manifest:
@@ -3227,8 +3231,10 @@ class LocalSwarm:
                 writer_restart = None
                 carried_inputs = {}
                 selected_bindings = [(n, bindings[n - 1]) for n in ordinals if bindings and bindings[n - 1]]
+                restarting_writer = any(ordinal in fresh_members for ordinal, _ in selected_bindings)
+                if checkout_sha256 is not None and not restarting_writer:
+                    raise ValueError("A reviewed checkout requires a managed writer restart.")
                 if selected_bindings:
-                    restarting_writer = any(ordinal in fresh_members for ordinal, _ in selected_bindings)
                     if restarting_writer and (
                         not standalone or manifest.get("continuations") or reviewed_at is None or len(selected) != 1
                         or retry_unknown or retry_members or not can_restart_changed_writer(roster, selected[0])
@@ -3255,6 +3261,8 @@ class LocalSwarm:
                         if restarting_writer:
                             previous_checkpoint = restart_checkpoint
                             restart_checkpoint = await asyncio.to_thread(manager.worker_checkpoint, binding)
+                            if checkout_sha256 is not None and restart_checkpoint["content_sha256"] != checkout_sha256:
+                                raise WorkerCheckoutChanged("The checkout changed since review. Run swarm recovery again.")
                             writer_restart = {
                                 "member": ordinal, "previous_origin": origin, "checkpoint": restart_checkpoint,
                             }

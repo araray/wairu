@@ -653,6 +653,10 @@ def resume_swarm(
     ),
     restart_member: list[int] | None = typer.Option(None, "--restart-member", min=1, max=128,
                                                     help="Start a fresh session for this selected member only."),
+    checkout_sha256: str | None = typer.Option(
+        None, "--checkout-sha256", metavar="DIGEST",
+        help="Use the exact managed checkout inspected by swarm recovery.",
+    ),
     reviewed_at: int | None = typer.Option(None, "--at", min=1, hidden=True),
     key_from_dotenv: _KeySource = None,
     trace_dir: _WorkerTraceDir = None,
@@ -671,7 +675,7 @@ def resume_swarm(
         settle_saved_swarm,
     )
     from wairu.sessions.swarm_retry import (
-        fresh_worker_selection, retry_candidate, select_retry_members, unknown_retry_selection,
+        fresh_worker_selection, retry_candidate, select_retry_members, unknown_retry_selection, validate_restart_checkout,
     )
     from wairu.sessions.swarm_index import reviewed_index
     from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, MemberRoute, operator_recovery_routes
@@ -682,7 +686,7 @@ def resume_swarm(
         batch = uuid.UUID(batch_id).hex
         if settle:
             if any((member, failed, retry_unknown, retry_unknown_member, retry_read_timeout, restart, restart_member,
-                    key_from_dotenv, trace_dir, trace_http_bodies)):
+                    checkout_sha256 is not None, key_from_dotenv, trace_dir, trace_http_bodies)):
                 raise ValueError("Use --settle without worker selections, retry options, credentials or tracing")
             report = asyncio.run(settle_saved_swarm(
                 journal, workspace, batch, generation, reviewed_at, config_path=(ctx.obj or {}).get("config_path"),
@@ -714,7 +718,7 @@ def resume_swarm(
             from wairu.sessions.tower_missions import resume
             from wairu.sessions.worktrees import Worktrees
 
-            if reviewed_at is not None:
+            if reviewed_at is not None or checkout_sha256 is not None:
                 raise ValueError("Recover Tower writers through their Tower roster")
             if any(value is not None for value in (key_from_dotenv, trace_dir, trace_http_bodies)):
                 raise ValueError("Recover Tower writers with the Tower command and its configured credentials.")
@@ -745,6 +749,8 @@ def resume_swarm(
         if restart and not member:
             raise ValueError("A fresh worker restart requires individual --member selections")
         fresh_members = fresh_worker_selection(member, restart, restart_member)
+        validate_restart_checkout(checkout_sha256, generation, reviewed_at, member, fresh_members,
+                                  retry_unknown or retry_members)
         recovering_preset = "worker_preset" in opening
         selected = select_retry_members(roster, member or None, retry_unknown,
                                         fresh_members=fresh_members, retry_unknown_members=retry_members)
@@ -788,6 +794,7 @@ def resume_swarm(
                                         retry_unknown=retry_unknown, retry_unknown_members=retry_unknown_member,
                                         restart=restart, restart_members=restart_member,
                                         reviewed_at=roster["through_seq"], retry_read_timeout=retry_read_timeout,
+                                        **({"checkout_sha256": checkout_sha256} if checkout_sha256 is not None else {}),
                                         defer_changed_worktrees=not exact_selection)
             return result, attempted, deferred
 

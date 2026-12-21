@@ -317,10 +317,13 @@ def _format_saved_reviewers(page):
 
 def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
     fields = arguments.split()
-    options = parse_retry_options(fields[1:], allow_cursor=True, allow_restart_members=True, allow_unknown_members=True)
+    options = parse_retry_options(
+        fields[1:], allow_cursor=True, allow_restart_members=True, allow_unknown_members=True, allow_checkout=True,
+    )
     if not fields or not {"generation", "members"} <= options.keys():
         raise ValueError("Use /swarm retry BATCH --generation G --member N [--at CURSOR] "
-                         "[--retry-unknown | --retry-unknown-member N].")
+                         "[--retry-unknown | --retry-unknown-member N]. "
+                         "Use the command from /swarm recovery for a managed restart.")
     try:
         batch = UUID(fields[0]).hex
     except ValueError:
@@ -332,6 +335,7 @@ def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_
         uuid4().hex, config_path=config_path, cursor=options.get("reviewed_at"),
         credential_session=credential_session, fresh_members=fresh,
         retry_unknown_members=options.get("retry_unknown_members"),
+        checkout_sha256=options.get("checkout_sha256"),
     )
     job = receipt["job_id"]
     return (f"Background retry queued for swarm {batch} · job {job}\n"
