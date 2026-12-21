@@ -11,12 +11,13 @@ from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
     RESEND_OF,
     SHARED_PROVIDER_RETRY,
-    discard_headless_stream_request,
-    encode_headless_stream_request,
+    discard_headless_request,
+    encode_headless_request,
+    headless_buffered_retry_limit,
     headless_stream_retry_limit,
-    load_headless_stream_request,
+    load_headless_request,
     provider_request_digest,
-    save_headless_stream_request,
+    save_headless_request,
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.turn_steering import (
@@ -137,6 +138,7 @@ class DarwinSteering:
         self._pins_headless_streams = recording.pins_headless_stream_requests
         self._pins_headless_buffered = recording.pins_headless_buffered_requests
         self._headless_retry_bytes = (
+            headless_buffered_retry_limit(recording.opening["darwin_config"]) if self._pins_headless_buffered else
             headless_stream_retry_limit(recording.opening["darwin_config"]) if self._pins_headless_streams else 0
         )
         self._allow_headless_evidence = allow_headless_evidence
@@ -261,8 +263,8 @@ class DarwinSteering:
             )
             must_pin = streamed_native or (self._pins_headless_buffered and phase in HEADLESS_BUFFERED_PHASES)
             if self._pins_requests or must_pin or self.matching_resend_pending:
-                if self.matching_resend_pending and replacement and streamed_native:
-                    original = await asyncio.to_thread(load_headless_stream_request, self.writer, self.retry_at,
+                if self.matching_resend_pending and replacement and must_pin:
+                    original = await asyncio.to_thread(load_headless_request, self.writer, self.retry_at,
                                                        iteration, self._headless_retry_bytes)
                     if original is not None:
                         guided = original
@@ -275,11 +277,11 @@ class DarwinSteering:
                     extra[REQUEST_PIN] = pin
                 if self.matching_resend_pending:
                     extra[RESEND_OF] = self.retry_at
-                if streamed_native and iteration is not None and self._allow_headless_evidence is not None:
-                    payload = encode_headless_stream_request(guided, limit=self._headless_retry_bytes,
+                if must_pin and iteration is not None and self._allow_headless_evidence is not None:
+                    payload = encode_headless_request(guided, limit=self._headless_retry_bytes,
                                                              allowed=self._allow_headless_evidence)
                     if payload is not None:
-                        guard = partial(save_headless_stream_request, turn=self.writer.id, attempt=checkpoint.started + 1,
+                        guard = partial(save_headless_request, turn=self.writer.id, attempt=checkpoint.started + 1,
                                         iteration=iteration, payload=payload)
             try:
                 number = await checkpoint.begin(provider, model, instance=instance, phase=phase, trace=trace,
@@ -291,9 +293,9 @@ class DarwinSteering:
                 self.retry_at = None
             return number, guided
 
-    def finish_stream(self, number, outcome):
-        if self._pins_headless_streams and outcome in {"completed", "failed"}:
-            return partial(discard_headless_stream_request, turn=self.writer.id, attempt=number)
+    def finish_request(self, number, outcome):
+        if (self._pins_headless_streams or self._pins_headless_buffered) and outcome in {"completed", "failed"}:
+            return partial(discard_headless_request, turn=self.writer.id, attempt=number)
         return None
 
     @staticmethod

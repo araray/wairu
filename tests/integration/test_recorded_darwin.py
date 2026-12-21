@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 
@@ -727,6 +728,8 @@ def test_recorded_darwin_requires_consent_after_provider_reads_a_request_and_dis
         if prior_read:
             profile.write_text(profile.read_text() + "headless_read_observation_bytes = 4096\n")
             args += ("--allowed-tools", "read_file_lines")
+        if mode == "changed-input":
+            profile.write_text(profile.read_text() + "headless_buffered_retry_bytes = 0\n")
         if legacy:
             profile.write_text(profile.read_text() + "headless_pin_buffered_requests = false\n")
             program = """
@@ -761,6 +764,12 @@ main()
             assert payload["provider_failure"] == {"kind": "transport_connection"}
             turn = payload["turn_id"]
         assert len(provider.requests) == failed_attempt
+        if prior_read:
+            journal = Path(env["XDG_DATA_HOME"]) / "wairu/journal/sessions.sqlite3"
+            with closing(sqlite3.connect(journal)) as db:
+                [retained] = db.execute("SELECT attempt, payload FROM darwin_headless_stream_requests WHERE turn=?",
+                                        (turn,)).fetchall()
+            assert retained[0] == failed_attempt and evidence in retained[1].decode()
 
         offer = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
         assert offer["pending_provider_at"] == failed_attempt and offer["recovery"]["kind"] == "retry_provider"
@@ -805,6 +814,8 @@ main()
         assert original == provider.requests[-1]["body"]
         if prior_read:
             assert evidence in json.dumps(original["messages"])
+            with closing(sqlite3.connect(journal)) as db:
+                assert db.execute("SELECT 1 FROM darwin_headless_stream_requests WHERE turn=?", (turn,)).fetchone() is None
         if not legacy:
             usage = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--json")
             assert usage.returncode == 0, usage.stdout + usage.stderr

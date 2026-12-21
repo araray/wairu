@@ -484,8 +484,7 @@ class _MeteredDarwinProvider:
                                                              instance=self._instance)
                             if evidence := self._usage.decision_evidence_checkpoint(number, self._phase, wire_kwargs):
                                 extra = {**(extra or {}), **evidence}
-                        guard = (steering.finish_stream(number, record["outcome"])
-                                 if steering is not None and native_budget is not None else None)
+                        guard = steering.finish_request(number, record["outcome"]) if steering is not None else None
                         await checkpoint.finish(number, record, extra=extra, **({"before_insert": guard} if guard else {}))
                         self._usage.checkpointed = len(self._usage.records)
                     await self._usage.save_attempts()

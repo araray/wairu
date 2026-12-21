@@ -15,6 +15,7 @@ RETRY_AUTHORIZATION = "darwin_provider_retry_authorization"
 RETRY_AUTHORIZED_EVENT = "darwin.provider_retry_authorized"
 RESEND_OF = "darwin_provider_resend_of"
 HEADLESS_BUFFERED_RETRY = "headless_pin_buffered_requests"
+HEADLESS_BUFFERED_RETRY_BYTES = "headless_buffered_retry_bytes"
 HEADLESS_BUFFERED_PHASES = frozenset({"plan", "think"})
 
 
@@ -25,14 +26,22 @@ def pin_headless_buffered_requests(config, *, default=False):
     return value
 
 
-def headless_stream_retry_limit(config):
-    limit = config.get("headless_stream_retry_bytes", 2097152)
+def _headless_retry_limit(config, key):
+    limit = config.get(key, 2097152)
     if type(limit) is not int or limit < 0:
-        raise ValueError("[wairu.darwin].headless_stream_retry_bytes must be a non-negative integer.")
+        raise ValueError(f"[wairu.darwin].{key} must be a non-negative integer.")
     return limit
 
 
-def encode_headless_stream_request(wire, *, limit, allowed):
+def headless_stream_retry_limit(config):
+    return _headless_retry_limit(config, "headless_stream_retry_bytes")
+
+
+def headless_buffered_retry_limit(config):
+    return _headless_retry_limit(config, HEADLESS_BUFFERED_RETRY_BYTES)
+
+
+def encode_headless_request(wire, *, limit, allowed):
     if not limit:
         return None
     try:
@@ -44,7 +53,8 @@ def encode_headless_stream_request(wire, *, limit, allowed):
     return encoded if len(encoded) <= limit and allowed(payload) else None
 
 
-def save_headless_stream_request(db, turn, attempt, iteration, payload):
+def save_headless_request(db, turn, attempt, iteration, payload):
+    # Keep the original table so older stream checkpoints can still be resumed.
     db.execute("""
         CREATE TABLE IF NOT EXISTS darwin_headless_stream_requests (
             turn TEXT PRIMARY KEY REFERENCES streams(id) ON DELETE CASCADE,
@@ -58,15 +68,15 @@ def save_headless_stream_request(db, turn, attempt, iteration, payload):
     """, (turn, attempt, iteration, payload))
 
 
-def _has_headless_stream_requests(db):
+def _has_headless_requests(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='darwin_headless_stream_requests'").fetchone()
 
 
-def load_headless_stream_request(writer, attempt, iteration, limit):
+def load_headless_request(writer, attempt, iteration, limit):
     from llmcore.models import Message, Tool
 
     with writer.journal.transaction() as db:
-        if not _has_headless_stream_requests(db):
+        if not _has_headless_requests(db):
             return None
         row = db.execute("""
             SELECT payload FROM darwin_headless_stream_requests
@@ -77,14 +87,15 @@ def load_headless_stream_request(writer, attempt, iteration, limit):
     try:
         payload = json.loads(row[0])
         payload["context"] = [Message.model_validate(message) for message in payload["context"]]
-        payload["tools"] = [Tool.model_validate(tool) for tool in payload["tools"]]
+        if payload.get("tools") is not None:
+            payload["tools"] = [Tool.model_validate(tool) for tool in payload["tools"]]
         return payload
     except (KeyError, TypeError, ValueError):
         return None
 
 
-def discard_headless_stream_request(db, turn, attempt=None):
-    if _has_headless_stream_requests(db):
+def discard_headless_request(db, turn, attempt=None):
+    if _has_headless_requests(db):
         db.execute("DELETE FROM darwin_headless_stream_requests WHERE turn=? AND (? IS NULL OR attempt<=?)",
                    (turn, attempt, attempt))
 

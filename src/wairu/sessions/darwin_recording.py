@@ -55,7 +55,8 @@ from wairu.sessions.darwin_retry import (
     RESEND_OF,
     RETRY_AUTHORIZATION,
     SHARED_PROVIDER_RETRY,
-    discard_headless_stream_request,
+    discard_headless_request,
+    headless_buffered_retry_limit,
     headless_stream_retry_limit,
     pin_headless_buffered_requests,
 )
@@ -473,6 +474,8 @@ class DarwinRecording:
             if buffered_retry and (interactive or streamed or PARENT_SPEND in body
                                    or not pin_headless_buffered_requests(body.get("darwin_config", {}))):
                 raise ValueError("Invalid recorded headless Darwin buffered retry policy.")
+            if buffered_retry:
+                headless_buffered_retry_limit(body["darwin_config"])
             if not interactive and version not in (DARWIN_HEADLESS_COUNCIL_VERSION, *_GUARDED_HEADLESS_VERSIONS) and streamed != (
                 version in _HEADLESS_STREAM_VERSIONS
             ):
@@ -1530,7 +1533,8 @@ class DarwinRecording:
         published = result
         if self.opening.get("darwin_steering") == 1:
             result = {**result, "darwin_steering": 1}
-        discard = partial(discard_headless_stream_request, turn=self.writer.id) if self.pins_headless_stream_requests else None
+        discard = (partial(discard_headless_request, turn=self.writer.id)
+                   if self.pins_headless_stream_requests or self.pins_headless_buffered_requests else None)
         if PARENT_SPEND in self.opening:
             from wairu.sessions.darwin_parent_spending import discard_parent_replies
 
