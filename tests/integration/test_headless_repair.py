@@ -49,7 +49,8 @@ def test_python_repair_reuses_the_exact_failed_declaration(tmp_path, reader_gran
                     "old": 'return "wrong"', "new": "return rows[3]",
                 }]}
             if request in (2, 5):
-                return f"verify-{request}", "run_command", {"command": command}
+                preview = {"output_tail_lines": 40} if request == 2 and not reader_granted else {}
+                return f"verify-{request}", "run_command", {"command": command, **preview}
             if request == 4:
                 text = json.dumps(body["messages"])
                 assert "current_python_source" in text and marker in text

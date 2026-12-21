@@ -39,9 +39,19 @@ def python_verifier_site_fields(protocol):
 def observes_python_verifier(turn, step, call):
     if turn.opened.get("python_verifier_sites") is not True:
         return False
+    from wairu.sessions.local_process import valid_output_tail_lines
     from wairu.sessions.required_check import matches_scoped_verifier_call, matches_turn_verifier_call
 
-    return matches_turn_verifier_call(turn, step, call) or matches_scoped_verifier_call(turn.opened, call)
+    if matches_turn_verifier_call(turn, step, call) or matches_scoped_verifier_call(turn.opened, call):
+        return True
+    # An ordinary check can set a display tail while keeping the execution arguments unchanged.
+    if (step == getattr(turn, "check_reminder_step", None) or step in getattr(turn, "checkpoints", ())
+            or {"required_check_timeout", "required_check_tail_lines"} & turn.opened.keys()):
+        return False
+    arguments = call["arguments"].copy()
+    if not valid_output_tail_lines(arguments.pop("output_tail_lines", None)):
+        return False
+    return matches_turn_verifier_call(turn, step, {**call, "arguments": arguments})
 
 
 def python_verifier_diagnostics(turn, step, call, allowed_dirs):
