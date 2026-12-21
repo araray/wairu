@@ -93,6 +93,14 @@ the original verifier and approvals. Both arrays are ready to pass to a
 subprocess from the original workspace. Text output prints the commands
 to stderr.
 
+For Python failures, a repair can start with the numbered source around
+the saved traceback location. Wairu prefers the smallest containing
+function, method or class when it fits. The original turn must have
+explicitly allowed `read_file_lines`, and the current read policy must
+also allow it. Set `--python-source-bytes 0` on `turn repair` to omit
+the excerpts. `[wairu.protocol].repair_python_source_bytes` sets the
+default and `repair_python_source_radius` sets the fallback window.
+
 For unattended repair, use the failed turn ID with a fixed attempt limit.
 The default is one repair. `[wairu.protocol].repair_attempts` can set a
 different default for a new series.

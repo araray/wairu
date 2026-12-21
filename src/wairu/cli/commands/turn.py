@@ -342,6 +342,8 @@ def repair_turn(
                                          help="Bytes to read per verifier output stream. Zero omits output excerpts."),
     compiler_source_bytes: int | None = typer.Option(None, "--compiler-source-bytes", min=0,
                                                      help="Byte budget for current source at recorded compiler locations."),
+    python_source_bytes: int | None = typer.Option(None, "--python-source-bytes", min=0,
+                                                   help="Byte budget for source at recorded Python failure sites."),
     require_edit: list[str] | None = typer.Option(None, "--require-edit", help="Require a settled edit of this workspace path. Repeatable."),
     focus: bool | None = typer.Option(None, "--focus/--full-scope", help="Focus on one prior edit when the failure repeats."),
     attempts: int | None = typer.Option(None, "--attempts", min=1, help="Limit the number of repair turns in this series."),
@@ -373,8 +375,9 @@ def repair_turn(
             raise ValueError("[wairu.protocol].repair_attempts must be a positive 32-bit integer.")
         prepare, policy = repair_planner(
             journal, workspace, settings.get("early_config"), instruction=instruction, diagnostic_bytes=diagnostic_bytes,
-            compiler_source_bytes=compiler_source_bytes, require_edit=require_edit, focus=focus,
-            max_tool_rounds=max_tool_rounds,
+            compiler_source_bytes=compiler_source_bytes, python_source_bytes=python_source_bytes,
+            require_edit=require_edit, focus=focus, max_tool_rounds=max_tool_rounds,
+            expected_policy=saved["policy"] if saved else None,
         )
         series = {"root": root, "limit": limit, "attempt": 1, "policy": policy}
         if saved and (limit, policy) != (saved["limit"], saved["policy"]):

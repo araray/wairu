@@ -1366,6 +1366,9 @@ def print_command(
                 repair_compiler_sources = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "headless_repair_compiler_sources",
                 )
+                repair_python_sources = (repair_plan if repair_plan is not None else receipts.opened).get(
+                    "headless_repair_python_sources",
+                )
                 repair_additional_edits = (repair_plan if repair_plan is not None else receipts.opened).get(
                     "headless_repair_additional_edits",
                 )
@@ -1399,6 +1402,7 @@ def print_command(
                     **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                     **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                     **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
+                    **({"headless_repair_python_sources": repair_python_sources} if repair_python_sources else {}),
                     **({"headless_repair_additional_edits": repair_additional_edits} if repair_additional_edits else {}),
                     **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                     **revisioned_reads,
@@ -1562,6 +1566,7 @@ def print_command(
                         **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                         **({"headless_repair_focus": repair_focus} if repair_focus else {}),
                         **({"headless_repair_compiler_sources": repair_compiler_sources} if repair_compiler_sources else {}),
+                        **({"headless_repair_python_sources": repair_python_sources} if repair_python_sources else {}),
                         **({"headless_repair_additional_edits": repair_additional_edits} if repair_additional_edits else {}),
                         **({"repair_revisioned_reads": True} if repair_revisioned_reads else {}),
                         **revisioned_reads,
@@ -2188,7 +2193,8 @@ async def _run_headless(
             if input_limit := opening_to_record.get("pool_input_limit"):
                 opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore, input_limit=input_limit)
             caller_revisions = (opening_to_record.get("headless_repair_focus") or {}).get("caller_revisions")
-            if caller_revisions or opening_to_record.get("headless_repair_compiler_sources"):
+            if (caller_revisions or opening_to_record.get("headless_repair_compiler_sources")
+                    or opening_to_record.get("headless_repair_python_sources")):
                 from wairu.sessions.repair_callers import CALLER_READERS, effective_caller_files
                 from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS
 
@@ -2197,6 +2203,19 @@ async def _run_headless(
                 await _open_headless_turn(receipts, opening_to_record, files=files)
             else:
                 await _open_headless_turn(receipts, opening_to_record)
+        if (receipts and not receipts.steps
+                and (python_sources := receipts.opened.get("headless_repair_python_sources"))):
+            from wairu.sessions.repair_callers import caller_sources_current, effective_caller_files, repair_reads_admitted
+            from wairu.sessions.repair_python_context import PYTHON_REPAIR_READERS
+
+            files = effective_caller_files((plugin_config or {}).get("files"), persona_tool_allow, hooks,
+                                           PYTHON_REPAIR_READERS)
+            if (not repair_reads_admitted(receipts.opened["headless_tool_scope"], receipts.opened,
+                                          files, PYTHON_REPAIR_READERS)
+                    or not await asyncio.to_thread(caller_sources_current, receipts.workspace, python_sources,
+                                                   files.get("allowed_dirs", ()))):
+                raise UnsettledTurn("repair_source_changed", "The Python repair source or its read scope changed. "
+                                   "Preview a new repair from the failed verifier.")
         if receipts and recorder and receipts.opened:
             from wairu.sessions.trace_catalog import index_capture
 

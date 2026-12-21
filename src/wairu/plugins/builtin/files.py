@@ -66,6 +66,7 @@ from wairu.plugins.lexical_search import (
 )
 from wairu.plugins.line_reader import (
     LINE_BREAK_RE, MAX_TAIL_LINES, READ_FILE_RANGES_LIMIT, LinePageRequest, read_line_page, read_line_pages,
+    reader_lines_for_ast_span,
 )
 from wairu.plugins.patch_files import PatchDirectoryBusy, StalePatchTarget, write_revision_when_ready
 from wairu.plugins.text_edits import (
@@ -230,33 +231,6 @@ class _AnchoredFileRange(_FileRange):
 
 class _SymbolFileRange(_AnchoredFileRange):
     symbol: str = Field(default="", max_length=256)
-
-
-def _reader_lines_for_ast_span(source: str, start_line: int, end_line: int) -> tuple[int, int]:
-    """Map ast physical lines (CRLF/CR/LF) onto numbered-read lines.
-
-    Numbered reads also split the Unicode and control separators that the ast
-    parser treats as ordinary whitespace, so map both span ends by source
-    offset instead of trusting the raw ast line numbers.
-    """
-    physical = reader_row = 1
-    start = 1 if start_line == 1 else None
-    end = 1
-    for ending in LINE_BREAK_RE.finditer(source):
-        if physical == end_line:
-            end = reader_row
-        if ending.group()[0] in "\r\n":
-            physical += 1
-            reader_row += 1
-            if physical == start_line:
-                start = reader_row
-        else:
-            reader_row += 1
-    if start is None or physical <= end_line:
-        if start is None:
-            raise ValueError("line beyond end of source")
-        end = reader_row
-    return start, end
 
 
 def _reader_rows_for_byte_span(payload: bytes, start_byte: int, end_byte: int) -> tuple[int, int]:
@@ -1117,7 +1091,7 @@ class FilesPlugin(WairuPlugin):
         budget.check()
         selected = FilesPlugin._selected_symbol(
             entries, symbol, label="Python", revision=revision, budget=budget,
-            span_for=lambda row: _reader_lines_for_ast_span(source, row.start_line, row.end_line),
+            span_for=lambda row: reader_lines_for_ast_span(source, row.start_line, row.end_line),
         )
         return selected if "error" in selected else {**selected, "revision": revision}
 

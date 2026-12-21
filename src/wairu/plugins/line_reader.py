@@ -26,6 +26,28 @@ MAX_TAIL_LINES = 10_000
 READ_FILE_RANGES_LIMIT = 4
 
 
+def reader_lines_for_ast_span(source: str, start_line: int, end_line: int) -> tuple[int, int]:
+    """Map a Python physical line span onto the numbered-reader rows."""
+    physical = reader_row = 1
+    start = 1 if start_line == 1 else None
+    end = 1
+    for ending in LINE_BREAK_RE.finditer(source):
+        if physical == end_line:
+            end = reader_row
+        if ending.group()[0] in "\r\n":
+            physical += 1
+            reader_row += 1
+            if physical == start_line:
+                start = reader_row
+        else:
+            reader_row += 1
+    if start is None:
+        raise ValueError("line beyond end of source")
+    if physical <= end_line:
+        end = reader_row
+    return start, end
+
+
 def compact_numbered_feedback_from_config(section: object) -> bool:
     value = section.get("compact_numbered_feedback", True) if isinstance(section, dict) else True
     if type(value) is not bool:

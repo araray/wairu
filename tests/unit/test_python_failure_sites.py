@@ -1,6 +1,10 @@
 """Keep a local Python failure location when the shell preview omits the traceback."""
 
+import json
+
+from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.python_failure_sites import retain_python_failure_sites, valid_python_failure_sites
+from wairu.sessions.repair_python_context import python_repair_context
 from wairu.sessions.test_output import CapturedTestTails, TEST_TAIL_BYTES
 
 
@@ -53,3 +57,17 @@ def test_only_local_frame_can_be_attributed_when_library_raised(tmp_path):
     assert retain_python_failure_sites({**payload, "stderr": "api.py:12: NameError\n"}, "cd elsewhere && pytest", checkout, []) == {
         **payload, "stderr": "api.py:12: NameError\n",
     }
+
+
+def test_repair_falls_back_to_numbered_rows_under_the_byte_budget(tmp_path):
+    source = ('# physical line one\u2028continues\r\ndef report():\r\n    rows = "' + "a" * 900 + '"\r\n'
+              '    return rows[9999]\r\n').encode()
+    (tmp_path / "report.py").write_bytes(source)
+    site = {"path": "report.py", "line": 4, "kind": "workspace_frame", "exception": "IndexError"}
+    limit = 512
+    evidence = python_repair_context(tmp_path, [site], [str(tmp_path)], limit, 0,
+                                     postimages={}, confirmed=set(), clean=lambda text: text)
+    assert len(json.dumps(evidence, ensure_ascii=False).encode()) <= limit
+    assert evidence == [{**site, "numbered_row": 5, "first_line": 5, "lines": ["    return rows[9999]"],
+                         "revision": byte_revision(source), "next_read": {"path": "report.py", "offset": 5,
+                         "limit": 1, "expected_revision": byte_revision(source)}}]

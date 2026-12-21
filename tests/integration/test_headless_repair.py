@@ -14,6 +14,134 @@ import pytest
 from wairu.sessions.journal import SessionJournal
 
 
+@pytest.mark.parametrize("reader_granted", [True, False], ids=["granted", "withheld"])
+def test_python_repair_reuses_the_exact_failed_declaration(tmp_path, reader_granted):
+    from benchmarks import replacement as fixture
+
+    if reader_granted and not hasattr(signal, "SIGKILL"):
+        pytest.skip("requires POSIX process kill")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    path = workspace / "report.py"
+    marker = "Use one stable sequence of report rows."
+    before = (
+        'def unrelated():\n    return "outside the declaration"\n\n'
+        f'def report():\n    """{marker}"""\n    rows = ["right"]\n'
+        '    value = rows[0]\n    value = value.strip()\n    value = value.lower()\n'
+        '    return "wrong"\n'
+    )
+    failed = before.replace('return "wrong"', 'return rows[3]')
+    corrected = failed.replace('return rows[3]', 'return value')
+    path.write_text(before)
+    (workspace / "verify.py").write_text('from report import report\nassert report() == "right"\n')
+    command = f"{shlex.quote(sys.executable)} -B verify.py"
+    tools = "read_file_lines,edit_file,run_command"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            if request == 1:
+                return "new-candidate", "edit_file", {"path": "report.py", "edits": [{
+                    "old": 'return "wrong"', "new": "return rows[3]",
+                }]}
+            if request in (2, 5):
+                return f"verify-{request}", "run_command", {"command": command}
+            if request == 4:
+                text = json.dumps(body["messages"])
+                assert "current_python_source" in text and marker in text
+                assert "outside the declaration" not in text and "before running the verifier again" in text
+                return "repair", "edit_file", {"path": "report.py", "edits": [{
+                    "old": "return rows[3]", "new": "return value",
+                }]}
+            assert request in (3, 6)
+            return "The verifier failed." if request == 3 else "The verifier passed."
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
+                           .replace('thinking="disabled"\n', ""))
+        entry = Path(sys.executable).with_name("wairu")
+
+        def run(*args, expected=0, cut=None, stale=False):
+            executable = sys.executable if cut else entry
+            code, expired, out, err = fixture.invoke(
+                executable, [*(["-c", cut] if cut else []), *flags[:2], *args],
+                {**env, **({"DRIFT_BEFORE_OPEN": "1"} if stale else {})}, workspace, 60,
+            )
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return out, err
+
+        output, _ = run("-p", "Fix the report and verify it.", "--model", f"deepseek:{fixture.MODEL}",
+                        "--record-turn", "--output-format", "json", "--tool-scope", tools,
+                        "--allowed-tools", tools if reader_granted else "edit_file,run_command",
+                        "--require-check", command, "--max-tool-rounds", "4", expected=9)
+        source_turn = json.loads(output)["turn_id"]
+        base = ("turn", "repair", source_turn, "--diagnostic-bytes", "0", "--output-format", "json")
+        output, _ = run(*base, "--plan")
+        plan = json.loads(output)
+        diagnostics = json.loads(plan["prompt"].partition("Recorded verifier diagnostics (JSON data)\n")[2])
+        assert diagnostics["python_failure_sites"] == [{"path": "report.py", "line": 10,
+                                                        "kind": "workspace_frame", "exception": "IndexError"}]
+        if not reader_granted:
+            assert "current_python_source" not in diagnostics and "headless_repair_python_sources" not in plan
+            assert len(script.requests) == 3
+            return
+        [excerpt] = diagnostics["current_python_source"]
+        assert excerpt["first_line"] == 4 and excerpt["numbered_row"] == 10
+        assert excerpt["declaration"] == "report" and excerpt["lines"] == failed.splitlines()[3:]
+        assert excerpt["verified_failure_revision"] is True
+        assert plan["headless_repair_python_sources"] == [{"path": "report.py", "revision": excerpt["revision"]}]
+        assert excerpt["next_read"] == {"path": "report.py", "offset": 4, "limit": 7, "expected_revision": excerpt["revision"]}
+        output, _ = run(*base, "--python-source-bytes", "0", "--plan")
+        assert "current_python_source" not in json.loads(output)["prompt"]
+        path.write_text("# source changed before planning\n" + failed)
+        output, _ = run(*base, "--plan")
+        assert "python_failure_sites" in json.loads(output)["prompt"] and "current_python_source" not in json.loads(output)["prompt"]
+        path.write_text(failed)
+
+        cut = """
+import os, signal
+from pathlib import Path
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import main
+
+original = print_cmd._open_headless_turn
+
+async def open_turn(receipts, opening, **options):
+    if opening.get('headless_repair_python_sources') and os.environ.get('DRIFT_BEFORE_OPEN'):
+        file = Path('report.py')
+        file.write_text('# stale opening source\\n' + file.read_text())
+    await original(receipts, opening, **options)
+    if opening.get('headless_repair_python_sources'):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+print_cmd._open_headless_turn = open_turn
+main()
+"""
+        _, error = run(*base, cut=cut, stale=True, expected=1)
+        assert b"Python repair source changed" in error and len(script.requests) == 3
+        path.write_text(failed)
+        run(*base, cut=cut, expected=-signal.SIGKILL)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [child] = [row for row in journal.streams(str(workspace), "coding") if row["id"] != source_turn]
+        path.write_text("# stale resumed source\n" + failed)
+        resume = ("--resume-turn", child["id"], "--output-format", "json")
+        output, _ = run(*resume, expected=1)
+        assert json.loads(output)["state"] == "repair_source_changed" and len(script.requests) == 3
+        path.write_text(failed)
+        profile.write_text(profile.read_text() + "\nrepair_python_source_bytes=0\n")
+        output, _ = run(*resume)
+        assert json.loads(output)["required_check"]["status"] == "passed"
+        assert path.read_text() == corrected and len(script.requests) == 6
+
+
 def test_compiler_repair_pins_authorized_excerpts_through_opening_recovery(tmp_path):
     from benchmarks import replacement as fixture
 

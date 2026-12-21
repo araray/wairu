@@ -21,7 +21,8 @@ def print_repair_offer(offer):
 
 
 def repair_planner(journal, workspace, early_config, *, instruction="", diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
-                   compiler_source_bytes=None, require_edit=None, focus=None, max_tool_rounds=None):
+                   compiler_source_bytes=None, python_source_bytes=None, require_edit=None, focus=None,
+                   max_tool_rounds=None, expected_policy=None):
     from wairu.cli.commands.print_cmd import _resolve_persona_tool_allow
     from wairu.plugins.registry import workspace_plugin_config
     from wairu.sessions.headless_repair import read_headless_repair, repair_edit_checkpoint_fields
@@ -31,18 +32,31 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
     from wairu.sessions.repair_compiler_context import COMPILER_REPAIR_READERS, compiler_repair_settings
     from wairu.sessions.repair_focus import repair_focus_enabled
     from wairu.sessions.repair_progress import repair_progress_enabled
+    from wairu.sessions.repair_python_context import PYTHON_REPAIR_READERS, python_repair_settings
 
     wairu = (early_config or {}).get("wairu", {})
     protocol = wairu.get("protocol") or {}
     focused = repair_focus_enabled(protocol) if focus is None else focus
     caller_seconds = repair_caller_seconds(protocol) if focused else 0
     compiler_context = compiler_repair_settings(protocol, byte_override=compiler_source_bytes)
+    python_context = python_repair_settings(protocol, byte_override=python_source_bytes)
     regression_feedback = repair_progress_enabled(protocol)
     revisioned_reads = protocol.get("repair_revisioned_reads", protocol.get("revisioned_file_reads", True))
     if type(revisioned_reads) is not bool:
         raise ValueError("[wairu.protocol].repair_revisioned_reads must be a boolean.")
-    files = compiler_files = None
-    if caller_seconds or compiler_context[0]:
+    policy_fields = {
+        "instruction": instruction, "diagnostic_bytes": diagnostic_bytes, "require_edit": require_edit or [],
+        "focus": focused, "max_tool_rounds": max_tool_rounds, "compiler_context": compiler_context,
+        "caller_seconds": caller_seconds, "regression_feedback": regression_feedback,
+        "revisioned_reads": revisioned_reads,
+    }
+    legacy_policy = contract_digest(policy_fields)
+    if expected_policy == legacy_policy and python_source_bytes is None:
+        python_context, policy = (0, 0), legacy_policy
+    else:
+        policy = contract_digest({**policy_fields, "python_context": python_context})
+    files = compiler_files = python_files = None
+    if caller_seconds or compiler_context[0] or python_context[0]:
         file_settings = workspace_plugin_config(wairu.get("plugins")).get("files")
         persona_allow = _resolve_persona_tool_allow(early_config)
         hooks = build_hook_runner(wairu.get("hooks"))
@@ -50,12 +64,8 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
             files = effective_caller_files(file_settings, persona_allow, hooks)
         if compiler_context[0]:
             compiler_files = effective_caller_files(file_settings, persona_allow, hooks, COMPILER_REPAIR_READERS)
-    policy = contract_digest({
-        "instruction": instruction, "diagnostic_bytes": diagnostic_bytes, "require_edit": require_edit or [],
-        "focus": focused, "max_tool_rounds": max_tool_rounds, "compiler_context": compiler_context,
-        "caller_seconds": caller_seconds, "regression_feedback": regression_feedback,
-        "revisioned_reads": revisioned_reads,
-    })
+        if python_context[0]:
+            python_files = effective_caller_files(file_settings, persona_allow, hooks, PYTHON_REPAIR_READERS)
 
     def prepare(source, first):
         repair = read_headless_repair(
@@ -63,6 +73,7 @@ def repair_planner(journal, workspace, early_config, *, instruction="", diagnost
             regression_feedback=regression_feedback, focus_unchanged_failure=focused,
             max_tool_rounds=max_tool_rounds, caller_seconds=caller_seconds, files=files,
             compiler_context=compiler_context, compiler_files=compiler_files,
+            python_context=python_context, python_files=python_files,
             require_edit=require_edit if first else None,
         )
         repair.update(repair_edit_checkpoint_fields(protocol, repair["max_tool_rounds"],
@@ -133,7 +144,8 @@ def run_automatic_repair(command, options, attempts):
 
     if options["output_format"] not in {"text", "json", "jsonl"}:
         raise ValueError("Choose text, json or jsonl for --output-format.")
-    prepare, policy = repair_planner(journal, workspace, early_config)
+    prepare, policy = repair_planner(journal, workspace, early_config,
+                                     expected_policy=admission["policy"] if admission else None)
     if admission and admission["policy"] != policy:
         raise ValueError("Restore the repair planning settings saved with the original automatic repair turn.")
     if not admission:
