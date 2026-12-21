@@ -513,3 +513,52 @@ def test_ballot_overview_keeps_zero_votes_and_does_not_infer_a_winner():
     assert "recommend" not in tied.lower()
     with pytest.raises(ValueError):
         ballot_overview({**report, "votes": [2]})
+
+
+@pytest.mark.parametrize(
+    "columns, lines, screen",
+    [
+        (100, 29, "chat"),
+        (113, 30, "chat"),
+        (119, 31, "chat"),
+        (123, 42, "chat"),
+        (123, 42, "home"),
+        (160, 33, "home"),
+    ],
+)
+def test_minuano_wordmark_keeps_every_half_cell(columns, lines, screen):
+    """A chat reserves seven rows at 123 x 42. Never sample out the A crossbar."""
+    from wairu.tui.views.stage import _picture, _style
+
+    rect = arrange(Rect(Point(), Size(columns, lines)), "minuano", SCREENS[screen]).art
+    width = min(120, columns)
+    left = (columns - width) // 2
+    sky = VIEWS["minuano"].sky
+    off = _style(sky, sky).fg
+    expected = [
+        "0".join(row)
+        for row in zip(*(artwork.LETTERS[ch].split("/") for ch in "WAIRU"), strict=True)
+    ]
+
+    def capture(point, text, style):
+        x = point.x - left
+        y = (point.y - rect.origin.y) * 2
+        assert 0 <= x and x + len(text) <= width
+        assert 0 <= y < len(mask) - 1
+        for j, color in enumerate((style.fg, style.bg)):
+            if color != off:
+                mask[y + j][x : x + len(text)] = "1" * len(text)
+
+    for phase in (0, 0.73):
+        mask = [list("0" * width) for _ in range(rect.size.height * 2)]
+        _picture(
+            SimpleNamespace(write_text=capture),
+            rect,
+            artwork.minuano(phase),
+            sky,
+            x=left,
+            width=width,
+            height=rect.size.height,
+        )
+        word = ["".join(row[4:42]) for row in mask]
+        assert [row for row in word if "1" in row] == expected

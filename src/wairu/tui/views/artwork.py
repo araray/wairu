@@ -23,8 +23,9 @@ def grad(arr, t):
 
 
 class Pixel:
-    def __init__(self, w, h):
+    def __init__(self, w, h, *, fixed_left=0):
         self.w, self.h = w, h
+        self.fixed_left = fixed_left
         self.arr = [[None] * w for _ in range(h)]
 
     def put(self, x, y, c):
@@ -66,7 +67,7 @@ class Pixel:
 
 
 LETTERS = {
-    "W": "110000011/110000011/110010011/110111011/111101111/111000111/110000011",
+    "W": "110000011/110000011/110010011/110111011/111101111/011101110/011000110",
     "A": "0011100/0110110/1100011/1100011/1111111/1100011/1100011",
     "I": "1111/0110/0110/0110/0110/0110/1111",
     "R": "1111110/1100011/1100011/1111110/1101100/1100110/1100011",
@@ -75,7 +76,7 @@ LETTERS = {
 
 
 def _copy(picture):
-    result = Pixel(picture.w, picture.h)
+    result = Pixel(picture.w, picture.h, fixed_left=picture.fixed_left)
     result.arr = [row[:] for row in picture.arr]
     return result
 
@@ -83,7 +84,8 @@ def _copy(picture):
 @lru_cache(maxsize=1)
 def _ridges():
     w = 120
-    p = Pixel(w, 18)
+    # The first ridge starts at x=44. Reserve the wordmark at native resolution.
+    p = Pixel(w, 18, fixed_left=44)
     # A series of receding ridges under a late winter sun.
     pal = ["812241", "93273E", "C3353E", "C0444E", "FF8148"]
     for j in range(18):
@@ -121,7 +123,7 @@ def _ridges():
         p.plus(x, y, "FFD190")
     for x, y in [(51, 7), (62, 2), (113, 6), (115, 1), (100, 1), (76, 1), (59, 11)]:
         p.put(x, y, "FFB366")
-    p.word(4, 4, "WAIRU", ["FFE6A9", "FFAA68", "FB753E"])
+    p.word(4, 5, "WAIRU", ["FFE6A9", "FFAA68", "FB753E"])
     return p
 
 
