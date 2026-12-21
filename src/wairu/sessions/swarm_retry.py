@@ -185,7 +185,7 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 def needs_replay_authority(member):
     if member.get("transport_no_send"):
         return False
-    if member.get("pending_buffered_reply"):
+    if member.get("pending_buffered_reply") or (member.get("engine") == "darwin" and member.get("pending_guarded_reply")):
         return True
     boundary = member.get("dispatch_state")
     if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,

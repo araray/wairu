@@ -1098,6 +1098,15 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             worker.engine and retry.get("retry_generation")
         ):
             return {"dispatch_state": SAVED_PROVIDER_RETRY}
+        if (worker.engine and (darwin_attempt := turn.recoverable_provider_attempt)
+                and turn.inflight == darwin_attempt["step"] and "darwin_dispatch_sha256" in darwin_attempt
+                and not (turn.cancelled or turn.archived or turn.context_retry_stop)):
+            if turn.darwin_retry_without_owner_in(db, darwin_attempt):
+                return {"dispatch_state": SAVED_PROVIDER_RETRY}
+            request = {"turn_id": turn.id, "step": darwin_attempt["step"], "attempt_sequence": darwin_attempt["sequence"]}
+            if worker.guarded:
+                return {"pending_guarded_reply": {**request, "generation": darwin_attempt["worker_generation"]}}
+            return {"pending_buffered_reply": request}
         if inspect_buffered_reply and turn.provider_retry_eligible and (attempt := turn.recoverable_provider_attempt):
             binding = attempt["completion"]
             if not any(binding.get(key) for key in ("spend", "stream", "tool_stream")):
@@ -1221,6 +1230,8 @@ def _mark_saved_worker_requests(
                       member["state"] == "started" or (member["state"] == "failed"
                           and "stream_origin" in member and (
                               buffered or (stored and member["result"].get("recovery_state") == "provider_outcome_unknown")
+                              or (member.get("engine") == "darwin" and member["result"].get("recovery_state")
+                                  in {"host_dispatch_failed", "provider_outcome_unknown"})
                               or member["result"].get("timed_out") is True
                               or (opened.get("budget_id") and member["result"].get("recovery_state") in accounting_states)
                               or member["result"].get("recovery_state") in context_states
@@ -1256,7 +1267,8 @@ def _mark_saved_worker_requests(
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
                     SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
                 }
-                if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
+                pending_reply = "pending_buffered_reply" in projection or "pending_guarded_reply" in projection
+                if pending_reply or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                     SAVED_FOCUSED_EDIT_REMINDER,

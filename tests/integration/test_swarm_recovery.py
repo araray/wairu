@@ -24,8 +24,10 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-@pytest.mark.parametrize(("engine", "cut"), [("lite", False), ("darwin", False), ("lite", True)])
-def test_swarm_reports_the_failed_provider_request_from_its_receipt(tmp_path, engine, cut):
+@pytest.mark.parametrize(("engine", "cut", "guarded"), [
+    ("lite", False, False), ("darwin", False, False), ("lite", True, False), ("darwin", False, True),
+])
+def test_swarm_reports_the_failed_provider_request_from_its_receipt(tmp_path, engine, cut, guarded):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
 
@@ -35,7 +37,9 @@ def test_swarm_reports_the_failed_provider_request_from_its_receipt(tmp_path, en
         def answer(self, body):
             if len(self.requests) == 1:
                 return "read-notes", "read_file_lines", {"path": "notes.txt"}
-            return fixture.HttpFailure(401, {"message": private_detail, "code": "invalid_api_key"})
+            if len(self.requests) == 2:
+                return fixture.HttpFailure(401, {"message": private_detail, "code": "invalid_api_key"})
+            return "Final Answer: Saved evidence verified. GOAL_COMPLETE"
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -66,6 +70,9 @@ def test_swarm_reports_the_failed_provider_request_from_its_receipt(tmp_path, en
             assignment = json.loads(invoke("worktree", "create", str(tmp_path / "worker"), "--target", "main",
                                            "--owns", "notes.txt"))["assignment"]
             args.extend(["--worktree", f"1={assignment}", "--member-engine", "1=darwin"])
+        if guarded:
+            budget = json.loads(invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256"))["budget_id"]
+            args.extend(["--budget", budget])
         if cut:
             invoke(*args, expected=76, program="""
 import os
@@ -98,7 +105,8 @@ main()
         assert (failure["generation"], failure["step"], failure["instance"], failure["model"], failure["outcome"]) == (
             1, 1, "deepseek", fixture.MODEL, "failed",
         )
-        [worker] = json.loads(invoke("swarm", "recovery", batch))["workers"]
+        recovery_report = json.loads(invoke("swarm", "recovery", batch))
+        [worker] = recovery_report["workers"]
         assert worker["provider_failure"] == failure
         recovery = invoke("swarm", "recovery", batch, "--text")
         assert b"Authentication rejected (HTTP 401)" in recovery and failure["turn_id"].encode() in recovery
@@ -110,6 +118,25 @@ main()
             failure["turn_id"], failure["attempt_sequence"], failure["step"], failure["diagnosis"],
         )
         assert len(script.requests) == 2
+        if engine == "darwin":
+            assert worker["retry_unknown"] is True
+            [check, resend] = recovery_report["choices"]
+            assert check["action"] == resend["action"] == "resume"
+            assert check["retry_unknown"] is False and resend["retry_unknown"] is True
+            if guarded:
+                checked = json.loads(invoke(*shlex.split(check["command"])[1:]))
+                assert checked["members"][0]["state"] == "failed" and len(script.requests) == 2
+                report_after_check = json.loads(invoke("swarm", "recovery", batch))
+                [resend] = [choice for choice in report_after_check["choices"] if choice["retry_unknown"]]
+
+            resumed = json.loads(invoke(*shlex.split(resend["command"])[1:]))
+            assert resumed["state"] == "completed" and len(script.requests) == 3
+            assert resumed["generation"] == (3 if guarded else 2)
+            assert "provider_failure" not in resumed["members"][0]
+            recovered = json.loads(invoke("swarm", "timeline", batch, "--member", "1"))["worker_events"]
+            [read] = [event for event in recovered if event["kind"] == "tool.result"]
+            [grant] = [event for event in recovered if event["kind"] == "attempt.owner_retry"]
+            assert read["turn_id"] == grant["turn_id"] == failure["turn_id"]
 
 
 def test_operator_resumes_a_saved_worker_and_grants_resend_only_to_its_sibling(tmp_path):

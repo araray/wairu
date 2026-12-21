@@ -2447,6 +2447,17 @@ class RecordedWorkerTurn(CodingReceipts):
         ).fetchone()
         return row["seconds"] if row else None
 
+    def darwin_retry_without_owner_in(self, db, attempt) -> str | None:
+        """Use the same no-send evidence for recovery inspection and dispatch."""
+        source = self.provider_no_send_source(db)
+        if source == "pool_input_refusal":
+            return "attempt.undispatched_retry"
+        if source == "capacity_queue":
+            return "attempt.capacity_retry"
+        if self.worker.guarded and not self._has_charge(db, attempt):
+            return "attempt.undispatched_retry"
+        return None
+
     async def retry_darwin_phase(self) -> None:
         attempt = self.provider_attempt
         if not attempt or not attempt.get("darwin_dispatch_sha256"):
@@ -2455,14 +2466,9 @@ class RecordedWorkerTurn(CodingReceipts):
         def authority(db):
             if self.pending_openrouter_reply_in(db):
                 return None
-            source = self.provider_no_send_source(db)
-            if source == "pool_input_refusal":
-                return "attempt.undispatched_retry"
-            if source == "capacity_queue":
-                return "attempt.capacity_retry"
+            if kind := self.darwin_retry_without_owner_in(db, attempt):
+                return kind
             worker = self.worker
-            if worker.guarded and not self._has_charge(db, attempt):
-                return "attempt.undispatched_retry"
             if attempt["worker_generation"] < worker.generation and self._may_retry_unknown(db, attempt):
                 admission = _scope(db, worker.workspace, worker.parent, worker.batch, require_steering=False)
                 if (admission["generation"] == worker.generation and member_can_retry_unknown(admission, worker.member)
