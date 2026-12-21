@@ -155,4 +155,10 @@ python -m pytest -q tests/unit/test_avui_app.py tests/integration/test_terminal_
 
 The terminal tests use a disposable journal and a local scripted provider. They check terminal restoration, a completion recorded outside the client, and zero extra requests before an explicit poll submission. For a new theme, update the catalogue and cycle tests to include the new entry. Exercise save and reopen with an isolated profile. Switch within a covered memo, a live Swarm and an unanswered request. Check both light and dark backgrounds. Never attach a private terminal recording to a test.
 
+### Keep the offline gallery in sync
+
+Open [the gallery](next-views/gallery/index.html) locally and choose **Live progress**. Switch views with the left and right arrows. The selection and counts must stay fixed even when the margins move. Check **Sealed ballots** the same way, including the identity of the child, seal and numerical totals. Use **80-column review** to check the controls with artwork hidden.
+
+When a view changes, capture the same state in all four themes with a disposable journal and scripted worker data. Use the committed terminal grid at 120 × 36, or 80 × 24 for the compact case. Preserve the 10 × 20 pixel cell size. Put each PNG beside the HTML as `<theme>-<scene>.png`. Check the samples for private data before publishing. A new state needs a row in `scenes` with its filename stem, label and an operator instruction. A new view needs its name and accent in the matching arrays and one image for every row. Verify both axes wrap, the new hash opens directly from disk and a narrow window can still reach every button.
+
 For handoff, record the screen ID, owning command, source of each new fact, key sequence, return destination, tests run and intentional limitations. Include a committed-canvas capture of a populated screen and a compact or failure case. Explain which data is simulated. Update the [operator manual](next-views.md), the relevant command help and the Wairu NEXT specification in the documentation repository under `wairu/NEXT/terminal-views/`.

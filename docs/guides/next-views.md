@@ -8,6 +8,8 @@ A ferry leaves at 23:55 and docks at 00:20. A negative trip time looks like a sm
 
 The pictures show the actual AVUI cell grid with demonstration data, rasterized at 120 × 36 unless marked otherwise. The Council examples use a disposable local journal. The worker names and phases illustrate a running batch. The loops use the same drawing functions and cadence as the terminal.
 
+[Open the offline gallery](next-views/gallery/index.html) from a local checkout. The gallery pairs each of 16 states with all four views. Use ← and → to compare the same selection across themes, then ↑ and ↓ to follow the workflow. Each address ends with a view and screen, such as `#farol/tally`. If your Git host shows the HTML source, open `docs/guides/next-views/gallery/index.html` in a browser from disk. No server or provider is needed.
+
 ## Try a view in one minute
 
 Open a project directory and run the NEXT launcher with the AVUI dependency installed.
@@ -88,7 +90,11 @@ With the graph focused, press **Alt+P** to expand progress. Press again for grap
 
 ![Cais showing the same worker assignments and progress](next-views/progress.png)
 
-If the journal or host becomes unavailable, the graph may retain the last observation. The live totals are withdrawn. Wait for a verified refresh before using them to decide which worker needs attention.
+![The expanded grid tracks all twelve assignments, including eight still in the queue](next-views/gallery/revoada-progress.png)
+
+In the expanded example, **one of twelve** workers has settled. Read the second row of each card to distinguish a worker waiting for its provider from the eight workers that have yet to start. To check the last assignment, follow the selection to member 12. In Revoada the margin moves to the page containing members 9–12.
+
+If the journal or host becomes unavailable, the graph may retain the last observation. The live totals are withdrawn. Wait for a verified refresh before using them to decide which worker needs attention. [See the interrupted refresh in Cais](next-views/gallery/cais-disconnected.png).
 
 ## Follow a Council vote
 
@@ -100,7 +106,7 @@ Enter opens a decision. Inspect sealed ballots, sources and dissent where availa
 
 | Key | Inspect | Next step |
 |---|---|---|
-| 1 | Named child polls, latest first | Check voters, seal and budget. Enter opens the selected child's saved decision or pending receipts. |
+| 1 | Named child polls, latest first | Check voters, seal and budget. Enter opens the selected child's saved decision or pending receipts. **B** reads its sealed ballots. |
 | 2 | [Workgroups](../COUNCIL_WORKGROUPS.md) | Check the current revision, invited seats and roles. N uses this group. |
 | 3 | [Evidence requests](../COUNCIL_EVIDENCE_REQUESTS.md) | Read who needs what, why, and which polls already responded. |
 | 4 | Parent records | Open the decision, sealed ballots, audits or [usage](../COUNCIL_USAGE.md). |
@@ -111,6 +117,14 @@ Enter opens a decision. Inspect sealed ballots, sources and dissent where availa
 | Follow-up vote | Parent evidence |
 |---|---|
 | [![A closed vote with its two pinned routes](next-views/polls.png)](next-views/polls.png) | [![Parent ballots selected on the records tab](next-views/records.png)](next-views/records.png) |
+
+### Read a close vote
+
+Highlight a poll on tab **1** and press **B**. Check the child ID above the question. The round and seal identify which vote you are reading. Each bar shows the option’s share of the counted votes, rounded to sixteen cells. Trust the integer counts for close results. Two votes out of two counted can still represent fewer people than the invited seats. A round with zero counted votes has empty bars.
+
+![Farol showing counted votes and the original sealed report](next-views/gallery/farol-tally.png)
+
+Scroll down for the recorded outcome and individual ballots. Check dissent before using the result. The longest bar alone cannot tell you whether the Council reached a decision. **Esc** returns to the same poll. To compare with the original decision, press **4**, choose **Sealed ballots and dissent** and press **Enter**. If a child has no seal yet, inspect its receipts with Enter on tab 1 and refresh with R later. Reading a poll never restarts it.
 
 ### Prepare a named poll
 
