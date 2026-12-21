@@ -50,12 +50,14 @@ from wairu.sessions.darwin_verifier_job import (
     pending_verifier_job, valid_verifier_job, verifier_job_key,
 )
 from wairu.sessions.darwin_retry import (
+    HEADLESS_BUFFERED_PHASES,
     REQUEST_PIN,
     RESEND_OF,
     RETRY_AUTHORIZATION,
     SHARED_PROVIDER_RETRY,
     discard_headless_stream_request,
     headless_stream_retry_limit,
+    pin_headless_buffered_requests,
 )
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
@@ -120,6 +122,7 @@ _DARWIN_SWARM_REPORT_CONTEXT_OFFSET = 2147483648
 _DARWIN_SWARM_REPORT_CARRY_OFFSET = 4294967296
 _DARWIN_SWARM_REPORT_COVERAGE_OFFSET = 8589934592
 _DARWIN_FINDINGS_OFFSET = 17179869184
+_DARWIN_BUFFERED_RETRY_OFFSET = 34359738368
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -139,6 +142,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_NAMED_EDIT_RETURN_OFFSET | _DARWIN_NAMED_EDIT_SETTLE_OFFSET | _DARWIN_NAMED_EDIT_SCHEMA_OFFSET
     | _DARWIN_NAMED_EDIT_CORRECT_OFFSET | _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET | _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
     | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET | _DARWIN_FINDINGS_OFFSET
+    | _DARWIN_BUFFERED_RETRY_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -350,6 +354,10 @@ class DarwinRecording:
         )
 
     @property
+    def pins_headless_buffered_requests(self) -> bool:
+        return bool(self.opening.get("version", 0) & _DARWIN_BUFFERED_RETRY_OFFSET)
+
+    @property
     def verifier_test_policy(self):
         from wairu.sessions.required_check import ShellTestPolicy
 
@@ -461,6 +469,10 @@ class DarwinRecording:
             ):
                 raise ValueError("The Darwin opening has an invalid read post-tool hook policy.")
             streamed = not interactive and headless_stream_decision_limit(body.get("darwin_config", {})) > 0
+            buffered_retry = bool(body["version"] & _DARWIN_BUFFERED_RETRY_OFFSET)
+            if buffered_retry and (interactive or streamed or PARENT_SPEND in body
+                                   or not pin_headless_buffered_requests(body.get("darwin_config", {}))):
+                raise ValueError("Invalid recorded headless Darwin buffered retry policy.")
             if not interactive and version not in (DARWIN_HEADLESS_COUNCIL_VERSION, *_GUARDED_HEADLESS_VERSIONS) and streamed != (
                 version in _HEADLESS_STREAM_VERSIONS
             ):
@@ -945,12 +957,20 @@ class DarwinRecording:
                     if (type(original) is not int or original != self.unconfirmed_provider_attempt
                             or original not in self.provider_request_pins or body.get(REQUEST_PIN) != self.provider_request_pins[original]):
                         raise ValueError("Invalid recorded Darwin resend input fingerprint.")
+                recent = saved["recent"][-1] if saved and saved["recent"] else {}
+                must_pin = self.pins_headless_buffered_requests and recent.get("phase") in HEADLESS_BUFFERED_PHASES
+                if must_pin and recent.get("outcome") == "started" and recent["number"] not in self.attempts:
+                    if REQUEST_PIN not in body:
+                        raise ValueError("The buffered Darwin request has no saved fingerprint.")
+                    if (pending := self.unconfirmed_provider_attempt) in self.provider_request_pins and (
+                        body.get(RESEND_OF) != pending or self.extra.get("authorized_provider_retry") != pending
+                    ):
+                        raise ValueError("The buffered Darwin resend has no matching operator authorization.")
                 if REQUEST_PIN in body:
                     pin = body[REQUEST_PIN]
-                    recent = saved["recent"][-1] if saved and saved["recent"] else {}
                     allowed = self.opening.get(SHARED_PROVIDER_RETRY) or (
                         self.pins_headless_stream_requests and recent.get("phase") == "think"
-                    )
+                    ) or must_pin
                     if (not allowed or recent.get("outcome") != "started"
                             or not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
                             or recent["number"] in self.attempts):
@@ -958,6 +978,16 @@ class DarwinRecording:
                     self.provider_request_pins[recent["number"]] = pin
                     if RESEND_OF in body:
                         self.provider_resends[recent["number"]] = body[RESEND_OF]
+                if self.pins_headless_buffered_requests:
+                    from wairu.sessions.darwin_steering import STEERING_PLAN, valid_darwin_plan
+
+                    if STEERING_PLAN in body:
+                        plan = body[STEERING_PLAN]
+                        if (not valid_darwin_plan(plan) or plan["attempt"] != recent.get("number")
+                                or recent.get("phase") != "plan" or recent.get("outcome") != "completed"
+                                or self.attempts.get(plan["attempt"], {}).get("outcome") != "started"
+                                or plan["attempt"] not in self.provider_request_pins):
+                            raise ValueError("The retained Darwin plan does not match its completed request.")
                 if saved:
                     for row in saved["recent"]:
                         number = row["number"]
@@ -1381,6 +1411,8 @@ class DarwinRecording:
             version += _DARWIN_INPUT_LIMIT_OFFSET
         if recover_read_decisions(body.get("darwin_config", {})):
             version += _DARWIN_READ_DECISION_OFFSET
+        if self.writer.category == DARWIN_RECORDING and pin_headless_buffered_requests(body.get("darwin_config", {})):
+            version += _DARWIN_BUFFERED_RETRY_OFFSET
         if body.get("darwin_config", {}).get("read_post_hook_scope") is not None:
             version += _DARWIN_READ_POST_HOOK_OFFSET
         if "live_source_limits" in body.get("darwin_config", {}):

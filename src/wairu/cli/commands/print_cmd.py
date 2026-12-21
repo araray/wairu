@@ -2232,7 +2232,9 @@ async def _run_headless(
                     edit_focus_after, refocus_after_repair_read,
                     repair_evidence_limit, scope_focused_patch_schema,
                 )
-                from wairu.sessions.darwin_retry import headless_stream_retry_limit
+                from wairu.sessions.darwin_retry import (
+                    HEADLESS_BUFFERED_RETRY, headless_stream_retry_limit, pin_headless_buffered_requests,
+                )
                 from wairu.sessions.darwin_source_history import (
                     LIVE_SOURCE_LIMITS,
                     UNVERIFIED_HISTORY_POLICY,
@@ -2403,6 +2405,10 @@ async def _run_headless(
                         stream=bool(headless_stream_decision_limit(recorded_config)),
                     )
                     version = DARWIN_HEADLESS_GUARDED_VERSION
+                pin_buffered = pin_headless_buffered_requests(recorded_config, default=True)
+                recorded_config.pop(HEADLESS_BUFFERED_RETRY, None)
+                if pin_buffered and parent_scope is None and not headless_stream_decision_limit(recorded_config):
+                    recorded_config[HEADLESS_BUFFERED_RETRY] = True
                 if darwin_swarm_route is not None or darwin_swarm_budget is not None:
                     from wairu.sessions.darwin_swarm import prepare_headless_darwin_swarm
 

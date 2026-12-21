@@ -690,12 +690,13 @@ async def run_headless_darwin_turn(
         from wairu.sessions.darwin_retry import SHARED_PROVIDER_RETRY
 
         if (recording.opening.get("darwin_steering") == 1 or recording.opening.get(SHARED_PROVIDER_RETRY)
-                or recording.pins_headless_stream_requests):
+                or recording.pins_headless_stream_requests or recording.pins_headless_buffered_requests):
             from wairu.sessions.darwin_steering import DarwinSteering
             from wairu.sessions.saved_commands import approval_evidence_allowed
 
             steering = DarwinSteering(recording, allow_headless_evidence=(
-                partial(approval_evidence_allowed, llmcore) if recording.pins_headless_stream_requests else None
+                partial(approval_evidence_allowed, llmcore)
+                if recording.pins_headless_stream_requests or recording.pins_headless_buffered_requests else None
             ))
         if recording.retry_provider_at is not None:
             await recording.checkpoint(session_id=session_id, extra={"authorized_provider_retry": recording.retry_provider_at})

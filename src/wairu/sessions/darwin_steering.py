@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 
 from wairu.sessions.darwin_retry import (
+    HEADLESS_BUFFERED_PHASES,
     REQUEST_PIN,
     RESEND_OF,
     SHARED_PROVIDER_RETRY,
@@ -37,6 +38,14 @@ _GUIDANCE_PHASES = frozenset({"plan", "think", "finalize"})
 
 def carries_steering(phase):
     return phase in _GUIDANCE_PHASES
+
+
+def valid_darwin_plan(plan):
+    return (isinstance(plan, dict) and plan.keys() == {"attempt", "input", "text", "sha256"}
+            and type(plan["attempt"]) is int and plan["attempt"] > 0
+            and isinstance(plan["input"], str) and re.fullmatch(r"[0-9a-f]{64}", plan["input"]) is not None
+            and isinstance(plan["text"], str) and 0 < len(plan["text"].encode()) <= MAX_GUIDANCE_BYTES
+            and plan["sha256"] == contract_digest(plan["text"]))
 
 
 def _binding(attempt, phase, selected):
@@ -126,6 +135,7 @@ class DarwinSteering:
         self._steering_enabled = recording.opening.get("darwin_steering") == 1
         self._pins_requests = recording.opening.get(SHARED_PROVIDER_RETRY) is True
         self._pins_headless_streams = recording.pins_headless_stream_requests
+        self._pins_headless_buffered = recording.pins_headless_buffered_requests
         self._headless_retry_bytes = (
             headless_stream_retry_limit(recording.opening["darwin_config"]) if self._pins_headless_streams else 0
         )
@@ -136,28 +146,28 @@ class DarwinSteering:
     def matching_resend_pending(self) -> bool:
         return self.retry_at is not None and self._retry_pin is not None
 
-    @staticmethod
-    def _plan_input(provider, model, wire, state):
+    def _plan_input(self, provider, model, wire, state, instance):
+        if self._pins_headless_buffered:
+            request = provider_request_digest(provider.get_name(), instance, model, "plan", wire)
+            return contract_digest({"request": request, "iteration": state.iteration_count}) if request else None
         return contract_digest({"provider": provider.get_name(), "model": model, "iteration": state.iteration_count,
                                 "messages": [message.model_dump(mode="json", include={"role", "content", "metadata"})
                                              for message in wire["context"]]})
 
-    def replay_plan(self, provider, model, wire, state):
+    def replay_plan(self, provider, model, wire, state, *, instance=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         plan = self.plan
         if self.retry_at is None or self.retry_phase == "plan" or plan is None or state is None:
             return None
-        if (not isinstance(plan, dict) or plan.keys() != {"attempt", "input", "text", "sha256"}
-                or type(plan["attempt"]) is not int or not isinstance(plan["text"], str)
-                or plan["sha256"] != contract_digest(plan["text"])):
+        if not valid_darwin_plan(plan):
             raise DarwinStop("steering_changed", "The saved Darwin plan failed its integrity check.")
-        if self.retry_at <= plan["attempt"] or plan["input"] != self._plan_input(provider, model, wire, state):
+        if self.retry_at <= plan["attempt"] or plan["input"] != self._plan_input(provider, model, wire, state, instance):
             return None
         reply = {"choices": [{"message": {"content": plan["text"]}, "finish_reason": "stop"}]}
         return reply if provider.extract_response_content(reply) == plan["text"] else None
 
-    def record_plan(self, number, provider, model, wire, response, state):
+    def record_plan(self, number, provider, model, wire, response, state, *, instance=None):
         from llmcore.agents.cognitive.models import PlanInput
         from llmcore.agents.cognitive.phases.plan import _parse_plan_response
 
@@ -166,13 +176,17 @@ class DarwinSteering:
         content = provider.extract_response_content(response)
         if not content or len(content.encode()) > MAX_GUIDANCE_BYTES:
             return None
-        parsed = _parse_plan_response(content, PlanInput(goal=state.goal))
-        plan = "PLAN:\n" + "\n".join(f"{index}. {step}" for index, step in enumerate(parsed.step_descriptions, 1))
+        plan = content
+        if not self._pins_headless_buffered:
+            parsed = _parse_plan_response(content, PlanInput(goal=state.goal))
+            plan = "PLAN:\n" + "\n".join(f"{index}. {step}" for index, step in enumerate(parsed.step_descriptions, 1))
         if len(plan.encode()) > MAX_GUIDANCE_BYTES or (
             self._allow_headless_evidence is not None and not self._allow_headless_evidence(plan)
         ):
             return None
-        return {STEERING_PLAN: {"attempt": number, "input": self._plan_input(provider, model, wire, state),
+        if not (plan_input := self._plan_input(provider, model, wire, state, instance)):
+            return None
+        return {STEERING_PLAN: {"attempt": number, "input": plan_input,
                                 "text": plan, "sha256": contract_digest(plan)}}
 
     def _selection(self, phase, *, guarded=None):
@@ -242,11 +256,12 @@ class DarwinSteering:
                 extra = {STEERING_BINDING: _binding(attempt, phase, selected)}
                 if queued is not None:
                     guard = partial(bind_steering, receipts=self.writer, step=attempt, selected=queued)
-            must_pin = (
+            streamed_native = (
                 self._pins_headless_streams and phase == "think" and wire.get("stream") is True and bool(wire.get("tools"))
             )
+            must_pin = streamed_native or (self._pins_headless_buffered and phase in HEADLESS_BUFFERED_PHASES)
             if self._pins_requests or must_pin or self.matching_resend_pending:
-                if self.matching_resend_pending and replacement and must_pin:
+                if self.matching_resend_pending and replacement and streamed_native:
                     original = await asyncio.to_thread(load_headless_stream_request, self.writer, self.retry_at,
                                                        iteration, self._headless_retry_bytes)
                     if original is not None:
@@ -255,12 +270,12 @@ class DarwinSteering:
                 if self.matching_resend_pending and (not replacement or pin != self._retry_pin):
                     raise DarwinStop("provider_resend_changed", "Restore the original request inputs and resume again.")
                 if must_pin and pin is None:
-                    raise DarwinStop("provider_request_unrecordable", "The headless native request cannot be verified for retry.")
+                    raise DarwinStop("provider_request_unrecordable", "The headless Darwin request cannot be verified for retry.")
                 if pin is not None:
                     extra[REQUEST_PIN] = pin
                 if self.matching_resend_pending:
                     extra[RESEND_OF] = self.retry_at
-                if must_pin and iteration is not None and self._allow_headless_evidence is not None:
+                if streamed_native and iteration is not None and self._allow_headless_evidence is not None:
                     payload = encode_headless_stream_request(guided, limit=self._headless_retry_bytes,
                                                              allowed=self._allow_headless_evidence)
                     if payload is not None:

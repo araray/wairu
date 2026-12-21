@@ -374,7 +374,7 @@ class _MeteredDarwinProvider:
         self._native_input = None
         steering = self._usage.steering
         if steering is not None and self._phase == "plan":
-            replay = steering.replay_plan(self._provider, model, kwargs, _workspace_state.get())
+            replay = steering.replay_plan(self._provider, model, kwargs, _workspace_state.get(), instance=self._instance)
             if replay is not None:
                 return replay
         native_budget = self._usage.native_decision_stream_bytes if (
@@ -480,7 +480,8 @@ class _MeteredDarwinProvider:
                                     self._provider, model, response, number, native=bool(kwargs.get("tools")),
                                 )
                             elif steering is not None and self._phase == "plan":
-                                extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
+                                extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get(),
+                                                             instance=self._instance)
                             if evidence := self._usage.decision_evidence_checkpoint(number, self._phase, wire_kwargs):
                                 extra = {**(extra or {}), **evidence}
                         guard = (steering.finish_stream(number, record["outcome"])

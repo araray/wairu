@@ -14,6 +14,15 @@ REQUEST_PIN = "darwin_provider_request"
 RETRY_AUTHORIZATION = "darwin_provider_retry_authorization"
 RETRY_AUTHORIZED_EVENT = "darwin.provider_retry_authorized"
 RESEND_OF = "darwin_provider_resend_of"
+HEADLESS_BUFFERED_RETRY = "headless_pin_buffered_requests"
+HEADLESS_BUFFERED_PHASES = frozenset({"plan", "think"})
+
+
+def pin_headless_buffered_requests(config, *, default=False):
+    value = config.get(HEADLESS_BUFFERED_RETRY, default)
+    if type(value) is not bool:
+        raise ValueError(f"[wairu.darwin].{HEADLESS_BUFFERED_RETRY} must be a boolean.")
+    return value
 
 
 def headless_stream_retry_limit(config):

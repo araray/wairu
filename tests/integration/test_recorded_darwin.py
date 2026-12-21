@@ -698,17 +698,25 @@ def test_recorded_darwin_requires_explicit_continuation_after_unconfirmed_send(t
         assert payload["usage"]["unmetered_attempts"] == 1 and not provider.failures
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["live-disconnect", "legacy-failed-receipt"])
-def test_recorded_darwin_requires_consent_after_provider_reads_a_request_and_disconnects(tmp_path, legacy):
+@pytest.mark.parametrize("mode", ["live-disconnect", "legacy-failed-receipt", "changed-input", "after-read"])
+def test_recorded_darwin_requires_consent_after_provider_reads_a_request_and_disconnects(tmp_path, mode):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
+    legacy = mode == "legacy-failed-receipt"
+    prior_read = mode == "after-read"
+    failed_attempt = 3 if prior_read else 2
+    evidence = "Recorded source survives the provider disconnect."
+    if prior_read:
+        (workspace / "source.txt").write_text(evidence + "\n")
 
     class Disconnect(Script):
         def answer(self, body):
-            if len(self.requests) == 2:
+            if len(self.requests) == failed_attempt:
                 return None
             if "strategic planning agent" in json.dumps(body["messages"]):
-                return "1. Answer the fixture question."
+                return "PLAN:\n1. Answer the fixture question.\nREASONING:\nUse the saved context.\nRISKS:\n- Missing evidence."
+            if prior_read and len(self.requests) == 2:
+                return "read-source", "read_file_lines", {"path": "source.txt", "limit": 1}
             return "Final Answer: The authorized continuation completed."
 
     with replacement.serve(provider := Disconnect()) as endpoint:
@@ -716,7 +724,11 @@ def test_recorded_darwin_requires_consent_after_provider_reads_a_request_and_dis
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         args = ("--engine", "darwin", "--record-turn", "--output-format", "json", "-p", "Answer the fixture question.")
+        if prior_read:
+            profile.write_text(profile.read_text() + "headless_read_observation_bytes = 4096\n")
+            args += ("--allowed-tools", "read_file_lines")
         if legacy:
+            profile.write_text(profile.read_text() + "headless_pin_buffered_requests = false\n")
             program = """
 import os
 from wairu.cli.main import main
@@ -748,24 +760,55 @@ main()
             assert payload["termination_reason"] == "provider_reply_unconfirmed"
             assert payload["provider_failure"] == {"kind": "transport_connection"}
             turn = payload["turn_id"]
-        assert len(provider.requests) == 2
+        assert len(provider.requests) == failed_attempt
 
         offer = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
-        assert offer["pending_provider_at"] == 2 and offer["recovery"]["kind"] == "retry_provider"
+        assert offer["pending_provider_at"] == failed_attempt and offer["recovery"]["kind"] == "retry_provider"
         failure = offer["provider_failure"]
-        assert (failure["attempt"], failure["phase"], failure["diagnosis"]) == (2, "think", {"kind": "transport_connection"})
+        assert (failure["attempt"], failure["phase"], failure["diagnosis"]) == (
+            failed_attempt, "think", {"kind": "transport_connection"},
+        )
         guidance = invoke(workspace, env, profile, "turn", "recovery", turn)
         assert f"Provider request #{failure['request_sequence']}" in guidance.stdout
-        assert "Provider connection failed" in guidance.stdout and "--retry-provider-at 2" in guidance.stdout
+        retry_option = f"--retry-provider-at {failed_attempt}"
+        assert "Provider connection failed" in guidance.stdout and retry_option in guidance.stdout
 
         plain = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
-        assert plain.returncode == 1 and "--retry-provider-at 2" in plain.stderr and len(provider.requests) == 2
-        resumed = invoke(workspace, env, profile, *offer["recovery"]["command"][3:], "--output-format", "json")
+        assert plain.returncode == 1 and retry_option in plain.stderr and len(provider.requests) == failed_attempt
+        recovery = (*offer["recovery"]["command"][3:], "--output-format", "json")
+        if mode == "changed-input":
+            program = """
+from wairu.cli.main import main
+from wairu.sessions.darwin_stream import _MeteredDarwinProvider
+
+completion = _MeteredDarwinProvider.chat_completion
+
+async def change_decision(self, *, model, **wire):
+    if self._phase == 'think':
+        context = list(wire['context'])
+        context[-1] = context[-1].model_copy(update={'content': context[-1].content + '\\nChanged fixture context.'})
+        wire['context'] = context
+    return await completion(self, model=model, **wire)
+
+_MeteredDarwinProvider.chat_completion = change_decision
+main()
+"""
+            changed = subprocess.run([sys.executable, "-B", "-c", program, "--config", str(profile), *recovery],
+                                     cwd=workspace, env=env, capture_output=True, text=True, timeout=35)
+            assert changed.returncode == 1 and len(provider.requests) == failed_attempt, changed.stdout + changed.stderr
+            assert json.loads(changed.stdout)["termination_reason"] == "provider_resend_changed"
+        resumed = invoke(workspace, env, profile, *recovery)
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         assert json.loads(resumed.stdout)["response"] == "The authorized continuation completed."
-        decisions = [row["body"] for row in provider.requests
-                     if "strategic planning agent" not in json.dumps(row["body"]["messages"])]
-        assert len(decisions) == 2 and decisions[0] == decisions[1] and not provider.failures
+        assert len(provider.requests) == failed_attempt + (2 if legacy else 1) and not provider.failures
+        original = provider.requests[failed_attempt - 1]["body"]
+        assert original == provider.requests[-1]["body"]
+        if prior_read:
+            assert evidence in json.dumps(original["messages"])
+        if not legacy:
+            usage = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--json")
+            assert usage.returncode == 0, usage.stdout + usage.stderr
+            assert json.loads(usage.stdout)["requests"][0]["resend_of"] == failed_attempt
 
 
 def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_path):
