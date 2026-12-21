@@ -3512,8 +3512,6 @@ main()
             if stale:
                 (checkout / "state.txt").write_bytes(original.replace(b"pending", b"changed"))
                 assert "checkout changed after admission" in command(*resume, expected=2)
-                [unchanged] = command("swarm", "list")
-                assert unchanged["generation"] == 1
             else:
                 report = command(*resume)
         assert len(writer.requests) == (2 if stale else 4)
@@ -3524,6 +3522,8 @@ main()
                 assert member["result"]["recovery_state"] == "worker_source_changed"
         batch_id = report["batch_id"] if report is not None else batch["id"]
         timeline = command("swarm", "timeline", batch_id, "--member", "1")
+        if report is None:
+            assert {event["generation"] for event in timeline["batch_events"]} == {1}
         events = [event for event in timeline["worker_events"] if event["kind"] == "tool.result"]
         expected_results = [("read_file_lines", "succeeded")]
         if not stale_before:
