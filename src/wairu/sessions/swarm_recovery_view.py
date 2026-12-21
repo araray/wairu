@@ -45,6 +45,7 @@ from wairu.sessions.swarm_retry import (
     WORKER_REPLY_PENDING,
     WORKER_RETRY_SOURCE_CHANGED,
     batch_retries,
+    can_refresh_writer_restart,
     can_restart_changed_writer,
     can_restart_rejected_reader,
     foreground_retry_mode,
@@ -56,6 +57,8 @@ from wairu.sessions.swarm_retry import (
     swarm_recovery_command,
 )
 from wairu.sessions.swarm_submissions import operator_manifest
+from wairu.sessions.swarm_worktrees import member_worktrees, writer_origin_has_turn
+from wairu.sessions.worktrees import Worktrees
 
 _BLOCKERS = {
     "dispatch_paused": "Release the dispatch hold before recovery.",
@@ -364,6 +367,19 @@ def _checked_draft_recovery(journal, workspace, batch, member, worker):
             "command": command + destination}
 
 
+def _changed_pending_writer_checkout(journal, workspace, batch, owner, opening, member):
+    ordinal, origin = member["ordinal"], member["stream_origin"]
+    with journal.transaction() as db:
+        if writer_origin_has_turn(db, workspace, owner, batch, ordinal, origin):
+            return False
+    try:
+        binding = member_worktrees(opening)[ordinal - 1]
+        current = Worktrees(journal, Path(workspace)).worker_checkpoint(binding)
+    except (ValueError, OSError):
+        return False
+    return current != member["restart_checkpoint"]
+
+
 def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conversation: str | None = None) -> dict:
     try:
         batch = UUID(batch).hex
@@ -484,6 +500,15 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                         withdrawals.append({"action": "withdraw", "members": [worker["ordinal"]],
                                             "sequence": sequence, "retry_unknown": False, "command": command})
     if operation and not blockers:
+        refreshable = set()
+        if opening and not opening.get("continuations") and not opening.get("parent_effect"):
+            for worker in workers:
+                member = roster["members"][worker["ordinal"] - 1]
+                if (can_refresh_writer_restart(member) and can_restart_changed_writer(roster, member)
+                        and _changed_pending_writer_checkout(journal, workspace, batch, owner, opening, member)):
+                    refreshable.add(worker["ordinal"])
+                    worker["reason"] = "The checkout changed after restart admission. No worker turn has opened in that origin."
+
         if not selected and (offline := operator_settlement_offer(roster)):
             recover_members = offline.get("recover_members", [])
             for worker in workers:
@@ -522,7 +547,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                                           retry_unknown_members=retry_unknown_members)
 
         for action, unknown in (("resume", False), ("resume", True), ("restart", False), ("restart", True)):
-            matches = [worker for worker in workers if worker["action"] == action and (
+            matches = [worker for worker in workers if worker["ordinal"] not in refreshable and worker["action"] == action and (
                 worker["retry_unknown"] == unknown or (action == "resume" and (
                     worker.get("buffered_attempt") or _can_check_saved_reply(worker)
                 ))
@@ -538,8 +563,10 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         scoped_retry = bool((parent_turn and not resume_after_parent_result)
                             or (operation in {"wairu swarm resume", "/swarm retry"} and submission == "operator"))
         if scoped_retry:
-            ready = [w["ordinal"] for w in workers if w["action"] == "resume" and not w["retry_unknown"]]
-            uncertain = [w["ordinal"] for w in workers if w["action"] == "resume" and w["retry_unknown"]]
+            ready = [w["ordinal"] for w in workers if w["ordinal"] not in refreshable
+                     and w["action"] == "resume" and not w["retry_unknown"]]
+            uncertain = [w["ordinal"] for w in workers if w["ordinal"] not in refreshable
+                         and w["action"] == "resume" and w["retry_unknown"]]
             if ready and uncertain:
                 ordinals = sorted(ready + uncertain)
                 choices.append({
@@ -549,7 +576,13 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 })
         for worker in workers:
             member = roster["members"][worker["ordinal"] - 1]
-            if (opening and not opening.get("continuations") and not opening.get("parent_effect")
+            if worker["ordinal"] in refreshable:
+                members = [worker["ordinal"]]
+                choices.append({"action": "refresh_restart_checkout", "members": members, "retry_unknown": False,
+                                "superseded_origin": member["stream_origin"],
+                                "command": command_for(members, members, False)})
+            elif (opening and not opening.get("continuations") and not opening.get("parent_effect")
+                    and not can_refresh_writer_restart(member)
                     and can_restart_changed_writer(roster, member)):
                 members = [worker["ordinal"]]
                 carried = sum(message["state"] == "delivered" for message in member.get("messages", ()))
@@ -596,7 +629,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                                    "command": command})
     if any(member.get("retained_completion") for member in roster["members"]):
         choices = [choice for choice in choices if choice["action"] not in {
-            "resume", "restart", "restart_from_current", "mixed", "resume_admission",
+            "resume", "restart", "restart_from_current", "refresh_restart_checkout", "mixed", "resume_admission",
         }]
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
@@ -672,6 +705,8 @@ def format_swarm_recovery(report: dict) -> str:
                 lines.append(f"Confirmed operator instructions carried into the new assignment · {count}")
             if count := choice.get("queued_operator_instructions"):
                 lines.append(f"Operator instructions waiting in the inbox · {count}")
+        elif choice["action"] == "refresh_restart_checkout":
+            lines.append(f"Replace the checkout for unused origin {choice['superseded_origin']} and start a fresh writer.")
         elif choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "settle":

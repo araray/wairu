@@ -104,6 +104,7 @@ from wairu.sessions.swarm_retry import (
     MIXED_CHECKPOINT_RESUME,
     SCOPED_OWNER_RECOVERY,
     WORKTREE_CHECKPOINT_RESTART,
+    can_refresh_writer_restart,
     can_restart_changed_writer,
     decline_retry,
     fresh_worker_selection,
@@ -3232,8 +3233,8 @@ class LocalSwarm:
                         not standalone or manifest.get("continuations") or reviewed_at is None or len(selected) != 1
                         or retry_unknown or retry_members or not can_restart_changed_writer(roster, selected[0])
                     ):
-                        raise ValueError("A fresh managed writer needs its reviewed source stop, one selected member, "
-                                         "and no resend authorization. Use swarm recovery to inspect the choices.")
+                        raise ValueError("Select one managed writer with an eligible source stop or a pending restart. "
+                                         "Use the reviewed command from swarm recovery without resend authorization.")
                     worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope, admitted=manifest["worktree_catalog"])
                     if worktree_scope[1] != manifest["worktree_catalog"]:
                         raise ValueError("The admitted worktree tool catalog changed")
@@ -3250,20 +3251,26 @@ class LocalSwarm:
                         member = roster["members"][ordinal - 1]
                         origin = member.get("stream_origin", 1)
                         restart_checkpoint = member.get("restart_checkpoint")
+                        replacing_restart = restarting_writer and can_refresh_writer_restart(member)
                         if restarting_writer:
+                            previous_checkpoint = restart_checkpoint
                             restart_checkpoint = await asyncio.to_thread(manager.worker_checkpoint, binding)
                             writer_restart = {
                                 "member": ordinal, "previous_origin": origin, "checkpoint": restart_checkpoint,
                             }
+                            if replacing_restart:
+                                if restart_checkpoint == previous_checkpoint:
+                                    raise ValueError("The checkout matches its pending restart. Resume that origin.")
+                                writer_restart["supersedes_checkpoint"] = previous_checkpoint
                             origin = roster["generation"] + 1
                         if restarting_writer or "restart_operator_inputs" in member:
                             inputs = await asyncio.to_thread(restart_inputs, ordinal, origin)
                             pins = restart_operator_input_pins(inputs)
+                            if (replacing_restart or not restarting_writer) and pins != member.get("restart_operator_inputs", []):
+                                raise JournalConflict("The restarted writer's operator instructions changed")
                             if writer_restart is not None:
                                 if pins:
                                     writer_restart["operator_inputs"] = pins
-                            elif pins != member["restart_operator_inputs"]:
-                                raise JournalConflict("The restarted writer's operator instructions changed")
                             if inputs:
                                 carried_inputs[ordinal] = inputs
                         checkout = WorkerCheckout(

@@ -38,7 +38,7 @@ from wairu.sessions.swarm_completed_members import (
     validate_member_result_in,
 )
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
-from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
+from wairu.sessions.swarm_control import ensure_stop_table, member_stops, member_stops_in, read_dispatch_control
 from wairu.sessions.swarm_inbox import (
     enable_inbox,
     message_receipts,
@@ -100,8 +100,10 @@ from wairu.sessions.swarm_retry import (
     SAVED_WORKTREE_FEEDBACK,
     WORKER_ACCOUNTING_PENDING,
     WORKER_BUDGET_WAIT,
+    WORKER_RESTART_CHECKOUT_CHANGED,
     WORKER_RETRY_SOURCE_CHANGED,
     admit_retry,
+    can_refresh_writer_restart,
     resumed_fresh_members,
     select_retry_members,
     settled_context_stop,
@@ -129,6 +131,7 @@ from wairu.sessions.swarm_worktrees import (
     deferred_worktree_members,
     recorded_worktree_restart,
     require_settled_writer_effects,
+    writer_origin_has_turn,
     member_worktrees,
     required_edit_baseline,
     required_edit_members,
@@ -282,25 +285,7 @@ class SwarmReceipts(JournalWriter):
                     bindings = member_worktrees(manifest) if fresh else ()
                     restart = recorded_worktree_restart(manifest, {**body, "generation": self.generation}, bindings)
                     if restart:
-                        ordinal, origin = restart["member"], restart["previous_origin"]
-                        prior = db.execute("""SELECT kind, body FROM events WHERE stream=?
-                            AND ((kind IN ('member.result','member.started') AND json_extract(body,'$.ordinal')=?)
-                              OR (kind='batch.resumed' AND ? IN (SELECT value FROM json_each(body,'$.ordinals'))))
-                            ORDER BY seq DESC LIMIT 1""", (self.id, ordinal, ordinal)).fetchone()
-                        if not prior or prior["kind"] != "member.result":
-                            raise JournalConflict("The writer's recorded source stop changed before recovery")
-                        stopped = json.loads(prior["body"])
-                        start = db.execute(
-                            "SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
-                            (self.id, f"{stopped['generation']}:start-{ordinal}"),
-                        ).fetchone()
-                        if (not start or json.loads(start["body"]).get("stream_origin") != origin
-                                or stopped["result"].get("recovery_state") != WORKER_RETRY_SOURCE_CHANGED):
-                            raise JournalConflict("The writer's recorded source stop changed before recovery")
-                        require_settled_writer_effects(db, self, ordinal, origin)
-                        inputs = restart_operator_inputs_in(db, self.id, ordinal, self.generation)
-                        if restart_operator_input_pins(inputs) != restart.get("operator_inputs", []):
-                            raise JournalConflict("The writer's operator instructions changed before recovery")
+                        _require_writer_restart_in(db, self, restart)
                         _install_checkpoint_resume_guard(db)
                     elif bindings and any(bindings[ordinal - 1] for ordinal in fresh):
                         raise ValueError("Writable members must recover their original recorded effects")
@@ -686,6 +671,46 @@ def swarm_parent_report(roster, result, *, allow_pending=False):
     for key in ("remaining_members", "unresolved_attempts"):
         parent.pop(key, None)
     return parent
+
+
+def _require_writer_restart_in(db, receipt, restart):
+    ordinal, origin = restart["member"], restart["previous_origin"]
+    if any(member == ordinal for _, member in member_stops_in(db, receipt.workspace, receipt.id)):
+        raise JournalConflict("The operator stopped this writer")
+    prior = db.execute("""SELECT kind, body FROM events WHERE stream=?
+        AND ((kind IN ('member.result','member.started') AND json_extract(body,'$.ordinal')=?)
+          OR (kind='batch.resumed' AND ? IN (SELECT value FROM json_each(body,'$.ordinals'))))
+        ORDER BY seq DESC LIMIT 1""", (receipt.id, ordinal, ordinal)).fetchone()
+    if prior is None:
+        raise JournalConflict("The writer's recovery admission is missing")
+    saved = json.loads(prior["body"])
+    if "supersedes_checkpoint" in restart:
+        previous = db.execute("""SELECT body FROM events WHERE stream=? AND kind='batch.resumed'
+            AND json_extract(body,'$.worktree_restart.member')=? ORDER BY seq DESC LIMIT 1""",
+            (receipt.id, ordinal)).fetchone()
+        admission = json.loads(previous["body"]) if previous else {}
+        old = admission.get("worktree_restart", {})
+        if (
+            admission.get("generation") != origin or old.get("checkpoint") != restart["supersedes_checkpoint"]
+            or old.get("operator_inputs", []) != restart.get("operator_inputs", [])
+            or (prior["kind"] == "member.result"
+                and saved["result"].get("recovery_state") != WORKER_RESTART_CHECKOUT_CHANGED)
+            or (prior["kind"] == "member.started" and saved.get("stream_origin") != origin)
+            or writer_origin_has_turn(db, receipt.workspace, receipt.parent, receipt.id, ordinal, origin)
+        ):
+            raise JournalConflict("Replace the checkout only before the restarted writer opens a turn")
+    else:
+        start = db.execute("SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
+                           (receipt.id, f"{saved['generation']}:start-{ordinal}")).fetchone()
+        if (
+            prior["kind"] != "member.result" or not start or json.loads(start["body"]).get("stream_origin") != origin
+            or saved["result"].get("recovery_state") != WORKER_RETRY_SOURCE_CHANGED
+        ):
+            raise JournalConflict("The writer's recorded source stop changed before recovery")
+        require_settled_writer_effects(db, receipt, ordinal, origin)
+    inputs = restart_operator_inputs_in(db, receipt.id, ordinal, receipt.generation)
+    if restart_operator_input_pins(inputs) != restart.get("operator_inputs", []):
+        raise JournalConflict("The writer's operator instructions changed before recovery")
 
 
 def _install_checkpoint_resume_guard(db):
@@ -1789,11 +1814,15 @@ def read_swarm(
                 prior = {"generation": member.get("generation", 1), "state": member["state"]}
                 if ordinal in fresh:
                     if member.get("worktree"):
-                        if (
-                            not restart or restart["member"] != ordinal or member["state"] != "failed"
-                            or (member.get("result") or {}).get("recovery_state") != WORKER_RETRY_SOURCE_CHANGED
-                            or restart["previous_origin"] != member.get("stream_origin")
-                        ):
+                        if not restart or restart["member"] != ordinal or restart["previous_origin"] != member.get("stream_origin"):
+                            raise ValueError("A writable member restart requires its recorded origin")
+                        if "supersedes_checkpoint" in restart:
+                            if (not can_refresh_writer_restart(member)
+                                    or member["restart_checkpoint"] != restart["supersedes_checkpoint"]
+                                    or member.get("restart_operator_inputs", []) != restart.get("operator_inputs", [])):
+                                raise ValueError("A replacement checkout requires its earlier restart admission")
+                        elif (member["state"] != "failed" or (member.get("result") or {}).get("recovery_state")
+                              != WORKER_RETRY_SOURCE_CHANGED):
                             raise ValueError("A writable member restart requires its recorded source stop")
                         member["restart_checkpoint"] = restart["checkpoint"]
                         if "operator_inputs" in restart:

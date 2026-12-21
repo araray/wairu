@@ -49,6 +49,7 @@ WORKER_BUDGET_WAIT = "worker_budget_wait"
 WORKER_OPENING_OVER_BUDGET = "context_opening_over_budget"
 WORKER_DRAFT_VERIFIER_UNAVAILABLE = "draft_verifier_unavailable"
 WORKER_RETRY_SOURCE_CHANGED = "worker_retry_source_changed"
+WORKER_RESTART_CHECKOUT_CHANGED = "worker_restart_checkout_changed"
 MIXED_CHECKPOINT_RESUME = 2
 WORKTREE_CHECKPOINT_RESTART = 3
 SCOPED_OWNER_RECOVERY = 2
@@ -286,17 +287,29 @@ def fresh_reader_reason(roster: dict, member: dict) -> str | None:
     return None
 
 
+def can_refresh_writer_restart(member: dict) -> bool:
+    return bool(
+        member.get("restart_checkpoint") and retry_candidate(member)
+        and not (member.get("pending_buffered_reply") or member.get("pending_guarded_reply"))
+        and (member["state"] in {"queued", "started"}
+             or (member.get("result") or {}).get("recovery_state") == WORKER_RESTART_CHECKOUT_CHANGED)
+    )
+
+
 def can_restart_changed_writer(roster: dict, member: dict) -> bool:
+    source_stopped = (
+        roster["state"] != "open" and member["state"] == "failed"
+        and (member.get("result") or {}).get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED
+    )
     return bool(
         roster.get("submission") == "operator" and roster.get("worker_checkpoint") == 1
-        and roster["state"] != "open"
         and not any(roster.get(field) for field in ("peer_messages", "peer_group", "wake_request"))
         and member.get("worktree") and not member.get("source_id")
-        and member["state"] == "failed" and retry_candidate(member)
-        and (member.get("result") or {}).get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED
+        and retry_candidate(member) and (source_stopped or can_refresh_writer_restart(member))
         and all(
             message["state"] == "withdrawn"
-            or (message["state"] in {"delivered", "parked"} and not (message.get("source") or message.get("wake_id")))
+            or (message["state"] in {"delivered", "parked", "queued"}
+                and not (message.get("source") or message.get("wake_id")))
             for message in member.get("messages", ())
         )
     )
@@ -311,6 +324,7 @@ def select_retry_members(roster, members, retry_unknown, *, fresh_members=(), re
             or (member["ordinal"] in fresh_members and can_restart_rejected_reader(roster, member)))
         and (retry_unknown or member["ordinal"] in retry_unknown_members
              or roster.get("worker_transport") or roster.get("worker_stream")
+             or (member["ordinal"] in fresh_members and can_refresh_writer_restart(member))
              or member.get("pending_buffered_reply") or not needs_replay_authority(member))
     ]
     if members is not None:

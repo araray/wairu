@@ -79,7 +79,7 @@ from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegati
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_retry import (
     WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_DRAFT_VERIFIER_UNAVAILABLE,
-    WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING, WORKER_RETRY_SOURCE_CHANGED,
+    WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING, WORKER_RESTART_CHECKOUT_CHANGED, WORKER_RETRY_SOURCE_CHANGED,
 )
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
@@ -638,8 +638,18 @@ class SubagentRunner:
             result.error = "no tools available to the subagent after scoping"
             return
         if self._checkout:
+            from wairu.sessions.worktrees import WorkerCheckoutChanged
+
             if self._recorded_worker:
-                await asyncio.to_thread(self._recorded_worker.check_worktree_input)
+                try:
+                    await asyncio.to_thread(self._recorded_worker.check_worktree_input)
+                except WorkerCheckoutChanged as exc:
+                    if not self._checkout.restart_checkpoint:
+                        raise
+                    result.ok = False
+                    result.error = str(exc)
+                    result.recovery_state = WORKER_RESTART_CHECKOUT_CHANGED
+                    return
             else:
                 await asyncio.to_thread(self._checkout.worktrees.check_worker_checkout, self._checkout.binding)
 

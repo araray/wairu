@@ -86,7 +86,7 @@ def recorded_worktree_restart(opened, resume, bindings):
         or any(opened.get(field) for field in ("peer_messages", "peer_group", "wake_request"))
         or resume.get("retry_unknown") is not False or "retry_unknown_members" in resume
         or not isinstance(restart, dict)
-        or set(restart) - {"operator_inputs"} != {"member", "previous_origin", "checkpoint"}
+        or set(restart) - {"operator_inputs", "supersedes_checkpoint"} != {"member", "previous_origin", "checkpoint"}
         or type(ordinal := restart["member"]) is not int or not 1 <= ordinal <= len(bindings)
         or resume.get("ordinals") != [ordinal] or not (binding := bindings[ordinal - 1])
         or type(origin := restart["previous_origin"]) is not int or not 1 <= origin < resume["generation"]
@@ -94,6 +94,11 @@ def recorded_worktree_restart(opened, resume, bindings):
         or checkpoint["head"] != binding.get("checkpoint", {}).get("head", binding["base"])
     ):
         raise ValueError("Invalid recorded managed writer restart")
+    if "supersedes_checkpoint" in restart:
+        previous_checkpoint = restart["supersedes_checkpoint"]
+        if (not _valid_checkpoint(previous_checkpoint) or previous_checkpoint["head"] != checkpoint["head"]
+                or previous_checkpoint == checkpoint):
+            raise ValueError("A replacement checkout must differ from its unstarted restart at the same HEAD")
     if "operator_inputs" in restart:
         inputs = restart["operator_inputs"]
         if not opened.get("steering") or not isinstance(inputs, list) or not inputs:
@@ -109,6 +114,17 @@ def recorded_worktree_restart(opened, resume, bindings):
                 raise ValueError("Invalid operator inputs for a managed writer restart")
             previous = item["sequence"]
     return restart
+
+
+def writer_origin_has_turn(db, workspace, parent, batch, member, origin):
+    return db.execute("""SELECT 1 FROM streams s
+        JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='turn.opened'
+        WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+          AND json_extract(opening.body,'$.worker.batch')=?
+          AND json_extract(opening.body,'$.worker.member')=?
+          AND json_extract(opening.body,'$.worker.origin')=? LIMIT 1""",
+        (workspace, parent, batch, member, origin),
+    ).fetchone() is not None
 
 
 def require_settled_writer_effects(db, receipt, member, origin):

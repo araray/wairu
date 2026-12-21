@@ -1215,6 +1215,8 @@ def format_swarm_batch_entry(entry, parent):
         if restart := entry.get("worktree_restart"):
             lines.append(f"  Member {restart['member']} starts on the current checkout · origin {restart['origin']} · "
                          f"previous origin {restart['previous_origin']}")
+            if "supersedes_checkpoint" in restart:
+                lines.append("  Replaced the checkout before the earlier origin opened a worker turn")
             if operator_inputs := restart.get("operator_inputs"):
                 lines.append(f"  Carried operator instructions · {len(operator_inputs)}")
         elif entry["restart"]:
