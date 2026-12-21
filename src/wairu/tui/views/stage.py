@@ -261,8 +261,18 @@ class Stage(Stack):
         self.scene = Scene(snapshot)
         super().__init__(self.scene, workspace, id="next-stage")
         self.layout = Layout(Rect())
+        self._last_context = None
         controller.on_preview = self.present
         self.present(controller.current, controller.motion)
+
+    def refresh_context(self):
+        # A ListView cursor change can invalidate just its own rows. The
+        # heading, progress cells and margin share that selection, even
+        # when animation is disabled.
+        facts = self.snapshot()
+        if facts != self._last_context:
+            self._last_context = facts
+            self.mark_invalidated(InvalidationClass.PAINT)
 
     def present(self, name, motion):
         self.scene.configure(name, motion)

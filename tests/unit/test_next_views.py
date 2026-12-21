@@ -237,18 +237,23 @@ async def test_revoada_pages_live_members_and_omits_historical_nodes(tmp_path):
     from wairu.sessions.journal import SessionJournal
     from wairu.tui.swarm_inspector import SwarmInspector
 
-    host, backend, _press = terminal(tmp_path / "prefs.toml")
+    host, backend, press = terminal(tmp_path / "prefs.toml")
     run = asyncio.create_task(host.run())
     try:
         await wait_for(lambda: "MINUANO" in backend.plain_text())
         await host.theme.select("revoada")
         roster = SwarmInspector(
-            SessionJournal(tmp_path), "workspace", "ferry", close=lambda _: None
+            SessionJournal(tmp_path), "workspace", "ferry", close=lambda _: None, progress=True
         )
         host._mount_view(roster.surface, roster.graph.tree_view)
         host.swarm_roster = roster
         roster._show_view(sample_roster())
         await wait_for(lambda: "Generation 2 · 5 members" in backend.plain_text())
+        await wait_for(lambda: "1/5 settled" in backend.plain_text())
+        assert "1 working" in backend.plain_text() and "3 queued" in backend.plain_text()
+        await host.theme.select("motion off")
+        press("Alt+P")
+        await wait_for(lambda: roster.progress_grid.mode == 1)
         roster.graph.tree_view.move_cursor_edge(True)
         await wait_for(lambda: ">5 queued" in backend.plain_text())
         assert host.stage.snapshot().members[0].number == 5

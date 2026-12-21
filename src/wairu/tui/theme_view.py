@@ -72,6 +72,9 @@ def _palette_theme(app, name):
             (
                 ClassRule("agent-composer", inset),
                 ClassRule("listbox", parts=(("cursor", cursor), ("match", alternate))),
+                ClassRule("next-progress", parts=(
+                    ("accent", emphasis), ("error", error), ("done", alternate), ("muted", detail),
+                )),
                 ClassRule("next-hints", alternate),
                 ClassRule("next-activity", emphasis),
             )

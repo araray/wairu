@@ -2947,6 +2947,8 @@ class WairuAvui:
         cursor = None
         while True:
             self._show_live_activity()
+            if self.stage is not None and self.stage.mounted:
+                self.stage.refresh_context()
             swarm = self._active_swarm() if self.swarm_roster is None else None
             refresh = getattr(swarm, "active_progress", None)
             try:
@@ -4019,7 +4021,7 @@ class WairuAvui:
             config = getattr(self.session, "_config", None) or {}
             interactive = config.get("wairu", {}).get("interactive", {})
             read_bytes = check_brief_read_bytes(interactive.get(key, defaults[key]), f"wairu.interactive.{key}")
-            view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
+            view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner, progress=self.stage is not None,
                                   close_label="Esc history" if history is not None else "Esc chat",
                                   stage_comparison=self._stage_roster_comparison,
                                   review_comparison=self._review_swarm_comparison,
