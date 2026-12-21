@@ -71,10 +71,11 @@ Optional extras (combine as needed, e.g. `pip install -e ".[mcp,acp]"`):
 | `mcp` | MCP client servers and `wairu mcp serve` |
 | `acp` | `wairu acp` for ACP editors |
 | `tui` | Textual full-screen client |
+| `next` | AVUI and the four Wairu NEXT views |
 | `rag`, `index-evidence`, `research` | Semantiscan retrieval, indexed evidence, document ingestion |
 | `all` | Common extras and dev tooling. Add `index-evidence` for indexed evidence. |
 
-Requires Python 3.11+. llmcore (`namandu-llmcore>=0.56.0`), confy
+Requires Python 3.11+. llmcore (`namandu-llmcore>=0.57.0`), confy
 (`namandu-confy`) and grimoire (`namandu-grimoire`) are installed
 as dependencies. The AVUI terminal comes from a separate `avui` package that
 ships in the [pinned preview bundle](../../deploy/README.md#install-the-pinned-preview);
@@ -89,7 +90,18 @@ wairu status
 
 ### Install the four NEXT views
 
-Use a Wairu checkout with Python 3.11 or later, Git and access to the selected repositories. The installer uses an isolated environment in the destination. Add `--with-avui` when creating or refreshing the checkout to include the terminal. It installs the Python project in `avui/python`. The default four-repository install remains available for a lightweight setup.
+For the published package, use an active Python 3.11+ virtual environment.
+
+```sh
+python -m pip install "wairu[next]==0.5.0"
+wairu-next --version
+wairu-next
+```
+
+The `next` extra brings in [AVUI](https://pypi.org/project/avui/).
+Press Alt+V to choose a view. The ordinary `wairu` entry point stays available.
+
+For a source installation, use a Wairu checkout with Python 3.11 or later, Git and access to the selected repositories. The installer uses an isolated environment in the destination. Add `--with-avui` when creating or refreshing the checkout to include the terminal. It installs the Python project in `avui/python`. The default four-repository install remains available for a lightweight setup.
 
 ```sh
 python scripts/install_next.py --with-avui "$HOME/dev/wairu-next"

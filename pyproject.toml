@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wairu"
-version = "0.4.0"
+version = "0.5.0"
 description = "General-purpose AI agent harness for software development, research and multi-model deliberation"
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,9 +28,9 @@ authors = [
 ]
 
 dependencies = [
-    "namandu-confy>=0.4.6",
-    "namandu-llmcore>=0.56.0",
-    "namandu-grimoire>=0.4.4,<0.5",
+    "namandu-confy>=0.4.7",
+    "namandu-llmcore>=0.57.0",
+    "namandu-grimoire>=0.4.5,<0.5",
     # Typer 0.26 bundles Click. Older releases can resolve incompatible Click APIs.
     "typer>=0.26.0",
     "rich>=14.3.0",
@@ -50,6 +50,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+next = ["avui>=1.0.0rc1,<2"]
 rag = [
     "semantiscan>=0.39.36",
     "tree-sitter-javascript>=0.23,<0.26",
@@ -100,7 +101,7 @@ test = [
     "websocket-client>=1.8,<2",
 ]
 all = [
-    "wairu[rag,research,rpi,binary,mcp,acp,tui,dev]",
+    "wairu[rag,research,rpi,binary,mcp,acp,tui,next,dev]",
 ]
 
 [project.scripts]

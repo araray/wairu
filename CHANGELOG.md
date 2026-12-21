@@ -4,6 +4,16 @@ All notable changes to wairu are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); wairu adheres to semantic
 versioning.
 
+## [0.5.0] · Wairu NEXT, Swarm and repair history
+
+- Install `wairu[next]` for the AVUI terminal. `wairu-next` opens in
+  Minuano. Switch to Farol, Revoada or Cais without leaving the session.
+  The regular `wairu` command keeps its existing interface.
+- Review individual Swarm workers, their tool outcomes and recovery
+  state. Follow Council polls and inspect the recorded votes.
+- Follow a failed verifier to its saved repair. Review the outcome of
+  manual and automatic repair attempts from either terminal.
+
 ## [0.4.0] · Recorded work, reviewers and verified changes
 
 - Inspect approved edits and their verifier receipts at completion. Lite
