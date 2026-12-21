@@ -2974,7 +2974,7 @@ main()
                     elif nested:
                         assert ("At `edits[]`, supply a JSON object." in prompt) == (repair == "nested-edit")
                         if repair == "nested-edit":
-                            assert "Required `old` (string). Optional `new` (string)." in prompt
+                            assert "Required `new` (string), `old` (string)." in prompt
                     else:
                         assert "Required `new_string` (string), `old_string` (string), `path` (string)." in prompt
                         assert "Optional `expected_revision` (string)." in prompt
@@ -3023,8 +3023,8 @@ main()
 
         def command(*args, code=0, launch=entry):
             actual, expired, stdout, stderr = fixture.invoke(launch, [*flags[:2], *args], env, origin, 90)
-            assert not expired and actual == code, (stdout + stderr).decode(errors="replace")
             assert not writer.failures, writer.failures
+            assert not expired and actual == code, (stdout + stderr).decode(errors="replace")
             return json.loads(stdout) if stdout else stderr.decode()
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
