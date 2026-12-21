@@ -1449,6 +1449,7 @@ def test_focused_lite_writer_corrects_a_progress_only_reply_in_the_same_turn(tmp
     "restart", "patch", "different-path", "disabled",
     "stale-single", "stale-batch", "stale-restart", "stale-disabled",
     "batch-anchor", "batch-anchor-ambiguous", "batch-anchor-restart", "batch-anchor-disabled",
+    "batch-anchor-line-restart", "batch-anchor-line-installed-restart",
     "zero-anchor", "zero-stale-restart", "zero-disabled", "zero-different-path",
     "zero-missing-restart", "zero-missing-disabled", "zero-missing-different-path", "zero-missing-unowned",
     "zero-blob-revision",
@@ -1466,7 +1467,9 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     origin = tmp_path / "origin"
     origin.mkdir()
     assigned_text = "Unrelated first line.\nExact existing anchor.\n"
-    ambiguous = case == "batch-anchor-ambiguous"
+    line_patch = case in {"batch-anchor-line-restart", "batch-anchor-line-installed-restart"}
+    ambiguous = case == "batch-anchor-ambiguous" or line_patch
+    line_catalog = case != "batch-anchor-restart"
     if ambiguous:
         assigned_text += "Separate paragraph.\nExact existing anchor.\n"
     (origin / "assigned.txt").write_text(assigned_text)
@@ -1482,7 +1485,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     operator_notice = "Keep both current revisions tied to the approved edit."
     applied_restart = case.startswith("zero-multi-revision-applied-")
     applied_drift = case == "zero-multi-revision-applied-drift-restart"
-    installed_restart = case == "zero-multi-revision-installed-restart"
+    installed_restart = case in {"zero-multi-revision-installed-restart", "batch-anchor-line-installed-restart"}
     partial_restart = case.startswith("zero-multi-revision-partial-")
     replaced_partial = case == "zero-multi-revision-partial-replaced-restart"
     partial_twice = replaced_partial or case == "zero-multi-revision-partial-twice-restart"
@@ -1524,6 +1527,9 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             step = len(self.requests) + phase_offset
             messages = body["messages"]
             catalog = {row["function"]["name"]: row["function"]["parameters"] for row in body.get("tools", [])}
+            if "patch_files" in catalog:
+                patch_row = catalog["patch_files"]["properties"]["files"]["items"]["properties"]
+                assert ("line_edits" in patch_row) is line_catalog
             if step == 1:
                 return "I will apply the requested change."
             if step == 2:
@@ -1591,6 +1597,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     lines = "2, 4" if ambiguous else "2"
                     assert f"Candidate lines at the rejected edit's revision include {lines}." in pair[-1][1]
                     assert "Deleted following line." not in pair[-1][1]
+                    if line_patch:
+                        assert "use line_edits with the current revision" in pair[-1][1]
                 assert "One read_file_lines call" in pair[-1][1]
                 assert catalog["read_file_lines"]["properties"]["path"]["enum"] == ["assigned.txt"]
                 path = "other.txt" if different_path else "assigned.txt"
@@ -1617,7 +1625,11 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                     return revision_edit("fixed", read["revision"])
                 if batch_anchor:
                     edit = assigned_edit(read["revision"])
-                    if ambiguous:
+                    if line_patch:
+                        row = int(read["lines"][0].split("|", 1)[0])
+                        edit.pop("edits")
+                        edit["line_edits"] = [{"start_line": row, "end_line": row, "lines": ["Updated anchor."]}]
+                    elif ambiguous:
                         edit = assigned_edit(read["revision"], "Unrelated first line.\nExact existing anchor.",
                                              "Unrelated first line.\nUpdated anchor.")
                     return "fixed", "patch_files", {"files": [other_edit, edit]}
@@ -1627,6 +1639,11 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 assert json.loads(fixture.native_feedback(messages, "finish-partial")[-1][1])["status"] == "applied"
                 return "Updated the remaining file. GOAL_COMPLETE"
             assert step == 6
+            if line_patch:
+                result = json.loads(fixture.native_feedback(messages, "fixed")[-1][1])
+                assert result["status"] == "applied" and [file["state"] for file in result["files"]] == ["after", "after"]
+                if installed_restart:
+                    assert result["recovery"] == "observed"
             if multi_revision:
                 pair = fixture.native_feedback(messages, "fixed")
                 result = json.loads(pair[-1][1])
@@ -1663,6 +1680,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                            "focused_batch_revision_read_retry=true\n"
                            + (f"worker_feedback_guidance_after_bytes={int(projected_guidance)}\n" if read_restart else "")
                            + "[wairu.subagents]\nrequired_edit_retry_turns=1\nmax_tool_rounds_per_iteration=5\n"
+                           + f"revisioned_line_patches={str(line_catalog).lower()}\n"
                            + ("[wairu.plugins.files]\nbatch_reads=true\n" if multi_revision else ""))
         checkout = tmp_path / "writer"
         if reviewed:
@@ -1701,7 +1719,11 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
             assert code == -signal.SIGKILL and len(script.requests) == cut_step - phase_offset
             option = ("focused_batch_revision_read_retry" if multi_revision else
                       "focused_batch_anchor_read_retry" if batch_anchor else f"{repair}_retry")
-            profile.write_text(profile.read_text().replace(f"{option}=true", f"{option}=false"))
+            updated = profile.read_text().replace(f"{option}=true", f"{option}=false")
+            if line_patch or case == "batch-anchor-restart":
+                updated = updated.replace(f"revisioned_line_patches={str(line_catalog).lower()}",
+                                          f"revisioned_line_patches={str(not line_catalog).lower()}")
+            profile.write_text(updated)
             if read_restart:
                 profile.write_text(profile.read_text().replace(
                     f"worker_feedback_guidance_after_bytes={int(projected_guidance)}",

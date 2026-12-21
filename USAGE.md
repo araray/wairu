@@ -12886,6 +12886,13 @@ offers only editors. In `[wairu.subagents]`, set
 Use `0` for editors only or `false` to keep the usual tools. Wairu always
 leaves at least one round for an edit.
 
+Lite Swarm writers can use `patch_files` with `line_edits` for repeated
+text. Use the revision and inclusive row numbers from the numbered read.
+One grouped patch can combine line ranges and literal replacements in
+different files. Set `revisioned_line_patches = false` under
+`[wairu.subagents]` to use literal-only syntax for new worktree catalogs.
+An existing assignment resumes with its saved syntax.
+
 If a focused `patch_files` call supplies a stale or unusable revision,
 Wairu can offer a single numbered read of the rejected source when there
 is room for both the read and a corrected edit. An omitted revision uses

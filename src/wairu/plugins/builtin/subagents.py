@@ -112,6 +112,9 @@ class SubagentsPlugin(WairuPlugin):
         self._max_tool_rounds: int = self._as_positive_int(
             self.config.get("max_tool_rounds_per_iteration"), DEFAULT_CHILD_TOOL_ROUNDS,
         )
+        self.revisioned_line_patches = self.config.get("revisioned_line_patches", True)
+        if type(self.revisioned_line_patches) is not bool:
+            raise ValueError("Set wairu.subagents.revisioned_line_patches to true or false")
         self.keep_journal_open = self.config.get("keep_journal_open", True)
         if type(self.keep_journal_open) is not bool:
             raise ValueError("Set wairu.subagents.keep_journal_open to true or false")
@@ -769,10 +772,10 @@ class SubagentsPlugin(WairuPlugin):
                     policy["max_search_match_bytes"] = owner.max_search_match_bytes
             catalog.append(policy)
 
-        def recorded_scope():
-            if admitted is None and admitted_digest is None:
-                return None
-            pairs = list(zip(entries, catalog, strict=True))
+        reopening = admitted is not None or admitted_digest is not None
+
+        def recorded_scope(tools, policies):
+            pairs = list(zip(tools, policies, strict=True))
             for excluded in ((), WORKTREE_SEARCHES, (READ_FILE_RANGES,), WORKTREE_SEARCHES | {READ_FILE_RANGES}):
                 scope = [(entry, row) for entry, row in pairs if entry[0].name not in excluded]
                 schemas = [row for _, row in scope]
@@ -780,21 +783,31 @@ class SubagentsPlugin(WairuPlugin):
                     return [entry for entry, _ in scope], schemas
             return None
 
-        if saved := recorded_scope():
+        if reopening and (saved := recorded_scope(entries, catalog)):
             return saved
         if ("edit_file" in names and (allowed is None or PATCH_FILES in allowed)
                 and (not self._allow_tools or PATCH_FILES in self._allow_tools)
                 and not any(td.name == PATCH_FILES for td, _ in parent_entries)
                 and parent._retains_tool_requests()):
             editor, = [td for td, _ in entries if td.name == "edit_file"]
-            patch = (BatchPatch(editor.handler.__self__, Path.cwd()).definition(), None)
             policy, = [row for row in catalog if row["schema"]["name"] == "edit_file"]
-            entries.append(patch)
-            catalog.append({**policy, "schema": reader_catalog([patch])[0]})
-        return recorded_scope() or (entries, catalog)
+
+            def with_patch(line_edits):
+                patch = (BatchPatch(editor.handler.__self__, Path.cwd(), line_edits=line_edits).definition(), None)
+                return [*entries, patch], [*catalog, {**policy, "schema": reader_catalog([patch])[0]}]
+
+            current = with_patch(self.revisioned_line_patches)
+            if reopening:
+                return (
+                    recorded_scope(*current)
+                    or recorded_scope(*with_patch(not self.revisioned_line_patches))
+                    or current
+                )
+            return current
+        return entries, catalog
 
     @staticmethod
-    def _mount_worktree(checkout, entries, catalog, index_reader=None, *, line_edits=False):
+    def _mount_worktree(checkout, entries, catalog, index_reader=None, *, line_edits=None):
         from wairu.plugins.builtin.files import DEFAULT_SEARCH_MATCH_BYTES
         from wairu.sessions.batch_patch import BatchPatch, bound_patch
 
@@ -812,9 +825,11 @@ class SubagentsPlugin(WairuPlugin):
                     owner.max_grep_results = policy["max_results"]
                 else:
                     owner.max_glob_results = policy["max_results"]
-            mounted_tool = BatchPatch(owner, checkout.root, line_edits=line_edits).definition() if patch is not None else replace(
-                td, handler=getattr(owner, td.name),
-            )
+            if patch is not None:
+                enabled = patch.line_edits if line_edits is None else line_edits
+                mounted_tool = BatchPatch(owner, checkout.root, line_edits=enabled).definition()
+            else:
+                mounted_tool = replace(td, handler=getattr(owner, td.name))
             mounted.append((mounted_tool, None))
         if index_reader is not None:
             policy, = [row for row in catalog if row["schema"]["name"] == "read_file_lines"]
@@ -866,7 +881,8 @@ class SubagentsPlugin(WairuPlugin):
         runners = [
             self._runner_from_scope(
                 self._mount_worktree(worker.checkout, *worktree_scope, index_reader=index_reader,
-                                     line_edits=(worker.engine or {}).get("revisioned_line_patches", False))
+                                     line_edits=worker.engine.get("revisioned_line_patches", False)
+                                     if worker.engine is not None else None)
                 if worker and worker.checkout else self._mount_review_file(review_file, readers) if review_file
                 else [] if is_survey(worker) else readers,
                 self._max_iterations, prefix, guard, schedule,

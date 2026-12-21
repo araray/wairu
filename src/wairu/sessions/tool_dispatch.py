@@ -8573,6 +8573,14 @@ class ToolDispatcher:
             return None
         if reason == FOCUSED_ANCHOR_READ:
             message = self._focused_anchor_message(f"No edits were applied. {error}", error.locations)
+            if call["name"] == PATCH_FILES:
+                definition, source = self._resolve_tool(PATCH_FILES, entries)
+                patch = bound_patch(definition) if source is None else None
+                if patch is not None and patch.line_edits:
+                    message += (
+                        " For repeated text, use line_edits with the current revision and inclusive numbered range. "
+                        "Keep the other patch operands and their revisions."
+                    )
         else:
             if after_review:
                 cause = "The reviewed file revision changed before dispatch."

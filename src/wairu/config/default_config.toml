@@ -754,6 +754,7 @@ warn_usd = 0.0
 # workflow_report_bytes = 32768          # JSON export limit. Full findings stay in the native Swarm.
 # research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page", "research_claim", "research_read_claim"]
 # max_tool_rounds_per_iteration = 6
+# revisioned_line_patches = true  # Offer exact-revision line ranges in new Lite Swarm worktree assignments.
 # tool_schema_budget = 0  # estimated schema tokens per recorded Lite worker request
 # tool_schema_eager = ["read_file_lines"]
 # tool_search_exact_names = false
