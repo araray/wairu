@@ -8,21 +8,23 @@ A ferry leaves at 23:55 and docks at 00:20. A negative trip time looks like a sm
 
 The pictures show the actual AVUI cell grid with demonstration data, rasterized at 120 × 36 unless marked otherwise. The Council examples use a disposable local journal. The worker names and phases illustrate a running batch. The loops use the same drawing functions and cadence as the terminal.
 
-[Open the offline gallery](next-views/gallery/index.html) from a local checkout. The gallery pairs each of 16 states with all four views. Use ← and → to compare the same selection across themes, then ↑ and ↓ to follow the workflow. Each address ends with a view and screen, such as `#farol/tally`. If your Git host shows the HTML source, open `docs/guides/next-views/gallery/index.html` in a browser from disk. No server or provider is needed.
+[Open the offline gallery](next-views/gallery/index.html) from a local checkout. The gallery pairs each of 20 states with all four views. Use ← and → to compare the same selection across themes, then ↑ and ↓ to follow the workflow. Each address ends with a view and screen, such as `#farol/tally`. If your Git host shows the HTML source, open `docs/guides/next-views/gallery/index.html` in a browser from disk. No server or provider is needed.
 
 ## Take a guided tour without a model account
 
-From the root of a source checkout with Wairu NEXT and AVUI installed in the active environment, run either command below. Each opens a new disposable project. You can leave your normal Wairu profile as it is.
+From the root of a source checkout with Wairu NEXT and AVUI installed in the active environment, choose one of the commands below. Each opens a new disposable project. You can leave your normal Wairu profile as it is.
 
 ```sh
 python -m benchmarks.next_tour swarm
 python -m benchmarks.next_tour council
+python -m benchmarks.next_tour usage
 ```
 
+* **Usage** opens Cais after recording two scripted turns. Press Enter, then 5. Follow [Compare two recorded turns](#compare-two-recorded-turns) to measure the difference between the planner and coder.
 * **Swarm** opens Revoada. Press Enter on the prefilled `/swarm` command. Observe the first completed assignment, then follow the second as a new receipt arrives every three seconds. Use Alt+P to expand and Alt+V to compare the layout. Move to member twelve. Its task stays the same when you change views.
 * **Council** prepares a local case before opening Farol. It starts a loopback fixture, records two scripted voters, appoints the Guaíba workgroup and records a follow-up vote. The fixture stops before the terminal opens. The model names in the receipts are sample labels. Press Enter on `/polls`, then B. Read the totals, escape, and press 2 to see the workgroup. N opens the editor. Try the three choices in [Prepare a named poll](#prepare-a-named-poll).
 
-Press Esc to return through the screens. In chat, `/theme` and `/swarm` are available in either tour. The Council tour also supports `/polls`. A staged vote cannot send a model request from the tour. Use `/quit` to exit and discard the temporary profile and journal. These short commands belong to the [tour script](../../benchmarks/next_tour.py). The normal launcher uses full batch and Council IDs.
+Press Esc to return through the screens. All tours support `/theme`, Alt+K and Alt+U. The Swarm and Council tours include `/swarm`. The Council tour also supports `/polls`. A staged vote cannot send a model request from the tour. Use `/quit` to exit and discard the temporary profile and journal. These short commands belong to the [tour script](../../benchmarks/next_tour.py). The normal launcher uses full batch and Council IDs.
 
 ## Try a view in one minute
 
@@ -78,6 +80,58 @@ The illustrations run independently of any task. A moving light can be present w
 ![The ferry crossing the Guaíba](next-views/cais-loop.gif)
 
 </details>
+
+## Find a command without leaving a draft
+
+Try **Alt+K** in an empty composer and type `swarm`. An exact name or alias comes first, then prefixes, then matches in the help text, source and options. Search words can occur in different fields. Try `swarm changes` to narrow the list. The results come from the command registry in this session. A tour exposes a small set of rehearsal commands. An installed session may include plugins with their own aliases and options.
+
+![Minuano showing six commands whose public text mentions swarm](next-views/gallery/minuano-commands.png)
+
+1. Use ↑ and ↓ to read each result. PageUp and PageDown jump by a screenful. Press Tab to focus the help, scroll it, then Tab to return to search.
+2. With the search field focused, press Enter. The canonical name appears in the composer, even if you searched by alias. For example, `/swarm ` has a trailing space for the task or subcommand.
+3. Read the draft. Add the arguments you want. Submitting from the composer is a separate decision. Commands that dispatch workers or models can incur charges.
+
+If you started with `/sw`, the search opens on `sw`. Enter replaces the slash prefix. Try again from `/swarm inspect the ferry timetable`. The **Draft protected** hint means you can look up syntax without replacing your arguments. Esc returns you to the same cursor. Selections, staged images and commands held during a busy turn also protect the draft. If the command registry changes underneath a selection, reopen the browser.
+
+When the terminal reserves Alt+K, submit `/help --browse`. Plain `/help` lists commands in the transcript. `/help swarm` prints one entry. Browsing uses the registry's published text, so a context-dependent completion may still require Tab in the composer.
+
+## Read a run snapshot
+
+Open **Alt+U** while the assistant is working, or submit `/usage view`. The dashboard takes a local snapshot. Read the full selected value below the rule, including any qualification cut off in the table. Use ↑↓ to move, Tab to switch between rows and details, **R** to take another reading and Esc to return. Alt+V keeps the current page, selection and draft. If the heading reports a pending approval, return to chat and inspect the request with Alt+R.
+
+![Revoada with two named serving routes and the observed input and output counts](next-views/gallery/revoada-usage.png)
+
+| Key | Question | Equivalent report |
+|---|---|---|
+| 1 Run | How much has this process observed? | `/usage run` |
+| 2 Last | What happened during the current or most recent turn? | `/usage last` |
+| 3 Status | Which engine, route and permissions are active? | `/status`. Open here directly with `/status view`. |
+| 4 Saved | What was recorded for this conversation? | `/usage recorded` |
+| 5 History | Which closed turn changed the totals? | `/usage history --limit 10` with older pages available |
+| 6 Workspace | What other recorded activity belongs to this project? | `/usage workspace` |
+| 7 Latency | What do the available provider attempts say about timing? | `/status latency` |
+| 8 Tools | How much time did local tools take? | `/status tools` |
+
+Read the Run chart from left to right. Solid cells show input tokens. Shaded cells show output. The longest fully measured route sets the scale. In the capture, the coder processed 19,898 input tokens and returned 4,974 output tokens. A short bar can hide a small output segment through rounding. Use the numbers for arithmetic. A route that lacks either count on a call shows **Partial coverage**. Rows below the chart retain the route details and coverage, even if the terminal is too short for a chart. Up to four routes fit in the chart.
+
+Keep the scopes separate. Run can include merged workers and side questions. A saved turn may also appear in the conversation and workspace totals. Adding those totals double-counts work. An estimated price, a reported provider fee and a settled budget entry answer different questions. Opening these pages never requests a provider balance. Use `/usage account INSTANCE` separately if you want a supported provider lookup.
+
+## Compare two recorded turns
+
+In a checkout try `python -m benchmarks.next_tour usage`. Press Enter to open the run page, then **5**. The tour writes two synthetic turns to its own local journal. An actual session needs closed recorded turns in the current conversation. A fresh session may have live counters with no history yet.
+
+![Farol with a pinned turn, a different selected turn and one incomplete observation](next-views/gallery/farol-history.png)
+
+1. History lists the newest closed turn first. A full bar represents the highest complete provider token total **on this page**. An incomplete observation has no bar and remains inspectable when its receipts verify. Enter opens a single report. Esc returns to history.
+2. Move to the older turn, the planner in the tour. Press **A** to pin it on the left. A second A on the same turn releases it. Use **N** for older pages or **P** for newer ones. The full identity stays pinned as you page.
+3. Select a different turn, the coder in the tour. Press **C**. Check the left and right IDs and scroll up to inspect the serving routes. A positive change means the right turn used more. Here input rises from 2,080 to 5,780, a change of **+3,700**. Reversing the comparison changes the sign.
+4. Read the fractions. `1/1` means one of one possible observations supplied the measurement. Wairu reports changes only when both sides have full coverage for the metric. A missing change is not evidence that performance stayed constant.
+5. Esc returns to the selected history row. Press Esc again to return to the draft. If the scope changed while you were reading, reopen the dashboard for the new conversation.
+
+![Cais comparing receipt timing with coverage and a signed delta](next-views/gallery/cais-compare.png)
+
+The gallery uses a longer fixture with nine turns, including one with local estimates. Its timestamps reflect local journal writes. Use the tour to learn the controls and your own repeated measurements to evaluate performance.
+
 
 ## Watch a Swarm
 

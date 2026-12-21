@@ -139,7 +139,10 @@ a Swarm, or use F5 to inspect a decision and prepare a follow-up poll.
 The [illustrated walkthrough](docs/guides/next-views.md) covers the example
 above, saved preferences, motion and the review before a vote.
 Open the [offline gallery](docs/guides/next-views/gallery/index.html)
-from a checkout to compare 16 screens in all four views.
+from a checkout to compare 20 screens in all four views.
+Use Alt+K to find a command or Alt+U to inspect token usage.
+Try [comparing two recorded turns](docs/guides/next-views.md#compare-two-recorded-turns)
+offline with `python -m benchmarks.next_tour usage`.
 
 ## What if the question has no test suite?
 
