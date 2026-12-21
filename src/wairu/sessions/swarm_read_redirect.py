@@ -6,10 +6,12 @@ import hashlib
 import os
 import stat
 
+from wairu.plugins.line_reader import complete_numbered_rows
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_edit_evidence import _affected_images
+from wairu.sessions.swarm_required_paths import pending_reserved_edit_paths
 from wairu.sessions.swarm_revision_context import _REVISION, _read_pages, _relative_path
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
 from wairu.sessions.tool_outcomes import EDIT_ANCHOR_MISMATCH
@@ -90,10 +92,10 @@ def _settled_edit_targets(receipts, ordinal, call):
     return {_relative_path(checkout, image["path"]) for image, _ in images}
 
 
-def _saved_pages(receipts, step, equivalent):
+def _saved_pages(receipts, step, equivalent, *, for_edit=False):
     pages = {}
     checkout = receipts.worker.checkout
-    retain = (receipts.worker.engine or {}).get("retain_numbered_reads_after_edit")
+    retain = for_edit or (receipts.worker.engine or {}).get("retain_numbered_reads_after_edit")
     for ordinal, model in receipts.steps.items():
         if ordinal >= step:
             break
@@ -119,7 +121,14 @@ def _saved_pages(receipts, step, equivalent):
                     or not isinstance(payload, dict)):
                 pages.clear()
                 continue
-            requests, observed = _requests(call), _read_pages(tool, result, payload)
+            observed = _read_pages(tool, result, payload)
+            if for_edit:
+                for index, page in enumerate(observed):
+                    if complete_numbered_rows(page) is not None:
+                        reference = receipts.result_sequences[result_key], index
+                        pages[tool, reference] = reference, page
+                continue
+            requests = _requests(call)
             if len(requests) != len(observed):
                 continue
             for index, (request, page) in enumerate(zip(requests, observed, strict=True)):
@@ -336,3 +345,97 @@ def edit_correction_page(receipts, step, policy, *, verify_now=False, scoped=Fal
             "first_line": page["offset"], "lines": lines,
         }
     return None
+
+
+def _edit_window_candidates(receipts, step, scoped):
+    rejected = receipts.steps.get(step - 1, {}).get("darwin_reply", {}).get("proposal_rejection") or {}
+    if not scoped and not rejected.get("allowed_tools"):
+        return {}
+    checkout = receipts.worker.checkout
+    pending = pending_reserved_edit_paths(receipts)
+    required = pending if pending is not None else checkout.required_edit_paths
+    candidates = {}
+    saved = _saved_pages(receipts, step, True, for_edit=True)
+    for (tool, _), (reference, page) in sorted(saved.items(), key=lambda item: item[1][0], reverse=True):
+        path = _relative_path(checkout, page.get("path"))
+        if not path or not checkout.owns(checkout.root / path) or (required and path not in required):
+            continue
+        if rows := complete_numbered_rows(page):
+            first, lines = rows
+            candidates[reference] = (tool, page, {
+                "receipt": reference[0], "range": reference[1], "path": path, "revision": page["revision"],
+                "first_line": first, "lines": lines,
+            })
+    if required:
+        order = {path: index for index, path in enumerate(required)}
+        return dict(sorted(candidates.items(), key=lambda item: order[item[1][2]["path"]]))
+    return candidates
+
+
+def _current_edit_window(receipts, candidate, policy, readers, checked):
+    tool, page, source = candidate
+    return tool in readers and _unchanged(
+        receipts.worker.checkout, {"path": source["path"]}, page, readers[tool], policy["probe_bytes"], checked, write=True,
+    )
+
+
+def edit_correction_windows(receipts, step, policy, readers, *, scoped=False):
+    """Share the excerpt allowance across current owned paths, retaining whole rows."""
+    candidates = _edit_window_candidates(receipts, step, scoped)
+    selected, checked = {}, {}
+    remaining = policy["excerpt_chars"]
+    for candidate in candidates.values():
+        source = candidate[2]
+        if (source["path"] not in selected and any(len(row) <= remaining for row in source["lines"])
+                and _current_edit_window(receipts, candidate, policy, readers, checked)):
+            selected[source["path"]] = source
+            if len(selected) == policy["max_paths"]:
+                break
+    windows = []
+    for index, source in enumerate(selected.values()):
+        share = remaining // (len(selected) - index)
+        start = next((offset for offset, row in enumerate(source["lines"]) if len(row) <= share), None)
+        if start is None:
+            continue
+        lines, used = [], 0
+        for row in source["lines"][start:]:
+            size = len(row) + bool(lines)
+            if used + size > share:
+                break
+            lines.append(row)
+            used += size
+        windows.append({**source, "first_line": source["first_line"] + start, "lines": lines})
+        remaining -= used
+    return windows or None
+
+
+def restore_edit_correction_windows(receipts, step, policy, record, *, scoped=False, readers=None):
+    """Rebuild the sealed row slices, optionally rechecking every file before resend."""
+    references = record.get("windows") if isinstance(record, dict) else None
+    if not isinstance(references, list) or not 1 <= len(references) <= policy["max_paths"]:
+        raise ValueError("Invalid Darwin edit correction windows")
+    candidates = _edit_window_candidates(receipts, step, scoped)
+    windows, paths, checked = [], set(), {}
+    remaining = policy["excerpt_chars"]
+    for reference in references:
+        if (not isinstance(reference, dict) or reference.keys() != {"receipt", "range", "first_line", "rows"}
+                or any(type(value) is not int or value < 0 for value in reference.values())):
+            raise ValueError("Invalid references for a Darwin edit correction window")
+        candidate = candidates.get((reference["receipt"], reference["range"]))
+        if candidate is None:
+            raise ValueError("The Darwin edit correction window has no matching saved page")
+        source = candidate[2]
+        path = source["path"]
+        count = reference["rows"]
+        start = reference["first_line"] - source["first_line"]
+        if path in paths or count < 1 or not 0 <= start < start + count <= len(source["lines"]):
+            raise ValueError("The Darwin edit correction window exceeds its numbered page")
+        lines = source["lines"][start:start + count]
+        remaining -= len("\n".join(lines))
+        if remaining < 0:
+            raise ValueError("The Darwin edit correction windows exceed their recorded budget")
+        if readers is not None and not _current_edit_window(receipts, candidate, policy, readers, checked):
+            raise ValueError(f"The saved edit correction source changed or lost reader access: {path}")
+        windows.append({**source, "first_line": reference["first_line"], "lines": lines})
+        paths.add(path)
+    return windows

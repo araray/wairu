@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
@@ -13,13 +15,72 @@ from wairu.sessions.swarm_required_paths import (
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_read_redirect import (
     NUMBERED_MATCHING,
+    edit_correction_windows,
     find_mixed_read_reuse,
     find_read_redirect,
     redirect_pages,
     reused_numbered_pages,
     reused_pages_current,
+    restore_edit_correction_windows,
 )
 from wairu.sessions.swarm_worktrees import WorkerCheckout
+
+
+def test_edit_correction_windows_reuse_complete_rows_for_pending_files(tmp_path):
+    data = {"first.txt": "x" * 100 + "\nfirst=old\nfirst=complete\n",
+            "second.txt": "second=old\nsecond=ready\n", "finished.txt": "finished=yes\n"}
+    checkout = WorkerCheckout(SimpleNamespace(check_worker_checkout=lambda _: None), {
+        "path": str(tmp_path), "owned_paths": list(data),
+    }, required_edit_paths=tuple(data))
+    engine = {"apply_edit_tool_reserve": True, "reserve_until_required_paths_edited": True}
+    turn = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout, engine=engine), steps={0: {"calls": []}},
+        results={}, result_sequences={}, approvals={}, effects={}, requests={}, call_key=lambda step, call: (step, call),
+        prior_required_edit_images=(({"path": str(tmp_path / "finished.txt"), "before": "absent",
+                                      "after": byte_revision(data["finished.txt"].encode())}, ("prior", 1), 13),),
+    )
+    for index, (name, source) in enumerate(data.items(), 1):
+        path = tmp_path / name
+        path.write_text(source)
+        lines = [f"{number}|{line}" for number, line in enumerate(source.splitlines(), 1)]
+        revision = byte_revision(source.encode())
+        page = {"path": str(path), "revision": revision, "offset": 1, "limit": 10,
+                "total_lines": len(lines), "lines": lines, "truncated": name == "first.txt"}
+        if page["truncated"]:
+            page["lines"][-1] = "3|first"
+            page["next_read"] = {"path": str(path), "expected_revision": revision,
+                                 "offset": 3, "limit": 1, "column_offset": 5}
+        arguments = {"path": name, "limit": 10}
+        if name == "first.txt":
+            arguments["anchor"] = "first=old"
+        turn.steps[0]["calls"].append({"id": name, "name": "read_file_lines", "arguments": arguments})
+        key = 0, name
+        turn.results[key] = {"step": 0, "executed": True, "result": {
+            "success": True, "tool_name": "read_file_lines", "result": page, "file_page": True,
+        }}
+        turn.result_sequences[key] = index
+
+    policy = {"max_paths": 2, "excerpt_chars": 80, "probe_bytes": 1024}
+    readers = {"read_file_lines": [str(tmp_path)]}
+    assert edit_correction_windows(turn, 1, policy, readers) is None
+    packet = edit_correction_windows(turn, 1, policy, readers, scoped=True)
+    assert [(window["path"], window["first_line"], window["lines"]) for window in packet] == [
+        ("first.txt", 2, ["2|first=old"]), ("second.txt", 1, ["1|second=old", "2|second=ready"]),
+    ]
+    record = {"windows": [{"receipt": source["receipt"], "range": source["range"],
+                            "first_line": source["first_line"], "rows": len(source["lines"])} for source in packet]}
+    assert restore_edit_correction_windows(turn, 1, policy, record, scoped=True, readers=readers) == packet
+    (tmp_path / "first.txt").write_text("changed outside the worker\n")
+    assert restore_edit_correction_windows(turn, 1, policy, record, scoped=True) == packet
+    with pytest.raises(ValueError, match="source changed or lost reader access"):
+        restore_edit_correction_windows(turn, 1, policy, record, scoped=True, readers=readers)
+    [remaining] = edit_correction_windows(turn, 1, policy, readers, scoped=True)
+    assert remaining == packet[1]
+    with pytest.raises(ValueError, match="source changed or lost reader access"):
+        restore_edit_correction_windows(turn, 1, policy, record, scoped=True, readers={})
+    record["windows"][0]["rows"] = 2
+    with pytest.raises(ValueError, match="exceeds its numbered page"):
+        restore_edit_correction_windows(turn, 1, policy, record, scoped=True)
 
 
 def test_named_darwin_edit_reserve_follows_net_approved_images(tmp_path):

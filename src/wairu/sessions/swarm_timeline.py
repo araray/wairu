@@ -1308,9 +1308,11 @@ def format_swarm_worker_entry(entry):
     if redirected := entry.get("darwin_read_redirect"):
         details += ("\n" if details else "") + f"  Redirected unchanged read group · {len(redirected)} retained pages"
     if source := entry.get("darwin_edit_correction_source"):
-        details += ("\n" if details else "") + (
-            f"  Edit source · read #{source['receipt']} · {source['rows']} numbered rows"
-        )
+        if windows := source.get("windows"):
+            note = f"{len(windows)} saved reads · {sum(window['rows'] for window in windows)} numbered rows"
+        else:
+            note = f"read #{source['receipt']} · {source['rows']} numbered rows"
+        details += ("\n" if details else "") + f"  Edit source · {note}"
     if tools := entry.get("darwin_reserved_edit_tools"):
         details += ("\n" if details else "") + "  Reserved edit tools · " + ", ".join(tools)
     if context := entry.get("darwin_context"):

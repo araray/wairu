@@ -16,7 +16,7 @@ from wairu.plugins.line_reader import (
     WORKFLOW_REVIEW_REVISION_NOTICE,
     numbered_page_handoff,
 )
-from wairu.sessions.batch_patch import PATCH_FILES
+from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.context_retry_evidence import record_context_rejection
@@ -45,12 +45,14 @@ from wairu.sessions.swarm_read_redirect import (
     DIRECTIVE,
     NUMBERED_MATCHING,
     edit_correction_page,
+    edit_correction_windows,
     find_mixed_read_reuse,
     find_read_redirect,
     read_redirect_rejection,
     redirect_pages,
     reused_numbered_pages,
     reused_pages_current,
+    restore_edit_correction_windows,
 )
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_required_paths import pending_reserved_edit_paths
@@ -142,8 +144,9 @@ def _valid_revision_context(policy):
 
 def _valid_edit_correction_evidence(policy):
     return (
-        isinstance(policy, dict) and policy.keys() == {"excerpt_chars", "probe_bytes", "guidance"}
+        isinstance(policy, dict) and policy.keys() - {"max_paths"} == {"excerpt_chars", "probe_bytes", "guidance"}
         and all(type(policy[key]) is int and policy[key] > 0 for key in ("excerpt_chars", "probe_bytes"))
+        and ("max_paths" not in policy or type(policy["max_paths"]) is int and 1 <= policy["max_paths"] <= MAX_FILES)
         and _valid_guidance(policy["guidance"])
     )
 
@@ -525,6 +528,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         raise ValueError("Set wairu.swarm_darwin.finish_after_verified_draft to true or false")
     edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
     edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
+    edit_max_paths = config.get("edit_correction_max_paths", 4)
+    if type(edit_max_paths) is not int or not 0 <= edit_max_paths <= MAX_FILES:
+        raise ValueError(f"Set wairu.swarm_darwin.edit_correction_max_paths to an integer from 0 to {MAX_FILES}")
     if (
         any(type(value) is not int or value < 0 for value in (edit_excerpt_chars, edit_probe_bytes))
         or (edit_excerpt_chars and not edit_probe_bytes)
@@ -675,6 +681,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
             evidence["edit_correction_evidence"] = {
                 "excerpt_chars": edit_excerpt_chars, "probe_bytes": edit_probe_bytes,
                 "guidance": runtime.capture_spell(_EDIT_CORRECTION_SPELL, system=True),
+                **({"max_paths": edit_max_paths} if edit_max_paths else {}),
             }
     recall_source_reads = config.get("recall_source_reads", False)
     if type(recall_source_reads) is not bool:
@@ -1011,6 +1018,8 @@ def _phase_input(
         prompt += "\n\nRequired files without a settled net edit: " + json.dumps(pending_edits, ensure_ascii=True)
     if edit_page:
         guidance = binding["edit_correction_evidence"]["guidance"]["text"]
+        if isinstance(edit_page, list):
+            prompt += "\n\nEach saved window is specific to its listed path and revision."
         prompt += "\n\n" + guidance + "\n" + json.dumps(edit_page, ensure_ascii=True, sort_keys=True)
     system = "\n\n".join(message.content for message in messages if message.role == "system")
     if guidance := binding.get("follow_history", {}).get("guidance"):
@@ -1189,6 +1198,12 @@ def _redirect_detail(binding):
 
 
 def _edit_correction_record(page):
+    if isinstance(page, list):
+        return {
+            "windows": [{"receipt": row["receipt"], "range": row["range"], "first_line": row["first_line"],
+                         "rows": len(row["lines"])} for row in page],
+            "content_sha256": contract_digest(page),
+        }
     return None if page is None else {
         "receipt": page["receipt"], "range": page["range"], "rows": len(page["lines"]),
         "content_sha256": contract_digest(page),
@@ -1542,8 +1557,11 @@ def project_phase(receipts, kind, body, sequence=None):
         if (editor := _argument_editor_at(receipts, step, identity["operation"])) and editors != [editor]:
             raise ValueError("Darwin argument correction changed its original editor")
         if "darwin_edit_correction_source" in body:
-            page = edit_correction_page(receipts, step, binding.get("edit_correction_evidence"), scoped=scoped)
-            if page is None or body["darwin_edit_correction_source"] != _edit_correction_record(page):
+            policy = binding.get("edit_correction_evidence") or {}
+            record = body["darwin_edit_correction_source"]
+            page = (restore_edit_correction_windows(receipts, step, policy, record, scoped=scoped)
+                    if policy.get("max_paths") else edit_correction_page(receipts, step, policy, scoped=scoped))
+            if page is None or record != _edit_correction_record(page):
                 raise ValueError("Darwin edit correction source differs from the recorded numbered page")
         tool_limit = _tool_limit_finalization(receipts, binding, identity["operation"])
         budget = _decision_budget(receipts, binding, identity["operation"])
@@ -2203,7 +2221,10 @@ async def run_darwin_worker(dispatcher, receipts):
         live_sources = WorktreeHistorySources(receipts, limits, live_readers)
     redirect_readers = {}
     reuse_readers = {}
-    if (binding.get("read_redirect") or binding.get("reuse_numbered_read_probe_bytes")) and not (
+    correction_readers = {}
+    correction_policy = binding.get("edit_correction_evidence") or {}
+    bounded_correction = bool(correction_policy.get("max_paths"))
+    if (binding.get("read_redirect") or binding.get("reuse_numbered_read_probe_bytes") or bounded_correction) and not (
         hooks and (hooks.has_pre_tool or hooks.has_post_tool)
     ):
         readers = {
@@ -2213,12 +2234,16 @@ async def run_darwin_worker(dispatcher, receipts):
         }
         if binding.get("read_redirect"):
             redirect_readers = {name: reader.allowed_dirs for name, reader in readers.items()}
-        if binding.get("reuse_numbered_read_probe_bytes"):
-            reuse_readers = {
+        if binding.get("reuse_numbered_read_probe_bytes") or bounded_correction:
+            trusted = {
                 name: reader for name, reader in readers.items()
                 if (dispatcher._focused_edit_reader if name == "read_file_lines" else
                     dispatcher._focused_patch_range_reader)(entries, receipts)
             }
+            if binding.get("reuse_numbered_read_probe_bytes"):
+                reuse_readers = trusted
+            if bounded_correction:
+                correction_readers = {name: reader.allowed_dirs for name, reader in trusted.items()}
     prior = tuple(
         HostedPhaseReceipt.model_validate_json(json.dumps(row["darwin_reply"], allow_nan=False))
         for row in receipts.steps.values()
@@ -2358,9 +2383,24 @@ async def run_darwin_worker(dispatcher, receipts):
             )
             redirected = await asyncio.to_thread(_redirect_context, receipts, step)
             edit_page = None
-            if binding.get("edit_correction_evidence") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
+            if bounded_correction:
+                if retry:
+                    if record := attempt.get("darwin_edit_correction_source"):
+                        try:
+                            edit_page = await asyncio.to_thread(
+                                restore_edit_correction_windows, receipts, step, correction_policy, record,
+                                scoped=scoped, readers=correction_readers,
+                            )
+                        except ValueError as exc:
+                            local_failure = UnsettledTurn(WORKER_RETRY_SOURCE_CHANGED, str(exc))
+                            raise AdviceModelRefused(local_failure.state) from None
+                elif correction_readers:
+                    edit_page = await asyncio.to_thread(
+                        edit_correction_windows, receipts, step, correction_policy, correction_readers, scoped=scoped,
+                    )
+            elif correction_policy and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
                 edit_page = await asyncio.to_thread(
-                    edit_correction_page, receipts, step, binding["edit_correction_evidence"],
+                    edit_correction_page, receipts, step, correction_policy,
                     verify_now=True, scoped=scoped,
                 )
             unreserved = _unreserved_tool_positions(receipts, binding) if request.tools else None

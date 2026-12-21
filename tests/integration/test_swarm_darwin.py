@@ -427,6 +427,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         if scoped:
             evidence_context += (
                 "scope_reserved_edit_decisions=true\nreserve_edit_tool_positions=5\nedit_correction_excerpt_chars=200\n"
+                "edit_correction_max_paths=0\n"
             )
         if custom_guidance:
             overlay = tmp_path / "prompt-overlay"
@@ -981,6 +982,7 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
             stream.write(f"\n[wairu.swarm_darwin]\nmax_tool_attempts={2 if narrow else 3}\nreserve_edit_tool_positions=1\n")
             stream.write(f"edit_correction_excerpt_chars={excerpt_chars}\n")
+            stream.write("edit_correction_max_paths=0\n")
             stream.write(f"scope_reserved_edit_decisions={json.dumps(prescoped)}\n")
             stream.write("narrow_excess_inspection_corrections=true\n")
 
@@ -1765,6 +1767,119 @@ main()
         assert worker["result"]["required_edits"]["missing"] == ([] if enabled else ["second.txt"])
         assert (checkout / "first.txt").read_text() == "done\n"
         assert (checkout / "second.txt").read_text() == ("done\n" if enabled else "pending\n")
+        assert not fixture.git(origin, "status", "--porcelain")
+
+
+
+@pytest.mark.parametrize("mode", ["legacy", "bounded", "resume"])
+def test_darwin_preserves_bounded_source_for_two_required_edits(tmp_path, mode):
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    sources = {}
+    for name in ("first", "second"):
+        header = f"{name}=pending\n{name}_verified=yes\n"
+        body = "".join(f"{name}_example_{index}={'value ' * 10}\n" for index in range(50))
+        sources[f"{name}.txt"] = (header + body).encode()
+        (origin / f"{name}.txt").write_bytes(sources[f"{name}.txt"])
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    enabled = mode != "legacy"
+    interrupted = mode == "resume"
+    excerpt_chars = 180
+    marker = "Verified numbered source for this edit decision."
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            count = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            if count == 1:
+                return [(f"read-{path}", "read_file_lines", {"path": path, "limit": 52}) for path in sources]
+            if count == 2:
+                assert {tool["function"]["name"] for tool in wire["tools"]} == {"edit_file", "patch_file", "patch_files"}
+                if not enabled:
+                    assert marker not in text
+                    return "Final Answer: NEEDS_ESCALATION: Missing bounded edit source."
+                packet = json.loads(text.split(marker, 1)[1].splitlines()[1])
+                assert [window["path"] for window in packet] == list(sources)
+                assert sum(len("\n".join(window["lines"])) for window in packet) <= excerpt_chars
+                files = []
+                for window in packet:
+                    path = window["path"]
+                    name = Path(path).stem
+                    assert window["first_line"] == 1
+                    assert window["lines"][:2] == [f"1|{name}=pending", f"2|{name}_verified=yes"]
+                    assert window["revision"] == byte_revision(sources[path])
+                    files.append({"path": path, "expected_revision": window["revision"],
+                                  "edits": [{"old": window["lines"][0].split("|", 1)[1], "new": f"{name}=approved"}]})
+                return "atomic", "patch_files", {"files": files}
+            assert count == 3 and not wire.get("tools")
+            return "Final Answer: Updated both required settings. GOAL_COMPLETE"
+
+    writer = Writer()
+    launcher = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+original = RecordedWorkerTurn.add
+
+async def add(self, kind, key, **body):
+    result = await original(self, kind, key, **body)
+    if kind == "attempt.started" and body.get("darwin_edit_correction_source"):
+        os._exit(73)
+    return result
+
+RecordedWorkerTurn.add = add
+main()
+"""
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+                          '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
+                          'max_tool_attempts=3\nreserve_edit_tool_positions=1\nscope_reserved_edit_decisions=true\n'
+                          f'edit_correction_max_paths={2 if enabled else 0}\nedit_correction_excerpt_chars={excerpt_chars}\n'
+                          '\n[wairu.subagents]\nrequired_edit_retry_turns=0\n')
+
+        def command(*args, cut=False, raw=False):
+            prefix = (sys.executable, "-B", "-c", launcher) if cut else (Path(sys.executable).with_name("wairu"),)
+            code, expired, stdout, stderr = fixture.invoke(prefix[0], [*prefix[1:], *flags[:2], *args], env, origin, 75)
+            assert not writer.failures, writer.failures
+            assert not expired and code == (73 if cut else 0), (stdout + stderr).decode(errors="replace")
+            return None if cut else stdout.decode() if raw else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main",
+                             "--owns", "first.txt", "--owns", "second.txt")["assignment"]
+        run = command("swarm", "run", "--task", "Change both required settings from pending to approved.",
+                      "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}", "--member-engine", "1=darwin",
+                      "--require-edit-path", "1=first.txt", "--require-edit-path", "1=second.txt", cut=interrupted)
+        if interrupted:
+            assert len(writer.requests) == 1
+            [batch] = command("swarm", "list")
+            config.write_text(config.read_text().replace("edit_correction_max_paths=2", "edit_correction_max_paths=0"))
+            run = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        [worker] = run["members"]
+        assert worker["state"] == ("completed" if enabled else "failed")
+        assert worker["result"]["required_edits"]["missing"] == ([] if enabled else list(sources))
+        for path, original in sources.items():
+            expected = original.replace(b"=pending\n", b"=approved\n", 1) if enabled else original
+            assert (checkout / path).read_bytes() == expected
+        timeline = command("swarm", "timeline", run["batch_id"])
+        phases = [event["darwin_edit_correction_source"] for event in timeline["worker_events"]
+                  if "darwin_edit_correction_source" in event]
+        assert len(phases) == (2 if interrupted else int(enabled))
+        if phases:
+            assert len(phases[0]["windows"]) == 2 and all(phase == phases[0] for phase in phases)
+        if mode == "bounded":
+            assert "Edit source · 2 saved reads" in command("swarm", "timeline", run["batch_id"], "--tree", raw=True)
+        assert len(writer.requests) == (3 if enabled else 2)
         assert not fixture.git(origin, "status", "--porcelain")
 
 
