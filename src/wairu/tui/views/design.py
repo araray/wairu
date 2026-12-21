@@ -1,7 +1,10 @@
 """The shared vocabulary for NEXT workspace views. No AVUI or session dependency."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
+
+from . import artwork
 
 
 @dataclass(frozen=True)
@@ -17,6 +20,16 @@ class View:
     error: str
     inset: str
     alternate: str
+    illustration: Callable[[float], artwork.Pixel] | None = None
+    banner_rows: int = 0
+    sky: str | None = None
+    caption: str = ""
+
+    def __post_init__(self):
+        if self.period_ms <= 0 or self.tick_ms <= 0 or self.period_ms % self.tick_ms:
+            raise ValueError("Choose a positive cycle with a whole number of ticks")
+        if self.dock == "top" and (self.illustration is None or not 1 <= self.banner_rows <= 12):
+            raise ValueError("A banner needs an illustration and 1 to 12 native rows")
 
 
 VIEWS = {
@@ -32,6 +45,9 @@ VIEWS = {
         "FF938D",
         "351B31",
         "99E4F9",
+        illustration=artwork.minuano,
+        banner_rows=9,
+        sky="300822",
     ),
     "farol": View(
         "Farol  ·  The reading light",
@@ -45,6 +61,8 @@ VIEWS = {
         "AC2612",
         "F4E5C6",
         "9B291B",
+        illustration=artwork.farol,
+        caption="FAROL    /    PORTO ALEGRE",
     ),
     "revoada": View(
         "Revoada  ·  A field guide",
@@ -71,6 +89,9 @@ VIEWS = {
         "FF84B9",
         "20183F",
         "FFD76A",
+        illustration=artwork.cais,
+        banner_rows=11,
+        sky="0D092B",
     ),
 }
 

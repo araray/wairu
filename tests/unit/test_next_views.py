@@ -48,6 +48,34 @@ def test_catalogue_and_geometry():
                         )
 
 
+def test_new_banner_uses_registered_geometry_and_timing(monkeypatch):
+    from dataclasses import replace
+
+    from wairu.tui.views.stage import _pixels
+
+    source = VIEWS["minuano"]
+    with pytest.raises(ValueError):
+        replace(source, tick_ms=0)
+    with pytest.raises(ValueError):
+        replace(source, illustration=None)
+    with pytest.raises(ValueError):
+        replace(source, banner_rows=13)
+
+    def draw(phase):
+        assert phase == 0.25
+        return artwork.Pixel(120, 12)
+
+    custom = replace(source, banner_rows=6, period_ms=12000, tick_ms=300, illustration=draw)
+    monkeypatch.setitem(VIEWS, "serra", custom)
+    try:
+        assert _pixels("serra", 10).h == 12
+        for screen in SCREENS.values():
+            frame = Rect(Point(), Size(120, 36))
+            assert arrange(frame, "serra", screen).art.size.height == 6
+    finally:
+        _pixels.cache_clear()
+
+
 def test_optic_rotates_behind_tower_and_catches_water():
     back, front = artwork.farol(0.25), artwork.farol(0.75)
     assert back.arr[23:] == artwork.lamp_image().arr[23:]

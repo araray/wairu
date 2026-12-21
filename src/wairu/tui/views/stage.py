@@ -40,8 +40,8 @@ def arrange(frame, name, screen):
     art = welcome = Rect()
     opening = screen == SCREENS["home"]
     if view.dock == "top" and w >= 100 and h >= 28:
-        full = 9 if name == "minuano" else 11
-        rows = min(h - 24, full if opening or screen == SCREENS["theme-picker"] else 7)
+        full = view.banner_rows
+        rows = min(h - 24, full if opening or screen == SCREENS["theme-picker"] else min(full, 7))
         art = _rect(x, y, w, rows)
         h -= rows
         y += rows
@@ -81,8 +81,9 @@ def _text(painter, rect, x, y, text, fg, bg, bold=False, *, width=None):
 
 @lru_cache(maxsize=96)
 def _pixels(name, pose):
-    draw = {"minuano": artwork.minuano, "farol": artwork.farol, "cais": artwork.cais}
-    return draw[name](pose * VIEWS[name].tick_ms / VIEWS[name].period_ms)
+    view = VIEWS[name]
+    assert view.illustration is not None
+    return view.illustration(pose * view.tick_ms / view.period_ms)
 
 
 def _picture(painter, area, pic, background, *, x=0, y=0, width=None, height=None):
@@ -185,7 +186,7 @@ class Scene(Widget):
             return
         view = VIEWS[self.name]
         if view.dock == "top":
-            bg = "300822" if self.name == "minuano" else "0D092B"
+            bg = view.sky or view.background
             painter.fill(area, _style(view.text, bg))
             width = min(120, w)
             _picture(
@@ -202,9 +203,9 @@ class Scene(Widget):
         painter.fill(area, _style(view.text, bg))
         facts = self.snapshot()
         pattern = facts.screen.pattern
-        if self.name == "farol":
+        if view.illustration is not None:
             _picture(painter, area, _pixels("farol", self.pose), bg, x=2, y=1)
-            _text(painter, area, 2, 16, "FAROL    /    PORTO ALEGRE", view.alternate, bg, True)
+            _text(painter, area, 2, 16, view.caption, view.alternate, bg, True, width=32)
         else:
             # The field guide is ornamental. A roster replaces it with actual
             # member numbers and states, including the current cursor page.
