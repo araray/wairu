@@ -20,7 +20,7 @@ def test_registry_and_profile_isolation(tmp_path):
     assert profile_theme(path) == "terminal"
     assert profile_theme(path, next_profile=True) == "minuano"
     path.write_text('[wairu.interactive]\ntheme = "light" # my palette\n')
-    assert profile_theme(path, next_profile=True) == "light"
+    assert profile_theme(path, next_profile=True) == "minuano"
     registry = REPLCommandHandler(SimpleNamespace(next_profile=True)).registry
     classic = REPLCommandHandler(SimpleNamespace()).registry
     for command in ("/help --browse", "/usage view", "/status view"):
@@ -55,3 +55,16 @@ def test_no_ambiguous_arguments(text):
         parse_theme_command(text, next_profile=True)
     with pytest.raises(ValueError):
         parse_theme_command(text)
+
+
+@pytest.mark.parametrize("classic", THEME_NAMES)
+def test_classic_preference_never_sets_the_next_default(tmp_path, classic):
+    profile = tmp_path / "profile.toml"
+    original = f'[wairu.interactive]\ntheme = "{classic}"\nnext_theme = "unknown"\n'
+    profile.write_text(original)
+    assert profile_theme(profile, next_profile=True) == "minuano"
+    assert profile_theme(profile) == classic
+    assert profile.read_text() == original
+    save_theme(profile, "high-contrast", next_profile=True)
+    assert profile_theme(profile, next_profile=True) == "high-contrast"
+    assert profile_theme(profile) == classic

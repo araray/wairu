@@ -13,7 +13,8 @@ THEME_OPTIONS = (*THEME_NAMES, "auto", "list", "status", "--save")
 THEME_HELP = "Choose the AVUI palette. /theme [list|status|NAME [--save]]"
 
 
-NEXT_VIEWS = ("minuano", "farol", "revoada", "cais")
+NEXT_DEFAULT_THEME = "minuano"
+NEXT_VIEWS = (NEXT_DEFAULT_THEME, "farol", "revoada", "cais")
 NEXT_THEMES = (*NEXT_VIEWS, *THEME_NAMES)
 NEXT_OPTIONS = (*NEXT_VIEWS, *THEME_OPTIONS, "motion on", "motion off")
 NEXT_HELP = "Choose a NEXT view. /theme [list|status|NAME [--save]|motion on|off [--save]]"
@@ -52,13 +53,10 @@ def _interactive(config_path):
 
 def profile_theme(config_path, *, next_profile=False):
     settings = _interactive(config_path)
-    classic = settings.get("theme")
     if next_profile:
         name = settings.get("next_theme")
-        if name in NEXT_THEMES:
-            return name
-        if classic not in THEME_NAMES:
-            return NEXT_VIEWS[0]
+        return name if name in NEXT_THEMES else NEXT_DEFAULT_THEME
+    classic = settings.get("theme")
     return classic if classic in THEME_NAMES else "terminal"
 
 

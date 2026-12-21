@@ -9,13 +9,20 @@ import pytest
 
 def test_default_next_views_and_classic_share_one_profile(tmp_path):
     pytest.importorskip("avui")
+    import wairu
     from benchmarks.replacement import configure
     from tests.unit.test_avui_app import run_terminal_case
 
     env, flags = configure("wairu", tmp_path, "http://127.0.0.1:1")
     env.pop("NO_COLOR", None)
-    env.update(TERM="xterm-256color", COLORTERM="truecolor")
+    env.update(
+        TERM="xterm-256color",
+        COLORTERM="truecolor",
+        PYTHONPATH=str(Path(wairu.__file__).parents[1]),
+    )
     profile = Path(flags[1])
+    with profile.open("a") as file:
+        file.write('[wairu.interactive]\ntheme = "dark"\n')
     launch = [str(Path(sys.executable).with_name("wairu-next")), "--config", str(profile)]
     settings = {"cwd": tmp_path, "visible": True, "line_input": False}
     run_terminal_case(
@@ -36,7 +43,7 @@ def test_default_next_views_and_classic_share_one_profile(tmp_path):
     interactive = tomllib.loads(saved.decode())["wairu"]["interactive"]
     assert interactive["next_theme"] == "cais"
     assert interactive["next_motion"] is False
-    assert "theme" not in interactive
+    assert interactive["theme"] == "dark"
     run_terminal_case(
         launch,
         env,
@@ -60,7 +67,7 @@ def test_default_next_views_and_classic_share_one_profile(tmp_path):
         env,
         [
             ("Enter sends", b"/theme status\r"),
-            ("Theme terminal · profile terminal", b"/quit\r"),
+            ("Theme dark · profile dark", b"/quit\r"),
         ],
         dimensions=(24, 80),
         **settings,
