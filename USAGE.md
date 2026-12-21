@@ -3921,6 +3921,14 @@ saved revision and original approval path. The next ordinary decision
 can spend its remaining positions on inspection or verification.
 `swarm timeline` records the rejection and the editors offered.
 
+Set `reuse_numbered_read_probe_bytes` to a positive byte limit in
+`[wairu.swarm_darwin]` to reuse saved numbered pages in a mixed batch
+of reads. Wairu checks the file revision through the worker's current
+read scope. A call fully covered by saved pages keeps its original
+position in the batch and spends zero native tool positions. New
+reads still use the normal tool dispatcher. `swarm timeline` links
+reused reads to the original receipts.
+
 On a checked Darwin draft retry, `focus_draft_repair_paths = true` uses the
 worker's settled edits to name outstanding `--require-edit-path` files.
 The retry retains the assignment and verifier diagnostics. It uses the

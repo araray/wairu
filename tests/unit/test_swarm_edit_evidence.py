@@ -7,7 +7,14 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS, worker_progress_paths
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
-from wairu.sessions.swarm_read_redirect import NUMBERED_MATCHING, find_read_redirect, redirect_pages
+from wairu.sessions.swarm_read_redirect import (
+    NUMBERED_MATCHING,
+    find_mixed_read_reuse,
+    find_read_redirect,
+    redirect_pages,
+    reused_numbered_pages,
+    reused_pages_current,
+)
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 
 
@@ -191,3 +198,42 @@ def test_redirect_leaves_changed_files_and_mixed_native_groups_for_execution(tmp
     path.write_bytes(b"a=2\n")
     assert find_read_redirect(turn, 1, [read], readers, 64) is None
     assert redirect_pages(turn, 1, refs, 4) == [page]
+
+
+def test_mixed_read_reuse_checks_file_revision_and_never_reuses_partial_rows(tmp_path):
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"one\ntwo\nthree\n")
+    checkout = WorkerCheckout(SimpleNamespace(check_worker_checkout=lambda _: None), {
+        "path": str(tmp_path), "owned_paths": [path.name],
+    })
+    page = {
+        "path": str(path), "revision": byte_revision(path.read_bytes()), "offset": 1, "limit": 3,
+        "total_lines": 3, "lines": ["1|one", "2|two", "3|thr"], "truncated": True,
+        "next_read": {"offset": 3, "column_offset": 3},
+    }
+    first = {"name": "read_file_lines", "id": "first", "arguments": {"path": path.name, "limit": 3}}
+    turn = SimpleNamespace(
+        worker=SimpleNamespace(checkout=checkout), steps={0: {"calls": [first]}},
+        results={(0, "first"): {"executed": True, "result": {"success": True, "file_page": True, "result": page}}},
+        result_sequences={(0, "first"): 4}, call_key=lambda step, call: (step, call),
+    )
+    reader = SimpleNamespace(allowed_dirs=[str(tmp_path)], max_read_size=256)
+    readers = {tool: reader for tool in ("read_file_lines", "read_file_ranges")}
+    repeated = {"name": "read_file_ranges", "id": "cached", "arguments": {"ranges": [
+        {"path": path.name, "offset": 2, "limit": 1},
+        {"path": path.name, "offset": 1, "limit": 1},
+    ]}}
+    remaining = {"name": "read_file_lines", "id": "fresh", "arguments": {"path": path.name, "offset": 3, "limit": 1}}
+    references = find_mixed_read_reuse(turn, 1, [repeated, remaining], readers, 256)
+    assert references == {"cached": [[4, 0], [4, 0]]}
+    pages = reused_numbered_pages(turn, 1, repeated, references["cached"])
+    assert [(page["offset"], page["lines"]) for page in pages] == [(2, ["2|two"]), (1, ["1|one"])]
+    assert all(not page["truncated"] and "next_read" not in page for page in pages)
+    assert reused_pages_current(turn, repeated, pages, reader, 256)
+    assert not reused_pages_current(turn, repeated, pages, reader, 3)
+    reader.max_read_size = 4
+    assert not reused_pages_current(turn, repeated, pages, reader, 256)
+    reader.max_read_size = 256
+    path.write_bytes(b"one\nsix\nthree\n")
+    assert not reused_pages_current(turn, repeated, pages, reader, 256)
+    assert find_mixed_read_reuse(turn, 1, [repeated, remaining], readers, 256) == {}

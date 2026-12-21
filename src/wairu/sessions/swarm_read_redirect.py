@@ -156,6 +156,97 @@ def find_read_redirect(receipts, step, calls, readers, max_bytes):
     return [list(reference) for reference in references]
 
 
+def _covered_page(checkout, request, page):
+    start, limit = request.get("offset", 1), request.get("limit", 500)
+    if (
+        type(start) is not int or start < 1 or type(limit) is not int or limit < 1
+        or request.get("column_offset", 0) or request.get("tail_lines", 0)
+        or page.get("column_offset") or page.get("tail_lines")
+        or _relative_path(checkout, request["path"]) != _relative_path(checkout, page["path"])
+        or request.get("expected_revision") not in ("", None, page["revision"])
+    ):
+        return None
+    first = start - page["offset"]
+    stop = first + min(limit, page["total_lines"] - start + 1)
+    full_rows = len(page["lines"])
+    if page["truncated"]:
+        full_rows = min(full_rows, page["next_read"]["offset"] - page["offset"])
+    if not 0 <= first < stop <= full_rows:
+        return None
+    return {
+        "path": page["path"], "revision": page["revision"], "offset": start, "limit": limit,
+        "total_lines": page["total_lines"], "lines": page["lines"][first:stop], "truncated": False,
+    }
+
+
+def _page_within_limit(call, request, page, read_limit):
+    from wairu.plugins.builtin.files import _RANGE_CHAR_LIMIT
+
+    default_cap = _RANGE_CHAR_LIMIT if call["name"] == "read_file_ranges" else 0
+    requested = request.get("max_chars", default_cap)
+    if type(requested) is not int or requested < 0:
+        return False
+    budget = min(requested, read_limit) if requested else read_limit
+    return sum(map(len, page["lines"])) <= budget
+
+
+def find_mixed_read_reuse(receipts, step, calls, readers, max_bytes):
+    """Pin current numbered evidence for complete calls within a mixed batch."""
+    if len(calls) < 2 or any(call["name"] not in readers for call in calls):
+        return {}
+    saved = sorted(_saved_pages(receipts, step, True).values(), key=lambda item: item[0], reverse=True)
+    checked = {}
+    leases = {}
+    checkout = receipts.worker.checkout
+    for call in calls:
+        reader = readers[call["name"]]
+        requests = _requests(call)
+        references = []
+        for request in requests:
+            for ref, previous in saved:
+                page = _covered_page(checkout, request, previous)
+                if (
+                    page is not None and _page_within_limit(call, request, page, reader.max_read_size)
+                    and _unchanged(checkout, request, page, reader.allowed_dirs, max_bytes, checked)
+                ):
+                    references.append(list(ref))
+                    break
+        if references and len(references) == len(requests):
+            leases[call["id"]] = references
+    return leases if len(leases) < len(calls) else {}
+
+
+def reused_numbered_pages(receipts, step, call, references):
+    """Rebuild the exact slices using only previously settled read receipts."""
+    requests = _requests(call) if call["name"] in READERS else ()
+    if (
+        not isinstance(references, list) or not requests or len(references) != len(requests)
+        or any(not isinstance(ref, list) or len(ref) != 2
+               or any(type(value) is not int or value < 0 for value in ref) for ref in references)
+    ):
+        raise ValueError("Invalid references for a reused Darwin read")
+    saved = dict(_saved_pages(receipts, step, True).values())
+    pages = []
+    for request, ref in zip(requests, references, strict=True):
+        previous = saved.get(tuple(ref))
+        page = _covered_page(receipts.worker.checkout, request, previous) if previous else None
+        if page is None:
+            raise ValueError("Reused Darwin read is not covered by the saved source")
+        pages.append(page)
+    return pages
+
+
+def reused_pages_current(receipts, call, pages, reader, max_bytes):
+    if reader is None:
+        return False
+    checked = {}
+    return all(
+        _page_within_limit(call, request, page, reader.max_read_size)
+        and _unchanged(receipts.worker.checkout, request, page, reader.allowed_dirs, max_bytes, checked)
+        for request, page in zip(_requests(call), pages, strict=True)
+    )
+
+
 def redirect_pages(receipts, step, references, limit):
     """Derive the original bounded excerpts from journal receipts during replay."""
     if (not isinstance(references, list) or not references

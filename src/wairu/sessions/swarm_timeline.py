@@ -515,6 +515,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     draft_source = admitted_draft_check(manifest, worker.member)
     phases = {}
     skipped = {}
+    reused_reads = {}
     reopens_text = manifest.get("worker_compaction", {}).get("policy", {}).get("rolling_reopen_text_reads")
     previous_cut = None
     legacy_roster = False
@@ -545,6 +546,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 phases[row["seq"]] = row["body"]
             if row["kind"] == "tool.result" and (blocker := row["body"].get("darwin_blocked_by")):
                 skipped[row["seq"]] = blocker
+            if row["kind"] == "tool.result" and (reuse := row["body"].get("darwin_reused_read")):
+                reused_reads[row["seq"]] = (reuse, row["body"]["result"]["success"])
             if row["kind"] == "attempt.started":
                 observed[row["seq"]] = _request_admission(starts, worker, row["body"])
                 if row["body"].get("guarded_input"):
@@ -688,6 +691,11 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entry["provider_reply_recovered"] = True
     for sequence, blocker in skipped.items():
         entries[sequence].update(outcome="not_dispatched", darwin_blocked_by=blocker)
+    for sequence, (references, current) in reused_reads.items():
+        entries[sequence].update(
+            outcome="reused" if current else "stale",
+            darwin_reused_read=[{"receipt": receipt, "range": index} for receipt, index in references],
+        )
     verified_worker = None
     if reopens_text:
         targets = [entry for entry in entries.values() if entry["kind"] == "tool.result"
@@ -1334,6 +1342,9 @@ def format_swarm_worker_entry(entry):
             details += ("\n" if details else "") + f"  Tokens ({usage['source']}) · {counts}"
     if entry["kind"] == "tool.result":
         details += ("\n" if details else "") + f"  Worker turn {entry['turn_id']}"
+        if reused := entry.get("darwin_reused_read"):
+            sources = ", ".join(f"#{page['receipt']} range {page['range'] + 1}" for page in reused)
+            details += f"\n  Saved numbered source · {sources}"
     if check := entry.get("base_check"):
         duration = entry.get("base_check_timing", {}).get("duration_ms")
         details += ("\n" if details else "") + f"  Base check {check['check']} · {check['state']}"

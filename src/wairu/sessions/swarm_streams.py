@@ -583,6 +583,7 @@ class RecordedWorkerTurn(CodingReceipts):
                                            "darwin_live_source_revisions",
                                            "darwin_redirect_context", "darwin_edit_correction_source",
                                            "darwin_reserved_edit_tools",
+                                           "darwin_reused_reads",
                                            "darwin_steered_prompt_sha256", "darwin_spend_available")):
                 raise ValueError("Darwin phases require a recorded engine binding")
             if kind == "attempt.started":
@@ -600,8 +601,8 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind in {"approval.requested", "approval.decided", "effect.started", "tool.result"}:
             if self.worker.engine is not None:
                 validate_batch_event(self, kind, body)
-            elif "darwin_blocked_by" in body:
-                raise ValueError("Darwin skips require a recorded native batch")
+            elif {"darwin_blocked_by", "darwin_reused_read"} & body.keys():
+                raise ValueError("Darwin skipped or reused calls require a recorded native batch")
         if kind == "effect.started" and self.file_publication_enabled:
             proof = body.get("proof") or {}
             if ({"path", "before", "after"} <= proof.keys() and proof["before"] != proof["after"]

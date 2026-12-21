@@ -45,9 +45,12 @@ from wairu.sessions.swarm_read_redirect import (
     DIRECTIVE,
     NUMBERED_MATCHING,
     edit_correction_page,
+    find_mixed_read_reuse,
     find_read_redirect,
     read_redirect_rejection,
     redirect_pages,
+    reused_numbered_pages,
+    reused_pages_current,
 )
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_routes import pinned_route
@@ -64,6 +67,7 @@ from wairu.sessions.usage import (
     estimate_route_cost,
     nonnegative_usd,
 )
+from wairu.sessions.worktrees import WorkerCheckoutChanged
 
 _PROTOCOL = "llmcore.hosted-darwin-tools.v2"
 _BATCH_PROTOCOL = "llmcore.hosted-darwin-tools.v3"
@@ -182,6 +186,7 @@ def read_darwin_binding(binding):
         "correct_argument_continuation",
         "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "focus_draft_repair_paths",
+        "reuse_numbered_read_probe_bytes",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
@@ -253,6 +258,10 @@ def read_darwin_binding(binding):
             or ("matching" in redirect and redirect["matching"] != NUMBERED_MATCHING)
         ))
         or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
+        or ("reuse_numbered_read_probe_bytes" in binding and (
+            type(binding["reuse_numbered_read_probe_bytes"]) is not int
+            or binding["reuse_numbered_read_probe_bytes"] < 1 or descriptor["native_calls_per_reply"] < 2
+        ))
         or ("phase_steering" in binding and binding["phase_steering"] is not True)
         or ("show_spend_availability" in binding and binding["show_spend_availability"] is not True)
         or ("follow_history" in binding and (
@@ -561,8 +570,14 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         raise ValueError("Set wairu.swarm_darwin.repeated_read_excerpt_chars to a nonnegative integer")
     probe_bytes = config.get("redirect_read_probe_bytes", 0)
     excerpt_chars = config.get("redirect_read_excerpt_chars", 0)
-    if any(type(value) is not int or value < 0 for value in (probe_bytes, excerpt_chars)):
-        raise ValueError("Set the Darwin read redirect budgets to nonnegative integers")
+    reuse_probe_bytes = config.get("reuse_numbered_read_probe_bytes", 0)
+    if any(type(value) is not int or value < 0 for value in (probe_bytes, excerpt_chars, reuse_probe_bytes)):
+        raise ValueError("Set the Darwin read reuse and redirect budgets to nonnegative integers")
+    if reuse_probe_bytes:
+        from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedReplay
+
+        if "reused_call_ids" not in HostedPhaseReceipt.model_fields or not hasattr(HostedReplay, "reuse_effect"):
+            raise ValueError("The installed llmcore cannot reuse numbered reads in a native batch")
     try:
         descriptor = describe("darwin", replayable=True, **policy)
     except TypeError as exc:
@@ -656,6 +671,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"show_spend_availability": True} if guarded and show_spend else {}),
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
         **({"focus_draft_repair_paths": True} if focus_draft_paths and draft_repair_turns else {}),
+        **({"reuse_numbered_read_probe_bytes": reuse_probe_bytes} if reuse_probe_bytes and batch_limit > 1 else {}),
         **({"complete_verified_draft": True} if complete_verified else {}),
         **({"finish_after_verified_draft": True} if finish_verified else {}),
         **reserve,
@@ -782,7 +798,10 @@ def valid_darwin_limit_reason(reason):
 
 
 def _remaining_tool_positions(receipts, binding, *, before=None):
-    consumed = sum(len(row["calls"]) for step, row in receipts.steps.items() if before is None or step < before)
+    consumed = sum(
+        len(row["calls"]) - len(row.get("darwin_reply", {}).get("reused_call_ids", ()))
+        for step, row in receipts.steps.items() if before is None or step < before
+    )
     return binding["max_tool_attempts"] - consumed
 
 
@@ -1168,10 +1187,30 @@ def skipped_batch_result(call, blocker):
     }
 
 
+def _read_reuse(receipts, step, call):
+    decision = receipts.steps[step]
+    for native, proposal in zip(decision["darwin_reply"]["tool_calls"], decision["calls"], strict=True):
+        if proposal["id"] == call["id"]:
+            return decision.get("darwin_reused_reads", {}).get(native["id"])
+    return None
+
+
+def reused_read_result(call, pages, references, *, current):
+    result = {"tool_name": call["name"], "call_id": call["id"], "success": current}
+    if not current:
+        result["error"] = "The saved numbered page no longer matches the current file or read scope."
+        result["result"] = None
+    elif call["name"] == "read_file_lines":
+        result["result"] = pages[0]
+    else:
+        result["result"] = {"results": pages}
+    return {"darwin_reused_read": references, "executed": False, "pending": None, "result": result}
+
+
 def validate_batch_event(receipts, kind, body):
     step = body.get("step")
     calls = receipts.steps.get(step, {}).get("calls", ())
-    if len(calls) <= 1 and "darwin_blocked_by" not in body:
+    if len(calls) <= 1 and not ({"darwin_blocked_by", "darwin_reused_read"} & body.keys()):
         return
     call_id = body["result"]["call_id"] if kind == "tool.result" else body["call_id"]
     call = next((item for item in calls if item["id"] == call_id), None)
@@ -1179,6 +1218,18 @@ def validate_batch_event(receipts, kind, body):
         raise ValueError("The Darwin batch event lacks an admitted call")
     blocker = _batch_blocker(receipts, step, call_id)
     if blocker is None and "darwin_blocked_by" not in body:
+        references = _read_reuse(receipts, step, call)
+        if references is not None:
+            key = receipts.call_key(step, call_id)
+            if kind != "tool.result" or key in receipts.results or key in receipts.effects:
+                raise ValueError("A reused numbered read cannot dispatch a native effect")
+            pages = reused_numbered_pages(receipts, step, call, references)
+            if type(current := body["result"].get("success")) is not bool or body != {
+                "step": step, **reused_read_result(call, pages, references, current=current),
+            }:
+                raise ValueError("The reused Darwin read differs from the admitted saved pages")
+        elif "darwin_reused_read" in body:
+            raise ValueError("A reused numbered read requires an admitted saved page")
         return
     if kind != "tool.result" or blocker is None or body != {"step": step, **skipped_batch_result(call, blocker)}:
         raise ValueError("A blocked Darwin batch position cannot authorize or execute an effect")
@@ -1354,7 +1405,7 @@ def project_phase(receipts, kind, body, sequence=None):
         ):
             raise ValueError("Invalid recorded Darwin steering input")
         if (
-            "darwin_read_group" in body or receipts.inflight is not None or not all(
+            {"darwin_read_group", "darwin_reused_reads"} & body.keys() or receipts.inflight is not None or not all(
                 receipts.call_key(step - 1, proposal["id"]) in receipts.results
                 for proposal in receipts.steps.get(step - 1, {}).get("calls", ())
             )
@@ -1460,6 +1511,22 @@ def project_phase(receipts, kind, body, sequence=None):
         return
     phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
     proposals = phase_calls(receipts, step, phase.tool_calls)
+    reused_ids = getattr(phase, "reused_call_ids", ())
+    reuse = body.get("darwin_reused_reads")
+    if bool(reused_ids) != ("darwin_reused_reads" in body) or (
+        reused_ids and (
+            not binding.get("reuse_numbered_read_probe_bytes") or not isinstance(reuse, dict)
+            or set(reuse) != set(reused_ids) or len(reused_ids) >= len(proposals)
+            or any(call["name"] not in {"read_file_lines", "read_file_ranges"} for call in proposals)
+        )
+    ):
+        raise ValueError("A mixed Darwin read must identify each reused native position and its saved pages")
+    fresh = []
+    for native, call in zip(phase.tool_calls, proposals, strict=True):
+        if native.id in reused_ids:
+            reused_numbered_pages(receipts, step, call, reuse[native.id])
+        else:
+            fresh.append(call)
     rejection = getattr(phase, "proposal_rejection", None)
     allowed_tools = getattr(rejection, "allowed_tools", ())
     unreserved = _unreserved_tool_positions(receipts, binding)
@@ -1511,7 +1578,7 @@ def project_phase(receipts, kind, body, sequence=None):
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
         or len(proposals) > binding["descriptor"]["native_calls_per_reply"]
-        or _exceeds_unreserved(proposals, unreserved)
+        or _exceeds_unreserved(fresh, unreserved)
         or ("darwin_reserved_edit_tools" in prior
             and any(call["name"] not in prior["darwin_reserved_edit_tools"] for call in proposals))
         or len({call.id for call in phase.tool_calls}) != len(proposals)
@@ -1519,8 +1586,7 @@ def project_phase(receipts, kind, body, sequence=None):
             or any(call["name"] not in _TOOLS and not (
                 call["name"] == READ_WORKER_HISTORY and binding.get("recall_source_reads")
             ) for call in proposals)))
-        or (proposals and sum(len(row["calls"]) for row in receipts.steps.values()) + len(proposals)
-            > binding["max_tool_attempts"])
+        or (fresh and len(fresh) > _remaining_tool_positions(receipts, binding))
         or not isinstance(usage := body.get("worker_usage"), dict) or set(usage) != set(receipts._USAGE_FIELDS)
         or any(value is not None and type(value) not in (str, int) for value in usage.values())
         or (usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0) != (phase.prompt_tokens, phase.completion_tokens)
@@ -1689,7 +1755,7 @@ def _proposal_rejection(status, issue, fallback, *, catalog=None, calls=()):
     return HostedProposalRejection(status=status, detail=fallback), None
 
 
-async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers, saved_reply):
+async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers, reuse_readers, saved_reply):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
@@ -1900,8 +1966,14 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             raise AdviceModelRefused("unadmitted_tool_call")
         fields["darwin_read_group"] = calls
         calls = [combined]
+    reuse = {}
+    if reuse_readers and len(calls) <= descriptor["native_calls_per_reply"]:
+        reuse = await asyncio.to_thread(
+            find_mixed_read_reuse, receipts, attempt["step"], calls, reuse_readers,
+            receipts.worker.engine["reuse_numbered_read_probe_bytes"],
+        )
     unreserved = _unreserved_tool_positions(receipts, receipts.worker.engine)
-    if _exceeds_unreserved(calls, unreserved):
+    if _exceeds_unreserved([call for call in calls if call["id"] not in reuse], unreserved):
         allowed_tools = (
             tuple(tool.name for tool in request.tools if tool.name in _WRITE_TOOLS)
             if _narrow_inspection_correction(receipts, receipts.worker.engine, unreserved, attempt) else ()
@@ -1918,12 +1990,16 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
         issue = None
         fields.pop("darwin_read_group", None)
         calls = []
+        reuse = {}
     if issue is not None:
         fields["darwin_proposal_issue"] = issue
+    if reuse:
+        fields["darwin_reused_reads"] = reuse
     return HostedToolModelReply(
         reply.assistant.content if rejection is None else "", prompt_count or 0, completion_count or 0,
         tuple(ToolCall.model_validate(call) for call in calls),
         **({"proposal_rejection": rejection} if rejection is not None else {}),
+        **({"reused_call_ids": tuple(reuse)} if reuse else {}),
     ), fields, reply
 
 
@@ -2050,12 +2126,23 @@ async def run_darwin_worker(dispatcher, receipts):
         )
         live_sources = WorktreeHistorySources(receipts, limits, live_readers)
     redirect_readers = {}
-    if binding.get("read_redirect") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
-        redirect_readers = {
-            td.name: td.handler.__self__.allowed_dirs for td, source in entries
+    reuse_readers = {}
+    if (binding.get("read_redirect") or binding.get("reuse_numbered_read_probe_bytes")) and not (
+        hooks and (hooks.has_pre_tool or hooks.has_post_tool)
+    ):
+        readers = {
+            td.name: td.handler.__self__ for td, source in entries
             if source is None and td.name in names and not td.requires_approval and td.execution_target != "remote"
             and (_is_builtin_file_reader(td) or _is_builtin_range_reader(td))
         }
+        if binding.get("read_redirect"):
+            redirect_readers = {name: reader.allowed_dirs for name, reader in readers.items()}
+        if binding.get("reuse_numbered_read_probe_bytes"):
+            reuse_readers = {
+                name: reader for name, reader in readers.items()
+                if (dispatcher._focused_edit_reader if name == "read_file_lines" else
+                    dispatcher._focused_patch_range_reader)(entries, receipts)
+            }
     prior = tuple(
         HostedPhaseReceipt.model_validate_json(json.dumps(row["darwin_reply"], allow_nan=False))
         for row in receipts.steps.values()
@@ -2267,7 +2354,7 @@ async def run_darwin_worker(dispatcher, receipts):
             attempt = receipts.provider_attempt
         try:
             reply, phase_usage, completed_phase = await _complete_phase(
-                dispatcher, receipts, request, attempt, phase_input, redirect_readers, saved_reply,
+                dispatcher, receipts, request, attempt, phase_input, redirect_readers, reuse_readers, saved_reply,
             )
         except UnsettledTurn as exc:
             if exc.state == WORKER_BUDGET_WAIT:
@@ -2343,7 +2430,9 @@ async def run_darwin_worker(dispatcher, receipts):
             text=phase.text, calls=phase_calls(receipts, step, phase.tool_calls),
             before_insert=confirm_phase if start.get("guarded_input") or worker.guarded or start.get("observe_results") else None,
             **({"darwin_repair_of": start["darwin_repair_of"]} if "darwin_repair_of" in start else {}),
-            **({"darwin_provider_recovered": True} if recovered_phase else {}), **phase_usage,
+            **({"darwin_provider_recovered": True} if recovered_phase else {}),
+            **{key: value for key, value in phase_usage.items()
+               if key != "darwin_reused_reads" or getattr(phase, "reused_call_ids", ())},
         )
         dispatcher._record_usage(
             ChatUsage(**phase_usage["worker_usage"]), sample=phase_usage["model_usage"],
@@ -2448,6 +2537,29 @@ async def run_darwin_worker(dispatcher, receipts):
             validate_batch_event(receipts, "tool.result", {"step": step, **result})
             await receipts.add_call("tool.result", step, proposal["id"], **result)
 
+    async def reuse_effect(request):
+        nonlocal local_failure
+        step, call = matches_request(request)
+        key = receipts.call_key(step, call["id"])
+        references = _read_reuse(receipts, step, call)
+        if references is None or _batch_blocker(receipts, step, call["id"]) is not None:
+            raise HostedToolDeferred("effect_unconfirmed")
+        try:
+            await asyncio.to_thread(worker.check_worktree_input)
+        except WorkerCheckoutChanged as exc:
+            local_failure = UnsettledTurn("worker_source_changed", str(exc))
+            raise HostedToolDeferred("effect_unconfirmed") from None
+        saved = receipts.results.get(key)
+        if saved is None:
+            pages = reused_numbered_pages(receipts, step, call, references)
+            current = await asyncio.to_thread(
+                reused_pages_current, receipts, call, pages, reuse_readers.get(call["name"]),
+                binding["reuse_numbered_read_probe_bytes"],
+            )
+            saved = reused_read_result(call, pages, references, current=current)
+            await receipts.add_call("tool.result", step, call["id"], **saved)
+        return feedback(step, call, saved["result"], batch=True)
+
     async def finish_batch(requests, outcomes):
         step, _ = matches_request(requests[0])
         proposals = receipts.steps[step]["calls"]
@@ -2460,7 +2572,10 @@ async def run_darwin_worker(dispatcher, receipts):
 
     replay = HostedReplay(save, prior, effect)
     if descriptor["native_calls_per_reply"] > 1:
-        replay = HostedReplay(save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None)
+        replay = HostedReplay(
+            save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None,
+            **({"reuse_effect": reuse_effect} if binding.get("reuse_numbered_read_probe_bytes") else {}),
+        )
 
     question, context = receipts.opened["prompt"], receipts.opened["system_prompt"]
     if argument_editor:

@@ -13,7 +13,7 @@ from wairu.sessions.tool_outcomes import (
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TOOLS = frozenset(PUBLIC_TOOLS) | {INDEX_READER, "other"}
-_STATES = ("succeeded", "failed", "denied", "skipped", "detached", "outcome unconfirmed")
+_STATES = ("succeeded", "reused", "failed", "stale", "denied", "skipped", "detached", "outcome unconfirmed")
 _PROPOSAL_TOOLS = _TOOLS | {"unspecified"}
 _LITE_REJECTIONS = frozenset({"malformed", "rejected", HOST_TOOL_REJECTION})
 _DARWIN_REJECTIONS = {
@@ -127,6 +127,8 @@ def swarm_tool_activity_in(db, batch, starts, turns, *, member=None, generation=
             if not isinstance(tool, str) or not isinstance(call, str):
                 raise ValueError("Worker tool result has no recorded tool or call identity")
             outcome = recorded_tool_result_state(tool, result, executed=executed, denied=(*scope, call) in denied)
+            if "darwin_reused_read" in body:
+                outcome = "reused" if result["success"] else "stale"
             totals[outcome] += 1
             tools[tool if tool in _TOOLS else "other"][outcome] += 1
     report = {

@@ -3251,6 +3251,115 @@ def test_unchanged_numbered_group_reuses_saved_pages_before_a_new_native_read(tm
         ]
 
 
+@pytest.mark.parametrize("boundary", ["settled-reuse", "stale-before-reuse"])
+def test_darwin_mixed_numbered_reads_reuse_covered_page_and_keep_fresh_position(tmp_path, boundary):
+    from llmcore.agents.cognitive.hosted_replay import HostedReplay
+
+    if not hasattr(HostedReplay, "reuse_effect"):
+        pytest.skip("requires hosted native result reuse")
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    original = b"one\nstate=pending\nthree\n"
+    (origin / "state.txt").write_bytes(original)
+    (origin / "reference.txt").write_text("fresh reference\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    stale = boundary == "stale-before-reuse"
+    launcher = """
+import os
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original_add = RecordedWorkerTurn.add
+async def add(self, kind, key, **body):
+    await original_add(self, kind, key, **body)
+    if STALE and kind == "attempt.settled" and body.get("darwin_reused_reads"):
+        path = Path(os.environ["TEST_STALE_SOURCE"])
+        path.write_bytes(path.read_bytes().replace(b"pending", b"changed"))
+    if not STALE and kind == "tool.result" and body.get("darwin_reused_read"):
+        os._exit(73)
+RecordedWorkerTurn.add = add
+main()
+"""
+    launcher = f"STALE = {stale!r}\n" + launcher
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            if phase == 1:
+                return "initial", "read_file_lines", {"path": "state.txt", "limit": 3}
+            if phase == 2:
+                assert "Tool positions available for inspections before the required edit: 1" in text
+                return [
+                    ("reuse", "read_file_lines", {"path": "state.txt", "offset": 2, "limit": 1}),
+                    ("fresh", "read_file_lines", {"path": "reference.txt", "limit": 1}),
+                ]
+            if stale:
+                pytest.fail("The changed checkout must stop the batch before another model request")
+            if phase == 3:
+                assert "state=pending" in text and "fresh reference" in text
+                return "edit", "patch_file", {
+                    "path": "state.txt", "old_string": "state=pending", "new_string": "state=done",
+                    "expected_revision": byte_revision(original),
+                }
+            assert phase == 4
+            return "Final Answer: The assigned file changed. GOAL_COMPLETE"
+
+    writer = Writer()
+    entry = Path(sys.executable).with_name("wairu")
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["TEST_STALE_SOURCE"] = str(checkout / "state.txt")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile = Path(flags[1])
+        with profile.open("a") as stream:
+            stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+            stream.write('\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
+                         'max_tool_attempts=3\nreserve_edit_tool_positions=1\nreuse_numbered_read_probe_bytes=4096\n')
+
+        def command(*args, wrapped=False, expected=0):
+            prefix = (sys.executable, "-B", "-c", launcher) if wrapped else (entry,)
+            code, expired, stdout, stderr = fixture.invoke(prefix[0], [*prefix[1:], *flags[:2], *args], env, origin, 90)
+            assert not writer.failures, writer.failures
+            assert not expired and code == expected, (stdout + stderr).decode(errors="replace")
+            return None if expected == 73 else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "state.txt")["assignment"]
+        report = command("swarm", "run", "--task", "Read the source and reference and mark the state done",
+                         "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}", "--member-engine", "1=darwin",
+                         "--require-edit-path", "1=state.txt", wrapped=True, expected=0 if stale else 73)
+        if not stale:
+            assert len(writer.requests) == 2
+            [batch] = command("swarm", "list")
+            profile.write_text(profile.read_text().replace("reuse_numbered_read_probe_bytes=4096", "reuse_numbered_read_probe_bytes=0"))
+            report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        [member] = report["members"]
+        assert member["state"] == ("failed" if stale else "completed") and len(writer.requests) == (2 if stale else 4)
+        timeline = command("swarm", "timeline", report["batch_id"], "--member", "1")
+        events = [event for event in timeline["worker_events"] if event["kind"] == "tool.result"]
+        if stale:
+            assert member["result"]["recovery_state"] == "worker_source_changed"
+        assert [(event["tool"], event["outcome"]) for event in events] == (
+            [("read_file_lines", "succeeded")]
+            if stale else [("read_file_lines", "succeeded"), ("read_file_lines", "reused"),
+                           ("read_file_lines", "succeeded"), ("patch_file", "succeeded")]
+        )
+        if not stale:
+            assert events[1]["darwin_reused_read"] == [{"receipt": events[0]["sequence"], "range": 0}]
+            usage = command("swarm", "usage", report["batch_id"], "--member", "1")
+            assert usage["tool_results"]["outcomes"] == {"succeeded": 3, "reused": 1}
+        assert (origin / "state.txt").read_bytes() == original
+        assert (checkout / "state.txt").read_bytes() == original.replace(b"pending", b"changed" if stale else b"done")
+
+
 @pytest.mark.parametrize("boundary", [
     "after-first", "after-first-drift", "second-post-image", "all-results", "all-results-drift",
     "failed-read", "invalid-args", "reverted", "repair-cut", "repair-unknown",
