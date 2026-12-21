@@ -33,6 +33,19 @@ you want to select. The builder resolves every ref before dependency
 resolution and records the exact commits in the bundle. The separate
 `github-requirements` command uses the published dependency pins.
 
+### Include the AVUI terminal in an editable install
+
+The full bundle includes the terminal. For an editable Wairu checkout with a pinned AVUI dependency, generate the requirements in the active environment and install them together with Wairu.
+
+```sh
+python deploy/preview.py github-requirements --avui > next-requirements.txt
+python -m pip install -r next-requirements.txt -e .
+python -m wairu.preview_check --editable --avui
+wairu-next
+```
+
+Combine `--avui` with `--index-evidence` on both the requirements and check commands when using Semantiscan. The AVUI requirement names the exact commit and the Python subdirectory. Check `avui_workflow` and `avui_next_views` in the report. The second check compiles the registered themes and arranges a picker with Farol selected, ensuring the first row is visible. For a separate editable AVUI checkout, use [the branch installer](../docs/guides/getting-started.md#install-the-four-next-views).
+
 ### Rebuild selected source wheels offline
 
 Use `rebuild` to test a committed Wairu or library change against the same

@@ -948,6 +948,7 @@ def main() -> int:
     github.add_argument(
         "--index-evidence", action="store_true", help="Include the qualified Semantiscan source revision",
     )
+    github.add_argument("--avui", action="store_true", help="Include the pinned NEXT terminal from AVUI's Python project")
     verifier = commands.add_parser("verify", help="Verify wheel hashes and the exact lock")
     verifier.add_argument("bundle", type=Path)
     installed_verifier = commands.add_parser(
@@ -972,11 +973,14 @@ def main() -> int:
         names = ("confy", "grimoire", "llmcore")
         if args.index_evidence:
             names += ("semantiscan",)
+        if args.avui:
+            names += ("avui",)
         for name in names:
             source = SOURCES[name]
             distribution = source.distribution or name
             requirement = f"{distribution}[{extras}]" if name == "llmcore" else distribution
-            print(f"{requirement} @ git+https://github.com/araray/{name}.git@{source.ref}")
+            subdir = f"#subdirectory={source.subdir}" if source.subdir else ""
+            print(f"{requirement} @ git+https://github.com/araray/{name}.git@{source.ref}{subdir}")
         return 0
 
     bundle = args.bundle.resolve()

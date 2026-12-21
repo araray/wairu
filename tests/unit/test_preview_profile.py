@@ -77,6 +77,17 @@ def test_editable_github_requirements_use_the_preview_pins(monkeypatch, capsys, 
     assert capsys.readouterr().out.splitlines() == expected
 
 
+def test_editable_terminal_requirement_uses_the_python_subproject(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["preview.py", "github-requirements", "--avui", "--index-evidence"])
+    assert preview.main() == 0
+    requirements = capsys.readouterr().out.splitlines()
+    assert len(requirements) == 5
+    assert requirements[-2].startswith("semantiscan @ ")
+    assert requirements[-1] == (
+        f"avui @ git+https://github.com/araray/avui.git@{preview.SOURCES['avui'].ref}#subdirectory=python"
+    )
+
+
 def test_preview_build_resolves_selected_sources_before_installing_dependencies(tmp_path, monkeypatch, capsys):
     recorded = {}
     defaults = preview.SOURCES.copy()
