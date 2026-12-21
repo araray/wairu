@@ -8405,6 +8405,14 @@ class ToolDispatcher:
                 or "read_file_lines" not in (advertised or ()) or not self._focused_edit_reader(entries, receipts)):
             return None
         path = target.relative_to(checkout.root).as_posix()
+        evidence = receipts.worker.engine.get("edit_correction_evidence", {})
+        anchor_source = {}
+        if evidence.get("anchor_windows") and locations and len(receipts.steps[step]["calls"]) == 1:
+            from wairu.sessions.swarm_read_redirect import EDIT_ANCHOR_SOURCE
+
+            anchor_source[EDIT_ANCHOR_SOURCE] = {
+                "path": path, "revision": revision, "lines": sorted({item.line for item in locations}),
+            }
         attempt = receipts.provider_attempt or {}
         if (receipts.worker.engine.get("anchor_repair_retries") and attempt.get("step") == step
                 and attempt.get("darwin_reserved_edit_tools")):
@@ -8420,7 +8428,7 @@ class ToolDispatcher:
                 message += "\nCandidate anchor locations at the rejected revision:\n" + json.dumps(
                     coordinates, separators=(",", ":"),
                 )
-            return tool_failure(EDIT_ANCHOR_MISMATCH, message)
+            return {**tool_failure(EDIT_ANCHOR_MISMATCH, message), **anchor_source}
         message = (
             f"{error}\nThis call applied no edits. Refresh only {json.dumps(path)} at the intended replacement. "
             "Reuse any saved numbered window that covers it at the same revision. Otherwise use a small "
@@ -8429,7 +8437,7 @@ class ToolDispatcher:
         )
         if reads := edit_rejection_reads(path, revision, locations):
             message += "\nCandidate reads at the rejected revision:\n" + json.dumps(reads, separators=(",", ":"))
-        return tool_failure(EDIT_ANCHOR_MISMATCH, message)
+        return {**tool_failure(EDIT_ANCHOR_MISMATCH, message), **anchor_source}
 
     def _verify_worktree_remainder(self, turn, step, calls, saved, prefix, entries, advertised):
         from wairu.sessions.swarm_worktrees import WORKTREE_EDITS

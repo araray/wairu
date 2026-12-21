@@ -71,7 +71,8 @@ from wairu.sessions.swarm_peer_wakes import (
 )
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
-from wairu.sessions.swarm_darwin import member_engine, unapplied_anchor_rejection, validate_member_engines
+from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
+from wairu.sessions.swarm_read_redirect import unapplied_anchor_rejection
 from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_search_archive import READ_WORKER_SEARCH

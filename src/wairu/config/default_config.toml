@@ -861,6 +861,7 @@ complete_verified_draft = false  # Let a passing named check complete a required
 finish_after_verified_draft = false  # Finish after all named edits and their check pass, before another model request.
 edit_correction_excerpt_chars = 0  # Total source characters to include with an edit-only decision. Zero disables.
 edit_correction_max_paths = 4  # Share the excerpt allowance across these many files. Zero keeps single-page selection.
+edit_correction_anchor_windows = 3  # Cap windows near rejected anchors within one file's share. Zero uses ordinary saved windows.
 edit_correction_keep_unapplied = true  # Retain bounded edit evidence across broker rejections that had no effect.
 edit_correction_probe_bytes = 262144  # Max on-disk file size for checking the window's revision.
 max_iterations = 6

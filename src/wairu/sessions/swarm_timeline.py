@@ -1311,7 +1311,7 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Redirected unchanged read group · {len(redirected)} retained pages"
     if source := entry.get("darwin_edit_correction_source"):
         if windows := source.get("windows"):
-            note = f"{len(windows)} saved reads · {sum(window['rows'] for window in windows)} numbered rows"
+            note = f"{len(windows)} saved windows · {sum(window['rows'] for window in windows)} numbered rows"
         else:
             note = f"read #{source['receipt']} · {source['rows']} numbered rows"
         details += ("\n" if details else "") + f"  Edit source · {note}"

@@ -14,6 +14,7 @@ from wairu.sessions.swarm_required_paths import (
 )
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_read_redirect import (
+    EDIT_ANCHOR_SOURCE,
     NUMBERED_MATCHING,
     edit_correction_windows,
     find_mixed_read_reuse,
@@ -22,6 +23,7 @@ from wairu.sessions.swarm_read_redirect import (
     reused_numbered_pages,
     reused_pages_current,
     restore_edit_correction_windows,
+    valid_edit_anchor_source,
 )
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 
@@ -94,6 +96,60 @@ def test_edit_correction_windows_reuse_complete_rows_for_pending_files(tmp_path)
     assert edit_correction_windows(turn, 2, policy, readers, scoped=True) == packet
     turn.requests[key] = {"review": True}
     assert edit_correction_windows(turn, 2, policy, readers, scoped=True) is None
+
+
+def test_edit_correction_preserves_disjoint_anchor_windows_and_the_sibling_share(tmp_path):
+    sources = {"target.txt": "".join(f"row-{line:02d}: original text\n" for line in range(1, 31)),
+               "sibling.txt": "state=pending\n"}
+    checkout = WorkerCheckout(SimpleNamespace(check_worker_checkout=lambda _: None), {
+        "path": str(tmp_path), "owned_paths": list(sources),
+    }, required_edit_paths=tuple(sources))
+    policy = {"max_paths": 2, "anchor_windows": 2, "excerpt_chars": 160, "probe_bytes": 4096}
+    turn = SimpleNamespace(worker=SimpleNamespace(checkout=checkout, engine={"edit_correction_evidence": policy}),
+                           steps={0: {"calls": []}}, results={}, result_sequences={}, approvals={}, effects={},
+                           requests={}, call_key=lambda step, call: (step, call))
+    for sequence, (name, text) in enumerate(sources.items(), 3):
+        (tmp_path / name).write_text(text)
+        lines = [f"{line}|{value}" for line, value in enumerate(text.splitlines(), 1)]
+        turn.steps[0]["calls"].append({"id": name, "name": "read_file_lines", "arguments": {"path": name}})
+        turn.results[0, name] = {"executed": True, "result": {"success": True, "file_page": True, "result": {
+            "path": str(tmp_path / name), "revision": byte_revision(text.encode()), "lines": lines,
+            "offset": 1, "limit": 30, "total_lines": len(lines), "truncated": False,
+        }}}
+        turn.result_sequences[0, name] = sequence
+    revision = byte_revision(sources["target.txt"].encode())
+    turn.steps[1] = {"calls": [{"id": "rejected", "name": "patch_file", "arguments": {"path": "target.txt",
+                                                                                  "expected_revision": revision}}]}
+    saved = {"executed": False, "pending": None, "result": {
+        "tool_name": "patch_file", "call_id": "rejected", "success": False, "error_code": "edit_anchor_mismatch",
+        EDIT_ANCHOR_SOURCE: {"path": "target.txt", "revision": revision, "lines": [12, 27]},
+    }}
+    turn.results[1, "rejected"] = saved
+    turn.steps[2] = {"calls": [], "darwin_input": {"operation": "cognitive.reflect"}}
+    turn.steps[3] = {"calls": [], "darwin_input": {"operation": "cognitive.plan"}}
+    readers = {"read_file_lines": [str(tmp_path)]}
+    assert valid_edit_anchor_source(turn, 1, saved)
+    packet = edit_correction_windows(turn, 4, policy, readers, scoped=True)
+    assert [window["path"] for window in packet] == ["target.txt", "target.txt", "sibling.txt"]
+    assert any(row.startswith("12|") for row in packet[0]["lines"])
+    assert any(row.startswith("27|") for row in packet[1]["lines"])
+    assert sum(len("\n".join(window["lines"])) for window in packet) <= policy["excerpt_chars"]
+    assert [window["path"] for window in edit_correction_windows(turn, 4, {**policy, "max_paths": 1}, readers, scoped=True)] == [
+        "target.txt", "target.txt",
+    ]
+    record = {"windows": [{"receipt": source["receipt"], "range": source["range"],
+                           "first_line": source["first_line"], "rows": len(source["lines"])} for source in packet]}
+    assert restore_edit_correction_windows(turn, 4, policy, record, scoped=True, readers=readers) == packet
+    overlapping = {"windows": [record["windows"][0], record["windows"][0], record["windows"][2]]}
+    with pytest.raises(ValueError, match="overlaps or omits"):
+        restore_edit_correction_windows(turn, 4, policy, overlapping, scoped=True)
+
+    (tmp_path / "target.txt").write_text("changed\n")
+    assert edit_correction_windows(turn, 4, policy, readers, scoped=True) == [packet[2]]
+    with pytest.raises(ValueError, match="source changed or lost reader access"):
+        restore_edit_correction_windows(turn, 4, policy, record, scoped=True, readers=readers)
+    saved["result"][EDIT_ANCHOR_SOURCE]["path"] = "sibling.txt"
+    assert not valid_edit_anchor_source(turn, 1, saved)
 
 
 def test_named_darwin_edit_reserve_follows_net_approved_images(tmp_path):

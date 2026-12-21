@@ -7,7 +7,8 @@ import os
 import stat
 
 from wairu.plugins.line_reader import complete_numbered_rows
-from wairu.plugins.patch_files import PATCH_FILES
+from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES
+from wairu.plugins.text_edits import canonical_file_revision
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_edit_evidence import _affected_images
@@ -23,6 +24,7 @@ DIRECTIVE = (
 )
 READERS = frozenset({"read_file_lines", "read_file_ranges"})
 NUMBERED_MATCHING = "numbered_v1"
+EDIT_ANCHOR_SOURCE = "darwin_anchor_source"
 _PAGE_DEFAULTS = {"offset": 1, "limit": 500, "column_offset": 0, "max_chars": 0, "tail_lines": 0}
 _OTHER_ARGUMENTS = frozenset({"path", "expected_revision", "anchor", "symbol", "before", "after"})
 
@@ -64,6 +66,52 @@ def _request_key(checkout, arguments, equivalent):
     if not path or any(type(value) is not int or value < 0 for value in coordinates.values()):
         return None
     return contract_digest({"path": path, **coordinates})
+
+
+def unapplied_anchor_rejection(receipts, step, call, *, saved=None):
+    if call["name"] not in WORKTREE_EDITS and call["name"] != PATCH_FILES:
+        return False
+    key = receipts.call_key(step, call["id"])
+    if saved is None:
+        saved = receipts.results.get(key, {})
+    result = saved.get("result", {})
+    return (
+        saved.get("executed") is False and saved.get("pending") is None
+        and result.get("tool_name") == call["name"] and result.get("success") is False
+        and result.get("error_code") == EDIT_ANCHOR_MISMATCH
+        and key not in receipts.approvals and key not in receipts.requests and key not in receipts.effects
+    )
+
+
+def valid_edit_anchor_source(receipts, step, saved):
+    policy = (receipts.worker.engine or {}).get("edit_correction_evidence", {})
+    calls = receipts.steps.get(step, {}).get("calls", ())
+    if not policy.get("anchor_windows") or len(calls) != 1:
+        return False
+    [call] = calls
+    result = saved["result"]
+    if result.get("call_id") != call["id"] or not unapplied_anchor_rejection(receipts, step, call, saved=saved):
+        return False
+    source = result[EDIT_ANCHOR_SOURCE]
+    if not isinstance(source, dict) or source.keys() != {"path", "revision", "lines"}:
+        return False
+    checkout = receipts.worker.checkout
+    path = source["path"]
+    revision = source["revision"]
+    lines = source["lines"]
+    if (not checkout or not path or _relative_path(checkout, path) != path or not checkout.owns(checkout.root / path)
+            or not isinstance(revision, str) or not _REVISION.fullmatch(revision)
+            or not isinstance(lines, list) or not 1 <= len(lines) <= MAX_FILES
+            or any(type(line) is not int or line < 1 for line in lines) or lines != sorted(set(lines))):
+        return False
+    arguments = call["arguments"]
+    files = arguments.get("files") if call["name"] == PATCH_FILES else [arguments]
+    return isinstance(files, list) and any(
+        _relative_path(checkout, file.get("path")) == path
+        and ((expected := file.get("expected_revision")) in (None, "")
+             or (isinstance(expected, str) and canonical_file_revision(expected) == revision))
+        for file in files if isinstance(file, dict)
+    )
 
 
 def _settled_edit_targets(receipts, ordinal, call, *, keep_unapplied=False):
@@ -385,21 +433,99 @@ def _current_edit_window(receipts, candidate, policy, readers, checked):
     )
 
 
+def _edit_anchor_source(receipts, step, policy):
+    if not policy.get("anchor_windows"):
+        return None
+    for prior in range(step - 1, -1, -1):
+        phase = receipts.steps.get(prior, {})
+        calls = phase.get("calls", ())
+        if calls:
+            if len(calls) != 1:
+                break
+            saved = receipts.results.get(receipts.call_key(prior, calls[0]["id"]), {})
+            if EDIT_ANCHOR_SOURCE in saved.get("result", {}) and valid_edit_anchor_source(receipts, prior, saved):
+                return saved["result"][EDIT_ANCHOR_SOURCE]
+            break
+        if (phase.get("darwin_input", {}).get("operation") not in {"cognitive.reflect", "cognitive.plan"}
+                and not phase.get("darwin_reply", {}).get("proposal_rejection")):
+            break
+    return None
+
+
+def _anchor_pages(receipts, policy, readers, checked, candidates, anchor):
+    pages = [candidate for candidate in candidates.values()
+             if candidate[2]["path"] == anchor["path"] and candidate[2]["revision"] == anchor["revision"]]
+    matching = {}
+    for line in anchor["lines"]:
+        for candidate in pages:
+            source = candidate[2]
+            offset = line - source["first_line"]
+            if 0 <= offset < len(source["lines"]) and _current_edit_window(receipts, candidate, policy, readers, checked):
+                matching[line] = source
+                break
+    return matching
+
+
+def _anchor_windows(pages, budget, limit):
+    # Reserve the center rows first, then share remaining characters on context.
+    centers = []
+    for line, source in pages.items():
+        size = len(source["lines"][line - source["first_line"]])
+        if size <= budget:
+            centers.append((line, source))
+            budget -= size
+            if len(centers) == limit:
+                break
+    windows = []
+    for index, (line, source) in enumerate(centers):
+        first, rows = source["first_line"], source["lines"]
+        center = line - first
+        start, stop = center, center + 1
+        left = max(0, (centers[index - 1][0] + line) // 2 + 1 - first) if index else 0
+        right = min(len(rows), (line + centers[index + 1][0]) // 2 + 1 - first) if index + 1 < len(centers) else len(rows)
+        available = budget // (len(centers) - index)
+        while True:
+            before = len(rows[start - 1]) + 1 if start > left else available + 1
+            after = len(rows[stop]) + 1 if stop < right else available + 1
+            if before <= available and (center - start <= stop - center - 1 or after > available):
+                start -= 1
+                available -= before
+                budget -= before
+            elif after <= available:
+                stop += 1
+                available -= after
+                budget -= after
+            else:
+                break
+        windows.append({**source, "first_line": first + start, "lines": rows[start:stop]})
+    return windows
+
+
 def edit_correction_windows(receipts, step, policy, readers, *, scoped=False):
     """Share the excerpt allowance across current owned paths, retaining whole rows."""
     candidates = _edit_window_candidates(receipts, step, policy, scoped)
     selected, checked = {}, {}
     remaining = policy["excerpt_chars"]
+    anchor = _edit_anchor_source(receipts, step, policy)
+    anchored = _anchor_pages(receipts, policy, readers, checked, candidates, anchor) if anchor else {}
+    if anchored:
+        selected[anchor["path"]] = next(iter(anchored.values()))
     for candidate in candidates.values():
+        if len(selected) == policy["max_paths"]:
+            break
         source = candidate[2]
         if (source["path"] not in selected and any(len(row) <= remaining for row in source["lines"])
                 and _current_edit_window(receipts, candidate, policy, readers, checked)):
             selected[source["path"]] = source
-            if len(selected) == policy["max_paths"]:
-                break
     windows = []
     for index, source in enumerate(selected.values()):
         share = remaining // (len(selected) - index)
+        if anchored and source["path"] == anchor["path"]:
+            focused = _anchor_windows(anchored, share, policy["anchor_windows"])
+            if focused:
+                windows.extend(focused)
+                remaining -= sum(len("\n".join(window["lines"])) for window in focused)
+                continue
         start = next((offset for offset, row in enumerate(source["lines"]) if len(row) <= share), None)
         if start is None:
             continue
@@ -418,10 +544,12 @@ def edit_correction_windows(receipts, step, policy, readers, *, scoped=False):
 def restore_edit_correction_windows(receipts, step, policy, record, *, scoped=False, readers=None):
     """Rebuild the sealed row slices, optionally rechecking every file before resend."""
     references = record.get("windows") if isinstance(record, dict) else None
-    if not isinstance(references, list) or not 1 <= len(references) <= policy["max_paths"]:
+    anchor = _edit_anchor_source(receipts, step, policy)
+    extra_windows = policy["anchor_windows"] - 1 if anchor else 0
+    if not isinstance(references, list) or not 1 <= len(references) <= policy["max_paths"] + extra_windows:
         raise ValueError("Invalid Darwin edit correction windows")
     candidates = _edit_window_candidates(receipts, step, policy, scoped)
-    windows, paths, checked = [], set(), {}
+    windows, paths, checked = [], {}, {}
     remaining = policy["excerpt_chars"]
     for reference in references:
         if (not isinstance(reference, dict) or reference.keys() != {"receipt", "range", "first_line", "rows"}
@@ -434,7 +562,7 @@ def restore_edit_correction_windows(receipts, step, policy, record, *, scoped=Fa
         path = source["path"]
         count = reference["rows"]
         start = reference["first_line"] - source["first_line"]
-        if path in paths or count < 1 or not 0 <= start < start + count <= len(source["lines"]):
+        if count < 1 or not 0 <= start < start + count <= len(source["lines"]):
             raise ValueError("The Darwin edit correction window exceeds its numbered page")
         lines = source["lines"][start:start + count]
         remaining -= len("\n".join(lines))
@@ -442,6 +570,22 @@ def restore_edit_correction_windows(receipts, step, policy, record, *, scoped=Fa
             raise ValueError("The Darwin edit correction windows exceed their recorded budget")
         if readers is not None and not _current_edit_window(receipts, candidate, policy, readers, checked):
             raise ValueError(f"The saved edit correction source changed or lost reader access: {path}")
-        windows.append({**source, "first_line": reference["first_line"], "lines": lines})
-        paths.add(path)
+        window = {**source, "first_line": reference["first_line"], "lines": lines}
+        windows.append(window)
+        paths.setdefault(path, []).append(window)
+    if len(paths) > policy["max_paths"]:
+        raise ValueError("The Darwin edit correction windows exceed their recorded path limit")
+    for path, related in paths.items():
+        if len(related) == 1:
+            continue
+        if not anchor or path != anchor["path"] or len(related) > policy["anchor_windows"]:
+            raise ValueError("Repeated Darwin edit correction windows require a recorded anchor rejection")
+        prior_end = 0
+        for window in related:
+            first = window["first_line"]
+            end = first + len(window["lines"])
+            if (first < prior_end or window["revision"] != anchor["revision"]
+                    or not any(first <= line < end for line in anchor["lines"])):
+                raise ValueError("A Darwin edit correction window overlaps or omits its recorded anchor")
+            prior_end = end
     return windows

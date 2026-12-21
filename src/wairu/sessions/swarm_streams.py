@@ -62,6 +62,7 @@ from wairu.sessions.swarm_darwin_live_sources import (
     can_refresh_archives,
     valid_opening_source_revisions,
 )
+from wairu.sessions.swarm_read_redirect import EDIT_ANCHOR_SOURCE, valid_edit_anchor_source
 from wairu.sessions.swarm_inbox import (
     QueuedInstructionWithdrawn,
     _cross_peer_fields,
@@ -612,6 +613,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("A managed file publication requires its staged file identity")
         if kind == "tool.result" and {"focused_after_review", "focused_review_checkpoint"} & body["result"].keys():
             self._validate_review_reread(body)
+        if kind == "tool.result" and EDIT_ANCHOR_SOURCE in body["result"] and not valid_edit_anchor_source(self, body["step"], body):
+            raise ValueError("Darwin anchor source lacks a matching preflight rejection")
         if kind == "tool.result" and "deferred_tool_search" in body:
             result = body["result"]
             if (coding_schema_profile_version(self.opened) != SWARM_TOOL_SCHEMA_TURN_VERSION

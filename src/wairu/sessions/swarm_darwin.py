@@ -53,13 +53,14 @@ from wairu.sessions.swarm_read_redirect import (
     reused_numbered_pages,
     reused_pages_current,
     restore_edit_correction_windows,
+    unapplied_anchor_rejection,
 )
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_required_paths import pending_reserved_edit_paths
 from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import (
-    EDIT_ANCHOR_MISMATCH, TOOL_REJECTED, format_tool_argument_contract, format_tool_proposal_issue, tool_error_summary,
+    TOOL_REJECTED, format_tool_argument_contract, format_tool_proposal_issue, tool_error_summary,
     tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
@@ -144,10 +145,13 @@ def _valid_revision_context(policy):
 
 def _valid_edit_correction_evidence(policy):
     return (
-        isinstance(policy, dict) and policy.keys() - {"max_paths", "keep_unapplied"} == {"excerpt_chars", "probe_bytes", "guidance"}
+        isinstance(policy, dict)
+        and policy.keys() - {"max_paths", "keep_unapplied", "anchor_windows"} == {"excerpt_chars", "probe_bytes", "guidance"}
         and all(type(policy[key]) is int and policy[key] > 0 for key in ("excerpt_chars", "probe_bytes"))
         and ("max_paths" not in policy or type(policy["max_paths"]) is int and 1 <= policy["max_paths"] <= MAX_FILES)
         and ("keep_unapplied" not in policy or policy["keep_unapplied"] is True and "max_paths" in policy)
+        and ("anchor_windows" not in policy or ("max_paths" in policy and type(policy["anchor_windows"]) is int
+                                                and 1 <= policy["anchor_windows"] <= MAX_FILES))
         and _valid_guidance(policy["guidance"])
     )
 
@@ -541,9 +545,12 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
     edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
     edit_max_paths = config.get("edit_correction_max_paths", 4)
+    edit_anchor_windows = config.get("edit_correction_anchor_windows", 3)
     keep_unapplied = config.get("edit_correction_keep_unapplied", True)
     if type(edit_max_paths) is not int or not 0 <= edit_max_paths <= MAX_FILES:
         raise ValueError(f"Set wairu.swarm_darwin.edit_correction_max_paths to an integer from 0 to {MAX_FILES}")
+    if type(edit_anchor_windows) is not int or not 0 <= edit_anchor_windows <= MAX_FILES:
+        raise ValueError(f"Set wairu.swarm_darwin.edit_correction_anchor_windows to an integer from 0 to {MAX_FILES}")
     if type(keep_unapplied) is not bool:
         raise ValueError("Set wairu.swarm_darwin.edit_correction_keep_unapplied to true or false")
     if (
@@ -707,6 +714,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
                 "guidance": runtime.capture_spell(_EDIT_CORRECTION_SPELL, system=True),
                 **({"max_paths": edit_max_paths} if edit_max_paths else {}),
                 **({"keep_unapplied": True} if edit_max_paths and keep_unapplied else {}),
+                **({"anchor_windows": edit_anchor_windows} if anchor_feedback and edit_max_paths and edit_anchor_windows else {}),
             }
     recall_source_reads = config.get("recall_source_reads", False)
     if type(recall_source_reads) is not bool:
@@ -875,20 +883,6 @@ def valid_darwin_budget(budget):
 
 def valid_darwin_limit_reason(reason):
     return isinstance(reason, str) and reason in _LIMIT_FINALIZATIONS
-
-
-def unapplied_anchor_rejection(receipts, step, call):
-    if call["name"] not in _WRITE_TOOLS:
-        return False
-    key = receipts.call_key(step, call["id"])
-    saved = receipts.results.get(key, {})
-    result = saved.get("result", {})
-    return (
-        saved.get("executed") is False and saved.get("pending") is None
-        and result.get("tool_name") == call["name"] and result.get("success") is False
-        and result.get("error_code") == EDIT_ANCHOR_MISMATCH
-        and key not in receipts.approvals and key not in receipts.requests and key not in receipts.effects
-    )
 
 
 def _remaining_tool_positions(receipts, binding, *, before=None):
