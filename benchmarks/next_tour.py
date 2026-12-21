@@ -117,17 +117,46 @@ class TourSession:
     provider = "demo"
     model = "local"
 
-    def __init__(self, profile, parent):
+    active_engine = "lite"
+
+    def __init__(self, profile, parent, usage=False):
+        from wairu.repl.commands import CommandRegistry, CommandSpec
+
+        registry = CommandRegistry()
+        for name, help_text in [
+            ("theme", "Choose a view for this tour"),
+            ("usage", "Open local activity with /usage view"),
+            ("status", "Open local runtime details with /status view"),
+            ("quit", "End the local tour"),
+            ("swarm", "Inspect the scripted ferry crew"),
+            ("polls", "Browse follow-up votes"),
+        ]:
+            if (name == "polls" and not parent) or (name == "swarm" and usage):
+                continue
+            registry.register(CommandSpec(name, lambda _: None, source="tour", help=help_text))
+        self._command_handler = SimpleNamespace(registry=registry)
+        self.turns = 0
         self.config_path = profile
         self.commands = "/swarm, /polls" if parent else "/swarm"
         self.opening = "/polls" if parent else "/swarm"
+        if usage:
+            self.commands = self.opening = "/usage view"
+
+    def get_session_info(self):
+        return {
+            "session_id": "ferry-review",
+            "provider": self.provider,
+            "model": self.model,
+            "engine": self.active_engine,
+            "turn_count": self.turns,
+        }
 
     def get_transcript(self):
         return [
             {
                 "role": "assistant",
                 "content": f"Press Enter to open {self.opening}.\nFerry review · {self.commands}, /theme or /quit. Alt+V cycles views.\n"
-                "Scripted workers. No model is connected.",
+                "Scripted receipts. Alt+K browses commands. No model is connected.",
             }
         ]
 
@@ -138,16 +167,78 @@ class TourSession:
         self.ui = ui
 
 
-async def present(root, parent):
+async def record_usage(session):
+    """Two verifiable closed turns. The session never dispatches a model request."""
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.usage import UsageRoute, UsageTally
+
+    tally = UsageTally()
+    session._tool_dispatcher = SimpleNamespace(usage_tally=tally)
+    session._record_coding_turns = True
+    async with default_journal().retain_wal():
+        for model, question, answer, inputs, outputs in [
+            (
+                "planner",
+                "Does the crossing span midnight?",
+                "Yes, the ferry departs at 23:55.",
+                2080,
+                520,
+            ),
+            ("coder", "How long is the crossing?", "It takes 25 minutes.", 5780, 1445),
+        ]:
+            print(f"Preparing local turn · {model}", flush=True)
+            turn = CodingReceipts(default_journal(), str(Path.cwd()), parent="ferry-review")
+            await turn.open_interactive(
+                llmcore_session_id="ferry-review",
+                display_prompt=question,
+                provider="demo",
+                model=model,
+            )
+            await turn.add("attempt.started", "0", step=0)
+            await turn.add(
+                "attempt.settled",
+                "0",
+                step=0,
+                text=answer,
+                calls=[],
+                model_usage={
+                    "version": 1,
+                    "source": "provider-reported",
+                    "fields": {
+                        "provider": "demo",
+                        "configured_instance": "review",
+                        "model": model,
+                        "prompt_tokens": inputs,
+                        "completion_tokens": outputs,
+                        "reported_cost_usd": inputs * 0.000001,
+                    },
+                },
+            )
+            await turn.add("turn.closed", "", response=answer)
+            tally.begin_turn()
+            tally.record_call(
+                inputs,
+                outputs,
+                cost_usd=inputs * 0.000001,
+                route=UsageRoute("demo", model, "review"),
+                source="provider-reported",
+            )
+            session.turns += 1
+
+
+async def present(root, parent, usage=False):
     # Import the client only after switching to the disposable home and project.
     from wairu.sessions.journal import default_journal
     from wairu.sessions.swarm_receipts import SwarmReceipts
     from wairu.subagents import SubagentResult
     from wairu.tui.avui_app import WairuAvui
 
-    session = TourSession(root / "wairu.toml", parent)
+    session = TourSession(root / "wairu.toml", parent, usage)
     batch = SwarmReceipts(default_journal(), str(Path.cwd()), "ferry-review")
     shortcuts = {"/swarm": f"/swarm watch {batch.id}"}
+    if usage:
+        shortcuts.clear()
     if parent:
         shortcuts["/polls"] = f"/council polls {parent}"
 
@@ -159,6 +250,8 @@ async def present(root, parent):
             if command == "/quit":
                 done(True, "")
                 self.app.stop(reason="tour complete")
+            elif command in ("/usage view", "/status view", "/help --browse"):
+                super().submit(command, done)
             elif command in shortcuts:
                 super().submit(shortcuts[command], done)
                 if command == "/swarm":
@@ -168,7 +261,13 @@ async def present(root, parent):
             else:
                 done(False, f"Local review only. Try {session.commands}, /theme or /quit.")
 
+    if usage:
+        await record_usage(session)
     host = Tour(session)
+    if usage:
+        await host.theme.select("cais")
+        await host.run(draft=session.opening)
+        return
 
     async def advance():
         await started.wait()
@@ -211,7 +310,7 @@ async def present(root, parent):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("start", choices=("swarm", "council"), nargs="?", default="swarm")
+    parser.add_argument("start", choices=("swarm", "council", "usage"), nargs="?", default="swarm")
     args = parser.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         parser.error("Open the tour in an interactive terminal.")
@@ -230,7 +329,7 @@ def main():
             }
         )
         with chdir(workspace), patch.dict(os.environ, env, clear=True):
-            asyncio.run(present(root, parent))
+            asyncio.run(present(root, parent, args.start == "usage"))
 
 
 if __name__ == "__main__":

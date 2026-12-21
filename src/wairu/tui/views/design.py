@@ -130,6 +130,11 @@ class Screen:
 
 # Stable AVUI identifiers. The same body, focus and command handlers serve every theme.
 SCREENS = {
+    "activity-dashboard": Screen("Activity dashboard", METER),
+    "activity-history": Screen("Turn history", EVENT),
+    "activity-turn": Screen("Turn usage", METER),
+    "activity-compare": Screen("Compare turns", COMPARE),
+    "command-browser": Screen("Command browser", SEARCH),
     "home": Screen("Welcome", START),
     "chat": Screen("Conversation", CHAT),
     "side-conversation": Screen("Side conversation", CHAT),

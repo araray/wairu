@@ -361,6 +361,7 @@ class WairuAvui:
         self.recovery_view = None
         self.council_retry_view = None
         self.council_desk = None
+        self.next_panel = None
         self.council_history = None
         self.artifact_browser = None
         self.artifact_library = None
@@ -892,6 +893,15 @@ class WairuAvui:
                 done(False, "Inspection in progress")
                 return
             self.inspection = asyncio.create_task(self._copy_reply())
+        elif self.stage is not None and command.casefold().split() in (
+            ["/help", "--browse"], ["/h", "--browse"], ["/?", "--browse"],
+            ["/usage", "view"], ["/status", "view"], ["/s", "view"],
+        ):
+            if self._inspection_open():
+                done(False, "Close the current inspection view first")
+                return
+            panel = "usage" if token == "usage" else "status" if token in ("status", "s") else "commands"
+            asyncio.get_running_loop().call_soon(self._open_next_panel, panel)
         elif token in {"status", "s", "usage"}:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1513,6 +1523,9 @@ class WairuAvui:
         done(False, message)
 
     def _interrupt_foreground(self):
+        if self.next_panel is not None:
+            asyncio.get_running_loop().call_soon(self.next_panel.back)
+            return True
         if self.council_desk is not None:
             asyncio.get_running_loop().call_soon(self.council_desk.back)
             return True
@@ -2079,7 +2092,7 @@ class WairuAvui:
                                                 self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
-                                                self.settings_view, self.theme_picker, self.swarm_picker, self.recovery_view,
+                                                self.settings_view, self.next_panel, self.theme_picker, self.swarm_picker, self.recovery_view,
                                                 self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
                                                 self.swarm_roster, self.council_history, self.council_desk, self.artifact_browser,
@@ -2536,6 +2549,53 @@ class WairuAvui:
         else:
             if text:
                 self._show_report(text)
+
+    def _open_next_panel(self, name):
+        tree = self.surface.tree
+        if (self._closing or self.stage is None or tree is None or tree.focused_widget is not self.composer
+                or self.composer.editor_active or self.composer.submission_pending or self._inspection_open()):
+            return
+        self._hide_slash_menu()
+        if name == "commands":
+            from wairu.tui.views.commands import CommandBrowser
+
+            registry = getattr(getattr(self.session, "_command_handler", None), "registry", None)
+            editable = not (self._staged_images() or self.composer.has_selection or self._held_slash_command)
+            view = CommandBrowser(registry, self._close_next_panel, self._clipboard_draft(), editable)
+            self._mount_view(view, view.query)
+        else:
+            from wairu.tui.views.activity import ActivityDashboard
+
+            view = ActivityDashboard(self.session, self._statistics_rows, self._close_next_panel,
+                                     initial=2 if name == "status" else 0)
+            self._mount_view(view, view.choices)
+        self.next_panel = view
+
+    def _close_next_panel(self, view, name):
+        if self._closing or self.surface.tree is None or self.next_panel is not view:
+            return
+        if name is not None:
+            registry = getattr(getattr(self.session, "_command_handler", None), "registry", None)
+            if (not view.can_stage or self._clipboard_draft() != view.draft or self._staged_images()
+                    or self.composer.editor_active or self._held_slash_command):
+                view.hint.set_text("Draft protected · Esc back")
+                return
+            if (registry is None or name not in view.specs or registry.resolve(name) is not view.specs[name]
+                    or view.specs[name].name != name):
+                view.hint.set_text("Commands changed · Esc and reopen")
+                return
+            text = "/" + name + " "
+            if view.draft[0]:
+                self.composer.set_cursor(replace(self.composer.cursor, grapheme=0))
+                self.composer.move_document_edge(True, extend_selection=True)
+            if not self.composer.insert(text):
+                self.composer.set_cursor(view.draft[1])
+                view.hint.set_text("Command did not fit · Esc back")
+                return
+        self.next_panel = None
+        self._unmount_view(view)
+        if name is not None:
+            self.notices.announce("Command staged · review before Enter")
 
     def _open_theme_picker(self):
         from wairu.tui.theme_view import ThemePicker
@@ -3133,6 +3193,13 @@ class WairuAvui:
             self._terminal_file_paste(context)
             return
         key = context.event.payload.get("key")
+        if key in ("Alt+K", "Alt+U") and self.stage is not None and self.surface.tree.focused_widget is self.composer:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not context.event.payload.get("repeat"):
+                asyncio.get_running_loop().call_soon(self._open_next_panel, "commands" if key == "Alt+K" else "usage")
+            return
         if key == "Alt+V" and self.stage is not None and self.theme_picker is None and self.theme.available:
             context.mark_handled()
             context.prevent_default()
@@ -4538,6 +4605,22 @@ class WairuAvui:
         return TerminalActivity(label, current_turn_meter=observed, recorded_turn_id=recorded_turn_id,
                                 request_rows=request_rows, read_from_end=self.streaming_block is None)
 
+    async def _statistics_rows(self, token, args, *, activity=None):
+        reader = usage_rows if token == "usage" else status_rows
+        rows = await reader(self.session, args, activity=activity or self._terminal_activity())
+        prediction = self.prediction
+        if prediction.enabled and token == "status" and not args.strip():
+            rows.append(("Prompt suggestions", prediction.unavailable or f"On · {prediction.route}"))
+        elif (token == "usage" and prediction.enabled and not prediction.unavailable
+              and args.strip().lower() in ("", "run")):
+            tally = prediction.tally
+            observed = f"{tally.input_tokens:,} in / {tally.output_tokens:,} out · {tally.calls} metered"
+            if tally.unmetered_calls:
+                observed += f" · {tally.unmetered_calls} unmetered"
+            rows.append(("Prompt prediction · this run", observed))
+            rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
+        return rows
+
     async def _inspect_statistics(self, token: str, args: str) -> None:
         # The foreground handler may be streaming, using the shared console
         # capture, or awaiting an approval. Only append the independent read.
@@ -4549,7 +4632,7 @@ class WairuAvui:
         if token == "usage" and scope and scope[0].casefold() == "swarm":
             await self._inspect_swarm_usage(scope[1] if len(scope) == 2 else "", owner=owner)
             return
-        title, reader = ("Usage", usage_rows) if token == "usage" else (status_title(args), status_rows)
+        title = "Usage" if token == "usage" else status_title(args)
         lines_visible = 8
         transcript_report = None
         try:
@@ -4557,7 +4640,7 @@ class WairuAvui:
             if token != "usage" and len(parts) >= 2 and parts[0].casefold() == "attempts" and parts[1] == "--turn":
                 await self._open_attempt_history(parts[1:])
                 return
-            rows = await reader(self.session, args, activity=activity)
+            rows = await self._statistics_rows(token, args, activity=activity)
             if any(name == "Dispatch timing" for name, _ in rows):
                 lines_visible = 9
         except ValueError as exc:
@@ -4565,17 +4648,6 @@ class WairuAvui:
         except Exception:
             report, report_status = "Could not read local statistics.", TranscriptStatus.FAILED
         else:
-            prediction = self.prediction
-            if prediction.enabled and token == "status" and not args.strip():
-                rows.append(("Prompt suggestions", prediction.unavailable or f"On · {prediction.route}"))
-            elif (token == "usage" and prediction.enabled and not prediction.unavailable
-                  and args.strip().lower() in ("", "run")):
-                tally = prediction.tally
-                observed = f"{tally.input_tokens:,} in / {tally.output_tokens:,} out · {tally.calls} metered"
-                if tally.unmetered_calls:
-                    observed += f" · {tally.unmetered_calls} unmetered"
-                rows.append(("Prompt prediction · this run", observed))
-                rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
             live = self._owns_live_report(owner)
             transcript_rows = _statistics_transcript_rows(rows, token, activity)
             if live and (not scope or (token == "usage" and len(scope) == 1 and scope[0].casefold() in {"run", "last"})):

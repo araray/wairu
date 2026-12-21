@@ -66,3 +66,42 @@ def test_default_next_views_and_classic_share_one_profile(tmp_path):
         **settings,
     )
     assert profile.read_bytes() == saved
+
+
+def test_next_panels_in_compact_terminal(tmp_path):
+    pytest.importorskip("avui")
+    import wairu
+    from benchmarks.replacement import configure
+    from tests.unit.test_avui_app import run_terminal_case
+
+    env, flags = configure("wairu", tmp_path, "http://127.0.0.1:1")
+    env.pop("NO_COLOR", None)
+    env.update(
+        TERM="xterm-256color",
+        COLORTERM="truecolor",
+        PYTHONPATH=str(Path(wairu.__file__).parents[1]),
+    )
+    launch = [str(Path(sys.executable).with_name("wairu-next")), "--config", flags[1]]
+    run_terminal_case(
+        launch,
+        env,
+        [
+            ("Enter sends", b"\x1bk"),
+            ("COMMAND HELP", b"council"),
+            ("Consult selected models", b"\r"),
+            ("Command staged", b"\x7f" * 9),
+            ("Enter sends", b"\x1bu"),
+            ("RUN / SNAPSHOT", b"3"),
+            ("STATUS / SNAPSHOT", b"\x1bv"),
+            (("FAROL", "Model route"), b"\x1b"),
+            ("Enter sends", b"/usage view\r"),
+            ("RUN / SNAPSHOT", b"\x1b"),
+            ("Enter sends", b"/help --browse\r"),
+            ("COMMAND HELP", b"\x1b"),
+            ("Enter sends", b"/quit\r"),
+        ],
+        dimensions=(24, 80),
+        cwd=tmp_path,
+        visible=True,
+        line_input=False,
+    )

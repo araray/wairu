@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("start", ["swarm", "council"])
+@pytest.mark.parametrize("start", ["swarm", "council", "usage"])
 def test_next_tour_in_a_disposable_terminal(tmp_path, start):
     avui = pytest.importorskip("avui")
     if start == "council":
@@ -22,7 +22,19 @@ def test_next_tour_in_a_disposable_terminal(tmp_path, start):
         TERM="xterm-256color",
         PYTHONPATH=os.pathsep.join([str(root), str(Path(avui.__file__).resolve().parents[1])]),
     )
-    if start == "swarm":
+    if start == "usage":
+        actions = [
+            ("Preparing local turn · planner".encode(), b""),
+            ("Preparing local turn · coder".encode(), b""),
+            (("Press Enter to open /usage view", "Enter sends"), b"\r"),
+            (("CAIS", "ROUTE TOKENS", "review:planner"), b"5"),
+            (("PAGE 1", "7,225 tokens", "2,600 tokens"), b"a"),
+            ("NEWEST FIRST LEFT", b"\x1b[B"),
+            ("Row 2 of 2", b"c"),
+            (("COMPARE / SNAPSHOT", "Full coverage only"), b"\x1b"),
+            ("PAGE 1", b"\x1b"),
+        ]
+    elif start == "swarm":
         actions = [
             (("Press Enter to open /swarm", "Enter sends"), b"\r"),
             (("REVOADA", "1/12 settled"), b"\x1bp"),

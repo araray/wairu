@@ -259,6 +259,8 @@ class CommandRegistry:
             if spec is None:
                 return []
             if spec.name == "help":
+                if suffix.startswith("--") and "--browse" in spec.options and "--browse".startswith(suffix):
+                    return [(f"{lead}/{token} --browse", "Browse commands in NEXT")]
                 slash = "/" if suffix.startswith("/") else ""
                 return [(f"{lead}/{token} {slash}{name}", self._completion_summary(name, self._lookup[name]))
                         for name in sorted(self._lookup) if name.startswith(suffix[len(slash):].lower())]
@@ -355,6 +357,12 @@ class REPLCommandHandler:
         if getattr(self.session, "next_profile", False) is True:
             if spec.name == "theme":
                 return NEXT_HELP
+            if spec.name == "usage":
+                return spec.help + "\n/usage view    Open the NEXT dashboard (Alt+U). Press 5 for turn history."
+            if spec.name == "status":
+                return spec.help + "\n/status view   Inspect local runtime state on page 3 of the NEXT dashboard."
+            if spec.name == "help":
+                return spec.help + "\n/help --browse    Find a command and stage its name for review (Alt+K)."
             if spec.name == "engine":
                 return spec.help.replace("the F5 router", "the router", 1)
             if spec.name == "memory":
@@ -372,8 +380,12 @@ class REPLCommandHandler:
                 if spec is None or attr_name in seen:
                     continue
                 seen.add(attr_name)
-                if spec.name == "theme" and getattr(self.session, "next_profile", False) is True:
-                    spec = replace(spec, options=NEXT_OPTIONS)
+                if getattr(self.session, "next_profile", False) is True:
+                    if spec.name == "theme":
+                        spec = replace(spec, options=NEXT_OPTIONS)
+                    elif spec.name in ("usage", "status", "help"):
+                        option = "--browse" if spec.name == "help" else "view"
+                        spec = replace(spec, options=(*spec.options, option))
                 self.registry.register(replace(spec, handler=getattr(self, attr_name), help=self._builtin_help(spec)))
         from wairu.spec_workflows import WORKFLOWS
         from wairu.specflow import SpecError, SpecSettings
@@ -555,6 +567,8 @@ class REPLCommandHandler:
             "• Recall input with Alt+Up/Alt+Down in AVUI or ↑/↓ in the classic terminal",
             "• Press Ctrl+D to exit",
         ]
+        if getattr(self.session, "next_profile", False) is True:
+            lines.append("• NEXT   Alt+K browses commands · Alt+U opens the usage dashboard")
         return "\n".join(lines)
 
     @command("quit", aliases=("exit", "q"), options=("--after-turn",),

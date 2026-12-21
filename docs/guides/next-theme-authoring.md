@@ -14,6 +14,7 @@ The initial four-view branch was checked against [AVUI’s transcript and render
 avui_root=/path/to/avui
 PYTHONPATH="$PWD/src:$avui_root/python" python -m benchmarks.next_tour swarm
 PYTHONPATH="$PWD/src:$avui_root/python" python -m benchmarks.next_tour council
+PYTHONPATH="$PWD/src:$avui_root/python" python -m benchmarks.next_tour usage
 PYTHONPATH="$PWD/src:$avui_root/python" python -m pytest -q tests/integration/test_next_tour.py
 ```
 
@@ -67,6 +68,32 @@ Suppose the next feature is a read-only report comparing a worker's proposed che
 5. **Project only facts the operator can already see.** An example is `"3 of 5 checks reported"`. Avoid raw commands, credentials, unbounded output and file contents in the heading. Keep labels independent of identity. Check an empty and a stale selection.
 6. **Invalidate every dependent viewport.** A tree can repaint one row while a sibling summary still shows the previous worker. Compare the projected value on a refresh and invalidate the affected widget. Geometry changes need arrangement. A new pose needs paint alone. Verify this with animation off.
 7. **Prove the return path.** Start from a draft with a pending request, select the second of two similarly named rows, inspect a receipt, switch views, shrink and restore the terminal, then leave. Assert the original key, text and request. For a write, test rejection of a stale revision before any irreversible call.
+
+## Build a dashboard or a command inspector
+
+The [shared inspector](../../src/wairu/tui/views/inspector.py) supplies a native AVUI list, a wrapped selectable `TextView` and an optional `TextInput`. It measures labels in display cells. The heading, summary strip, list, detail rule and hint are laid out inside the workspace left by the current illustration. Check both shapes in [Farol history](next-views/gallery/farol-history.png) and [Cais comparison](next-views/gallery/cais-compare.png).
+
+| Change | Implementation | Check before publishing |
+|---|---|---|
+| A command, alias or published option | Register a `CommandSpec` with the owning REPL handler. Put a concise summary on line one, examples below it. | Use a real alias and one help term together. Verify that no handler runs until a separate composer submission. |
+| Search or staging policy | [CommandBrowser](../../src/wairu/tui/views/commands.py) indexes public metadata. [WairuAvui](../../src/wairu/tui/avui_app.py) owns the draft and rechecks the selected registration. | Open from a partial name, a multiline draft and a draft with staged images. Test an empty result after a successful match. |
+| New snapshot | Add a local reader to the appropriate [usage or status report](../../src/wairu/repl/usage_stats.py). Link a fixed scope in [ActivityDashboard](../../src/wairu/tui/views/activity.py). | Match report order, units and unavailable fields. Try a failed read, a delayed read and an active approval. Keep remote queries out of automatic loads. |
+| New drill-down | Resolve the full row key in the owning service. Map its `screen_id` in [design.py](../../src/wairu/tui/views/design.py). | Reorder the records between opening and returning. Confirm the original stable key is still selected if present. |
+
+### Follow the data in one frame
+
+`Alt+U → WairuAvui._open_next_panel → ActivityDashboard.reload → _statistics_rows → usage_rows → Inspector.replace_rows`
+
+For a new report, prefer an ordered sequence of `Row(title, summary, detail, key)`. Repeated titles are valid. The title and summary are the compact projection. Include the full scope, unit and coverage in the detail, with a durable key for any action. Keep the cursor index private to the current model. A ten-character ID prefix can help the reader recognize a row. Only the full ID belongs in a command or comparison.
+
+For a chart, take an immutable copy of the structured measurements alongside the text report. The run chart reads `RouteTokens` before the report awaits budget I/O. `chart_height` may return zero. Keep every count available in the rows. Draw within the returned height using the theme parts `accent`, `done`, `muted` and `error`. Give series distinct shapes or labels so the chart survives loss of color. Use the compact and high-contrast profiles before declaring a new layout complete.
+
+### Review an asynchronous change
+
+Start one load, switch to another page, then allow the first load to finish. The second selection must win even if the old service deferred cancellation. Close the view while reading and verify that completion cannot move focus or add transcript text. A changed workspace or parent invalidates the observation. Reopen against the current scope. The [panel tests](../../tests/unit/test_next_panels.py) exercise this sequence alongside real journal writes, missing measurements and a pending approval.
+
+When adding a page, update the numeric shortcuts, visible hints, help and [reference card](../reference/repl.md). Run the [usage tour](next-views.md#compare-two-recorded-turns) and switch views while comparing the recorded pair. A new palette reuses the same chart, focus path and services.
+
 
 ## Choose a pattern
 
@@ -161,8 +188,9 @@ Keep these checks with the patch. From the Wairu checkout and a configured devel
 
 ```sh
 python -m pytest -q tests/unit/test_next_appearance.py tests/unit/test_next_views.py \
-    tests/unit/test_swarm_inspector.py
+    tests/unit/test_next_panels.py tests/unit/test_swarm_inspector.py
 python -m pytest -q tests/integration/test_next_swarm.py tests/integration/test_next_council.py
+python -m pytest -q tests/integration/test_next_launchers.py tests/integration/test_next_tour.py
 python -m pytest -q tests/unit/test_avui_app.py tests/integration/test_terminal_theme.py
 ```
 

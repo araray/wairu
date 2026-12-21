@@ -349,7 +349,7 @@ class Stage(Stack):
         rows = (
             ("/sessions", "Resume a conversation", "F6", "Choose a model"),
             ("/swarm", "Coordinate workers", "F3", "Build a council"),
-            ("/theme", "Choose a view", "/help", "Browse commands"),
+            ("Alt+U", "Inspect usage", "Alt+K", "Browse commands"),
         )
         for i, (a, b, c, d) in enumerate(rows):
             row = 3 + i * (2 if wide else 1)
