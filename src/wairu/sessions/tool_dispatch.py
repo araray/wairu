@@ -6989,11 +6989,21 @@ class ToolDispatcher:
                  and interactive_cut["sequence"] == retry_cut.get("sequence"))
                 or (retirement_key == "history_handoff" and receipts.context_retry_handoff)
             )
-            from wairu.sessions.live_native_sources import LiveNativeSources, live_grep_enabled, live_native_source_limits
+            from wairu.sessions.live_native_sources import (
+                WORKTREE_RETRY_SOURCES,
+                LiveNativeSources,
+                changed_worktree_retry_source,
+                live_grep_enabled,
+                live_native_source_limits,
+                pins_worktree_retry_sources,
+            )
             from wairu.sessions.prior_live_sources import admitted_prior_live_turn_limit
             from wairu.sessions.repair_focus import focused_correction_source
 
             prior_live = admitted_prior_live_turn_limit(receipts.opened)
+            worktree_retry_sources = None
+            if worker_turn and pins_worktree_retry_sources(worker_turn):
+                worktree_retry_sources = previous[WORKTREE_RETRY_SOURCES] if owner_retry else {}
             if (step or prior_live) and live_source_allowed and live_native_source_limits(receipts.opened):
                 # Reconstruct the exact verified summary the owner authorized. A changed
                 # file still supersedes the verifier at close. Tool-bearing decisions
@@ -7005,6 +7015,7 @@ class ToolDispatcher:
                 live = LiveNativeSources(
                     receipts, live_source_allowed, replay_revisions=replay_revisions,
                     correction_source=focused_correction_source(receipts, step),
+                    sample_sources=worktree_retry_sources is not None and not owner_retry,
                 )
                 if not worker_turn:
                     staged = await asyncio.to_thread(live.staged, step, prepared_options, self._session_id)
@@ -7033,6 +7044,8 @@ class ToolDispatcher:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
                 live_retirement = live.retired
                 live_edge_retirement = live.retired_edges
+                if live.sampled is not None:
+                    worktree_retry_sources = live.sampled
                 if prior_live:
                     from wairu.sessions.prior_live_sources import (
                         prior_handoff_projection,
@@ -7126,6 +7139,18 @@ class ToolDispatcher:
                 if changes:
                     detail = "The authorized resend differs in " + replay_change_labels(changes)
                 raise UnsettledTurn("provider_retry_changed", detail, replay_changes=changes)
+            if owner_retry and worktree_retry_sources:
+                changed = await asyncio.to_thread(
+                    changed_worktree_retry_source, worker_turn, worktree_retry_sources, live_source_allowed,
+                )
+                if changed:
+                    from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
+
+                    path, state = changed
+                    raise UnsettledTurn(
+                        WORKER_RETRY_SOURCE_CHANGED,
+                        f"Source {path!r} was {state} before provider resend. Restore its recorded revision in the worktree.",
+                    )
             buffered_route = None
             if (receipts.opened.get("coding_retry_unsent_once") and completion and replay_pin and not completion.get("stream")
                     and (owner_retry is None or previous.get("buffered_retry_route"))):
@@ -7284,6 +7309,7 @@ class ToolDispatcher:
                     **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
                     **({"staged_source_retirement": staged_source_retirement} if staged_source_retirement else {}),
                     **({"live_source_retirement": live_retirement} if live_retirement else {}),
+                    **({WORKTREE_RETRY_SOURCES: worktree_retry_sources} if worktree_retry_sources is not None else {}),
                     **({"prior_live_source_retirement": prior_live_retirement} if prior_live_retirement else {}),
                     **({"live_search_edge_retirement": live_edge_retirement} if live_edge_retirement else {}),
                     **({"live_handoff_source_retirement": live_handoff_retirement} if live_handoff_retirement else {}),

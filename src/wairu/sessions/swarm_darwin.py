@@ -25,7 +25,7 @@ from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.signals import worker_escalation
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
 from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
-from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT
+from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT, WORKER_RETRY_SOURCE_CHANGED
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_darwin_live_sources import (
     ARCHIVED_GREP_SOURCE_POLICY,
@@ -35,7 +35,6 @@ from wairu.sessions.swarm_darwin_live_sources import (
     LIVE_SOURCE_RECEIPT,
     OPENING_SOURCE_REVISIONS,
     VERIFY_RETRY_SOURCES,
-    WORKER_RETRY_SOURCE_CHANGED,
     WorktreeHistorySources,
     valid_live_source_receipt,
 )

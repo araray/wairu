@@ -23,8 +23,10 @@ HISTORICAL_EVIDENCE = 1
 WORKTREE_CONTINUATION_EVIDENCE = 1
 WORKTREE_LIVE_LIMITS = "worktree_live_source_limits"
 WORKTREE_LIVE_GREP = "worktree_live_grep"
+WORKTREE_VERIFY_RETRY_SOURCES = "worktree_verify_retry_source_revisions"
 WORKTREE_LIVE_SETTINGS = frozenset({
     "worktree_live_max_bytes", "worktree_live_max_paths", WORKTREE_LIVE_GREP, WORKTREE_PRIOR_LIVE_TURNS,
+    WORKTREE_VERIFY_RETRY_SOURCES,
 })
 DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
@@ -238,6 +240,9 @@ def worker_compaction_policy(settings):
     live_grep = settings.get(WORKTREE_LIVE_GREP, True)
     if type(live_grep) is not bool:
         raise ValueError(f"wairu.swarm_compaction.{WORKTREE_LIVE_GREP} must be a boolean")
+    verify_retry_sources = settings.get(WORKTREE_VERIFY_RETRY_SOURCES, True)
+    if type(verify_retry_sources) is not bool:
+        raise ValueError(f"wairu.swarm_compaction.{WORKTREE_VERIFY_RETRY_SOURCES} must be a boolean")
     if settings.get("worktree_continuation_page_bytes") and "worktree_focus_all_diagnostics" not in settings:
         settings = {**settings, "worktree_focus_all_diagnostics": True}
     if settings.get("rolling_tokenizer") == "provider" and "opening_tokenizer" not in settings:
@@ -300,6 +305,8 @@ def worker_compaction_policy(settings):
             policy[WORKTREE_PRIOR_LIVE_TURNS] = prior_turns
         if live_grep:
             policy[WORKTREE_LIVE_GREP] = True
+        if verify_retry_sources:
+            policy[WORKTREE_VERIFY_RETRY_SOURCES] = True
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
@@ -343,6 +350,10 @@ def validate_worker_compaction_policy(policy):
         base.pop(WORKTREE_LIVE_GREP) is not True or WORKTREE_LIVE_LIMITS not in base
     ):
         raise ValueError("Invalid recorded worktree grep policy")
+    if WORKTREE_VERIFY_RETRY_SOURCES in base and (
+        base.pop(WORKTREE_VERIFY_RETRY_SOURCES) is not True or WORKTREE_LIVE_LIMITS not in base
+    ):
+        raise ValueError("Invalid recorded worktree resend source policy")
     if WORKTREE_PRIOR_LIVE_TURNS in base:
         prior_turns = base.pop(WORKTREE_PRIOR_LIVE_TURNS)
         if WORKTREE_LIVE_LIMITS not in base or type(prior_turns) is not int or not 0 < prior_turns <= MAX_PRIOR_TURNS:

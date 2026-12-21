@@ -48,6 +48,7 @@ WORKER_REPLY_PENDING = "worker_reply_pending"
 WORKER_BUDGET_WAIT = "worker_budget_wait"
 WORKER_OPENING_OVER_BUDGET = "context_opening_over_budget"
 WORKER_DRAFT_VERIFIER_UNAVAILABLE = "draft_verifier_unavailable"
+WORKER_RETRY_SOURCE_CHANGED = "worker_retry_source_changed"
 MIXED_CHECKPOINT_RESUME = 2
 SCOPED_OWNER_RECOVERY = 2
 
@@ -183,6 +184,8 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 
 
 def needs_replay_authority(member):
+    if (member.get("result") or {}).get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED:
+        return False
     if member.get("transport_no_send"):
         return False
     if member.get("pending_buffered_reply") or (member.get("engine") == "darwin" and member.get("pending_guarded_reply")):

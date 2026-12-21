@@ -7126,7 +7126,8 @@ main()
 
 
 @pytest.mark.parametrize("storage", ["native", "literal", "exact-retry", "deleted",
-                                     "grep-native", "grep-literal", "grep-exact-retry"])
+                                     "grep-native", "grep-literal", "grep-exact-retry",
+                                     "blocked-current", "blocked-literal", "grep-blocked-retry"])
 def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storage):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -7139,7 +7140,9 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
     sibling = "sample UNCHANGED-NEIGHBOUR\n"
     grep = storage.startswith("grep-")
     literal = storage.endswith("literal")
-    exact_retry = storage.endswith("exact-retry")
+    guarded_replay = "blocked" in storage
+    current_read = storage == "blocked-current"
+    exact_retry = storage.endswith("exact-retry") or guarded_replay
     padding = "".join(f"Line {line:02d} has retained padding. " + "x" * 95 + "\n" for line in range(1, 31))
     tail = padding if literal else ""
     (origin / "source.txt").write_text(original + tail)
@@ -7174,8 +7177,15 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
                     assert "next_search" in previous
                 return "neighbour", "read_file_lines", {"path": "neighbour.txt", "limit": 1}
             if step == 3:
+                if guarded_replay:
+                    assert (checkout / "source.txt").read_text() != latest, (
+                        "A Lite worker sent the request after a sampled read changed"
+                    )
                 assert sibling.strip() in fixture.native_feedback(messages, "neighbour")[-1][1]
                 feedback = fixture.native_feedback(messages, "source-pair")
+                if current_read:
+                    assert original.strip() in feedback[-1][1]
+                    return "fresh", "read_file_lines", {"path": "source.txt", "limit": 1}
                 if literal:
                     assert not feedback
                     [quote] = [row for message in messages
@@ -7215,7 +7225,7 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
                 }
                 return "fresh", "read_file_lines", {"path": "source.txt", "limit": 1}
             assert step == 4
-            current = latest if exact_retry else updated
+            current = original if current_read else latest if exact_retry and not guarded_replay else updated
             assert current.strip() in fixture.native_feedback(messages, "fresh")[-1][1]
             return "Checked both current files. GOAL_COMPLETE"
 
@@ -7245,10 +7255,12 @@ main()
                               'rolling_reopen_text_reads=true\nrolling_reopen_batch_reads=true\n')
             if storage == "native":
                 profile.write("\n[wairu.swarm_compaction]\nworktree_live_max_paths=2\n")
+            if exact_retry and not guarded_replay:
+                profile.write("\n[wairu.swarm_compaction]\nworktree_verify_retry_source_revisions=false\n")
 
-        def run(*args):
+        def run(*args, status=0):
             code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 75)
-            assert (code, expired, worker.failures) == (0, False, []), (output, error, worker.failures)
+            assert (code, expired, worker.failures) == (status, False, []), (output, error, worker.failures)
             return json.loads(output)
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")["assignment"]
@@ -7260,11 +7272,11 @@ main()
         assert (code, expired, len(worker.requests)) == (74, False, 2), (output, error, worker.failures)
         if storage == "deleted":
             (checkout / "source.txt").unlink()
-        else:
+        elif not current_read:
             (checkout / "source.txt").write_text(updated + tail)
         if grep:
             with Path(flags[1]).open("a") as profile:
-                if not literal:
+                if not literal and (not exact_retry or guarded_replay):
                     profile.write("\n[wairu.swarm_compaction]\n")
                 profile.write("worktree_live_grep=false\n")
         [batch] = run("swarm", "list")
@@ -7276,16 +7288,29 @@ main()
             assert (code, expired, len(worker.requests)) == (74, False, 2), (output, error, worker.failures)
             (checkout / "source.txt").write_text(latest)
             args = ("swarm", "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown")
+            if guarded_replay:
+                blocked = run(*args, status=1)
+                assert blocked["members"][0]["result"]["recovery_state"] == "worker_retry_source_changed"
+                [recovery] = run("swarm", "recovery", batch["id"])["workers"]
+                assert "source.txt" in recovery["reason"] and recovery["action"] == "resume" and not recovery["retry_unknown"]
+                assert len(worker.requests) == 2 and (checkout / "source.txt").read_text() == latest
+                (checkout / "source.txt").write_text((original if current_read else updated) + tail)
+                args = ("swarm", "resume", batch["id"], "--generation", "3", "--member", "1")
         result = run(*args)
         assert result["members"][0]["state"] == "completed"
         assert len(worker.requests) == (3 if storage == "deleted" else 4)
         timeline = run("swarm", "timeline", batch["id"])["worker_events"]
+        if guarded_replay:
+            samples = [event["worktree_retry_sources"] for event in timeline
+                       if event.get("step") == 2 and "worktree_retry_sources" in event]
+            assert [row["rechecked"] for row in samples] == [False, True]
+            assert samples[0]["files"] == samples[1]["files"] > 0
         retired = [event for event in timeline if event.get("step") == 2 and event.get("live_source_retirement")]
-        assert len(retired) == 1 + int(exact_retry)
+        assert len(retired) == (0 if current_read else 1 + int(exact_retry))
         assert all(event["live_source_retirement"]["sources"] == 1 for event in retired)
         if literal:
-            [projection] = retired
-            assert projection["live_handoff_source_retirement"]["read_results"] == projection["live_source_retirement"]["read_results"]
+            assert all(projection["live_handoff_source_retirement"]["read_results"] ==
+                       projection["live_source_retirement"]["read_results"] for projection in retired)
     assert (origin / "source.txt").read_text() == original + tail
 
 

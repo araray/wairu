@@ -9,7 +9,6 @@ from uuid import UUID
 
 from wairu.sessions.context_retry_evidence import format_context_retry_stop
 from wairu.sessions.journal import JournalWriter
-from wairu.sessions.swarm_darwin_live_sources import WORKER_RETRY_SOURCE_CHANGED
 from wairu.sessions.swarm_findings import member_finding_policy
 from wairu.sessions.swarm_receipts import (
     operator_settlement_command,
@@ -44,6 +43,7 @@ from wairu.sessions.swarm_retry import (
     WORKER_FEEDBACK_PENDING,
     WORKER_OPENING_OVER_BUDGET,
     WORKER_REPLY_PENDING,
+    WORKER_RETRY_SOURCE_CHANGED,
     batch_retries,
     can_restart_rejected_reader,
     foreground_retry_mode,

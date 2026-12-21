@@ -810,6 +810,7 @@ warn_usd = 0.0
 # worktree_live_max_bytes = 8388608  # bound live checks of delivered worktree reads and grep matches
 # worktree_live_max_paths = 64       # either value can be zero to disable live checks on new workers
 # worktree_live_grep = true           # set false to skip grep checks while retaining numbered-read checks
+# worktree_verify_retry_source_revisions = true  # Recheck Lite's sampled file revisions before resending.
 # worktree_prior_live_max_turns = 6   # recheck delivered results from this many settled Lite iterations, 0 disables
 # worktree_continuation_handoff_bytes = 16384  # aim to cap the entire follow-up handoff; zero uses the full archival allowance
 # worktree_coalesce_batch_cursors = true  # reference repeated batch reread arguments in the same handoff

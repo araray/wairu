@@ -580,6 +580,18 @@ class RecordedWorkerTurn(CodingReceipts):
                                            "darwin_reserved_edit_tools",
                                            "darwin_steered_prompt_sha256", "darwin_spend_available")):
                 raise ValueError("Darwin phases require a recorded engine binding")
+            if kind == "attempt.started":
+                from wairu.sessions.live_native_sources import (
+                    WORKTREE_RETRY_SOURCES, pins_worktree_retry_sources, valid_worktree_retry_sources,
+                )
+
+                if pins_worktree_retry_sources(self) != (WORKTREE_RETRY_SOURCES in body):
+                    raise ValueError("Unexpected or missing Lite worktree resend source evidence")
+                if WORKTREE_RETRY_SOURCES in body:
+                    sources = body[WORKTREE_RETRY_SOURCES]
+                    if (not valid_worktree_retry_sources(sources, self, body["step"], body.get("live_source_retirement", {}))
+                            or (self.pending_provider_retry and sources != self.provider_attempt.get(WORKTREE_RETRY_SOURCES))):
+                        raise ValueError("Invalid Lite worktree resend source evidence")
         if kind in {"approval.requested", "approval.decided", "effect.started", "tool.result"}:
             if self.worker.engine is not None:
                 validate_batch_event(self, kind, body)

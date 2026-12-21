@@ -23,6 +23,8 @@ from wairu.sessions.swarm_source_retirement import (
     native_whole_file_feedback,
 )
 
+WORKTREE_RETRY_SOURCES = "worktree_retry_sources"
+
 
 def live_native_source_limits(opened):
     from wairu.sessions.swarm_compaction import WORKTREE_LIVE_LIMITS
@@ -49,8 +51,16 @@ def _live_grep_payload(opened, saved):
     return None
 
 
+def pins_worktree_retry_sources(turn):
+    from wairu.sessions.swarm_compaction import WORKTREE_VERIFY_RETRY_SOURCES
+
+    return (turn.category == "swarm-turn" and bool(turn.opened.get("worker", {}).get("worktree"))
+            and (turn.opened.get("compaction") or {}).get(WORKTREE_VERIFY_RETRY_SOURCES) is True)
+
+
 class LiveNativeSources:
-    def __init__(self, turn, allowed, *, replay_revisions=None, checks=None, current_opening=None, correction_source=None):
+    def __init__(self, turn, allowed, *, replay_revisions=None, checks=None, current_opening=None, correction_source=None,
+                 sample_sources=False):
         self.turn = turn
         self.root = Path(saved_text_root(turn))
         self.checks = checks if checks is not None else LiveSourceChecks(self.root, live_native_source_limits(turn.opened), allowed)
@@ -60,6 +70,7 @@ class LiveNativeSources:
         self.correction_text_projected = False
         self.retired = {}
         self.retired_edges = {}
+        self.sampled = {} if sample_sources else None
 
     def _replace(self, tool, path, revision, sequence):
         if not _revision(revision):
@@ -70,6 +81,8 @@ class LiveNativeSources:
                 return None
         else:
             observed = self.checks.revision(tool, path)
+            if self.sampled is not None and observed != "unavailable" and path.isprintable():
+                self.sampled.setdefault(path, {"tool": tool, "revision": observed, "result_sequence": sequence})
         if observed in (revision, "unavailable"):
             return None
         self.retired.setdefault(str(sequence), {})[path] = observed
@@ -287,6 +300,62 @@ def valid_live_handoff_retirement(record, reads):
             and record["base_sha256"] != record["projection_sha256"]
             and isinstance(positions := record["read_results"], list) and bool(positions)
             and all(type(seq) is int and seq in reads for seq in positions) and positions == sorted(set(positions)))
+
+
+def _source_read_revisions(execution, tool, path, root):
+    if execution["tool_name"] != tool:
+        return ()
+    if tool == "read_file":
+        source = execution.get("local_text_observation") or {}
+        return (source.get("revision"),) if source.get("path") == path else ()
+    absolute = str(root / path)
+    payload = execution.get("result")
+    if not isinstance(payload, dict):
+        return ()
+    if tool == "grep":
+        return (cursor["expected_revision"] for cursor in grep_source_cursors(payload, root) if cursor["path"] == absolute)
+    if tool == "read_file_lines" and execution.get("file_page") is True:
+        pages = (payload,)
+    elif (tool == "read_file_ranges" and execution.get("compact_range_feedback") is True
+          and isinstance(payload.get("results"), list)):
+        pages = payload["results"]
+    else:
+        return ()
+    return (page.get("revision") for page in pages if isinstance(page, dict) and page.get("path") == absolute)
+
+
+def valid_worktree_retry_sources(record, turn, step, retirement):
+    limits = live_native_source_limits(turn.opened)
+    if not limits or not isinstance(record, dict) or not isinstance(retirement, dict) or len(record) > limits["paths"]:
+        return False
+    if not record:
+        return True
+    reads = {turn.result_sequences[key]: row["result"] for key, row in turn.results.items()
+             if row["step"] < step and row.get("executed") is True and row["result"].get("success") is True}
+    root = Path(saved_text_root(turn))
+    for path, source in record.items():
+        if (not _relative_path(path) or not path.isprintable() or not isinstance(source, dict)
+                or source.keys() != {"tool", "revision", "result_sequence"}
+                or type(sequence := source["result_sequence"]) is not int or sequence not in reads
+                or not (source["revision"] == "missing" or _revision(source["revision"]))):
+            return False
+        recorded = _source_read_revisions(reads[sequence], source["tool"], path, root)
+        retired = retirement.get(str(sequence), {})
+        if not isinstance(retired, dict) or not any(_revision(revision) and source["revision"] == retired.get(path, revision)
+                   for revision in recorded):
+            return False
+    return True
+
+
+def changed_worktree_retry_source(turn, sources, allowed):
+    if not allowed:
+        return sorted(sources)[0], "unavailable"
+    checks = LiveSourceChecks(saved_text_root(turn), live_native_source_limits(turn.opened), allowed)
+    for path, source in sorted(sources.items()):
+        current = checks.revision(source["tool"], path)
+        if current != source["revision"]:
+            return path, current if current in {"missing", "unavailable"} else "changed"
+    return None
 
 
 def valid_live_retirement(record, turn, step):

@@ -12694,6 +12694,14 @@ under `[wairu.swarm_compaction]` to bound each check. Either value can be
 zero. `wairu swarm timeline` reports the Lite read receipts that were
 superseded and the file counts for Darwin's fresh and reused checks.
 
+For Lite workers, an exact resend checks the saved sample of worktree
+reads and reread cursors before it sends another request. Recovery names
+the first affected file, and restoring its recorded revision lets the
+same authorization continue. `swarm timeline --tree` reports the sample
+and the replacement attempt's recheck. Set
+`[wairu.swarm_compaction].worktree_verify_retry_source_revisions = false`
+for the earlier behavior on new workers.
+
 Both engines also recheck files in previously delivered built-in
 `grep` results. When a matched file changes or disappears, its old
 matches and the page's continuation are removed. The worker can keep
