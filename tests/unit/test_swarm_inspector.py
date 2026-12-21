@@ -674,6 +674,47 @@ async def test_guarded_saved_reply_preflight_accepts_both_retained_sources(monke
         stage_state.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["saved", "missing", "wrong-phase", "wrong-origin", "wrong-engine"])
+async def test_darwin_saved_reply_preflight_uses_the_recorded_phase_session(mode):
+    from wairu.sessions.journal import JournalConflict, contract_digest
+    from wairu.sessions.swarm_darwin import darwin_phase_session
+    from wairu.sessions.swarm_retry import require_saved_worker_replies
+
+    batch, stream, step = "b" * 32, "c" * 32, 3
+    session = darwin_phase_session(stream, step)
+    settings = {"type": "json", "path": "worker-sessions"}
+    binding = {"session": {"session_id": session, "digest": None}, "store": contract_digest(settings), "key": "reply"}
+    opening = {"worker": {"batch": batch, "member": 2, "origin": 2 if mode == "wrong-origin" else 1,
+                         "engine": {"descriptor": {"engine": "lite" if mode == "wrong-engine" else "darwin"}}}}
+    request = {
+        "step": step, "completion": binding,
+        "darwin_input": {"request_id": f"{stream}/model/{step if mode == 'wrong-phase' else step + 1}"},
+    }
+    journal = SimpleNamespace(events=Mock(side_effect=[
+        [{"seq": 8, "kind": "attempt.started", "body": request}],
+        [{"seq": 1, "kind": "turn.opened", "body": opening}],
+    ]))
+    member = {"ordinal": 2, "stream_origin": 1, "engine": "darwin", "result": {"session_id": "worker-conversation"},
+              "pending_buffered_reply": {"turn_id": stream, "attempt_sequence": 8, "step": step}}
+    observed = []
+
+    async def read_reply(pin, key):
+        observed.append((pin.session_id, key))
+        return None if mode == "missing" else object()
+
+    receipt = SimpleNamespace(workspace="test", id=batch, journal=journal)
+    client = SimpleNamespace(get_runtime_config=lambda _key: settings, get_saved_chat_completion=read_reply)
+    if mode == "saved":
+        await require_saved_worker_replies(client, receipt, [member])
+    elif mode == "missing":
+        with pytest.raises(ValueError, match="No saved provider reply for worker 2"):
+            await require_saved_worker_replies(client, receipt, [member])
+    else:
+        with pytest.raises(JournalConflict, match="changed"):
+            await require_saved_worker_replies(client, receipt, [member])
+    assert observed == ([(session, "reply")] if mode in {"saved", "missing"} else [])
+
+
 async def test_saved_reply_preflight_reports_each_selected_worker(monkeypatch):
     from wairu.sessions import coding_archive
     from wairu.sessions.coding_receipts import UnsettledTurn

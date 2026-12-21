@@ -1264,7 +1264,8 @@ def validate_batch_event(receipts, kind, body):
         raise ValueError("A blocked Darwin batch position cannot authorize or execute an effect")
 
 
-def _phase_session(turn, step):
+def darwin_phase_session(turn, step):
+    """Identify the completion store session for one recorded native phase."""
     return uuid5(NAMESPACE_URL, f"wairu:darwin-phase:{turn}:{step}").hex
 
 
@@ -1418,7 +1419,7 @@ def project_phase(receipts, kind, body, sequence=None):
             raise ValueError("Darwin phase has invalid worktree source revisions")
         guarded = receipts.worker.guarded
         retry = receipts.pending_provider_retry
-        session = _phase_session(receipts.id, step)
+        session = darwin_phase_session(receipts.id, step)
         fields = {"key", "session", "store", "stream", "runtime"}
         if guarded:
             fields.add("spend")
@@ -2310,7 +2311,7 @@ async def run_darwin_worker(dispatcher, receipts):
                 except WorkerSpendStopped as exc:
                     raise AdviceModelRefused(str(exc).partition(":")[0]) from None
             client = dispatcher._llmcore
-            session = _phase_session(receipts.id, step)
+            session = darwin_phase_session(receipts.id, step)
             pin = asdict(await client.get_session_input_pin(session))
             completion = {
                 "key": _phase_completion_key(session, retry, worker.guarded), "session": pin, "store": storage_binding(client),

@@ -401,6 +401,7 @@ async def require_saved_worker_replies(client, receipt, members, *, guarded_budg
     problems = []
     for member in members:
         ordinal = member["ordinal"]
+        darwin = member.get("engine") == "darwin"
         guarded = member.get("pending_guarded_reply") if guarded_budget and not member.get("engine") else None
         pending = guarded or member.get("pending_buffered_reply")
         if not pending:
@@ -417,18 +418,34 @@ async def require_saved_worker_replies(client, receipt, members, *, guarded_budg
         binding = body.get("completion")
         if body.get("step") != pending["step"] or not binding:
             raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
-        if guarded:
+        if guarded or darwin:
             openings = await asyncio.to_thread(
                 receipt.journal.events, receipt.workspace, "swarm-turn", stream, limit=1,
             )
             opening = openings[0]["body"] if openings and openings[0]["kind"] == "turn.opened" else {}
             worker = opening.get("worker", {})
-            session_id = opening.get("llmcore_session_id")
             if (worker.get("batch") != receipt.id or worker.get("member") != ordinal
-                    or worker.get("origin") != member.get("stream_origin") or opening.get("budget_id") != guarded_budget
-                    or body.get("worker_generation") != guarded["generation"] or binding.get("spend") is not True
-                    or not session_id):
+                    or worker.get("origin") != member.get("stream_origin")):
                 raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
+            if darwin:
+                from wairu.sessions.swarm_darwin import darwin_phase_session
+
+                step = pending["step"]
+                identity = body.get("darwin_input")
+                engine = worker.get("engine")
+                descriptor = engine.get("descriptor") if isinstance(engine, dict) else None
+                if (
+                    type(step) is not int or step < 0 or not isinstance(descriptor, dict)
+                    or descriptor.get("engine") != "darwin" or not isinstance(identity, dict)
+                    or identity.get("request_id") != f"{stream}/model/{step + 1}"
+                ):
+                    raise JournalConflict("The recorded Darwin phase changed. Review the swarm before resuming.")
+                session_id = darwin_phase_session(stream, step)
+            else:
+                session_id = opening.get("llmcore_session_id")
+                if (opening.get("budget_id") != guarded_budget or body.get("worker_generation") != guarded["generation"]
+                        or binding.get("spend") is not True or not session_id):
+                    raise JournalConflict("The recorded worker request changed. Review the swarm before resuming.")
         else:
             session_id = member["result"]["session_id"]
         try:
