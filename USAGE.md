@@ -15763,10 +15763,13 @@ own context limit before sending a request.
 
 `turn recovery` reads the journal and prints the next
 available action. Use `--json` for the action kind and argument list. If a
-provider attempt has no confirmed outcome, its action uses the attempt
-number with `--retry-provider-at`. Wairu saves
-the verifier verdict when the native shell reports its exit. You can reopen
-a saved terminal answer and verdict offline even if the original process
+recorded unguarded Darwin request disconnects before confirming a reply,
+Wairu saves the failure and stops the turn. Recovery shows the diagnosis
+and the attempt number to pass with `--retry-provider-at`. Plain resume
+leaves the provider untouched until you authorize continuation.
+
+Wairu saves the verifier verdict when the native shell reports its exit.
+You can reopen a saved terminal answer and verdict offline even if the original process
 stopped before printing them. If the process stops before the verifier's
 effect boundary, resume uses the saved answer and evaluates the original
 approval policy again without making a model request. The boundary is
