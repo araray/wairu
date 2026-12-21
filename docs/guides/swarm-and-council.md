@@ -246,6 +246,12 @@ Usage shows recorded tool results and any rejected native tool proposals.
 An inline repair admission means the worker opened a correction in the
 same turn. Read the worker timeline to see how that correction ended.
 
+The watch and attached roster distinguish succeeded, failed, denied,
+reused and unconfirmed results. After a stopped worker closes, the last
+tool group and any confirmed tool-loop stop remain inspectable. Use
+`wairu trace loops --turn TURN_ID` for the rounds behind a stop. Tool
+arguments, read text and private diagnostics stay in their original receipts.
+
 From inside a conversation, `/swarm launch ...` takes the same arguments and
 runs as a background job. In headless Lite and Darwin, `--swarm` exposes
 `agent_swarm`. Use `--allowed-tools agent_swarm` to authorize the native call

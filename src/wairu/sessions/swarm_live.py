@@ -26,7 +26,7 @@ _ATTEMPT_GENERATION = """
 
 _TOOL_PROGRESS = """
     SELECT count(CASE WHEN kind='effect.started' THEN 1 END) AS started,
-           count(CASE WHEN kind='tool.result' THEN 1 END) AS settled
+           count(CASE WHEN kind='tool.result' AND json_extract(body,'$.pending') IS NULL THEN 1 END) AS settled
     FROM events WHERE stream=? AND seq>? AND kind IN ('effect.started','tool.result')
       AND json_extract(body,'$.step')=?
 """

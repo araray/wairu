@@ -37,18 +37,22 @@ from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, r
 from wairu.sessions.swarm_reads import pending_required_read_proofs_in, required_read_proofs_in
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import SAVED_CAPACITY_REQUEST
-from wairu.sessions.swarm_tool_activity import proposal_rejection_label, worker_proposal_rejection
+from wairu.sessions.swarm_tool_activity import (
+    proposal_rejection_label,
+    worker_proposal_rejection,
+    worker_tool_result_state,
+)
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS
 from wairu.sessions.tool_inventory_receipts import _event_body
-from wairu.sessions.tool_outcomes import TOOL_REJECTED
+from wairu.sessions.tool_outcomes import TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_CONTINUATIONS
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
-_TOOL_STAGES = {"approval.requested": "awaiting_approval", "effect.started": "running", "tool.result": "settled"}
+_TOOL_STAGES = {"approval.requested": "awaiting_approval", "effect.started": "running"}
 _PHASES = {
     "model_request": "model attempt pending", "tools": "tool group", "between_requests": "between requests",
     "draft_check": "worktree verification",
     "finalizing": "finalizing result", "recovery": "recovery boundary", "prior_generation": "earlier generation",
-    "context_recovery": "context recovery", "tool_rejection": "tool proposal rejected",
+    "context_recovery": "context recovery", "tool_rejection": "tool proposal rejected", "last_tool_group": "last tool group",
 }
 _PENDING_LIMIT = 8
 _REJECTION = """(json_type(body,'$.tool_rejection')='object'
@@ -61,26 +65,46 @@ def _tool_group(db, turn, boundary, *, through):
         SELECT json_extract(item.value,'$.id') AS call_id,json_extract(item.value,'$.name') AS name
         FROM events e JOIN json_each(e.body,'$.calls') item
         WHERE e.stream=? AND e.seq=? ORDER BY item.key
-    """, (turn, sequence))
-    calls = {row["call_id"]: {"tool": row["name"] if isinstance(row["name"], str) and row["name"] in PUBLIC_TOOLS else "other",
-                            "stage": "proposed", "at": sequence} for row in proposed}
+    """, (turn, sequence)).fetchall()
+    names = {row["call_id"]: row["name"] for row in proposed}
+    calls = {call_id: {"tool": name if isinstance(name, str) and name in PUBLIC_TOOLS else "other",
+                       "stage": "proposed", "at": sequence} for call_id, name in names.items()}
     for event in db.execute("""
         SELECT seq,kind,CASE WHEN kind='tool.result' THEN json_extract(body,'$.result.call_id')
                              ELSE json_extract(body,'$.call_id') END AS call_id,
-               json_extract(body,'$.approved') AS approved
+               json_extract(body,'$.approved') AS approved,digest,
+               CASE WHEN kind='tool.result' THEN body END AS body
         FROM events WHERE stream=? AND seq>? AND seq<=? AND json_extract(body,'$.step')=?
             AND kind IN ('approval.requested','approval.decided','effect.started','tool.result')
         ORDER BY seq
     """, (turn, sequence, through, step)):
-        if (call := calls.get(event["call_id"])) is not None:
+        call_id = event["call_id"]
+        if (call := calls.get(call_id)) is None:
+            continue
+        if event["kind"] != "tool.result":
             stage = _TOOL_STAGES.get(event["kind"])
             call.update(stage=stage or ("approved" if event["approved"] == 1 else "denied"), at=event["seq"])
+            continue
+        try:
+            body = _event_body(event, label="worker tool result")
+            if body["result"]["tool_name"] != names[call_id] or type(body["executed"]) is not bool:
+                raise ValueError("Worker tool result differs from its proposal")
+            if body.get("pending") is not None:
+                call.update(stage="awaiting_result", at=event["seq"])
+                continue
+            outcome = worker_tool_result_state(body, denied=call["stage"] == "denied")
+        except (KeyError, TypeError, ValueError):
+            call.update(stage="receipt_unavailable", at=event["seq"])
+        else:
+            call.update(stage="settled", at=event["seq"], state=outcome)
     pending = [call for call in calls.values() if call["stage"] != "settled"]
     pending.sort(key=lambda call: call["stage"] not in {"running", "awaiting_approval"})
-    saved = [{"tool": call["tool"], "at": call["at"]} for call in calls.values() if call["stage"] == "settled"]
+    saved = [{"tool": call["tool"], "at": call["at"], "state": call["state"]}
+             for call in calls.values() if call["stage"] == "settled"]
+    outcomes = dict(Counter(result["state"] for result in saved))
     return {"phase": "tools" if pending else "between_requests", "calls": len(calls),
             "settled": len(saved), "saved_results": saved[:_PENDING_LIMIT],
-            "pending": pending[:_PENDING_LIMIT], "pending_total": len(pending)}
+            "outcomes": outcomes, "pending": pending[:_PENDING_LIMIT], "pending_total": len(pending)}
 
 
 def _settled_proposal_in(db, turn_id, through, *, after=0, step=None, include_calls=False):
@@ -118,11 +142,38 @@ def _preceding_tool_activity(db, turn_id, request_at, step, darwin_repair_of):
         return {}
     if rejection := _rejection_details(prior, darwin_repair_of=darwin_repair_of):
         return {"previous_tool_rejection": rejection}
-    group = _tool_group(db, turn_id, prior, through=request_at - 1)
-    return {"previous_tool_group": {
-        "proposal_at": prior["seq"], "step": prior["step"],
-        **{key: group[key] for key in ("calls", "settled", "saved_results")},
-    }}
+    return {"previous_tool_group": _tool_group_summary(db, turn_id, prior, through=request_at - 1)}
+
+
+def _tool_group_summary(db, turn_id, proposal, *, through):
+    group = _tool_group(db, turn_id, proposal, through=through)
+    return {"proposal_at": proposal["seq"], "step": proposal["step"],
+            **{key: group[key] for key in ("calls", "settled", "outcomes", "saved_results")}}
+
+
+def _terminal_tool_activity(db, turn_id, through, reason):
+    details = {}
+    if reason in TOOL_STALL_CONTINUATIONS:
+        receipt = db.execute("""
+            SELECT seq, kind, body, digest FROM events
+            WHERE stream=? AND kind='tools.stalled' AND seq<=? ORDER BY seq DESC LIMIT 1
+        """, (turn_id, through)).fetchone()
+        try:
+            body = _event_body(receipt, label="worker tool stall") if receipt is not None else None
+        except (ValueError, TypeError):
+            body = None
+        if isinstance(body, dict) and body.get("reason", TOOL_STALLED) == reason:
+            details["tool_stall"] = {"reason": reason, "at": receipt["seq"]}
+        else:
+            details["tool_stall_unavailable"] = True
+    proposal = _settled_proposal_in(db, turn_id, through, include_calls=True)
+    if proposal is not None and proposal["body"] is None:
+        group = _tool_group_summary(db, turn_id, proposal, through=through)
+        if details or group["settled"] < group["calls"] or group["outcomes"].keys() - {"succeeded", "reused"}:
+            details["previous_tool_group"] = group
+    if details:
+        return {"phase": "last_tool_group", **details}
+    return None
 
 
 def _context_stop_in(db, turn_id, boundary):
@@ -192,8 +243,8 @@ def worker_activity_in(db, worker, check_source=None, *, only_terminal_diagnosti
     turn_id = turn["id"] if turn is not None else worker.turn_id(0)
     boundary = db.execute(LIVE_BOUNDARY, (turn_id,)).fetchone() if turn is not None else None
     stop = _context_stop_in(db, turn_id, boundary) if boundary is not None else None
-    tool_stop = boundary is not None and boundary["tool_stop"] == TOOL_REJECTED
-    if only_terminal_diagnostic and stop is None and not tool_stop:
+    tool_stop = boundary["tool_stop"] if boundary is not None else None
+    if only_terminal_diagnostic and stop is None and (boundary is None or boundary["kind"] != "turn.closed"):
         return None
     if check_source and (boundary is None or boundary["kind"] in {"attempt.settled", "attempt.reconciled"}):
         from wairu.sessions.swarm_draft_checks import _BASE_STEP, draft_check_activity_in
@@ -240,10 +291,11 @@ def worker_activity_in(db, worker, check_source=None, *, only_terminal_diagnosti
             return {**common, "phase": "tool_rejection", "tool_rejection": rejection}
         return {**common, **_tool_group(db, turn_id, boundary, through=turn["tail"])}
     if kind == "turn.closed":
-        if tool_stop and (rejection := _rejection_details(_settled_proposal_in(db, turn_id, sequence - 1))):
+        if tool_stop == TOOL_REJECTED and (rejection := _rejection_details(_settled_proposal_in(db, turn_id, sequence - 1))):
             return {**common, "phase": "tool_rejection", "tool_rejection": rejection, "turn_stopped": True}
         if only_terminal_diagnostic:
-            return None
+            details = _terminal_tool_activity(db, turn_id, sequence - 1, tool_stop)
+            return {**common, **details} if details else None
         return {**common, "phase": "finalizing"}
     return {**common, "phase": "recovery"}
 
@@ -506,6 +558,10 @@ def format_worker_activity(row):
             details.append(_writer_receipt_summary(receipts))
         return phase, " · ".join(details)
     details = [f"{phase[:1].upper()}{phase[1:]} · journal #{row['at']}"]
+    if stall := row.get("tool_stall"):
+        details = [f"Tool loop stopped at journal #{stall['at']}", stall["reason"].replace("_", " ")]
+    elif row.get("tool_stall_unavailable"):
+        details.append("Tool stall receipt unavailable")
     if proposal := row.get("tool_rejection"):
         details = [f"Rejected tool proposal at journal #{proposal['proposal_at']}", _format_proposal_rejection(proposal)]
         if row.get("turn_stopped"):
@@ -562,9 +618,6 @@ def format_worker_activity(row):
         details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if (visible := row.get("first_visible_ms")) is not None:
             details.append(f"first text {visible:,} ms")
-        if previous := row.get("previous_tool_group"):
-            details.append(f"{previous['settled']}/{previous['calls']} preceding tool results recorded")
-            details.extend(f"{result['tool']} result #{result['at']}" for result in previous["saved_results"])
         if rejection := row.get("previous_tool_rejection"):
             if rejection["repair"]:
                 details.append("inline correction admitted")
@@ -575,9 +628,23 @@ def format_worker_activity(row):
         details.extend(f"{count} {tool} {stage.replace('_', ' ')}" for (tool, stage), count in counts.items())
         if (remaining := row["pending_total"] - len(row["pending"])):
             details.append(f"{remaining} more pending")
+        details.extend(_tool_result_label(result) for result in row.get("saved_results", ())
+                       if result.get("state") not in (None, "succeeded", "reused"))
+    if previous := row.get("previous_tool_group"):
+        details.append(f"{previous['settled']}/{previous['calls']} preceding tool results recorded")
+        details.extend(_tool_result_label(result) for result in previous["saved_results"])
+        if previous["settled"] > len(previous["saved_results"]):
+            details.extend(f"{count} {state}" for state, count in previous.get("outcomes", {}).items())
+    else:
+        details.extend(f"{count} {state}" for state, count in row.get("outcomes", {}).items())
     if receipts := row.get("writer_receipts"):
         details.append(_writer_receipt_summary(receipts))
     return phase, " · ".join(details)
+
+
+def _tool_result_label(result):
+    label = f"{result['tool']} result #{result['at']}"
+    return f"{label} {state}" if (state := result.get("state")) else label
 
 
 def _writer_receipt_summary(receipts):

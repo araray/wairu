@@ -11,13 +11,13 @@ import pytest
 def test_next_progress_observes_an_external_worker_and_follows_the_cursor(tmp_path):
     avui = pytest.importorskip("avui")
     import wairu
-    from benchmarks.replacement import isolated_environment
+    from benchmarks.replacement import configure
     from tests.unit.test_avui_app import run_terminal_case
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_receipts import SwarmReceipts
     from wairu.subagents import SubagentResult
 
-    env = isolated_environment(tmp_path)
+    env, flags = configure("wairu", tmp_path, "http://127.0.0.1:1")
     env.update(
         TERM="xterm-256color",
         PYTHONPATH=os.pathsep.join(
@@ -26,8 +26,9 @@ def test_next_progress_observes_an_external_worker_and_follows_the_cursor(tmp_pa
     )
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    profile = tmp_path / "terminal.toml"
-    profile.write_text('[wairu.interactive]\nnext_theme="revoada"\nnext_motion=false\n')
+    profile = Path(flags[1])
+    with profile.open("a") as config:
+        config.write('\n[wairu.interactive]\nnext_theme="revoada"\nnext_motion=false\n')
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
     batch = SwarmReceipts(journal, str(workspace.resolve()), "terminal-test")
 

@@ -129,6 +129,49 @@ def test_writer_watch_counts_settled_tool_receipts_through_the_observed_cursor(t
     assert "Writer turn · requests 2 · read receipts 1 · edit receipts 0" in line
 
 
+def test_watch_classifies_results_without_exposing_tool_feedback(tmp_path):
+    from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION
+    from wairu.sessions.swarm_live import _TOOL_PROGRESS
+    from wairu.sessions.swarm_watch import _tool_group, format_worker_activity
+
+    journal = SessionJournal(tmp_path)
+    turn = "a" * 32
+    calls = {"read": "read_file_lines", "patch": "patch_file", "edit": "edit_file", "shell": "run_command",
+             "publish": "patch_files", "pending": "read_file", "corrupt": "glob"}
+    rows = [("attempt.settled", {"calls": [{"id": key, "name": name} for key, name in calls.items()]})]
+    rows.append(("approval.decided", {"call_id": "patch", "approved": False}))
+    for call, details in {
+        "read": {"result": "private file contents"},
+        "patch": {},
+        "edit": {"result": {"failed": 1}},
+        "shell": {"result": {"returncode": 2}},
+        "publish": {"error_code": UNCONFIRMED_PUBLICATION},
+        "pending": {},
+        "corrupt": {},
+    }.items():
+        rows.append(("tool.result", {"executed": call != "patch", "pending": "pending" if call == "pending" else None,
+                                     "result": {"tool_name": calls[call], "call_id": call,
+                                                "success": call not in ("patch", "publish"), **details}}))
+    for tail, (kind, body) in enumerate(rows):
+        journal.append(stream=turn, workspace="repo", parent="", category="swarm-turn",
+                       expected_tail=tail, command=str(tail), kind=kind, body={"step": 0, **body})
+    with journal.transaction(write=True) as db:
+        assert db.execute(_TOOL_PROGRESS, (turn, 1, 0)).fetchone()["settled"] == 6
+        db.execute("UPDATE events SET digest=? WHERE stream=? AND seq=?", ("0" * 64, turn, len(rows)))
+    with journal.transaction() as db:
+        group = _tool_group(db, turn, {"step": 0, "seq": 1}, through=len(rows))
+    assert group["outcomes"] == {"succeeded": 1, "denied": 1, "failed": 2, "publication unconfirmed": 1}
+    assert group["settled"] == 5 and group["calls"] == 7
+    assert [(row["tool"], row["state"]) for row in group["saved_results"]] == [
+        ("read_file_lines", "succeeded"), ("patch_file", "denied"), ("edit_file", "failed"),
+        ("run_command", "failed"), ("patch_files", "publication unconfirmed"),
+    ]
+    assert [row["stage"] for row in group["pending"]] == ["awaiting_result", "receipt_unavailable"]
+    phase, description = format_worker_activity({"at": 1, **group})
+    assert phase == "tool group" and "2 failed" in description and "1 publication unconfirmed" in description
+    assert "private file contents" not in str(group)
+
+
 def test_draft_watch_requires_the_verifier_lease_and_matching_generation(tmp_path):
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.swarm_draft_checks import _BASE_STEP, _CATEGORY, _run_id, draft_check_activity_in

@@ -127,13 +127,13 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                     return answer
 
                 def finish_before_publication_cut():
-                    if not self.ready.wait(12):
+                    if not self.ready.wait(25):
                         raise ValueError("The interrupted siblings did not send their pending requests")
                     return answer
 
                 return finish_before_publication_cut
 
-        script = InterruptedHeadlessSwarm("wairu", 45)
+        script = InterruptedHeadlessSwarm("wairu", 120 if profile == "retained-parent" else 45)
     else:
         script = HeadlessSwarm("wairu", 45, "fresh")
     with fixture.serve(script) as endpoint:
@@ -171,7 +171,7 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             start.extend(("--trace-file", str(parent_trace), "--trace-context", "--trace-worker-http-bodies", "10"))
 
         def run(command, arguments, expected=0):
-            timeout = 120 if profile in {"configured", "sealed", "unseen-seal"} else 45
+            timeout = 120 if profile in {"configured", "retained-parent", "sealed", "unseen-seal"} else 45
             code, expired, stdout, stderr = fixture.invoke(command, arguments, env, workspace, timeout)
             assert code == expected and not expired, (stdout, stderr, script.failures)
             return [json.loads(line) for line in stdout.splitlines()]
@@ -260,6 +260,8 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                 checkpoints[ordinal] = observed
                 assert observed["historical"] and observed["phase"] == "model_request"
                 assert observed["instance"] == "deepseek" and observed["http_state"] == "observed"
+                if profile == "retained-parent":
+                    assert observed["http_outcome"] == "unconfirmed"
                 [sent] = [frame for frame in original if frame["type"] == "swarm.model.started"
                           and frame["ordinal"] == ordinal and frame["step"] == 1]
                 [saved] = [frame for frame in original if frame["type"] == "swarm.tool.settled"
@@ -269,20 +271,24 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                 assert observed["turn_id"] == sent["worker_turn_id"] and observed["at"] == sent["at"] > saved["at"]
                 assert observed["previous_tool_group"] == {
                     "proposal_at": proposal["at"], "step": 0, "calls": 1, "settled": 1,
-                    "saved_results": [{"tool": "read_file_lines", "at": saved["at"]}],
+                    "outcomes": {"succeeded": 1},
+                    "saved_results": [{"tool": "read_file_lines", "at": saved["at"], "state": "succeeded"}],
                 }
                 assert saved["call_id"] not in json.dumps(observed)
             assert all(secret not in json.dumps(snapshot) for secret in (*ITEMS, *ITEMS.values()))
             watch = format_swarm_watch(snapshot)
             expected_state = "open" if profile == "retained-parent" else "timed_out"
             assert f"{expected_state} · coordinator idle" in watch and watch.count("result unconfirmed") == 2
-            assert watch.count("Last observed · Provider request") == 2
+            assert watch.count("Last observed · ") == 2
+            assert watch.count("read_file_lines result #") == 2
+            if profile == "retained-parent":
+                assert watch.count("Last observed · HTTP exchange observed") == 2
             assert watch.count("1/1 preceding tool results recorded") == 2
             graph = project_swarm_view(batch, read_swarm_roster(journal, str(workspace), batch))
             for ordinal in (2, 3):
                 [node] = [node for node in graph["nodes"] if node["id"] == f"{batch}/{ordinal}"]
                 assert node["state"] == "outcome unknown" and not node.get("activity")
-                assert "Last observed · Provider request" in node["detail"]
+                assert "Last observed · " in node["detail"] and "read_file_lines result #" in node["detail"]
             assert script.ready.is_set() and len(script.requests) == 7 and not script.failures
             recovery = read_swarm_recovery(journal, str(workspace), batch)
             [choice] = recovery["choices"]

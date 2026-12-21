@@ -4970,6 +4970,8 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
     from io import StringIO
 
     from wairu.cli.headless_jsonl import HeadlessJsonl
+    from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
     from wairu.sessions.tool_outcomes import TOOL_FAILURE_CYCLE_STALLED, TOOL_MIXED_STALLED, TOOL_STALLED
 
     config, calls = pinned_routes
@@ -5037,6 +5039,19 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
         assert loops["stop"]["rounds"] == stall["rounds"]
         [attempt] = loops["stop"]["resolution"]["model_attempts"]
         assert attempt["at"] == synthesis["at"] and attempt["outcome"] == "reply recorded"
+        journal, workspace, batch = default_journal(), str(config.parent), result["batch_id"]
+        snapshot = swarm_watch_snapshot(journal, workspace, batch)
+        diagnostic, completed = snapshot["members"]
+        assert diagnostic["state"] == "failed" and completed["state"] == "completed"
+        details = diagnostic["activity"]
+        assert details["historical"] and details["tool_stall"] == {"reason": reason, "at": stall["at"]}
+        expected = {"failure": {"failed": 1}, "mixed": {"failed": 1, "succeeded": 1}, "cycle": {"succeeded": 1}}
+        assert details["previous_tool_group"]["outcomes"] == expected[pattern]
+        assert "Tool loop stopped" in format_swarm_watch(snapshot)
+        graph = project_swarm_view(batch, read_swarm_roster(journal, workspace, batch))
+        [node] = [row for row in graph["nodes"] if row["id"] == f"{batch}/1"]
+        assert "Last observed · Tool loop stopped" in node["detail"]
+        assert all(path not in json.dumps(snapshot) for path in ("missing.py", "retained.py", "Verified fixture source"))
     finally:
         await client.close()
 

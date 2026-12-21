@@ -77,6 +77,7 @@ def test_swarm_usage_lists_assignments_without_model_receipts_across_recovery(tm
 
 
 def test_swarm_tool_results_follow_receipt_generations_and_report_partial_coverage(tmp_path):
+    from wairu.sessions.file_publication import UNCONFIRMED_PUBLICATION
     from wairu.sessions.swarm_tool_activity import (
         valid_swarm_proposal_rejections,
         valid_swarm_tool_results,
@@ -97,10 +98,11 @@ def test_swarm_tool_results_follow_receipt_generations_and_report_partial_covera
         )
         sizes[target] += 1
 
-    def result(step, call, name, payload, *, executed=True):
+    def result(step, call, name, payload, *, executed=True, pending=None, error=None):
         append(stream, "tool.result", {
-            "step": step, "executed": executed, "result": {
-                "call_id": call, "tool_name": name, "success": executed, "result": payload,
+            "step": step, "executed": executed, "pending": pending, "result": {
+                "call_id": call, "tool_name": name, "success": executed and not error, "result": payload,
+                **({"error_code": error} if error else {}),
             },
         })
 
@@ -131,14 +133,17 @@ def test_swarm_tool_results_follow_receipt_generations_and_report_partial_covera
         "tool_round_rejected": True, "tool_rejection": {"reason": "malformed", "repair": False},
     })
     result(4, "held", "run_command", None, executed=False)
+    result(5, "awaiting", "read_file_lines", None, pending=True)
     result(5, "new-read", "read_file_lines", {"lines": ["1| another page"]})
+    result(6, "edit", "patch_file", {"error": "PRIVATE_WRITE_STATE"}, error=UNCONFIRMED_PUBLICATION)
 
     report = read_swarm_usage(journal, workspace, batch)
     tools = report["tool_results"]
     assert valid_swarm_tool_results(tools)
     assert tools["coverage"] == {"started_assignments": 3, "assignments_with_journals": 2}
-    assert tools["outcomes"] == {"succeeded": 2, "failed": 1, "denied": 1}
+    assert tools["outcomes"] == {"succeeded": 2, "failed": 1, "denied": 1, "publication unconfirmed": 1}
     assert tools["by_tool"] == [
+        {"tool": "patch_file", "outcomes": {"publication unconfirmed": 1}},
         {"tool": "read_file_lines", "outcomes": {"succeeded": 2, "failed": 1}},
         {"tool": "run_command", "outcomes": {"denied": 1}},
     ]
@@ -155,7 +160,8 @@ def test_swarm_tool_results_follow_receipt_generations_and_report_partial_covera
         ],
     }
     assert "Worker tool proposals rejected · 2 · inline repair admissions 1" in format_swarm_usage(report)
-    for generation, outcomes in [(1, {"succeeded": 1, "failed": 1}), (2, {"denied": 1, "succeeded": 1})]:
+    for generation, outcomes in [(1, {"succeeded": 1, "failed": 1}),
+                                 (2, {"denied": 1, "succeeded": 1, "publication unconfirmed": 1})]:
         selected = read_swarm_usage(journal, workspace, batch, member=1, generation=generation)["tool_results"]
         assert selected["coverage"] == {"started_assignments": 1, "assignments_with_journals": 1}
         assert selected["outcomes"] == outcomes

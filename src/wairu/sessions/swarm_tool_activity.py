@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from wairu.sessions.file_publication import PUBLICATION_LABELS
 from wairu.sessions.swarm_index import INDEX_READER
 from wairu.sessions.swarm_timeline import swarm_generation_events_in
 from wairu.sessions.tool_outcomes import (
@@ -13,7 +14,8 @@ from wairu.sessions.tool_outcomes import (
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TOOLS = frozenset(PUBLIC_TOOLS) | {INDEX_READER, "other"}
-_STATES = ("succeeded", "reused", "failed", "stale", "denied", "skipped", "detached", "outcome unconfirmed")
+_STATES = ("succeeded", "reused", "failed", "stale", "denied", "skipped", "detached", "outcome unconfirmed",
+           *PUBLICATION_LABELS.values())
 _PROPOSAL_TOOLS = _TOOLS | {"unspecified"}
 _LITE_REJECTIONS = frozenset({"malformed", "rejected", HOST_TOOL_REJECTION})
 _DARWIN_REJECTIONS = {
@@ -77,6 +79,14 @@ def proposal_rejection_label(reason: str) -> str:
     return _REJECTION_LABELS[reason]
 
 
+def worker_tool_result_state(body: dict, *, denied: bool) -> str:
+    """Classify verified tool feedback consistently in watch and usage."""
+    result = body["result"]
+    if "darwin_reused_read" in body:
+        return "reused" if result["success"] else "stale"
+    return recorded_tool_result_state(result["tool_name"], result, executed=body["executed"], denied=denied)
+
+
 def swarm_tool_activity_in(db, batch, starts, turns, *, member=None, generation=None) -> dict:
     """Count each proposal or result in the generation that settled it."""
     origins = {(ordinal, origin) for ordinal, origin, *_ in turns}
@@ -122,15 +132,15 @@ def swarm_tool_activity_in(db, batch, starts, turns, *, member=None, generation=
                     if proposal.repair_mode and type(scope[-1]) is int:
                         pending_repairs[(*scope[:-1], scope[-1] + 1)] = proposal.repair_mode
                 continue
+            if body.get("pending") is not None:
+                continue
             result, executed = body.get("result"), body.get("executed")
             if not isinstance(result, dict) or type(executed) is not bool:
                 raise ValueError("Invalid recorded worker tool result")
             tool, call = result.get("tool_name"), result.get("call_id")
             if not isinstance(tool, str) or not isinstance(call, str):
                 raise ValueError("Worker tool result has no recorded tool or call identity")
-            outcome = recorded_tool_result_state(tool, result, executed=executed, denied=(*scope, call) in denied)
-            if "darwin_reused_read" in body:
-                outcome = "reused" if result["success"] else "stale"
+            outcome = worker_tool_result_state(body, denied=(*scope, call) in denied)
             totals[outcome] += 1
             tools[tool if tool in _TOOLS else "other"][outcome] += 1
     report = {
