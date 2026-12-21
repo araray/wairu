@@ -401,6 +401,7 @@ tool_role = "auto"
 # for tasks such as read → edit → test. The final request at the round cap
 # has no tools. "legacy" preserves the original feedback-only request.
 tool_loop = "coding"
+revisioned_line_patches = true  # Offer exact-revision line ranges in recorded direct Lite patches.
 
 # Show revision-bound continuations after a numbered result clips at a line boundary.
 # numbered_page_guidance = true

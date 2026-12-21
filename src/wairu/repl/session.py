@@ -51,6 +51,7 @@ from wairu.sessions.stream_idle import stream_idle_seconds_from_config
 # wairu.sessions.signals (the same constants the wairu-core spells receive
 # as conjure variables), so prompts and parsers cannot drift.
 from wairu.sessions import signals as _signals
+from wairu.sessions.batch_patch import revisioned_line_patches_from_config
 from wairu.sessions.coding_archive import storage_binding, verify_archive_binding
 from wairu.sessions.coding_pool import CodingPool, bind_coding_pool, prepare_coding_pool
 from wairu.sessions.followups import StaleFollowup
@@ -1810,6 +1811,7 @@ class REPLSession:
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
                            "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "compact_numbered_feedback", "interactive_native_response_repair",
+                           "revisioned_line_patches",
                            "required_read_page_defaults", "focus_required_edit_after_repeated_reads",
                            LAST_EDIT_SOURCE_BYTES, LAST_EDIT_REFRESH_BYTES, LAST_EDIT_GROUP_LIMIT,
                            LAST_EDIT_GROUP_REQUEST_LOCAL, LAST_EDIT_GROUP_RETRY, LAST_EDIT_WHOLE_FILE_READS,
@@ -2227,6 +2229,9 @@ class REPLSession:
                 guarded_input_limit=quote.input_limit if quote is not None else None,
                 pool_input_limit=pool_input_limit,
                 offload_file_feedback=offload_file_feedback_from_config(self._wairu_config_section("protocol")),
+                revisioned_line_patches=(self._record_coding_turns and not planning
+                                         and getattr(self._ui, "requires_editor_buffer_check", False) is not True
+                                         and revisioned_line_patches_from_config(self._wairu_config_section("protocol"))),
                 **({"dialogue_tool": dialogue_tool} if dialogue_tool is not None else {}),
             )
         except RequiredContextOverflow as exc:
@@ -2579,6 +2584,8 @@ class REPLSession:
             editor_handoff = getattr(self._ui, "requires_editor_edit_handoff", False) is True
             if max_tool_rounds and not (planning or restricted or editor_guard or editor_handoff):
                 response_fields.update(revisioned_file_read_fields(protocol, named_edits=bool(self._required_edit_paths)))
+                if revisioned_line_patches_from_config(protocol):
+                    response_fields["revisioned_line_patches"] = True
             if (participant_guidance or {}).get("patch_paths") and (
                 planning or editor_guard or editor_handoff
             ):

@@ -158,6 +158,12 @@ def apply_text_edits(
     return content, applied, errors
 
 
+def valid_line_replacement(rows: Any) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(line, str) and "\0" not in line and not LINE_BREAK_RE.search(line) for line in rows
+    )
+
+
 def apply_line_edits(content: str, edits: list[Any]) -> str:
     """Apply nonoverlapping ranges numbered against one original file revision."""
     rows = content.splitlines(keepends=True)
@@ -171,9 +177,7 @@ def apply_line_edits(content: str, edits: list[Any]) -> str:
         first, last, replacement = edit["start_line"], edit["end_line"], edit["lines"]
         if type(first) is not int or type(last) is not int or not 1 <= first <= last <= len(rows):
             raise ValueError(f"line edit {index}: use an inclusive range within the file's {len(rows)} numbered lines")
-        if not isinstance(replacement, list) or any(
-            not isinstance(line, str) or "\0" in line or LINE_BREAK_RE.search(line) for line in replacement
-        ):
+        if not valid_line_replacement(replacement):
             raise ValueError(f"line edit {index}: each replacement line must be text without a line separator or NUL")
         ranges.append((first - 1, last, replacement))
 

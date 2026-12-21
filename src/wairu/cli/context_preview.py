@@ -99,6 +99,7 @@ async def capture_opening_draft(
             durable_tasks=durable_tasks,
             host_validation_policy=receipts.opened.get("host_tool_validation"),
             offload_file_feedback=receipts.opened.get("offload_file_feedback", False),
+            revisioned_line_patches=receipts.opened.get("revisioned_line_patches") is True,
         )
     except Exception as exc:
         logger.debug("Opening draft preparation unavailable (%s)", type(exc).__name__)
@@ -173,6 +174,7 @@ async def show_opening_context(
             handoff=None, guidance=guidance, omissions=omissions, pool=pool, fresh=True,
             guarded_input_limit=quote.input_limit if quote is not None else None,
             offload_file_feedback=options.get("offload_file_feedback", False),
+            revisioned_line_patches=options.get("revisioned_line_patches", False),
             pool_input_limit=pool_input_limit,
         )
     except RequiredContextOverflow as exc:

@@ -5554,6 +5554,8 @@ Read-only attachments can inspect the proposal. Slash commands continue to work.
 
 In a recorded Lite session, ask Wairu to read the target files and propose one `patch_files` call. An existing file carries the exact revision returned by `read_file_lines`. Use `edits` for an ordered list of literal replacements, `delete=true` to remove the file, or `move_to` to move to an absent path. A move can include `edits` and uses two of the 16 allowed paths. Create a new file with `expected_revision="absent"` and `content`. Wairu creates any missing parent directories after approval. AVUI shows one combined preview and approval. Headless `--record-turn` uses its normal approval policy.
 
+For repeated text, ask for `line_edits` using the revision and row numbers from the numbered read. For example, `{"start_line": 2, "end_line": 2, "lines": ["new value"]}` replaces the second row. Ranges are inclusive and use the original revision throughout the group. An empty `lines` array deletes the selected rows. Choose one edit form per file. Set `revisioned_line_patches = false` under `[wairu.protocol]` to use literal edits only in subsequent direct Lite turns. Resuming a turn preserves its original patch schema and any pending review.
+
 Wairu verifies every file before installation. A move installs and verifies its destination before deleting the source, so an interruption can leave both paths present. The result labels each path `before`, `after`, or `diverged`, including after resuming an interrupted turn. Review those states when planning the next edits.
 
 Revision-pinned file edits can wait up to half a second for a busy workspace

@@ -1827,10 +1827,17 @@ def _read_recovery_editor(tool, target):
         props["path"]["enum"] = [row["path"] for row in targets]
         props["expected_revision"]["enum"] = sorted({row["revision"] for row in targets})
         props["edits"]["items"]["properties"]["old"]["minLength"] = 1
-        item["required"] = ["path", "expected_revision", "edits"]
-        item["properties"] = {name: props[name] for name in item["required"]}
+        fields = ["path", "expected_revision"]
+        methods = ["edits"]
+        description = "Apply exact literal replacements to all named files in one reviewed patch."
+        if "line_edits" in props:
+            methods.append("line_edits")
+            item["oneOf"] = [{"required": [method]} for method in methods]
+            description = "Apply literal replacements or exact-revision line ranges to all named files in one reviewed patch."
+        item["required"] = fields if len(methods) > 1 else fields + methods
+        item["properties"] = {name: props[name] for name in fields + methods}
         return tool.model_copy(update={
-            "description": "Apply exact literal replacements to all named files in one reviewed patch.",
+            "description": description,
             "parameters": schema,
         })
     schema = tool.parameters
@@ -3570,14 +3577,14 @@ class ToolDispatcher:
         catalog = AgentSkills.discover(workspace, skilldocs=skilldocs)
         return catalog if catalog.visible(model=True) else None
 
-    def _patch_tool(self, entries, workspace, *, editor_mode=None):
+    def _patch_tool(self, entries, workspace, *, editor_mode=None, line_edits=False):
         if not self.coding_loop or not self._retains_tool_requests() or any(td.name == PATCH_FILES for td, _ in entries):
             return None
-        if patch := self._local_patch_binding(entries, workspace, editor_mode=editor_mode):
+        if patch := self._local_patch_binding(entries, workspace, editor_mode=editor_mode, line_edits=line_edits):
             return patch.definition()
         return None
 
-    def _local_patch_binding(self, entries, workspace, *, editor_mode=None, recorded_terminal=False):
+    def _local_patch_binding(self, entries, workspace, *, editor_mode=None, recorded_terminal=False, line_edits=False):
         from wairu.plugins.builtin.files import FilesPlugin
 
         if (not self._is_tool_allowed(PATCH_FILES) or not self._is_tool_allowed("edit_file")
@@ -3591,7 +3598,8 @@ class ToolDispatcher:
         files = edit.handler.__self__
         if type(files) is not FilesPlugin or getattr(files, "worker_checkout", None):
             return None
-        return BatchPatch(files, Path(workspace), workspace_only=recorded_terminal or editor_mode is not None)
+        return BatchPatch(files, Path(workspace), workspace_only=recorded_terminal or editor_mode is not None,
+                          line_edits=line_edits)
 
     def _editor_patch_mode(self):
         if callable(getattr(self.program_editor, "check_editor_patch", None)):
@@ -3712,7 +3720,7 @@ class ToolDispatcher:
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
         fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None, durable_tasks=True,
         host_validation_policy=HOST_TOOL_VALIDATION_POLICY, offload_file_feedback=False,
-        dialogue_tool=None, pool_input_limit=0,
+        dialogue_tool=None, pool_input_limit=0, revisioned_line_patches=False,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.pool_input import pool_input_forecast
@@ -3767,7 +3775,8 @@ class ToolDispatcher:
                         SavedTextReader.read, file_feedback=True,
                         searchable=searchable_file_feedback(offload_file_feedback),
                     ), None))
-            if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
+            if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode(),
+                                          line_edits=revisioned_line_patches)) is not None:
                 entries.append((patch, None))
         if registered_tools:
             entries = [(self._rune_catalog.inspect_policy(td) if id(td) in registered_tools else td, source)
@@ -4376,13 +4385,14 @@ class ToolDispatcher:
             tool_entries.append((program_definition(profile["bindings"]), CodingProgram(host, self.program_editor)))
         if receipts and receipts.step_scoped and receipts.stream_category == "coding" and not planning:
             editor_mode = self._recorded_patch_editor_mode(receipts)
+            line_edits = receipts.opened.get("revisioned_line_patches") is True
             patch = None
             if editor_mode:
-                patch = self._patch_tool(tool_entries, receipts.workspace, editor_mode=editor_mode)
+                patch = self._patch_tool(tool_entries, receipts.workspace, editor_mode=editor_mode, line_edits=line_edits)
                 if patch is None:
                     raise UnsettledTurn("contract_changed", "Restore the admitted built-in editor patch tool")
             elif not receipts.opened.get("editor_buffer_guard"):
-                patch = self._patch_tool(tool_entries, receipts.workspace)
+                patch = self._patch_tool(tool_entries, receipts.workspace, line_edits=line_edits)
             if patch is not None:
                 tool_entries.append((patch, None))
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
@@ -5130,10 +5140,16 @@ class ToolDispatcher:
                                                    receipts.opened[LAST_EDIT_SOURCE_BYTES], refreshed=refreshed)
                     if group is None or group[0] != targets:
                         raise UnsettledTurn("contract_changed", "The grouped edit source evidence no longer matches the reservation")
+                    line_edits = receipts.opened.get("revisioned_line_patches") is True
+                    edit_method = (
+                        "Use literal `edits` with nonempty `old` text, or `line_edits` with inclusive "
+                        "`start_line` and `end_line` from the numbered source and the new `lines` to insert. "
+                        if line_edits else "Use literal `edits` with nonempty `old` text. "
+                    )
                     group_instruction = (
                         "These named edits are still missing and this is the last edit round before the required verifier. "
-                        "Use one `patch_files` call covering all listed files once. Use literal `edits` with nonempty "
-                        "`old` text. Copy each path and its exact expected_revision from the corresponding JSON heading. "
+                        "Use one `patch_files` call covering all listed files once. " + edit_method
+                        + "Copy each path and its exact expected_revision from the corresponding JSON heading. "
                         "Treat the numbered rows under each heading as previously observed source data."
                         + fresh_notice + "\n"
                         + group[1]
@@ -5141,7 +5157,8 @@ class ToolDispatcher:
                     if read_edit["step"] != _round:
                         group_instruction += (
                             "\nCorrect the rejected tool call with the same group. Pass `files` as a JSON array "
-                            "of objects and each `edits` value as an array of objects. Supply arrays directly."
+                            "of objects and each " + ("edit list" if line_edits else "`edits` value")
+                            + " as an array of objects. Supply arrays directly."
                         )
                     if receipts.opened.get(LAST_EDIT_GROUP_REQUEST_LOCAL):
                         edit_guidance = group_instruction
@@ -5549,7 +5566,9 @@ class ToolDispatcher:
                     _validate_exclusive_group(tool_calls, round_exclusive)
                     if read_edit:
                         for position, call in enumerate(tool_calls, 1):
-                            if not matches_read_edit_recovery_call(call, read_edit):
+                            if not matches_read_edit_recovery_call(
+                                call, read_edit, line_edits=receipts.opened.get("revisioned_line_patches") is True,
+                            ):
                                 raise _ToolProposalError(
                                     "use the local patch and exact source revision bound for read recovery",
                                     "argument_schema", position,

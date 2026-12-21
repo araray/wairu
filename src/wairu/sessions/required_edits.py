@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 
 from wairu.plugins.line_reader import complete_numbered_rows
 from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES, inspect_patch_files
+from wairu.plugins.text_edits import valid_line_replacement
 
 EXIT_REQUIRED_EDIT_MISSING = 11
 REQUIRED_EDIT_VERSION = 1
@@ -413,24 +414,37 @@ def capture_reserved_edit_refresh(turn, changed, read_limit):
     return body if valid_reserved_edit_refresh(turn, body) else None
 
 
-def matches_read_edit_recovery_call(call, target):
+def matches_read_edit_recovery_call(call, target, *, line_edits=False):
     args = call["arguments"]
     if read_recovery_editor(target) == PATCH_FILES:
-        return call["name"] == PATCH_FILES and _matches_reserved_patch_group(args, target["targets"])
+        return call["name"] == PATCH_FILES and _matches_reserved_patch_group(
+            args, target["targets"], line_edits=line_edits,
+        )
     return (call["name"] == "patch_file" and args.get("path") == target["path"]
             and args.get("expected_revision") == target["revision"]
             and isinstance(args.get("old_string"), str) and bool(args["old_string"]))
 
 
-def _matches_reserved_patch_group(args, targets):
+def _matches_reserved_patch_group(args, targets, *, line_edits):
     files = args.get("files")
     if set(args) != {"files"} or not isinstance(files, list) or len(files) != len(targets):
         return False
     outstanding = {target["path"]: target["revision"] for target in targets}
     for file in files:
-        if (not isinstance(file, dict) or set(file) != {"path", "expected_revision", "edits"}
-                or not isinstance(file["path"], str) or file["path"] not in outstanding
-                or file["expected_revision"] != outstanding.pop(file["path"])):
+        if (not isinstance(file, dict) or not isinstance(path := file.get("path"), str)
+                or path not in outstanding or file.get("expected_revision") != outstanding.pop(path)):
+            return False
+        if line_edits and file.keys() == {"path", "expected_revision", "line_edits"}:
+            ranges = file["line_edits"]
+            if not isinstance(ranges, list) or not 1 <= len(ranges) <= MAX_FILES or not all(
+                isinstance(edit, dict) and edit.keys() == {"start_line", "end_line", "lines"}
+                and type(edit["start_line"]) is int and type(edit["end_line"]) is int
+                and 1 <= edit["start_line"] <= edit["end_line"] and valid_line_replacement(edit["lines"])
+                for edit in ranges
+            ):
+                return False
+            continue
+        if file.keys() != {"path", "expected_revision", "edits"}:
             return False
         edits = file["edits"]
         if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_FILES or not all(

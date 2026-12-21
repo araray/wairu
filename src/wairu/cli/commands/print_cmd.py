@@ -79,6 +79,7 @@ from wairu.repl.startup_route import (
     validate_launch_route,
 )
 from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION, build_approval_callback, parse_allowed_tools
+from wairu.sessions.batch_patch import revisioned_line_patches_from_config
 from wairu.sessions.coding_pool import bind_coding_pool
 from wairu.sessions.pool_input import configured_pool_input_limit, require_pool_input_policy
 from wairu.sessions.coding_program_contract import (
@@ -1507,6 +1508,8 @@ def print_command(
                             "compact_numbered_feedback": compact_numbered_feedback_from_config(protocol_section),
                             "saved_text_requires_selector": saved_text_requires_selector_from_config(protocol_section)}
                            if run_engine == "lite" else {}),
+                        **({"revisioned_line_patches": True} if run_engine == "lite" and spec_workflow_scope is None
+                           and revisioned_line_patches_from_config(protocol_section) else {}),
                         **({"output_limit_redraft": output_limit_redraft_from_config(protocol_section)}
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
@@ -1651,6 +1654,10 @@ def print_command(
                     "pin_task": pin_task,
                     "offload_shell_feedback": offload_shell_feedback,
                     "offload_file_feedback": offload_file_feedback,
+                    "revisioned_line_patches": (
+                        journaled and run_engine == "lite" and spec_workflow_scope is None
+                        and revisioned_line_patches_from_config(protocol_section)
+                    ),
                     "recall": recall_enabled,
                 }} if preview_context else {}),
                 **({"direct_route": True, "effort": effort, "saved_route": saved_route,

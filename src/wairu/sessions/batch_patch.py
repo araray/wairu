@@ -28,6 +28,13 @@ from wairu.sessions.patch_undo import PatchUndo
 PATCH_OBSERVED = "patch_images_observed"
 
 
+def revisioned_line_patches_from_config(protocol: object) -> bool:
+    value = protocol.get("revisioned_line_patches", True) if isinstance(protocol, dict) else True
+    if type(value) is not bool:
+        raise ValueError("[wairu.protocol].revisioned_line_patches must be a boolean.")
+    return value
+
+
 class BatchPatch:
     def __init__(self, files, workspace: Path, *, legacy: bool = False, workspace_only: bool = False,
                  line_edits: bool = False):

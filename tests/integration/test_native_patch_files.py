@@ -3,6 +3,7 @@
 import errno
 import json
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Lock
 
@@ -401,9 +402,8 @@ main()
         assert len(script.requests) == 2 and not script.failures
 
 
-@pytest.mark.parametrize("move_and_delete,create_nested", [(False, False), (True, False), (False, True)],
-                         ids=["edit", "move-delete", "nested-create"])
-def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, move_and_delete, create_nested):
+@pytest.mark.parametrize("mode", ["edit", "move-delete", "nested-create", "line-range-resume"])
+def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -411,10 +411,17 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
     from replacement_interactive import Peer
 
     import wairu
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
 
+    move_and_delete = mode == "move-delete"
+    create_nested = mode == "nested-create"
+    resume_lines = mode == "line-range-resume"
     root = tmp_path / "checkout"
     root.mkdir()
-    (root / "first.txt").write_text("old first\n")
+    first_before = b"old first\r\nold first\r\n" if resume_lines else b"old first\n"
+    first_after = b"old first\r\nnew first\r\n" if resume_lines else b"new first\n"
+    (root / "first.txt").write_bytes(first_before)
     (root / "first.txt").chmod(0o751)
     (root / "second.txt").write_text("old second\n")
     (root / "second.txt").chmod(0o640)
@@ -436,8 +443,8 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 return "Two-file review"
             step = self.step
             self.step += 1
-            names = {item["function"]["name"] for item in request["tools"]}
-            assert "patch_files" in names
+            patch = next(item["function"] for item in request["tools"] if item["function"]["name"] == "patch_files")
+            assert "line_edits" in patch["parameters"]["properties"]["files"]["items"]["properties"]
             if step in (0, 1):
                 name = ("first", "second")[step]
                 return name, "read_file_lines", {"path": f"{name}.txt"}
@@ -455,6 +462,9 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                     files[1]["delete"] = True
                 if create_nested:
                     files.append({"path": expected_paths[-1], "expected_revision": "absent", "content": "new third\n"})
+                if resume_lines:
+                    files[0].pop("edits")
+                    files[0]["line_edits"] = [{"start_line": 2, "end_line": 2, "lines": ["new first"]}]
                 return "review", "patch_files", {"files": files}
             assert step == 3
             declaration, reply = fixture.native_feedback(messages, "review")
@@ -470,9 +480,11 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         entry = Path(sys.executable).with_name("wairu")
         config = tmp_path / "wairu.toml"
-        command = [str(entry), "--config", str(config), "run", "--engine", "lite", "--provider", "deepseek",
-                   "--model", fixture.MODEL, "--record-turns", "--tui-backend", "avui", "--session", "patch-review"]
-        with Peer(command, env, root, 55, tmp_path / "patch.log") as peer:
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        command = [str(entry), "--config", str(config), "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui"]
+        launch = [*command, "--provider", "deepseek", "--model", fixture.MODEL, "--session", "patch-review"]
+        with ExitStack() as peers:
+            peer = peers.enter_context(Peer(launch, env, root, 55, tmp_path / "patch.log"))
             peer.terminal(b"Enter sends")
             peer.send(b"Read both files and propose a single patch.\r")
             peer.terminal(b"/deny 1")
@@ -485,12 +497,28 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 assert b"+new second" in transcript
             if create_nested:
                 assert b"+new third" in transcript and not (root / "nested").exists()
-            assert (root / "first.txt").read_text() == "old first\n"
+            assert (root / "first.txt").read_bytes() == first_before
             assert (root / "second.txt").read_text() == "old second\n"
+            if resume_lines:
+                [stream] = journal.streams(str(root), "coding")
+                turn = CodingReceipts(journal, str(root), stream["id"], parent="patch-review")
+                turn.load()
+                assert turn.opened["revisioned_line_patches"] is True
+                [approval] = turn.pending_approval_requests()
+                assert "+new first\r\n" in approval["diff"]
+                requests = len(script.requests)
+                peer.kill()
+                with config.open("a") as profile:
+                    profile.write("revisioned_line_patches = false\n")
+                peer = peers.enter_context(Peer([*command, "--resume-turn", turn.id], env, root, 55, tmp_path / "resume.log"))
+                peer.terminal(b"/deny 1")
+                turn.load()
+                assert list(turn.pending_approval_requests()) == [approval]
+                assert len(script.requests) == requests
             peer.send(b"/allow 1\r")
             peer.terminal(b"Both reviewed edits were installed.")
             peer.terminal(b"turn 1")
-            assert new_path.read_text() == "new first\n" and new_path.stat().st_mode & 0o777 == 0o751
+            assert new_path.read_bytes() == first_after and new_path.stat().st_mode & 0o777 == 0o751
             if move_and_delete:
                 assert not (root / "first.txt").exists() and not (root / "second.txt").exists()
             else:
@@ -505,7 +533,7 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 (root / "second.txt").write_text("operator edit\n")
                 peer.send(b"a")
                 peer.terminal(b"observations changed since preview")
-                assert new_path.read_text() == "new first\n"
+                assert new_path.read_bytes() == first_after
                 assert (root / "second.txt").read_text() == "operator edit\n"
                 assert not (root / "first.txt").exists()
                 (root / "second.txt").unlink()
@@ -521,7 +549,7 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 (root / "second.txt").write_text("operator edit\n")
                 peer.send(b"/undo\r")
                 peer.terminal(b"Saved reverse diff for review")
-                assert new_path.read_text() == "new first\n"
+                assert new_path.read_bytes() == first_after
                 assert (root / "second.txt").read_text() == "operator edit\n"
                 (root / "second.txt").write_text("new second\n")
                 peer.send(b"/undo\r")
@@ -529,16 +557,13 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
     assert script.step == 4 and not script.failures
-    assert (root / "first.txt").read_text() == "old first\n"
+    assert (root / "first.txt").read_bytes() == first_before
     assert (root / "second.txt").read_text() == "old second\n"
     assert not nested.exists()
     if move_and_delete:
         assert not new_path.exists()
         assert (root / "first.txt").stat().st_mode & 0o777 == 0o751
         assert (root / "second.txt").stat().st_mode & 0o777 == 0o640
-    from wairu.sessions.journal import SessionJournal
-
-    journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
     [turn] = journal.streams(str(root), "coding")
     [decision] = [event["body"] for event in journal.events(str(root), "coding", turn["id"])
                   if event["kind"] == "approval.decided"]

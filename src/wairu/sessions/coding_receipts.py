@@ -1135,6 +1135,13 @@ class CodingReceipts(JournalWriter):
                 or type(body["compact_numbered_feedback"]) is not bool
             ):
                 raise ValueError("Invalid numbered feedback policy")
+            if "revisioned_line_patches" in body and (
+                self.stream_category != "coding" or coding_opening_version(body) == 1
+                or body["revisioned_line_patches"] is not True
+                or {"plan_policy", "editor_buffer_guard", "editor_patch", "editor_edit_handoff", "spec_workflow_scope",
+                    "participant_guidance"} & body.keys()
+            ):
+                raise ValueError("Revision-pinned line patches require a direct recorded coding turn")
             version = coding_opening_version(body)
             profile_version = coding_opening_profile_version(body)
             if profile_version == DIRECT_INPUT_WINDOW_TURN_VERSION:
@@ -2888,7 +2895,9 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if body["calls"] and (reservation := self.active_read_edit_reservation(body["step"])):
                 [call, *rest] = body["calls"]
-                if rest or not matches_read_edit_recovery_call(call, reservation):
+                if rest or not matches_read_edit_recovery_call(
+                    call, reservation, line_edits=self.opened.get("revisioned_line_patches") is True,
+                ):
                     raise ValueError("The read recovery round only admits the bound local patch")
             if focus := self.opened.get("headless_repair_focus"):
                 from wairu.sessions.repair_focus import matches_repair_focus

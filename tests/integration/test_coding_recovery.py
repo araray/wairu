@@ -755,9 +755,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             ids = {row.tool_call_id for row in feedback}
             names = [tool.name for tool in tools or ()]
             paths = ["answer.py", "sibling.txt"]
+            line_patches = repeat_read_case == "last-edit-group-line-patches"
             retried = repeat_read_case == "last-edit-group-refresh-retry"
             refreshed = retried or repeat_read_case == "last-edit-group-refresh"
             sibling_source = b"older\r\noperator note\r\n" if refreshed else b"old\r\n"
+            if line_patches:
+                sibling_source = b"old\r\nold\r\n"
             revisions = [byte_revision(b"value = 1\n"), byte_revision(sibling_source)]
             source_marker = "Treat the numbered rows under each heading"
             if not tools:
@@ -769,8 +772,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 [editor] = tools
                 array = editor.parameters["properties"]["files"]
                 assert array["minItems"] == array["maxItems"] == 2
-                assert set(array["items"]["properties"]) == {"path", "expected_revision", "edits"}
-                assert array["items"]["properties"]["path"]["enum"] == paths
+                item = array["items"]
+                methods = {"edits", "line_edits"} if line_patches else {"edits"}
+                assert set(item["properties"]) == {"path", "expected_revision"} | methods
+                assert item["properties"]["path"]["enum"] == paths
+                if line_patches:
+                    assert item["oneOf"] == [{"required": ["edits"]}, {"required": ["line_edits"]}]
                 prompt = context[-1].content
                 assert "last edit round before the required verifier" in prompt
                 for path, revision in zip(paths, revisions, strict=True):
@@ -786,6 +793,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     {"path": path, "expected_revision": revision, "edits": [{"old": old, "new": new}]}
                     for path, revision, (old, new) in zip(paths, revisions, replacements, strict=True)
                 ]
+                if line_patches:
+                    assert json.dumps({"line": 2, "text": old}) in prompt
+                    inputs[1].pop("edits")
+                    inputs[1]["line_edits"] = [{"start_line": 2, "end_line": 2, "lines": ["new"]}]
                 name, call_id, args = "patch_files", "apply-group", {"files": list(reversed(inputs))}
                 if retried:
                     if "Correct the rejected tool call with the same group" not in prompt:
@@ -801,7 +812,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 path = paths[len(ids)] if len(ids) < 2 else "verify.py"
                 if path == "sibling.txt" and repeat_read_case == "last-edit-group-unread":
                     path = "verify.py"
-                name, call_id, args = "read_file_lines", f"read-group-{len(ids)}", {"path": path, "limit": 1}
+                name, call_id, args = "read_file_lines", f"read-group-{len(ids)}", {"path": path, "limit": 2 if line_patches else 1}
                 if len(ids) < 2 and repeat_read_case.startswith("last-edit-group-whole-"):
                     if repeat_read_case != "last-edit-group-whole-mixed" or not ids:
                         name, args = "read_file", {"path": "read-alias.txt" if ids else "./answer.py"}
@@ -2990,7 +3001,7 @@ def test_last_edit_before_verifier_reuses_the_named_read_after_a_different_read(
 
 
 @pytest.mark.parametrize("case", [
-    "reservation", "approval", "changed", "crossed-revisions", "limit", "unread", "tool-scope", "history",
+    "reservation", "approval", "line-patches", "changed", "crossed-revisions", "limit", "unread", "tool-scope", "history",
     "whole-both", "whole-mixed", "whole-truncated", "whole-disabled", "whole-decoy",
 ])
 def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspace, case):
@@ -2998,7 +3009,10 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
 
     (workspace / "repeat-read").write_text(f"last-edit-group-{case}")
     sibling = workspace / "sibling.txt"
-    sibling.write_bytes(b"old\r\n")
+    line_patches = case == "line-patches"
+    sibling_before = b"old\r\nold\r\n" if line_patches else b"old\r\n"
+    sibling_after = b"old\r\nnew\r\n" if line_patches else b"new\r\n"
+    sibling.write_bytes(sibling_before)
     whole = case.startswith("whole-")
     if whole and case != "whole-mixed":
         alias = workspace / "read-alias.txt"
@@ -3011,7 +3025,7 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
                 pytest.skip(f"cannot create a file symlink in this fixture: {exc}")
     verifier = workspace / "verify.py"
     verifier.write_text(verifier.read_text().replace(
-        'with Path("checks")', 'assert Path("sibling.txt").read_bytes() == b"new\\r\\n"\nwith Path("checks")',
+        'with Path("checks")', f'assert Path("sibling.txt").read_bytes() == {sibling_after!r}\nwith Path("checks")',
     ))
     profile = workspace / "fixture.toml"
     base = profile.read_text()
@@ -3021,6 +3035,7 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
     initial_context = "false" if case == "history" else "true"
     profile.write_text(base + f"last_required_edit_group_limit = {1 if case == 'limit' else 2}\n"
                        f"last_required_edit_group_request_local = {initial_context}\n"
+                       f"revisioned_line_patches = {str(line_patches).lower()}\n"
                        f"last_required_edit_whole_file_reads = {str(case != 'whole-disabled').lower()}\n")
     options = ("--require-edit", "answer.py", "--require-edit", "sibling.txt", "--require-check",
                shlex.join([sys.executable, "verify.py"]), "--reserve-check-round", "--max-tool-rounds", "4")
@@ -3029,7 +3044,8 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
     ordinary = case in {"limit", "unread", "tool-scope", "whole-truncated", "whole-disabled", "whole-decoy"}
     cut = "response-saved/2" if ordinary else "approval.decided" if case == "approval" else "edit.read_recovery"
     turn = interrupted(workspace, cut, launch_options=options)
-    assert (workspace / "answer.py").read_text() == "value = 1\n" and sibling.read_bytes() == b"old\r\n"
+    assert (workspace / "answer.py").read_text() == "value = 1\n" and sibling.read_bytes() == sibling_before
+    assert (turn.opened.get("revisioned_line_patches") is True) is line_patches
     assert not (workspace / "checks").exists()
     if whole:
         first = turn.results[turn.call_key(0, "read-group-0")]["result"]
@@ -3063,6 +3079,7 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
     next_context = "true" if case == "history" else "false"
     profile.write_text(base + f"last_required_edit_group_limit = {2 if case == 'limit' else 1}\n"
                        f"last_required_edit_group_request_local = {next_context}\n"
+                       f"revisioned_line_patches = {str(not line_patches).lower()}\n"
                        f"last_required_edit_whole_file_reads = {str(case == 'whole-disabled').lower()}\n")
     resume = ["--resume-turn", turn.id]
     if case == "changed":
@@ -3071,13 +3088,13 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
         assert code and result["state"] == "read_recovery_source_changed", (result, error)
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
         assert (workspace / "answer.py").read_text() == "value = 1\n"
-        sibling.write_bytes(b"old\r\n")
+        sibling.write_bytes(sibling_before)
     code, result, error = run_host(workspace, resume)
     turn.load()
     if ordinary or case == "crossed-revisions":
         assert code and result["required_edits"]["missing"] == ["answer.py", "sibling.txt"], (result, error)
         assert turn.call_key(2, "apply-group") not in turn.approvals
-        assert (workspace / "answer.py").read_text() == "value = 1\n" and sibling.read_bytes() == b"old\r\n"
+        assert (workspace / "answer.py").read_text() == "value = 1\n" and sibling.read_bytes() == sibling_before
     else:
         assert code == 0 and result["required_check"]["status"] == "passed", (result, error)
         assert result["required_edits"]["status"] == "passed"
@@ -3085,7 +3102,7 @@ def test_final_edit_round_can_commit_all_named_paths_in_one_local_patch(workspac
         assert len(edit["files"]) == 2 and edit["approved"] is True
         if case == "approval":
             assert edit == approval
-        assert sibling.read_bytes() == b"new\r\n"
+        assert sibling.read_bytes() == sibling_after
         assert (workspace / "checks").read_text() == "file checked\n"
     requests = (workspace / "requests").read_bytes()
     assert run_host(workspace, resume)[:2] == (code, result)
@@ -3109,7 +3126,7 @@ def test_refresh_a_stale_reserved_edit_before_dispatch(workspace, case):
         mode += "-retry"
     (workspace / "repeat-read").write_text(mode)
     profile = workspace / "fixture.toml"
-    base = profile.read_text() + "\n[wairu.protocol]\nlast_required_edit_source_bytes = 512\n"
+    base = profile.read_text() + "\n[wairu.protocol]\nlast_required_edit_source_bytes = 512\nrevisioned_line_patches = false\n"
     scan_bytes = 12 if case == "over-budget" else 1024
     initial = base + f"last_required_edit_refresh_bytes = {scan_bytes}\nlast_required_edit_group_limit = 2\n"
     profile.write_text(initial)
