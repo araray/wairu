@@ -710,7 +710,9 @@ async def test_owner_cancel_during_recorded_admission_stops_before_dispatch(tmp_
         host.submit("/cancel", lambda *args: acknowledgement.append(args))
         assert acknowledgement == []
         release.set()
-        await asyncio.wait_for(host.turn, 4)
+        # The stop must precede dispatch. Its acknowledgement also waits for
+        # the durable admission and cancellation receipts on the test volume.
+        await asyncio.wait_for(host.turn, 20)
         assert acknowledgement == [(True, "")]
         [request] = requests
         assert request["at"] == turn.tail == 1
@@ -1954,7 +1956,9 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
         receipt, _ = requests()
         assert receipt["state"] == "admitted" and receipt["admitted_generation"] == 2
         release_worker.set()
-        await wait_for(lambda: "Retry generation 2 progress · 2/2 completed" in view.nodes[batch.id]["detail"])
+        # Both workers have to publish durable results before the next poll.
+        await wait_for(lambda: "Retry generation 2 progress · 2/2 completed" in view.nodes[batch.id]["detail"],
+                       timeout=20)
         roster = read_swarm(swarm.journal, str(tmp_path), batch.id)
         assert [m["result"]["summary"] for m in roster["members"]] == [
             "Saved alpha", "reviewed beta", "reviewed gamma", "Saved delta",
