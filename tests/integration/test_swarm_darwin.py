@@ -2664,12 +2664,13 @@ main()
 @pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",
                                      "recover-failed", "recover-passed", "tool-limit-auto-repair", "tool-limit-host-handoff",
                                      "tool-limit-timeout-handoff", "tool-limit-profile-handoff",
-                                     "tool-limit-required-path-handoff",
+                                     "tool-limit-required-path-handoff", "tool-limit-required-path-only-handoff",
                                      "context-failed", "context-passed"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
     timed_out = boundary == "tool-limit-timeout-handoff"
     multiple_checks = boundary == "tool-limit-profile-handoff"
-    named_paths = boundary == "tool-limit-required-path-handoff"
+    draft_only = boundary == "tool-limit-required-path-only-handoff"
+    named_paths = boundary == "tool-limit-required-path-handoff" or draft_only
     host_handoff = boundary == "tool-limit-host-handoff" or timed_out or multiple_checks or named_paths
     if host_handoff:
         import inspect
@@ -2877,6 +2878,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
+            if draft_only:
+                stream.write("\n[wairu.subagents]\nrequired_edit_retry_turns=0\n")
             if limited:
                 stream.write("\n[wairu.swarm_darwin]\n"
                              f"max_tool_attempts={3 if failed_check else 4}\nrepeated_read_excerpt_chars=5\n"

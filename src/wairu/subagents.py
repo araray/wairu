@@ -790,6 +790,10 @@ class SubagentRunner:
 
         lite_worker = self._recorded_worker is not None and self._recorded_worker.engine is None
         required_paths = worker_progress_paths(self._recorded_worker) if has_worktree_editor else ()
+        draft_paths = (
+            self._checkout.required_edit_paths if has_worktree_editor and engine.get("focus_draft_repair_paths") else ()
+        )
+        tracked_paths = required_paths or draft_paths
         recorded_path_progress = bool(
             required_paths and self._checkout.required_edit_path_progress == HOSTED_REQUIRED_PATH_PROGRESS
         )
@@ -803,6 +807,7 @@ class SubagentRunner:
         require_unchanged_checkout = False
         pending_paths = list(required_paths)
         path_images = []
+        settled_paths = {}
         best_path_count = 0
         focused_path_retry = False
         read_limit = self._recorded_worker.required_edit_read_limit_turns if edit_retry_limit else 0
@@ -852,7 +857,7 @@ class SubagentRunner:
                         protocol=protocol, iteration_limit=iteration_limit,
                         retrying_boundary_argument=retrying_boundary_argument,
                         previous_edit=edit_recorded if lite_worker and edit_retry_limit else None,
-                        progress_paths=required_paths,
+                        progress_paths=tracked_paths,
                         require_unchanged_checkout=require_unchanged_checkout,
                         focus_darwin_edit=focus_darwin_edit,
                         darwin_argument_editor=darwin_argument_editor,
@@ -943,16 +948,17 @@ class SubagentRunner:
                     native_edit = True
             edit_recorded = (edit_recorded or native_edit) and not turn.required_edit_reverted
             path_progress = False
-            if required_paths and turn.required_edit_reverted:
+            if tracked_paths and turn.required_edit_reverted:
                 path_images.clear()
+                settled_paths.clear()
                 pending_paths = list(required_paths)
-            elif required_paths and turn_path_images:
+            elif tracked_paths and turn_path_images:
                 from wairu.sessions.required_edits import net_native_edits
 
                 path_images.extend(turn_path_images)
-                settled_paths = net_native_edits(self._checkout.root, required_paths, path_images)
+                settled_paths = net_native_edits(self._checkout.root, tracked_paths, path_images)
                 pending_paths = [path for path in required_paths if path not in settled_paths]
-                if len(settled_paths) > best_path_count:
+                if required_paths and len(settled_paths) > best_path_count:
                     path_progress = True
                     best_path_count = len(settled_paths)
                     read_limit_hits = 0
@@ -1078,11 +1084,11 @@ class SubagentRunner:
                 repair_input = turn.draft_repair
                 repair_focus = turn.focus_draft_repair
                 guidance = _focused_edit_guidance(focus_reads) if repair_focus else ""
-                if recorded_path_progress and pending_paths and engine.get("focus_draft_repair_paths"):
+                if unfinished := [path for path in draft_paths if path not in settled_paths]:
                     from wairu.sessions.required_edits import edit_reminder
 
                     guidance = (
-                        edit_reminder(pending_paths)
+                        edit_reminder(unfinished)
                         + " This is a continuation. Reuse the saved source and inspect only what the pending edits "
                           "or verifier diagnostics still require."
                     )
