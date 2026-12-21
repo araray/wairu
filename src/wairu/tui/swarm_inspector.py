@@ -210,7 +210,7 @@ class SwarmInspector(AgentTaskActionService):
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
                  verifier_follow=None, hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None,
                  stage_read=None, review_checked_result=None, peer_receipt_retries=None, brief_read_bytes=0,
-                 scoped_owner_recovery=False):
+                 scoped_owner_recovery=False, progress=False):
         if socket_path is not None:
             if peer_receipt_retries is None:
                 from wairu.config import load_default_config
@@ -302,7 +302,12 @@ class SwarmInspector(AgentTaskActionService):
         self.composer_hint = Label("")
         self.recovery_hint = Label("")
         self.recovery_hint_text = ""
-        self.root = Stack(self.graph, self.status, self.graph_hint, self.graph_shortcuts, self.wake_dialog,
+        self.progress_grid = None
+        if progress:
+            from wairu.tui.views.progress import ProgressGrid
+
+            self.progress_grid = ProgressGrid(self)
+        self.root = Stack(self.progress_grid if progress else self.graph, self.status, self.graph_hint, self.graph_shortcuts, self.wake_dialog,
                           self.peer_dialog, self.worker_reads, self.peer_picker, self.live_dialog, self.recovery_hint)
         self.composer = None
         self._layout_roster()
@@ -881,6 +886,10 @@ class SwarmInspector(AgentTaskActionService):
                     )
             else:
                 return
+        elif (key == "Alt+P" and self.progress_grid is not None
+              and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view)):
+            if not event.payload.get("repeat"):
+                self.progress_grid.cycle()
         elif (self.embedded_close is not None and key in ("Esc", "Escape") and self.tree_view is None
               and not self.graph.detail_focused
               and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view, self.composer)):
@@ -1785,6 +1794,8 @@ class SwarmInspector(AgentTaskActionService):
         if self.review_findings is not None and view.get("council_receipts") and "Space Mark" not in navigation:
             navigation.append("Space Mark findings")
         navigation.append(self.close_label if self.embedded_close is not None else "Ctrl+Q Quit")
+        if self.progress_grid is not None:
+            navigation.insert(0, "Alt+P progress")
         self.graph_hint.set_text(" · ".join(navigation))
         shortcuts = ["o Result"] if SWARM_RESULT_READ in optional else []
         if _DISPATCH in optional and (action := view.get("dispatch_action")):
@@ -1862,6 +1873,8 @@ class SwarmInspector(AgentTaskActionService):
             elif view["through_seq"] != previous["through_seq"] and (marked := self.graph.selected_task_ids):
                 self.graph.tree_view.replace_selection(tuple(key for key in marked if key in finding_nodes))
         self.last_roster = view
+        if self.progress_grid is not None:
+            self.progress_grid.update_roster(view)
         if (notice := view["retry_notice"]) and notice != (previous or {}).get("retry_notice"):
             self.status.set_text(notice)
 

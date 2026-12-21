@@ -87,6 +87,28 @@ wairu --version
 wairu status
 ```
 
+### Install the four NEXT views
+
+Use a Wairu checkout with Python 3.11 or later, Git and access to the selected repositories. The installer uses an isolated environment in the destination. Add `--with-avui` when creating or refreshing the checkout to include the terminal. It installs the Python project in `avui/python`. The default four-repository install remains available for a lightweight setup.
+
+```sh
+python scripts/install_next.py --with-avui "$HOME/dev/wairu-next"
+. "$HOME/dev/wairu-next/.venv/bin/activate"
+python -m wairu.preview_check --editable --avui
+wairu-next
+```
+
+On Windows, use the launcher inside the destination.
+
+```powershell
+py -3.11 .\scripts\install_next.py --with-avui "C:\Dev\Wairu"
+& "C:\Dev\Wairu\.venv\Scripts\wairu-next.exe"
+```
+
+For a specific AVUI branch, use `--avui-branch BRANCH` in place of `--with-avui`. The installer checks that the workflow inspector opens and that the NEXT theme picker draws earlier choices when Farol is preselected. An older AVUI build can have the same package version and still fail that check. If `avui_next_views` is unavailable, verify the selected branch and repeat the installation with the terminal enabled. On a system that cannot build the Unicode dependency, see the [pinned preview](../../deploy/README.md#install-the-pinned-preview).
+
+Start in an interactive terminal. With a new profile, look for **Minuano**. Press **Alt+V** to reach Farol, Revoada and Cais. Use `/theme status` to inspect a saved preference or `/theme motion off --save` to keep a still illustration. The regular `wairu` launcher retains its own defaults. See the [illustrated guide and local tour](next-views.md) to try Swarm and Council without connecting a model account.
+
 ## 2. Connect a provider
 
 Use a provider you have access to. Set its environment variable through

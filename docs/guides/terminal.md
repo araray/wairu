@@ -8,6 +8,9 @@ help so the next reader can find the answer. Use a working branch of
 Wairu with its development dependencies installed. For a smaller standalone
 practice project, use the [disposable edit lab](verified-fix.md).
 
+For `wairu-next run --tui-backend avui` see the [illustrated NEXT guide](next-views.md).
+It covers the theme picker, active worker progress and the Council follow-up browser.
+
 ## Set the boundary
 
 Start `wairu run --record-turns --model INSTANCE:MODEL` in the project root.

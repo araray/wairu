@@ -46,7 +46,7 @@ class Source:
 
 
 SOURCES = {
-    "avui": Source("0629d67119c2d306db798aa5e840cd6dab81ed34", "python"),
+    "avui": Source("d895555a952f3561f16db090f1a8b7292b803e60", "python"),
     "confy": Source("ad1349c1fa083f183e2e6947b5928215b78f116a", distribution="namandu-confy"),
     "grimoire": Source("6edae251f8bf0182ab8654b74d023097820b965c", distribution="namandu-grimoire"),
     "llmcore": Source("051b20278e62ddf0dae9d6fffcf8daccc0bf6146",
@@ -948,6 +948,7 @@ def main() -> int:
     github.add_argument(
         "--index-evidence", action="store_true", help="Include the qualified Semantiscan source revision",
     )
+    github.add_argument("--avui", action="store_true", help="Include the pinned NEXT terminal from AVUI's Python project")
     verifier = commands.add_parser("verify", help="Verify wheel hashes and the exact lock")
     verifier.add_argument("bundle", type=Path)
     installed_verifier = commands.add_parser(
@@ -972,11 +973,14 @@ def main() -> int:
         names = ("confy", "grimoire", "llmcore")
         if args.index_evidence:
             names += ("semantiscan",)
+        if args.avui:
+            names += ("avui",)
         for name in names:
             source = SOURCES[name]
             distribution = source.distribution or name
             requirement = f"{distribution}[{extras}]" if name == "llmcore" else distribution
-            print(f"{requirement} @ git+https://github.com/araray/{name}.git@{source.ref}")
+            subdir = f"#subdirectory={source.subdir}" if source.subdir else ""
+            print(f"{requirement} @ git+https://github.com/araray/{name}.git@{source.ref}{subdir}")
         return 0
 
     bundle = args.bundle.resolve()

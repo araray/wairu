@@ -309,6 +309,8 @@ class TestRunProviderPinning:
             fresh_conversation = None
             session_selection = None
             startup_route_notice = ""
+            startup_credential_missing = False
+            has_turn_to_resume = False
 
             def __init__(self, **kwargs: Any) -> None:
                 captured.update(kwargs)

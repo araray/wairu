@@ -132,6 +132,28 @@ async def test_late_model_list_cannot_replace_newer_state(tmp_path, monkeypatch,
     assert {model for snapshot in saved.values() for model in snapshot.ids} == expected
 
 
+@pytest.mark.parametrize(("name", "milestone"), [("memory", "F6"), ("persona", "F7"), ("engine", "F5")])
+async def test_next_help_distinguishes_milestones_from_shortcuts(name, milestone, capsys):
+    from wairu.repl.session import REPLSession
+
+    handler = REPLCommandHandler(REPLSession(next_profile=True))
+    registry = handler.registry
+    assert milestone not in registry.resolve(name).help
+    assert milestone not in dict(registry.complete("/" + name))["/" + name]
+    assert milestone not in dict(registry.complete("/help " + name))["/help " + name]
+    assert milestone not in next(line for line in handler._format_help().splitlines()
+                                 if line.startswith("[cyan]/" + name + "[/cyan]"))
+    await handler._cmd_help(name)
+    detail = capsys.readouterr().out
+    assert "/" + name in detail and milestone not in detail
+    assert "F6 browses presets" in registry.resolve("swarm").help
+    assert "press F3" in registry.resolve("council").help
+
+    # The NEXT registry must not mutate the shared decorator or later classic sessions.
+    classic = REPLCommandHandler(REPLSession())
+    assert milestone in classic.registry.resolve(name).help
+
+
 async def test_registry_drives_help_and_alias_completion(capsys):
     handler = REPLCommandHandler(None)
     handler.registry.register(CommandSpec("example", lambda args: True, ("ext",), "Example", "test"))

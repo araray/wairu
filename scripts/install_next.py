@@ -117,9 +117,9 @@ def virtualenv_python(path: Path) -> Path:
     return executable
 
 
-def check_runtime(python: Path) -> None:
+def check_runtime(python: Path, *, avui: bool = False) -> None:
     result = subprocess.run(
-        [str(python), "-I", "-m", "wairu.preview_check", "--editable"],
+        [str(python), "-I", "-m", "wairu.preview_check", "--editable", *(["--avui"] if avui else [])],
         capture_output=True, encoding="utf-8", check=False,
     )
     try:
@@ -141,10 +141,12 @@ def check_runtime(python: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, nargs="?", default=Path("wairu-next"),
-                        help="Where to keep the four checkouts and .venv (default: ./wairu-next)")
+                        help="Where to keep the checkouts and .venv (default: ./wairu-next)")
     for name, branch in BRANCHES.items():
         parser.add_argument(f"--{name}-branch", default=branch, help=f"GitHub branch (default: {branch})")
-    parser.add_argument("--ssh", action="store_true", help="Use GitHub SSH for the private Wairu repository")
+    parser.add_argument("--with-avui", action="store_true", help="Include the illustrated NEXT terminal from AVUI main")
+    parser.add_argument("--avui-branch", help="Include the terminal from this AVUI branch instead")
+    parser.add_argument("--ssh", action="store_true", help="Use GitHub SSH for Wairu and AVUI")
     parser.add_argument("--llmcore-extras", default="openai",
                         help="Comma-separated llmcore extras (default: openai, use an empty value for a base install)")
     args = parser.parse_args()
@@ -158,6 +160,8 @@ def main() -> int:
 
     try:
         branches = {name: getattr(args, f"{name}_branch") for name in BRANCHES}
+        if args.with_avui or args.avui_branch is not None:
+            branches["avui"] = args.avui_branch if args.avui_branch is not None else "main"
         for branch in branches.values():
             if branch.startswith("-"):
                 raise ValueError(f"Invalid Git branch {branch!r}.")
@@ -171,7 +175,7 @@ def main() -> int:
             installed = {entry["name"].lower().replace("_", "-") for entry in packages}
         for name, branch in branches.items():
             checkout(
-                git, name, branch, directory / name, use_ssh=args.ssh and name == "wairu",
+                git, name, branch, directory / name, use_ssh=args.ssh and name in {"wairu", "avui"},
                 installed=installed,
             )
 
@@ -184,7 +188,8 @@ def main() -> int:
                 project = (directory / name / "pyproject.toml").read_text(encoding="utf-8")
                 excluded_distributions.update(check_distribution(name, project, installed))
             extras = args.llmcore_extras if name == "llmcore" else ""
-            editables.extend(["-e", f"{directory / name}[{extras}]" if extras else str(directory / name)])
+            source = directory / name / "python" if name == "avui" else directory / name
+            editables.extend(["-e", f"{source}[{extras}]" if extras else str(source)])
         with TemporaryDirectory(prefix=".wairu-editable-", dir=environment) as temporary:
             constraints = Path(temporary) / "single-owner.txt"
             # Constraints do not request installation. These conflicting pins
@@ -199,7 +204,7 @@ def main() -> int:
         launcher = python.with_name("wairu-next.exe" if os.name == "nt" else "wairu-next")
         if not launcher.is_file():
             raise ValueError(f"Wairu did not install its launcher at {launcher}.")
-        check_runtime(python)
+        check_runtime(python, avui="avui" in branches)
         print(f"Wairu NEXT launcher: {launcher}")
         return 0
     except subprocess.CalledProcessError as error:

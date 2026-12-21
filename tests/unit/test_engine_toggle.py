@@ -291,7 +291,8 @@ class TestMaybeRunDarwinTurnHonoursEngine:
 
 
 class TestRunEngineThreading:
-    async def test_engine_threads_into_session(self, monkeypatch):
+    @pytest.mark.parametrize("next_profile", [False, True])
+    async def test_engine_threads_into_session(self, monkeypatch, next_profile):
         import wairu.cli.commands.run as run_mod
 
         captured: dict = {}
@@ -300,6 +301,8 @@ class TestRunEngineThreading:
             fresh_conversation = None
             session_selection = None
             startup_route_notice = None
+            startup_credential_missing = False
+            has_turn_to_resume = False
 
             def __init__(self, **kwargs):
                 captured.update(kwargs)
@@ -323,7 +326,9 @@ class TestRunEngineThreading:
             early_config={},
             persona=None,
             engine="darwin",
+            next_profile=next_profile,
         )
+        assert captured.get("next_profile", False) is next_profile
         assert captured["engine"] == "darwin"
 
     async def test_invalid_engine_warns_and_threads_none(self, monkeypatch, capsys):
@@ -335,6 +340,8 @@ class TestRunEngineThreading:
             fresh_conversation = None
             session_selection = None
             startup_route_notice = None
+            startup_credential_missing = False
+            has_turn_to_resume = False
 
             def __init__(self, **kwargs):
                 captured.update(kwargs)

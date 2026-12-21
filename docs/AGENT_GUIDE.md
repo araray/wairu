@@ -4,6 +4,10 @@ This guide covers driving Wairu through the CLI, parsing its output, and
 recovering from failures. For installation and a first interactive turn,
 start with the [README](../README.md).
 
+For work on the interactive client, follow the [NEXT screen and theme guide](guides/next-theme-authoring.md).
+It lists the owning modules, focus and data boundaries, and the terminal tests for new features.
+The [operator walkthrough](guides/next-views.md) shows Council polls and per-worker progress.
+
 ## Rules of engagement
 
 1. **Discover, don't guess.** Run `wairu --help` and
