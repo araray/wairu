@@ -668,13 +668,6 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 "missing": sum(revision == "missing" for revision in sources.values()),
                 "reused": "owner_retry_sequence" in body,
             }
-        if (entry["kind"] == "attempt.started"
-                and isinstance(sources := body.get("worktree_retry_sources"), dict) and sources):
-            entry["worktree_retry_sources"] = {
-                "files": len(sources),
-                "missing": sum(source["revision"] == "missing" for source in sources.values()),
-                "rechecked": "owner_retry_sequence" in body,
-            }
         if body.get("darwin_provider_recovered") is True:
             entry["original_attempt_sequence"] = body["attempt_sequence"]
             entry["provider_reply_recovered"] = True
@@ -1308,9 +1301,6 @@ def format_swarm_worker_entry(entry):
             details += f" · unchanged reread #{repeat['receipt']} repeats #{repeat['previous_receipt']}"
     if sources := entry.get("darwin_live_sources"):
         state = "Pinned source check reused" if sources["reused"] else "Live source check"
-        details += ("\n" if details else "") + f"  {state} · {sources['files']} files · {sources['missing']} missing"
-    if sources := entry.get("worktree_retry_sources"):
-        state = "Resend source recheck" if sources["rechecked"] else "Resend source sample"
         details += ("\n" if details else "") + f"  {state} · {sources['files']} files · {sources['missing']} missing"
     if usage := entry.get("darwin_usage"):
         labels = {
