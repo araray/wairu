@@ -16,7 +16,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 |---|---|---|
 | NEXT composer | Alt+K or `/help --browse` | Search help, aliases, options and plugins. Enter places a canonical name in an empty draft or replaces a simple slash prefix. |
 | Command browser | ↑↓, PageUp, PageDown, Tab | Choose a result, move by a page or switch between search and scrollable help. Esc returns to the composer. |
-| NEXT composer | Alt+U or `/usage view` | Open a run snapshot. `/status view` starts on page 3. Plain `/usage` and `/status` still write reports. |
+| NEXT composer | Alt+U or `/usage view` | Open a run snapshot. `/status view` starts on page 3. `/status workspace view` opens page 9 for standalone turns. Plain `/usage` and `/status` write reports. |
 | Activity dashboard | 1–8, ↑↓, Tab, R | Choose Run, Last, Status, Saved, History, Workspace, Latency or Tools. Inspect one value, switch focus or refresh. |
 | Turn history | N, P, Enter, A, C | Older page, newer page, full turn report, pin or release the left turn, compare with the cursor. Esc backs up one level. |
 | NEXT composer | `/theme [NAME] [--save]` | Minuano is the default. Choose it, Farol, Revoada or Cais. Omit the name to open the picker. `--save` updates only `next_theme` for a NEXT view. |

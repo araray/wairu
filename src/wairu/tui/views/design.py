@@ -132,6 +132,7 @@ class Screen:
 SCREENS = {
     "activity-dashboard": Screen("Activity dashboard", METER),
     "activity-history": Screen("Turn history", EVENT),
+    "activity-queue": Screen("Workspace queue", EVENT),
     "activity-turn": Screen("Turn usage", METER),
     "activity-compare": Screen("Compare turns", COMPARE),
     "command-browser": Screen("Command browser", SEARCH),

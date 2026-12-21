@@ -454,8 +454,7 @@ def workspace_conversation_status(journal, workspace: str) -> dict:
         FROM summaries ORDER BY position DESC
     """
     report = {"workspace": workspace, "conversations": 0, "pending_conversations": 0,
-              "latest": None, "latest_pending": None,
-              "headless": {"turns": 0, "pending_turns": 0, "latest": None, "pending": []}}
+              "latest": None, "latest_pending": None, "headless": _empty_headless_status()}
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -471,7 +470,7 @@ def workspace_conversation_status(journal, workspace: str) -> dict:
                     )
                     report["latest_pending"] = _status_conversation(pending)
             rows.close()
-            report["headless"].update(_headless_workspace_status(db, journal, workspace))
+            report["headless"] = _headless_workspace_status(db, journal, workspace)
     except (FileNotFoundError, UninitializedJournal):
         pass
     return report
@@ -482,56 +481,121 @@ def _status_conversation(row) -> dict:
 
 
 _HEADLESS_STATUS_LIMIT = 5
-_HEADLESS_TERMINAL = "('turn.closed','turn.archived','turn.cancelled')"
+_HEADLESS_TERMINAL = "('turn.closed','turn.archived','turn.cancelled','darwin.completed','darwin.abandoned')"
+
+
+def _empty_headless_status():
+    return {"turns": 0, "pending_turns": 0, "latest": None, "latest_finished": None, "pending": []}
+
+
+def workspace_headless_status(journal, workspace: str) -> dict:
+    """Read the standalone turn queue without scanning interactive conversations."""
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            return _headless_workspace_status(db, journal, workspace)
+    except (FileNotFoundError, UninitializedJournal):
+        return _empty_headless_status()
 
 
 def _headless_workspace_status(db, journal, workspace: str) -> dict:
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
 
     rows = db.execute(f"""
         WITH headless AS MATERIALIZED (
             SELECT s.id, head.rowid AS position, head.at AS updated_at,
+                   CASE WHEN s.category='coding' THEN 'lite' ELSE 'darwin' END AS engine,
                    CASE WHEN head.kind IN {_HEADLESS_TERMINAL} THEN 0 ELSE NOT EXISTS (
                 SELECT 1 FROM events terminal WHERE terminal.stream=s.id
                 AND terminal.kind IN {_HEADLESS_TERMINAL}
             ) END AS pending
             FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
             JOIN events head ON head.stream=s.id AND head.seq=s.tail
-            WHERE s.workspace=? AND s.category='coding' AND s.parent='' AND opening.kind='turn.opened'
+            WHERE s.workspace=? AND s.parent='' AND (
+                (s.category='coding' AND opening.kind='turn.opened') OR
+                (s.category=? AND opening.kind='darwin.opened')
+            )
         ), ranked AS (
             SELECT *, count(*) OVER () AS turns, sum(pending) OVER () AS pending_turns,
                    row_number() OVER (ORDER BY position DESC) AS recent,
                    row_number() OVER (PARTITION BY pending ORDER BY position DESC) AS pending_rank
             FROM headless
         )
-        SELECT * FROM ranked WHERE recent=1 OR (pending AND pending_rank<=?) ORDER BY recent
-    """, (workspace, _HEADLESS_STATUS_LIMIT)).fetchall()
+        SELECT * FROM ranked WHERE recent=1 OR (pending AND pending_rank<=?)
+            OR (NOT pending AND pending_rank=1) ORDER BY recent
+    """, (workspace, DARWIN_RECORDING, _HEADLESS_STATUS_LIMIT)).fetchall()
     if not rows:
-        return {}
+        return _empty_headless_status()
 
     entries = []
     for row in rows:
-        entry = {"turn_id": row["id"], "updated_at": row["updated_at"]}
+        entry = {"turn_id": row["id"], "updated_at": row["updated_at"], "engine": row["engine"]}
         try:
-            turn = CodingReceipts(journal, workspace, row["id"])
-            turn.load_in(db)
-            active = bool(row["pending"] and turn.claimed())
-            recovery = turn_recovery_in(db, turn, live=active, include_spending=False)
+            if row["engine"] == "darwin":
+                recovery, status = _headless_darwin_status_in(db, journal, workspace, row)
+            else:
+                turn = CodingReceipts(journal, workspace, row["id"])
+                turn.load_in(db)
+                recovery = turn_recovery_in(db, turn, live=bool(row["pending"] and turn.claimed()), include_spending=False)
+                status = describe_recovery_phase(recovery)
         except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
             entry.update(phase="unavailable", status="Saved turn could not be verified")
         else:
+            active = recovery["coordinator_active"]
             action = "watch" if active else "recovery"
-            entry.update(phase=recovery["phase"], status=describe_recovery_phase(recovery),
+            entry.update(phase=recovery["phase"], status=status,
                          through_seq=recovery["through_seq"], coordinator_active=active,
-                         command=f"wairu turn {action} {turn.id}")
+                         command=f"wairu turn {action} {row['id']}")
             if route := recovery.get("recorded_route"):
                 entry["recorded_route"] = route
             if check := recovery.get("required_check"):
                 entry["required_check"] = check["status"]
         entries.append(entry)
+    paired = list(zip(rows, entries, strict=True))
     return {"turns": rows[0]["turns"], "pending_turns": rows[0]["pending_turns"], "latest": entries[0],
-            "pending": [entry for row, entry in zip(rows, entries, strict=True) if row["pending"]]}
+            "latest_finished": next((entry for row, entry in paired if not row["pending"]), None),
+            "pending": [entry for row, entry in paired if row["pending"]]}
+
+
+def _headless_darwin_status_in(db, journal, workspace, row):
+    from wairu.sessions.darwin_recording import load_darwin_turn_in
+    from wairu.sessions.required_check import required_check_failed
+
+    recording = load_darwin_turn_in(db, journal, workspace, row["id"], parent="", include_headless=True)
+    if recording is None:
+        raise ValueError("Darwin turn is no longer available")
+    snapshot = recording.status()
+    active = bool(row["pending"] and recording.writer.claimed())
+    if snapshot["state"] == "completed":
+        incomplete = (required_check_failed(snapshot.get("required_check"))
+                      or (snapshot.get("required_edits") or {}).get("status") == "missing")
+        phase, status = "closed", "Turn closed · verification incomplete" if incomplete else "Turn closed"
+    elif snapshot["state"] == "abandoned":
+        phase, status = "archived", "Turn abandoned"
+    elif snapshot.get("paused"):
+        phase, status = "paused", "Turn paused"
+    elif snapshot.get("pending_question"):
+        phase, status = "question", "Waiting for an operator answer"
+    elif snapshot.get("pending_approval"):
+        phase, status = "approval", "Tool approval pending"
+    elif snapshot.get("pending_provider_at") is not None:
+        phase, status = "provider", "Model request in progress" if active else "Provider reply unconfirmed"
+    elif snapshot.get("pending_verifier"):
+        phase, status = "verifier", "Required shell check pending"
+    elif (recording.extra.get("darwin_effect") or {}).get("state") in {"started", "unknown"}:
+        phase, status = "effects", "Tool work in progress" if active else "Tool outcome unconfirmed"
+    else:
+        phase, status = "ready", "Coordinator active" if active else "Inspect the latest receipt"
+    route = {"pool": pool} if (pool := snapshot.get("parent_pool")) else {
+        key: snapshot[key] for key in ("provider", "model") if snapshot.get(key)
+    }
+    return {
+        "phase": phase, "coordinator_active": active, "through_seq": snapshot["through_seq"],
+        "required_check": snapshot.get("required_check"),
+        "recorded_route": route,
+    }, status
 
 
 def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
@@ -554,10 +618,21 @@ def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
     if latest := headless["latest"]:
         from wairu.sessions.turn_recovery import recorded_route_row
 
-        for entry in (latest, *(row for row in pending if row["turn_id"] != latest["turn_id"])):
+        entries = [latest, *(row for row in pending if row["turn_id"] != latest["turn_id"])]
+        finished = headless.get("latest_finished")
+        if finished and finished["turn_id"] != latest["turn_id"]:
+            entries.append(finished)
+        for entry in entries:
             ident = _CONTROL.sub("", entry["turn_id"])
-            label = "Latest headless turn" if entry is latest else "Pending headless turn"
+            if entry is latest:
+                label = "Latest headless turn"
+            elif entry is finished:
+                label = "Latest finished headless turn"
+            else:
+                label = "Pending headless turn"
             detail = [ident, entry["status"]]
+            if entry.get("engine") == "darwin":
+                detail.insert(1, "Darwin")
             if route := entry.get("recorded_route"):
                 detail.append(recorded_route_row(route)[1])
             if check := entry.get("required_check"):

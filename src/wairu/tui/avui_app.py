@@ -893,14 +893,18 @@ class WairuAvui:
                 done(False, "Inspection in progress")
                 return
             self.inspection = asyncio.create_task(self._copy_reply())
-        elif self.stage is not None and command.casefold().split() in (
+        elif self.stage is not None and (words := command.casefold().split()) in (
             ["/help", "--browse"], ["/h", "--browse"], ["/?", "--browse"],
             ["/usage", "view"], ["/status", "view"], ["/s", "view"],
+            ["/status", "workspace", "view"], ["/s", "workspace", "view"],
         ):
             if self._inspection_open():
                 done(False, "Close the current inspection view first")
                 return
-            panel = "usage" if token == "usage" else "status" if token in ("status", "s") else "commands"
+            if words[1:] == ["workspace", "view"]:
+                panel = "queue"
+            else:
+                panel = "usage" if token == "usage" else "status" if token in ("status", "s") else "commands"
             asyncio.get_running_loop().call_soon(self._open_next_panel, panel)
         elif token in {"status", "s", "usage"}:
             if self.inspection is not None and not self.inspection.done():
@@ -2568,10 +2572,10 @@ class WairuAvui:
             view = CommandBrowser(registry, self._close_next_panel, self._clipboard_draft(), editable)
             self._mount_view(view, view.query)
         else:
-            from wairu.tui.views.activity import ActivityDashboard
+            from wairu.tui.views.activity import QUEUE_PAGE, ActivityDashboard
 
             view = ActivityDashboard(self.session, self._statistics_rows, self._close_next_panel,
-                                     initial=2 if name == "status" else 0)
+                                     initial={"status": 2, "queue": QUEUE_PAGE}.get(name, 0))
             self._mount_view(view, view.choices)
         self.next_panel = view
 

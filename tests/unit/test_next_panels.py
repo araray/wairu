@@ -191,6 +191,75 @@ async def test_activity_uses_real_history_and_compares_across_pages(tmp_path, mo
         assert host.composer.value == "keep this draft"
 
 
+async def test_workspace_queue_preserves_the_selected_receipt_and_pending_decision(tmp_path, monkeypatch):
+    from avui.core import Size
+
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+
+    monkeypatch.chdir(tmp_path)
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr("wairu.tui.views.activity.default_journal", lambda: journal)
+
+    async def lite_turn(directory=workspace):
+        turn = CodingReceipts(journal, directory)
+        await turn.add("turn.opened", "", version=2, prompt="Private Lite prompt", binding="profile")
+        return turn
+
+    async with journal.retain_wal():
+        await lite_turn(str(tmp_path / "other"))
+        lite = await lite_turn()
+        darwin = DarwinRecording(JournalWriter(journal, workspace, "", DARWIN_RECORDING))
+        route = FlyDarwinRoute("fixture", "reviewer", "0" * 64)
+        await darwin.open({"prompt": "Private Darwin prompt"}, route, None)
+        await darwin.model_attempts().begin("fixture", route.model, instance="fixture", phase="think")
+    async with opened(tmp_path) as (host, backend, press, type_text):
+        host.session.get_session_info = lambda: {"session_id": "owner"}
+        host.composer.set_text("source.py")
+        assert host.composer.submit()
+        await wait_for(lambda: "Alt+R review" in backend.plain_text())
+        pending, owner = host.pending, host.turn
+        host.composer.set_text("keep the draft")
+        press("Alt+U")
+        await wait_for(lambda: "RUN / SNAPSHOT" in backend.plain_text())
+        type_text("9")
+        panel = host.next_panel
+        await wait_for(lambda: panel.task is None and panel.queue)
+        await wait_for(lambda: "Provider reply unconfirmed" in backend.plain_text())
+        assert panel.selected.key == darwin.writer.id
+        assert {row.key for row in panel.rows} == {lite.id, darwin.writer.id}
+        assert panel.screen_id == "activity-queue"
+        assert "Private" not in backend.plain_text()
+        assert f"wairu turn recovery {darwin.writer.id}" in panel.selected.detail
+
+        await lite.add("attempt.started", "0", step=0)
+        await lite.add("attempt.settled", "0", step=0, text="Private answer", calls=[])
+        await lite.add("turn.closed", "", response="Private answer")
+        new_turn = await lite_turn()
+        type_text("r")
+        await wait_for(lambda: any(row.key == lite.id and "Turn complete" in row.summary for row in panel.rows))
+        assert panel.selected.key == darwin.writer.id
+        assert [row.key for row in panel.rows] == [new_turn.id, darwin.writer.id, lite.id]
+        press("Enter")
+        await wait_for(lambda: host.surface.tree.focused_widget is panel.body)
+        backend.resize(Size(80, 24))
+        for view in ("farol", "revoada", "cais"):
+            press("Alt+V")
+            await wait_for(lambda view=view: host.theme.current == view)
+            assert host.next_panel is panel and panel.selected.key == darwin.writer.id
+            assert host.surface.tree.focused_widget is panel.body
+        assert host.pending is pending and not pending.done()
+        press("Esc")
+        await wait_for(lambda: host.next_panel is None)
+        assert host.turn is owner and host.composer.value == "keep the draft"
+        assert host.surface.tree.focused_widget is host.composer
+        pending.set_result(False)
+        await owner
+
+
 async def test_stale_refresh_never_replaces_new_page_or_resolves_approval(tmp_path, monkeypatch):
     started = asyncio.Event()
     late = asyncio.Event()

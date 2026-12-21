@@ -86,6 +86,8 @@ The [shared inspector](../../src/wairu/tui/views/inspector.py) supplies a native
 
 `Alt+U → WairuAvui._open_next_panel → ActivityDashboard.reload → _statistics_rows → usage_rows → Inspector.replace_rows`
 
+Page 9 uses the same flow with `workspace_headless_status` as its reader. It is registered as `activity-queue` with the event summary pattern. Its refresh preserves selection by full turn ID, including when a turn moves from open to finished.
+
 For a new report, prefer an ordered sequence of `Row(title, summary, detail, key)`. Repeated titles are valid. The title and summary are the compact projection. Include the full scope, unit and coverage in the detail, with a durable key for any action. Keep the cursor index private to the current model. A ten-character ID prefix can help the reader recognize a row. Only the full ID belongs in a command or comparison.
 
 For a chart, take an immutable copy of the structured measurements alongside the text report. The run chart reads `RouteTokens` before the report awaits budget I/O. `chart_height` may return zero. Keep every count available in the rows. Draw within the returned height using the theme parts `accent`, `done`, `muted` and `error`. Give series distinct shapes or labels so the chart survives loss of color. Use the compact and high-contrast profiles before declaring a new layout complete.

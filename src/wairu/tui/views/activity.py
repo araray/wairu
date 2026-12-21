@@ -6,7 +6,9 @@ from pathlib import Path
 
 from wairu.repl.usage_stats import run_route_tokens
 from wairu.sessions.journal import default_journal
+from wairu.sessions.session_history import workspace_headless_status
 from wairu.sessions.turn_comparison import read_turn_usage_history, turn_usage_history_rows
+from wairu.sessions.turn_recovery import recorded_route_row
 
 from .inspector import Inspector, Row, line
 
@@ -21,8 +23,10 @@ PAGES = (
     ("Workspace", "usage", "workspace"),
     ("Latency", "status", "latency"),
     ("Tools", "status", "tools"),
+    ("Queue", "status", "workspace"),
 )
-TABS = "  ".join(f"{i} {page[0]}" for i, page in enumerate(PAGES, 1))
+QUEUE_PAGE = len(PAGES) - 1
+TABS = " ".join(f"{i} {page[0]}" for i, page in enumerate(PAGES, 1))
 BROWSE = "↑↓ inspect · Tab scroll detail · R refresh · Esc back"
 HISTORY = "Enter open · A pin left · C compare · N/P page · R refresh · Esc back"
 
@@ -62,10 +66,36 @@ def history_rows(report):
     return rows
 
 
+def queue_rows(queue):
+    latest = queue["latest"]
+    entries = [row for row in queue["pending"] if latest is None or row["turn_id"] != latest["turn_id"]]
+    if latest:
+        entries.insert(0, latest)
+    finished = queue.get("latest_finished")
+    if finished and (latest is None or finished["turn_id"] != latest["turn_id"]):
+        entries.append(finished)
+    rows = []
+    for entry in entries:
+        ident = entry["turn_id"]
+        summary = f"{entry['engine'].title()} · {entry['status']}"
+        detail = [ident, summary]
+        if entry.get("through_seq") is not None:
+            detail.append(f"Recorded through #{entry['through_seq']}")
+        if route := entry.get("recorded_route"):
+            label, value = recorded_route_row(route)
+            detail.append(f"{label} · {value}")
+        if check := entry.get("required_check"):
+            detail.append(f"Required shell check · {check}")
+        if command := entry.get("command"):
+            detail.extend(("", "Watch this turn in a shell" if entry["coordinator_active"] else "Review in a shell", command))
+        rows.append(Row(ident[:10], summary, "\n".join(detail), ident))
+    return rows
+
+
 class ActivityDashboard(Inspector):
     @property
     def title_width(self):
-        return 12 if self.history else 30
+        return 12 if self.history or self.queue else 30
 
     def __init__(self, session, reader, close, *, initial=0):
         super().__init__("activity-dashboard", close)
@@ -86,11 +116,26 @@ class ActivityDashboard(Inspector):
     def screen_id(self):
         if self.drill:
             return "activity-compare" if self.drill[0] == "compare" else "activity-turn"
+        if self.queue:
+            return "activity-queue"
         return "activity-history" if self.history else self.identifier
 
     @property
     def history(self):
         return PAGES[self.page][2] == "history" and not self.drill
+
+    @property
+    def queue(self):
+        return self.page == QUEUE_PAGE
+
+    def on_arrange(self, context, content):
+        title = PAGES[self.page][0]
+        tabs = TABS.replace(title, title.upper(), 1)
+        if content.size.width < len(tabs):
+            tabs = f"{self.page + 1} {title.upper()} · 1–{len(PAGES)} pages"
+        if self.heading.text != tabs:
+            self.heading.set_text(tabs)
+        super().on_arrange(context, content)
 
     def on_mount(self):
         super().on_mount()
@@ -116,7 +161,6 @@ class ActivityDashboard(Inspector):
         self._cancel()
         self.cards = ()
         self.routes = ()
-        self.heading.set_text(TABS.replace(PAGES[self.page][0], PAGES[self.page][0].upper()))
         self.caption = "READING LOCAL RECORDS"
         self.hint.set_text("Esc back")
         self.replace_rows([], "Reading…")
@@ -148,6 +192,10 @@ class ActivityDashboard(Inspector):
                     before=self.anchors[-1],
                 )
                 rows = history_rows(report)
+            elif self.queue:
+                workspace, _ = self.origin_scope
+                queue = await asyncio.to_thread(workspace_headless_status, default_journal(), workspace)
+                rows = queue_rows(queue)
             else:
                 if args == "run":
                     routes = run_route_tokens(self.session)
@@ -162,11 +210,12 @@ class ActivityDashboard(Inspector):
         except Exception:
             rows, error = [], "Could not read local statistics."
         else:
-            error = (
-                "No closed recorded turns in this conversation."
-                if self.history
-                else "No observations in this scope."
-            )
+            if self.queue:
+                error = "No recorded headless turns in this workspace."
+            elif self.history:
+                error = "No closed recorded turns in this conversation."
+            else:
+                error = "No observations in this scope."
         if self.task is not current or not self.mounted:
             return
         self.task = None
@@ -176,13 +225,19 @@ class ActivityDashboard(Inspector):
             )
         self.caption = title.upper() + "   /   SNAPSHOT"
         self.hint.set_text(BROWSE)
+        if preserve:
+            position = next((i for i, row in enumerate(rows) if row.key == preserve), 0)
         if self.history:
             self.older = report["next_before"] if rows else None
             if not rows:
                 self.left = None
-            if preserve:
-                position = next((i for i, row in enumerate(rows) if row.key == preserve), 0)
             self._history_cards(rows)
+        elif self.queue and rows:
+            shown = len(queue["pending"])
+            pending = queue["pending_turns"]
+            if shown < pending:
+                self.caption = f"QUEUE    {shown} OF {pending} OPEN SHOWN   /   SNAPSHOT"
+            self.cards = (("RECORDED", str(queue["turns"])), ("OPEN", str(pending)))
         elif self.drill:
             self.hint.set_text("↑↓ inspect · Tab scroll detail · R refresh · Esc history")
             if rows and self.drill[0] == "compare":
@@ -269,7 +324,7 @@ class ActivityDashboard(Inspector):
 
     def handle(self, key):
         key = key.lower()
-        if len(key) == 1 and key in "12345678":
+        if len(key) == 1 and key in "123456789":
             self.page = int(key) - 1
             self.drill = self.left = None
             self.anchors = [None]
@@ -277,7 +332,7 @@ class ActivityDashboard(Inspector):
         elif key == "r":
             self.reload(
                 position=self.choices.cursor_key or 0,
-                preserve=self.selected.key if self.history and self.selected else None,
+                preserve=self.selected.key if (self.history or self.queue) and self.selected else None,
             )
         elif not self.history or self.task:
             return False

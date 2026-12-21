@@ -360,7 +360,8 @@ class REPLCommandHandler:
             if spec.name == "usage":
                 return spec.help + "\n/usage view    Open the NEXT dashboard (Alt+U). Press 5 for turn history."
             if spec.name == "status":
-                return spec.help + "\n/status view   Inspect local runtime state on page 3 of the NEXT dashboard."
+                return (spec.help + "\n/status view   Inspect local runtime state on page 3 of the NEXT dashboard."
+                        "\n/status workspace view   Inspect the recorded headless queue on page 9.")
             if spec.name == "help":
                 return spec.help + "\n/help --browse    Find a command and stage its name for review (Alt+K)."
             if spec.name == "engine":

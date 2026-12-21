@@ -131,10 +131,13 @@ Open **Alt+U** while the assistant is working, or submit `/usage view`. The dash
 | 6 Workspace | What other recorded activity belongs to this project? | `/usage workspace` |
 | 7 Latency | What do the available provider attempts say about timing? | `/status latency` |
 | 8 Tools | How much time did local tools take? | `/status tools` |
+| 9 Queue | Which standalone Lite or Darwin turns need attention? | `/status workspace`. Open the queue directly with `/status workspace view`. |
 
 Read the Run chart from left to right. Solid cells show input tokens. Shaded cells show output. The longest fully measured route sets the scale. In the capture, the coder processed 19,898 input tokens and returned 4,974 output tokens. A short bar can hide a small output segment through rounding. Use the numbers for arithmetic. A route that lacks either count on a call shows **Partial coverage**. Rows below the chart retain the route details and coverage, even if the terminal is too short for a chart. Up to four routes fit in the chart.
 
 Keep the scopes separate. Run can include merged workers and side questions. A saved turn may also appear in the conversation and workspace totals. Adding those totals double-counts work. An estimated price, a reported provider fee and a settled budget entry answer different questions. Opening these pages never requests a provider balance. Use `/usage account INSTANCE` separately if you want a supported provider lookup.
+
+The queue shows up to five open turns and the most recent finished turn. Select a row to see its full ID, recorded route, saved cursor and required shell check when available. **R** reloads the receipts and keeps the selected turn when it is still visible. Use the displayed `wairu turn watch ID` or `wairu turn recovery ID` from a shell for further inspection. Classic `wairu` shows the same turn records in its `/status workspace` text report.
 
 ## Compare two recorded turns
 

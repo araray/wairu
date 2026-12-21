@@ -1,8 +1,11 @@
 """Verify NEXT startup and the normal launcher using the same installed profile."""
 
+import json
+import shlex
 import sys
 import tomllib
 from pathlib import Path
+from threading import Lock
 
 import pytest
 
@@ -112,3 +115,58 @@ def test_next_panels_in_compact_terminal(tmp_path):
         visible=True,
         line_input=False,
     )
+
+
+def test_both_launchers_show_a_failed_headless_check_in_the_same_workspace(tmp_path):
+    pytest.importorskip("avui")
+    import wairu
+    from benchmarks import replacement as fixture
+    from tests.unit.test_avui_app import run_terminal_case
+
+    work = tmp_path / "project"
+    work.mkdir()
+    (work / "verify.py").write_text("raise ValueError('fixture failure')\n")
+    check = f"{shlex.quote(sys.executable)} -B verify.py"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "verify", "run_command", {"command": check}
+            assert len(self.requests) == 2
+            return "The verifier reported a failure."
+
+    normal = str(Path(sys.executable).with_name("wairu"))
+    next_launcher = str(Path(sys.executable).with_name("wairu-next"))
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
+                           .replace('thinking="disabled"\n', "") + '\n[wairu.interactive]\ntheme="dark"\n')
+        env.pop("NO_COLOR", None)
+        env.update(TERM="xterm-256color", COLORTERM="truecolor", PYTHONPATH=str(Path(wairu.__file__).parents[1]))
+        code, expired, out, err = fixture.invoke(
+            normal, [*flags[:2], "-p", "Verify the sample.", "--engine", "lite", "--model", f"deepseek:{fixture.MODEL}",
+                     "--record-turn", "--require-check", check, "--allowed-tools", "run_command",
+                     "--max-tool-rounds", "2", "--output-format", "json"], env, work, 55,
+        )
+        assert code == 9 and not expired and not script.failures, (out, err, script.failures)
+        failed = json.loads(out)
+        assert failed["required_check"]["status"] == "failed"
+        saved = profile.read_bytes()
+        settings = {"cwd": work, "visible": True, "line_input": False, "dimensions": (24, 80)}
+        run_terminal_case(
+            [next_launcher, *flags[:2]], env,
+            [("Enter sends", b"/status workspace view\r"), ("verification incomplete", b"\x1bv"),
+             (("FAROL", "verification incomplete"), b"\x1b"), ("Enter sends", b"/quit\r")], **settings,
+        )
+        run_terminal_case(
+            [normal, *flags[:2], "run", "--tui-backend", "avui"], env,
+            [("Enter sends", b"/status workspace\r"), ("verification incomplete", b"/theme status\r"),
+             ("Theme dark · profile dark", b"/quit\r")], **settings,
+        )
+        assert len(script.requests) == 2 and not script.failures
+        assert profile.read_bytes() == saved
