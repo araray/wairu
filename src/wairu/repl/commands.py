@@ -34,6 +34,9 @@ from rich.table import Table
 from rich.text import Text
 
 from wairu.repl.appearance import (
+    NEXT_HELP,
+    NEXT_OPTIONS,
+    NEXT_THEMES,
     THEME_HELP,
     THEME_NAMES,
     THEME_OPTIONS,
@@ -350,6 +353,8 @@ class REPLCommandHandler:
         # In classic help these are project milestone IDs. In NEXT they look
         # like composer shortcuts. Keep real, focus-specific hints intact.
         if getattr(self.session, "next_profile", False) is True:
+            if spec.name == "theme":
+                return NEXT_HELP
             if spec.name == "engine":
                 return spec.help.replace("the F5 router", "the router", 1)
             if spec.name == "memory":
@@ -367,6 +372,8 @@ class REPLCommandHandler:
                 if spec is None or attr_name in seen:
                     continue
                 seen.add(attr_name)
+                if spec.name == "theme" and getattr(self.session, "next_profile", False) is True:
+                    spec = replace(spec, options=NEXT_OPTIONS)
                 self.registry.register(replace(spec, handler=getattr(self, attr_name), help=self._builtin_help(spec)))
         from wairu.spec_workflows import WORKFLOWS
         from wairu.specflow import SpecError, SpecSettings
@@ -3142,18 +3149,20 @@ class REPLCommandHandler:
     @command("theme", options=THEME_OPTIONS, help=THEME_HELP)
     async def _cmd_theme(self, args: str) -> bool:
         try:
-            action, persist = parse_theme_command(args)
+            is_next = getattr(self.session, "next_profile", False) is True
+            names = NEXT_THEMES if is_next else THEME_NAMES
+            action, persist = parse_theme_command(args, next_profile=is_next)
             path = self.session.config_path
             if persist:
-                saved = await asyncio.to_thread(save_theme, path, action)
+                saved = await asyncio.to_thread(save_theme, path, action, next_profile=is_next)
                 text = f"Theme {action} · saved to {saved}"
             elif action in {"pick", "list", "status"}:
-                text = f"AVUI theme preference · {profile_theme(path)}"
+                text = f"AVUI theme preference · {profile_theme(path, next_profile=is_next)}"
                 if action != "status":
-                    text += "\nThemes · " + " · ".join(THEME_NAMES) + "\nUse /theme NAME --save to change the preference."
+                    text += "\nThemes · " + " · ".join(names) + "\nUse /theme NAME --save to change the preference."
             else:
                 text = "Use /theme NAME --save to store a theme for AVUI."
-            text += f"\nOpen AVUI to apply the palette.\n{avui_launch_command(path)}"
+            text += f"\nOpen AVUI to apply the palette.\n{avui_launch_command(path, next_profile=is_next)}"
         except (OSError, ValueError) as exc:
             text = str(exc)
         console.print(Text(_escape_terminal_controls(text)), soft_wrap=True)
