@@ -85,6 +85,21 @@ the original verifier and approvals. Both arrays are ready to pass to a
 subprocess from the original workspace. Text output prints the commands
 to stderr.
 
+For unattended repair, use the failed turn ID with a fixed attempt limit.
+The default is one repair. `[wairu.protocol].repair_attempts` can set a
+different default for a new series.
+
+```sh
+wairu turn repair TURN --attempts 3 --max-tool-rounds 6 --output-format jsonl
+```
+
+Each attempt uses the recorded task, route, approval policy and verifier.
+Wairu stops on a verified pass, the attempt limit, or a boundary that
+requires an operator decision. Run the same command after interruption
+to continue the saved series. Its limit and planning options are pinned.
+An uncertain provider request still goes through explicit recovery on the
+reported child turn.
+
 To require a change to the implementation, add `--require-edit src/parser.py`
 on Lite. A shell redirect does not count. Wairu checks the final bytes
 against the saved native edit. A missing edit returns **11**. Read

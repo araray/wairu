@@ -234,6 +234,10 @@ def require_repair_source_in(db, receipt, opening, *, files=None):
     expected, _, envelope, authority = _closed_failure(db, previous)
     if expected != source or not _same_contract(opening, previous.opened, previous.closed, authority):
         raise ValueError("The repair launch differs from its recorded verifier or route.")
+    if "headless_repair_series" in opening:
+        from wairu.sessions.repair_series import require_repair_series_in
+
+        require_repair_series_in(db, receipt.workspace, opening["headless_repair_series"], source)
     policy = opening.get("headless_repair_progress")
     focus = opening.get("headless_repair_focus")
     compiler_sources = opening.get("headless_repair_compiler_sources")

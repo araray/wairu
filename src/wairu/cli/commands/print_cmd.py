@@ -38,11 +38,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import shlex
 import signal
 import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -1354,6 +1352,7 @@ def print_command(
                     binding_plugins = without_worker_tool_schema_settings(plugin_config)
                 repair_source = (repair_plan["source"] if repair_plan is not None
                                  else receipts.opened.get("headless_repair_source"))
+                repair_series = (repair_plan if repair_plan is not None else receipts.opened).get("headless_repair_series")
                 repair_progress = (repair_plan if repair_plan is not None
                                    else receipts.opened).get("headless_repair_progress")
                 repair_destination = (repair_plan if repair_plan is not None
@@ -1389,6 +1388,7 @@ def print_command(
                     "persona_allow": persona_tool_allow,
                     **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                     **({"headless_repair_source": repair_source} if repair_source else {}),
+                    **({"headless_repair_series": repair_series} if repair_series is not None else {}),
                     **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                     **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                     **({"headless_repair_focus": repair_focus} if repair_focus else {}),
@@ -1513,7 +1513,8 @@ def print_command(
                         **({"revisioned_line_patches": True} if run_engine == "lite" and spec_workflow_scope is None
                            and revisioned_line_patches_from_config(protocol_section) else {}),
                         **({"output_limit_redraft": output_limit_redraft_from_config(protocol_section)}
-                           if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
+                           if stream and stream.publishes_frames and isinstance(protocol_section, dict)
+                           and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
                         **context_fields,
                         **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
@@ -1549,6 +1550,7 @@ def print_command(
                         **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
                         **({"headless_tool_scope": headless_tool_scope} if headless_tool_scope is not None else {}),
                         **({"headless_repair_source": repair_source} if repair_source else {}),
+                        **({"headless_repair_series": repair_series} if repair_series is not None else {}),
                         **({"headless_repair_progress": repair_progress} if repair_progress else {}),
                         **({"headless_repair_destination": repair_destination} if repair_destination else {}),
                         **({"headless_repair_focus": repair_focus} if repair_focus else {}),
@@ -2627,6 +2629,7 @@ async def _run_headless(
                 required_findings=receipts.opened.get("required_findings"),
             )
         continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
+        publishes_frames = bool(stream and stream.publishes_frames)
         dispatcher = ToolDispatcher(
             llmcore,
             session_id,
@@ -2651,12 +2654,13 @@ async def _run_headless(
             tool_search_exact_names=tool_search_exact_names,
             max_tool_rounds=max_tool_rounds,
             tool_limit_synthesis=True,
-            stream_tools=bool(stream and receipts and receipts.opened.get("output_limit_redraft")),
+            stream_tools=bool(publishes_frames and receipts and receipts.opened.get("output_limit_redraft")),
             stream_text=stream_text,
             stream_idle_seconds=stream_idle_seconds,
             keep_coding_journal_open=keep_coding_journal_open,
-            **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
-            **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
+            **({"on_stream_preview": stream.token}
+               if publishes_frames and receipts and not moderation and not response_schema else {}),
+            **({"on_token": stream.token} if publishes_frames and not receipts and not moderation and not response_schema else {}),
             **({"on_tool_activity": partial(stream.tool_activity, progress_only=receipts is not None)} if stream else {}),
             recorder=recorder,
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
@@ -3120,9 +3124,9 @@ def _emit_headless(
                 and (offer := _failed_check_repair_offer(receipts, config)) is not None):
             payload = {**payload, "recovery": offer}
             if output_format == "text":
-                format_command = subprocess.list2cmdline if os.name == "nt" else shlex.join
-                print(f"Inspect the repair with {format_command(offer['plan_command'])}", file=sys.stderr)
-                print(f"Start the repair with {format_command(offer['command'])}", file=sys.stderr)
+                from wairu.cli.headless_repair import print_repair_offer
+
+                print_repair_offer(offer)
     if spec_check is not None:
         for notice in spec_completion_notices(spec_check, show_tasks=output_format == "text",
                                               show_verdict=not check or check["status"] == "passed"):

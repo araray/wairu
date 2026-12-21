@@ -485,6 +485,165 @@ next_main()
         assert len(script.requests) == 6 + pinned
 
 
+@pytest.mark.parametrize("case", ["pass", "limit", *[
+    pytest.param(case, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"))
+    for case in ("restart", "unsent-unknown")
+]])
+def test_bounded_repair_series_resumes_only_its_recorded_child(tmp_path, case):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    target.write_text("old\n")
+    counter = workspace / "verifier-runs.txt"
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'with Path("verifier-runs.txt").open("a") as log:\n'
+        '    print(Path("answer.txt").read_text().strip(), file=log)\n'
+        'if Path("answer.txt").read_text() != "new\\n":\n'
+        '    raise SystemExit("answer still fails the requirement")\n'
+    )
+    check = f"{shlex.quote(sys.executable)} -B verify.py"
+    scope = "edit_file,run_command"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests)
+            if case in {"pass", "limit"}:
+                assert body.get("stream") is not True
+            if step in (1, 4, 7):
+                if step > 1:
+                    assert [tool["function"]["name"] for tool in body["tools"]] == ["run_command"]
+                return f"verify-{step}", "run_command", {"command": check}
+            if step in (3, 6):
+                assert "answer still fails the requirement" in json.dumps(body["messages"])
+                old, new = ("old", "partial") if step == 3 else (
+                    "partial", "still broken" if case == "limit" else "new",
+                )
+                return f"edit-{step}", "edit_file", {"path": "answer.txt", "edits": [{"old": old, "new": new}]}
+            assert step in (2, 5, 8)
+            return "The verifier passed." if step == 8 and case != "limit" else "The verifier failed."
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            "[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"',
+        ).replace('thinking="disabled"\n', ""))
+        entry = Path(sys.executable).with_name("wairu")
+
+        def cli(*args, expected, cut=None):
+            executable = sys.executable if cut else entry
+            code, expired, out, err = fixture.invoke(executable, [*(["-c", cut] if cut else []), *flags[:2], *args],
+                                                      env, workspace, 60)
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return out, err
+
+        original, _ = cli("-p", "Set answer.txt to new and verify it.", "--model", f"deepseek:{fixture.MODEL}",
+                          "--record-turn", "--output-format", "json", "--tool-scope", scope,
+                          "--allowed-tools", scope, "--require-check", check, expected=9)
+        root = json.loads(original)["turn_id"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        before = list(journal.replay(str(workspace), "coding", root))
+        limit = 2 if case == "limit" else 3
+        if case == "pass":
+            profile.write_text(profile.read_text() + f"\nrepair_attempts={limit}\n")
+        run = ("turn", "repair", root, "--max-tool-rounds", "2", "--require-edit", "answer.txt")
+        bounded = run if case == "pass" else (*run, "--attempts", str(limit))
+        preview, _ = cli(*bounded, "--plan", expected=0)
+        assert json.loads(preview)["repair_series"] == {"root_turn_id": root, "limit": limit, "opened": 0}
+        assert len(script.requests) == 2
+        if case in {"restart", "unsent-unknown"}:
+            cut = f"CASE = {case!r}\n" + """
+import os, signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+
+async def add(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    series = (self.opened or {}).get('headless_repair_series', {})
+    if (CASE == 'restart' and series.get('attempt') == 1 and kind == 'turn.closed') or (
+        CASE == 'unsent-unknown' and series.get('attempt') == 2 and kind == 'attempt.started'
+    ):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = add
+next_main()
+"""
+            output, _ = cli(*bounded, "--output-format", "jsonl", expected=-signal.SIGKILL, cut=cut)
+            cut_frames = [json.loads(line) for line in output.splitlines()]
+            opened_id = [row["turn_id"] for row in cut_frames if row["type"] == "turn.opened"][-1]
+            assert len(script.requests) == 5 and target.read_text() == "partial\n"
+            if case == "restart":
+                stale = """
+from wairu.cli.main import next_main
+from wairu.sessions import repair_series
+
+read = repair_series.read_repair_series
+
+def stale_once(*args):
+    if not stale_once.called:
+        stale_once.called = True
+        return []
+    return read(*args)
+
+stale_once.called = False
+repair_series.read_repair_series = stale_once
+next_main()
+"""
+                _, error = cli(*bounded, "--output-format", "json", expected=1, cut=stale)
+                assert b"repair series already advanced" in error and len(script.requests) == 5
+            _, error = cli(*run, "--attempts", "4", expected=2)
+            assert b"original attempt limit" in error and len(script.requests) == 5
+            profile.write_text(profile.read_text() + "\nrepair_attempts=4\n")
+            output, _ = cli(*run, "--output-format", "jsonl", expected=1 if case == "unsent-unknown" else 0)
+            frames = [json.loads(line) for line in output.splitlines()]
+            assert [row["seq"] for row in frames] == list(range(1, len(frames) + 1))
+            assert sum(row["type"] == "result" for row in frames) == 1
+            terminal = frames[-1]
+            if case == "unsent-unknown":
+                assert terminal["state"] == "provider_outcome_unknown" and terminal["recovery"]["action"] == "retry_provider"
+                assert terminal["repair_series"]["attempts"][-1]["turn_id"] == opened_id
+                assert terminal["repair_series"]["attempts"][-1]["closed"] is False
+                assert terminal["repair_series"]["stop"] == "stopped" and len(script.requests) == 5
+                assert counter.read_text().splitlines() == ["old", "partial"]
+                return
+            result = {**terminal["result"], "repair_series": terminal["repair_series"]}
+            assert result["repair_series"]["attempts"][0]["turn_id"] == opened_id
+        else:
+            output, _ = cli(*bounded, "--output-format", "json", expected=9 if case == "limit" else 0)
+            result = json.loads(output)
+        series = result["repair_series"]
+        assert series["root_turn_id"] == root and series["limit"] == limit
+        assert series["stop"] == ("limit_reached" if case == "limit" else "passed")
+        first, second = series["attempts"]
+        assert first["source_turn_id"] == root and second["source_turn_id"] == first["turn_id"]
+        assert first["closed"] and second["closed"] and result["turn_id"] == second["turn_id"]
+        assert list(journal.replay(str(workspace), "coding", root)) == before
+        for number, record in enumerate((first, second), 1):
+            opening = next(journal.replay(str(workspace), "coding", record["turn_id"]))["body"]
+            assert opening["headless_repair_series"]["attempt"] == number
+            assert opening["headless_tool_scope"] == sorted(scope.split(","))
+            assert opening["required_check"] == check
+            assert opening.get("required_edit_paths", []) == (["answer.txt"] if number == 1 else [])
+        assert len(script.requests) == 8
+        expected_text = "still broken" if case == "limit" else "new"
+        assert target.read_text() == expected_text + "\n"
+        assert counter.read_text().splitlines() == ["old", "partial", expected_text]
+        replay, _ = cli(*run, "--output-format", "json", expected=9 if case == "limit" else 0)
+        assert json.loads(replay) == result and len(script.requests) == 8
+        assert counter.read_text().splitlines() == ["old", "partial", expected_text]
+
+
 @pytest.mark.parametrize("cut_step,declines_correction", [(None, False), pytest.param(
     0, False, marks=pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process kill"),
 ), pytest.param(

@@ -421,6 +421,7 @@ revisioned_line_patches = true  # Offer exact-revision line ranges in recorded d
 # python_verifier_sites = true  # retain workspace locations from failed Python verifiers
 # pytest_verifier_cases = true  # retain complete pytest failure identities when available
 # repair_regression_feedback = true  # compare completed pytest summaries during turn repair
+# repair_attempts = 1  # cap a new turn repair series; --attempts overrides this setting
 # repair_revisioned_reads = true  # give complete editable read_file feedback an exact byte revision during turn repair
 # repair_compiler_source_bytes = 0  # positive JSON byte cap for current source at saved compiler locations
 # repair_compiler_source_radius = 2  # surrounding lines on each side of the compiler location

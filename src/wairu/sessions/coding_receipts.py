@@ -1244,6 +1244,12 @@ class CodingReceipts(JournalWriter):
                         raise ValueError("The repair route differs from its recorded buffered destination")
             elif "headless_repair_destination" in body:
                 raise ValueError("A buffered repair destination requires a failed verifier source")
+            if "headless_repair_series" in body:
+                from wairu.sessions.repair_series import valid_repair_series
+
+                if ("headless_repair_source" not in body or not valid_repair_series(body["headless_repair_series"])
+                        or body["headless_repair_series"]["root"] == self.id):
+                    raise ValueError("A repair series requires a distinct failed verifier source and valid limits")
             if "headless_repair_additional_edits" in body and (
                 "headless_repair_source" not in body or not valid_edit_paths(body["headless_repair_additional_edits"])
                 or not set(body["headless_repair_additional_edits"]) <= set(body.get("required_edit_paths", ()))

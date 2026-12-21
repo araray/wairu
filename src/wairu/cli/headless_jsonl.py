@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def jsonl_stdout():
+def jsonl_stdout(*, write_frames=True):
     """Keep stdout frames intact even when a plugin or hook writes to fd 1."""
     stdout = sys.stdout
     try:
@@ -56,7 +56,7 @@ def jsonl_stdout():
         fd = None
     if fd != 1:
         with redirect_stdout(sys.stderr):
-            yield HeadlessJsonl(stdout)
+            yield HeadlessJsonl(stdout if write_frames else None)
         return
 
     stdout.flush()
@@ -65,7 +65,7 @@ def jsonl_stdout():
         os.dup2(2, fd)
         try:
             with redirect_stdout(sys.stderr):
-                yield HeadlessJsonl(output)
+                yield HeadlessJsonl(output if write_frames else None)
         finally:
             stdout.flush()
             os.dup2(output.fileno(), fd)
@@ -200,8 +200,12 @@ class HeadlessJsonl:
         self._worker_stalls = {}
         self.coding_frames = CodingFrames(self.emit)
 
+    @property
+    def publishes_frames(self):
+        return self.output is not None
+
     def emit(self, kind, **fields):
-        if self.broken:
+        if self.broken or not self.publishes_frames:
             return
         self.seq += 1
         frame = {"version": 1, "seq": self.seq, "type": kind, **fields}
@@ -214,7 +218,7 @@ class HeadlessJsonl:
             self.broken = True
             print("Error: could not write the headless JSONL stream", file=sys.stderr)
 
-    def finish(self, exit_code):
+    def result_fields(self, exit_code):
         statuses = {
             0: "ok", 3: "provider_unavailable", EXIT_INVALID_RESPONSE: "invalid_response",
             EXIT_TOOL_STALLED: "stalled",
@@ -245,25 +249,30 @@ class HeadlessJsonl:
             fields.update(status="cancelled", cancellation=self.cancellation, replayed=self.replayed)
         if exit_code == EXIT_HEADLESS_PAUSED and self.pause is not None:
             fields.update(status="paused", pause=self.pause)
-        self.emit("result", **fields)
+        return fields
+
+    def finish(self, exit_code, **fields):
+        self.emit("result", **self.result_fields(exit_code), **fields)
         return 1 if self.broken and exit_code == 0 else exit_code
 
     def run(self, command, *, resume, **options):
-        from wairu.sessions.recorded_provider import observe_request_activity
-
         mode = "preview" if options.get("preview_context") else "resume" if resume else "print"
         self.emit("start", mode=mode)
+        return self.finish(self.execute(command, **options))
+
+    def execute(self, command, **options):
+        from wairu.sessions.recorded_provider import observe_request_activity
+
         try:
             with observe_request_activity(self.model_request_activity, accounting_wait=self.accounting_wait):
-                code = command(**options, stream=self)
+                return command(**options, stream=self)
         except KeyboardInterrupt:
             print("Interrupted", file=sys.stderr)
-            code = 130
+            return 130
         except Exception:
             logger.exception("Headless run could not finish")
             print("Error: headless run could not finish", file=sys.stderr)
-            code = 1
-        return self.finish(code)
+            return 1
 
     def token(self, delta):
         if visible := self.visible.feed(delta):

@@ -47,6 +47,7 @@ Conditional fields (present only when they apply):
 | `required_edits` | Lite `--require-edit` verdict. `status` is `passed` or `missing`. Each confirmed entry in `edits` has a `path` and `result_sequence`. Check `missing` and any `unconfirmed` paths before starting another run. |
 | `required_check` | Result of `--require-check`: status, command digest, shell receipt sequence and exit code when available. |
 | `recovery` | With `action: "repair"`, an eligible failed Lite check exposes its closing and verifier receipts in `source`. `plan_command` and `command` are argument arrays for inspecting and starting the repair from the same workspace and profile. |
+| `repair_series` | A bounded `turn repair --attempts N` reports `root_turn_id`, the pinned `limit`, `stop` (`passed`, `limit_reached` or `stopped`) and ordered `attempts`. Each attempt has `turn_id`, `source_turn_id` and `closed`. The other result fields describe the last invocation in the series. |
 | `structured_response`, `response_validation` | Present with `--response-schema`. |
 | `verified_completion` | A stalled turn whose verifier evidence shows completion; exits 0. |
 | `iterations`, `terminal_mode`, `termination_reason` | Darwin turns (`--engine darwin`). Reasons include `model_attempt_limit`, `deadline`, `limits_unavailable`, `operator_interrupt`. |
@@ -139,6 +140,7 @@ Notes:
 | `exit_code` | always | Same value the process returns. |
 | `result` | exit 0, 1, 4, 6, 7, 8, 9, 11, 12, and 130 without cancellation | The same payload as `json` output. |
 | `replayed` | with `result` or cancellation | Whether the payload was replayed from the journal. |
+| `repair_series` | bounded `turn repair --attempts N` | The ordered repair summary. The stream has one terminal `result` frame, with `repair.attempt_finished` preceding each additional attempt. |
 | `state`, `detail`, `recovery` | `status: "unsettled"` | `recovery` is `{"action": "retry_provider", "through_seq": N}` when a pinned resend is offered; pass `N` to `--retry-provider-at`. |
 | `credential_required` | exit 3 with a known missing key | Provider instance and environment variable name. |
 | `approval` | exit 5 | The workflow approval offer to decide before resuming. |
