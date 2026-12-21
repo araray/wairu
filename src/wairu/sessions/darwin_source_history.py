@@ -18,6 +18,7 @@ from wairu.sessions.darwin_workspace_search import (
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.live_search_sources import observe_verified_search
+from wairu.sessions.saved_text_reads import valid_saved_text_source
 from wairu.sessions.summary_live_sources import LiveSourceChecks, live_limits
 from wairu.sessions.swarm_source_retirement import (
     latest_native_revisions,
@@ -29,11 +30,23 @@ SOURCE_POLICY = "retire_stale_tool_sources"
 PLAIN_SOURCE_POLICY = "retire_whole_file_sources"
 GREP_SOURCE_POLICY = "retire_grep_sources"
 PLAIN_READER = "read_file"
+_BUFFERED_READERS = SOURCE_READERS | {PLAIN_READER}
 LIVE_SOURCE_LIMITS = "live_source_limits"
 UNVERIFIED_HISTORY_POLICY = "withhold_unverified_restored_sources"
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CURSOR_INTS = {"offset": 1, "column_offset": 0, "limit": 1, "max_chars": 1}
+
+
+def valid_buffered_sources(rows, maximum):
+    return (isinstance(rows, list) and len(rows) <= maximum
+            and all(isinstance(row, dict) and row.keys() == {"tool", "path", "revision"}
+                    and isinstance(row["tool"], str) and row["tool"] in _BUFFERED_READERS
+                    and valid_saved_text_source(row["path"]) and row["path"].isprintable()
+                    and "\\" not in row["path"] and ":" not in row["path"]
+                    and isinstance(row["revision"], str) and _REVISION.fullmatch(row["revision"])
+                    for row in rows)
+            and [row["path"] for row in rows] == sorted({row["path"] for row in rows}))
 
 
 def source_history_enabled(config, cycle, *, observe_edits):
@@ -220,6 +233,8 @@ class DarwinSourceHistory:
         self._live_searches = {}
         self._superseded_edges = set()
         self._source_revisions = {}
+        self._buffered_sources = {}
+        self.buffered_source_drift = False
         rows = recording.extra.get(SOURCE_HISTORY, ())
         self._reads = {row["iteration"]: row for row in rows if row["tool"] in self._readers}
         withhold = withhold_unverified_history(config, live_checks=bool(self._limits))
@@ -356,6 +371,8 @@ class DarwinSourceHistory:
         return current
 
     async def prepare(self, state, iteration_numbers):
+        self._buffered_sources.clear()
+        self.buffered_source_drift = False
         reads = [self._reads[number] for number in reversed(iteration_numbers) if number in self._reads]
         if not reads:
             self._live_revisions = {}
@@ -373,6 +390,16 @@ class DarwinSourceHistory:
         )
         self._live_revisions = revisions
         self._live_searches = searches
+
+    def buffered_sources(self):
+        return [self._buffered_sources[path] for path in sorted(self._buffered_sources)]
+
+    def check_buffered_sources(self, sources):
+        checks = LiveSourceChecks(self._root, self._limits, self._allowed_live_read)
+        for source in sources:
+            if (state := checks.state(source["tool"], source["path"], source["revision"])) != "current":
+                return {"path": source["path"], "state": state}
+        return None
 
     async def project_observation(self, state, iteration, bound):
         """Recheck the pending ACT result before its observation is reflected to the model."""
@@ -411,8 +438,18 @@ class DarwinSourceHistory:
         if (not read or action.get("id") != read["call"] or result.get("tool_call_id") != read["call"]
                 or action.get("name") != read["tool"] or not result.get("execution_success") or result.get("is_error")):
             return summary
-        return self._project_read(summary, result, read, self._confirmed_edits(),
-                                  self._live_revisions.get(read["iteration"], {}), bound,
+        current = self._confirmed_edits()
+        live = self._live_revisions.get(read["iteration"], {})
+        if self._recording.pins_headless_buffered_requests and read["tool"] in _BUFFERED_READERS:
+            for cursor in read["cursors"]:
+                if not cursor or (observed := live.get(cursor["path"])) in (None, "unavailable"):
+                    continue
+                if observed != cursor["expected_revision"]:
+                    self.buffered_source_drift = True
+                elif not _cursor_marker(cursor, read["through"], current, live):
+                    path = Path(cursor["path"]).relative_to(self._root).as_posix()
+                    self._buffered_sources[path] = {"tool": read["tool"], "path": path, "revision": observed}
+        return self._project_read(summary, result, read, current, live, bound,
                                   search=self._live_searches.get(read["iteration"]))
 
     def _project_read(self, summary, result, read, current, live, bound, *, search=None):

@@ -694,7 +694,7 @@ async def run_headless_darwin_turn(
             from wairu.sessions.darwin_steering import DarwinSteering
             from wairu.sessions.saved_commands import approval_evidence_allowed
 
-            steering = DarwinSteering(recording, allow_headless_evidence=(
+            steering = DarwinSteering(recording, source_history=source_history, allow_headless_evidence=(
                 partial(approval_evidence_allowed, llmcore)
                 if recording.pins_headless_stream_requests or recording.pins_headless_buffered_requests else None
             ))

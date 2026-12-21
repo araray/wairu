@@ -699,12 +699,12 @@ def test_recorded_darwin_requires_explicit_continuation_after_unconfirmed_send(t
         assert payload["usage"]["unmetered_attempts"] == 1 and not provider.failures
 
 
-@pytest.mark.parametrize("mode", ["live-disconnect", "legacy-failed-receipt", "changed-input", "after-read"])
+@pytest.mark.parametrize("mode", ["live-disconnect", "legacy-failed-receipt", "changed-input", "after-read", "changed-file"])
 def test_recorded_darwin_requires_consent_after_provider_reads_a_request_and_disconnects(tmp_path, mode):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     legacy = mode == "legacy-failed-receipt"
-    prior_read = mode == "after-read"
+    prior_read = mode in {"after-read", "changed-file"}
     failed_attempt = 3 if prior_read else 2
     evidence = "Recorded source survives the provider disconnect."
     if prior_read:
@@ -806,6 +806,17 @@ main()
                                      cwd=workspace, env=env, capture_output=True, text=True, timeout=35)
             assert changed.returncode == 1 and len(provider.requests) == failed_attempt, changed.stdout + changed.stderr
             assert json.loads(changed.stdout)["termination_reason"] == "provider_resend_changed"
+        if mode == "changed-file":
+            source = workspace / "source.txt"
+            source.write_text("Operator changed the exact file that was read.\n")
+            blocked = invoke(workspace, env, profile, *recovery)
+            assert blocked.returncode == 1 and len(provider.requests) == failed_attempt, blocked.stdout + blocked.stderr
+            assert json.loads(blocked.stdout)["termination_reason"] == "provider_resend_source_changed"
+            report = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
+            assert report["buffered_source_block"] == {"attempt": failed_attempt, "path": "source.txt", "state": "changed"}
+            source.write_text(evidence + "\n")
+        elif prior_read:
+            (workspace / "unread.txt").write_text("An unrelated operator edit.\n")
         resumed = invoke(workspace, env, profile, *recovery)
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         assert json.loads(resumed.stdout)["response"] == "The authorized continuation completed."
@@ -820,6 +831,9 @@ main()
             usage = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--json")
             assert usage.returncode == 0, usage.stdout + usage.stderr
             assert json.loads(usage.stdout)["requests"][0]["resend_of"] == failed_attempt
+        if mode == "changed-file":
+            report = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
+            assert "buffered_source_block" not in report
 
 
 def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_path):

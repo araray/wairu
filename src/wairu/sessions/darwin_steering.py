@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from functools import partial
 
 from wairu.sessions.darwin_retry import (
+    BUFFERED_SOURCE_BLOCK,
+    BUFFERED_SOURCE_PIN,
     HEADLESS_BUFFERED_PHASES,
     REQUEST_PIN,
     RESEND_OF,
@@ -128,7 +130,8 @@ def delivered_darwin_steering(db, workspace, turn, *, before_seq=None):
 
 
 class DarwinSteering:
-    def __init__(self, recording, *, allow_headless_evidence=None):
+    def __init__(self, recording, *, allow_headless_evidence=None, source_history=None):
+        self._recording = recording
         self.writer = recording.writer
         self.retry_at = recording.retry_provider_at
         self.retry_phase = recording.attempts.get(self.retry_at, {}).get("phase")
@@ -142,7 +145,9 @@ class DarwinSteering:
             headless_stream_retry_limit(recording.opening["darwin_config"]) if self._pins_headless_streams else 0
         )
         self._allow_headless_evidence = allow_headless_evidence
+        self._source_history = source_history
         self._retry_pin = recording.provider_request_pins.get(self.retry_at)
+        self._retry_sources = recording.buffered_sources.get(self.retry_at)
 
     @property
     def matching_resend_pending(self) -> bool:
@@ -262,12 +267,18 @@ class DarwinSteering:
                 self._pins_headless_streams and phase == "think" and wire.get("stream") is True and bool(wire.get("tools"))
             )
             must_pin = streamed_native or (self._pins_headless_buffered and phase in HEADLESS_BUFFERED_PHASES)
+            if self._recording.checks_buffered_resend_sources and phase == "think":
+                sources = await self._buffered_request_sources(replacement)
+                extra[BUFFERED_SOURCE_PIN] = {"attempt": checkpoint.started + 1, "sources": sources}
             if self._pins_requests or must_pin or self.matching_resend_pending:
                 if self.matching_resend_pending and replacement and must_pin:
-                    original = await asyncio.to_thread(load_headless_request, self.writer, self.retry_at,
-                                                       iteration, self._headless_retry_bytes)
-                    if original is not None:
-                        guided = original
+                    # Older buffered requests have no source pin to validate against live drift.
+                    if not (self._pins_headless_buffered and self._retry_sources is None
+                            and self._source_history is not None and self._source_history.buffered_source_drift):
+                        original = await asyncio.to_thread(load_headless_request, self.writer, self.retry_at,
+                                                           iteration, self._headless_retry_bytes)
+                        if original is not None:
+                            guided = original
                 pin = provider_request_digest(provider, instance, model, phase, guided)
                 if self.matching_resend_pending and (not replacement or pin != self._retry_pin):
                     raise DarwinStop("provider_resend_changed", "Restore the original request inputs and resume again.")
@@ -293,6 +304,27 @@ class DarwinSteering:
                 self.retry_at = None
             return number, guided
 
+    async def _buffered_request_sources(self, replacement):
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        history = self._source_history
+        if not replacement or self._retry_sources is None:
+            return history.buffered_sources() if history is not None else []
+        sources = self._retry_sources
+        if not sources:
+            return sources
+        if history is None:
+            issue = {"path": sources[0]["path"], "state": "unavailable"}
+        else:
+            issue = await asyncio.to_thread(history.check_buffered_sources, sources)
+        if issue:
+            recording = self._recording
+            await recording.checkpoint(session_id=recording.session_id, extra={
+                BUFFERED_SOURCE_BLOCK: {"attempt": self.retry_at, **issue},
+            })
+            raise DarwinStop("provider_resend_source_changed", buffered_source_block_message(issue))
+        return sources
+
     def finish_request(self, number, outcome):
         if (self._pins_headless_streams or self._pins_headless_buffered) and outcome in {"completed", "failed"}:
             return partial(discard_headless_request, turn=self.writer.id, attempt=number)
@@ -310,3 +342,8 @@ class DarwinSteering:
                 context[index] = message.model_copy(update={"content": f"{message.content}\n\n{guidance}", "tokens": None})
                 return {**wire, "context": context}
         raise ValueError("The selected Darwin request has no user message for steering.")
+
+
+def buffered_source_block_message(issue):
+    return (f"Source {issue['path']!r} was {issue['state']} during the resend check. "
+            "Restore the original source to resend or open a new turn with the current files.")

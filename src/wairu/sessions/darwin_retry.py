@@ -17,6 +17,8 @@ RESEND_OF = "darwin_provider_resend_of"
 HEADLESS_BUFFERED_RETRY = "headless_pin_buffered_requests"
 HEADLESS_BUFFERED_RETRY_BYTES = "headless_buffered_retry_bytes"
 HEADLESS_BUFFERED_PHASES = frozenset({"plan", "think"})
+BUFFERED_SOURCE_PIN = "darwin_buffered_source_pin"
+BUFFERED_SOURCE_BLOCK = "darwin_buffered_source_block"
 
 
 def pin_headless_buffered_requests(config, *, default=False):

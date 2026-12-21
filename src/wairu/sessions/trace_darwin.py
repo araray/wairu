@@ -21,6 +21,7 @@ HOST_STOP_MESSAGES = {
     "question_changed": "The saved Darwin question could not be reopened.",
     "operator_pause": "Darwin paused at the operator's request.",
     "provider_resend_changed": "The rebuilt Darwin request differs from the reviewed attempt.",
+    "provider_resend_source_changed": "Darwin stopped the resend because its saved source is no longer current.",
     "provider_resend_failed": "The authorized Darwin resend failed. Inspect the recorded attempt.",
     "provider_reply_unconfirmed": "Darwin's model request has no confirmed reply. Inspect turn recovery before resending.",
     "approval_changed": "The saved Darwin approval could not be reopened.",

@@ -3469,7 +3469,7 @@ async def _run_headless_darwin(
     reason = getattr(result, "termination_reason", None)
     verification = check.report if check is not None else None
     interrupted = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
-    if reason in {"context_input_limit", "limits_unavailable"} and result.error:
+    if reason in {"context_input_limit", "limits_unavailable", "provider_resend_source_changed"} and result.error:
         interrupted = result.error
     if not response and recorder is not None and reason in HOST_STOP_MESSAGES:
         recorder.darwin_stop(reason)
