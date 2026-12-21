@@ -99,7 +99,9 @@ def _settled_edit_targets(receipts, ordinal, call, *, keep_unapplied=False):
 def _saved_pages(receipts, step, equivalent, *, for_edit=False, keep_unapplied=False):
     pages = {}
     checkout = receipts.worker.checkout
-    retain = for_edit or (receipts.worker.engine or {}).get("retain_numbered_reads_after_edit")
+    binding = receipts.worker.engine or {}
+    retain = for_edit or binding.get("retain_numbered_reads_after_edit")
+    retain_reused_reads = retain or binding.get("max_fully_reused_read_batches")
     for ordinal, model in receipts.steps.items():
         if ordinal >= step:
             break
@@ -119,7 +121,7 @@ def _saved_pages(receipts, step, equivalent, *, for_edit=False, keep_unapplied=F
             settled = receipts.results.get(result_key, {})
             result = settled.get("result", {})
             payload = result.get("result")
-            if retain and settled.get("darwin_reused_read") and result.get("success") is True:
+            if retain_reused_reads and settled.get("darwin_reused_read") and result.get("success") is True:
                 continue
             if (settled.get("executed") is not True or result.get("success") is not True
                     or not isinstance(payload, dict)):
@@ -241,8 +243,8 @@ def _page_within_limit(call, request, page, read_limit):
     return sum(map(len, page["lines"])) <= budget
 
 
-def find_mixed_read_reuse(receipts, step, calls, readers, max_bytes):
-    """Pin current numbered evidence for complete calls within a mixed batch."""
+def find_mixed_read_reuse(receipts, step, calls, readers, max_bytes, *, allow_full_batch=False):
+    """Pin current numbered evidence for complete calls within a native batch."""
     if len(calls) < 2 or any(call["name"] not in readers for call in calls):
         return {}
     saved = sorted(_saved_pages(receipts, step, True).values(), key=lambda item: item[0], reverse=True)
@@ -264,7 +266,7 @@ def find_mixed_read_reuse(receipts, step, calls, readers, max_bytes):
                     break
         if references and len(references) == len(requests):
             leases[call["id"]] = references
-    return leases if len(leases) < len(calls) else {}
+    return leases if allow_full_batch or len(leases) < len(calls) else {}
 
 
 def reused_numbered_pages(receipts, step, call, references):

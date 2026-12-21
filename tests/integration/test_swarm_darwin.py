@@ -3787,6 +3787,126 @@ main()
         assert (checkout / "state.txt").read_bytes() == original.replace(b"pending", b"changed" if stale else b"done")
 
 
+@pytest.mark.parametrize("mode", ["legacy", "covered", "reopen", "limited", "extended"])
+def test_darwin_reuses_a_fully_covered_read_batch_with_a_bounded_allowance(tmp_path, mode):
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    paths = ("first.txt", "second.txt")
+    before = b"header\nstate=pending\nfooter\n"
+    revision = byte_revision(before)
+    for path in paths:
+        (origin / path).write_bytes(before)
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    enabled = mode != "legacy"
+    interrupted = mode == "reopen"
+    limited = mode == "limited"
+    extended = mode == "extended"
+    edit_at = 4 if limited or extended else 3
+    reuse_limit = 2 if extended else int(enabled)
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            count = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            if count == 1:
+                return [(f"open-{i}", "read_file_lines", {"path": path, "limit": 3})
+                        for i, path in enumerate(paths)]
+            if count == 2 or ((limited or extended) and count == 3):
+                if count == 3:
+                    assert "The preceding read batch returned previously saved numbered rows" in text
+                return [(f"subset-{i}", "read_file_lines", {"path": path, "offset": 2, "limit": 1})
+                        for i, path in enumerate(paths)]
+            if enabled and count == edit_at:
+                if limited:
+                    assert "Only 0 tool positions" in text
+                else:
+                    assert "The preceding read batch returned previously saved numbered rows" in text
+                    history = re.search(r'\{\s*"recent_iterations":', text)
+                    assert history is not None
+                    packet, _ = json.JSONDecoder().raw_decode(text[history.start():])
+                    calls = packet["recent_iterations"][-1]["tool_result"]["calls"]
+                    assert [call["provider_call_id"] for call in calls] == ["subset-0", "subset-1"]
+                    assert all("2|state=pending" in call["content"] and "1|header" not in call["content"] for call in calls)
+                return "edit-both", "patch_files", {"files": [
+                    {"path": path, "expected_revision": revision, "edits": [{"old": "state=pending", "new": "state=done"}]}
+                    for path in paths
+                ]}
+            assert count == (edit_at + 1 if enabled else 3)
+            if not enabled:
+                assert not wire.get("tools")
+            return "Final Answer: The worktree state is recorded. GOAL_COMPLETE"
+
+    launcher = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+original = RecordedWorkerTurn.add
+
+async def add(self, kind, key, **body):
+    result = await original(self, kind, key, **body)
+    if kind == "tool.result" and body.get("darwin_reused_read"):
+        os._exit(73)
+    return result
+
+RecordedWorkerTurn.add = add
+main()
+"""
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+                         '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
+                         f'max_tool_attempts={3 if limited or extended else 4}\n'
+                         f'reserve_edit_tool_positions={int(limited or extended)}\n'
+                         f'max_fully_reused_read_batches={reuse_limit}\nreuse_numbered_read_probe_bytes=4096\n'
+                         f'retain_numbered_reads_after_edit={str(not extended).lower()}\n'
+                         '\n[wairu.subagents]\nrequired_edit_retry_turns=0\n')
+
+        def command(*args, cut=False):
+            entry = Path(sys.executable).with_name("wairu")
+            prefix = (sys.executable, "-B", "-c", launcher) if cut else (entry,)
+            code, expired, stdout, stderr = fixture.invoke(prefix[0], [*prefix[1:], *flags[:2], *args], env, origin, 75)
+            assert not expired and code == (73 if cut else 0), (stdout + stderr).decode(errors="replace")
+            assert not writer.failures, writer.failures
+            return None if cut else json.loads(stdout)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", paths[0],
+                             "--owns", paths[1])["assignment"]
+        run = command("swarm", "run", "--task", "Set both assigned state lines to done.", "--model",
+                      f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}", "--member-engine", "1=darwin",
+                      "--require-edit-path", f"1={paths[0]}", "--require-edit-path", f"1={paths[1]}", cut=interrupted)
+        if interrupted:
+            assert len(writer.requests) == 2
+            [batch] = command("swarm", "list")
+            [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+            assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
+            profile.write_text(profile.read_text().replace("max_fully_reused_read_batches=1", "max_fully_reused_read_batches=0"))
+            run = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        [member] = run["members"]
+        assert member["state"] == ("completed" if enabled else "failed")
+        expected = before.replace(b"state=pending", b"state=done") if enabled else before
+        assert all((checkout / path).read_bytes() == expected for path in paths)
+        assert not fixture.git(origin, "status", "--porcelain")
+        timeline = command("swarm", "timeline", run["batch_id"])
+        events = timeline["worker_events"]
+        read_counts = [event["outcome"] for event in events
+                       if event["kind"] == "tool.result" and event["tool"] == "read_file_lines"]
+        assert read_counts == ["succeeded"] * (2 if enabled else 4) + ["reused"] * (2 * reuse_limit)
+        assert [event["darwin_reused_calls"] for event in events if "darwin_reused_calls" in event] == [2] * reuse_limit
+        if limited:
+            [refusal] = [event["darwin_proposal_rejection"] for event in events if "darwin_proposal_rejection" in event]
+            assert refusal["status"] == "tool_attempt_limit"
+
 
 def test_darwin_keeps_an_unmodified_sibling_read_after_a_patch(tmp_path):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"

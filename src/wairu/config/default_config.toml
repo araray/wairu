@@ -882,7 +882,8 @@ revision_context_ranges = 2
 repeated_read_excerpt_chars = 1200  # Set to zero to omit guidance after an exact repeat.
 redirect_read_probe_bytes = 0  # Opt in with a positive byte limit per file for redirecting an all-repeated group.
 redirect_read_excerpt_chars = 4000  # Total retained excerpt budget for one correction. Either zero disables redirection.
-reuse_numbered_read_probe_bytes = 0  # Opt in with a positive per-file verification limit for saved pages in mixed read batches.
+reuse_numbered_read_probe_bytes = 0  # Opt in with a positive per-file verification limit for saved pages in read batches.
+max_fully_reused_read_batches = 1  # Allow wholly covered read batches per Darwin turn. Zero keeps mixed reuse only.
 retain_numbered_reads_after_edit = true  # When numbered reuse is enabled, retain pages outside confirmed edit targets.
 post_edit_evidence_paths = 0  # Set a positive path limit to include recorded post-edit evidence.
 

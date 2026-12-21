@@ -343,12 +343,18 @@ def test_mixed_read_reuse_checks_file_revision_and_never_reuses_partial_rows(tmp
     assert all(not page["truncated"] and "next_read" not in page for page in pages)
     assert reused_pages_current(turn, repeated, pages, reader, 256)
     assert not reused_pages_current(turn, repeated, pages, reader, 3)
+    assert find_mixed_read_reuse(turn, 1, [repeated, remaining], readers, 256, allow_full_batch=True) == references
+    covered = {**remaining, "arguments": {"path": path.name, "offset": 2, "limit": 1}}
+    assert find_mixed_read_reuse(turn, 1, [repeated, covered], readers, 256) == {}
+    assert find_mixed_read_reuse(turn, 1, [repeated, covered], readers, 256, allow_full_batch=True) == {
+        **references, "fresh": [[4, 0]],
+    }
     reader.max_read_size = 4
     assert not reused_pages_current(turn, repeated, pages, reader, 256)
     reader.max_read_size = 256
     path.write_bytes(b"one\nsix\nthree\n")
     assert not reused_pages_current(turn, repeated, pages, reader, 256)
-    assert find_mixed_read_reuse(turn, 1, [repeated, remaining], readers, 256) == {}
+    assert find_mixed_read_reuse(turn, 1, [repeated, covered], readers, 256, allow_full_batch=True) == {}
 
 def test_numbered_reuse_after_an_edit_keeps_only_confirmed_unmodified_paths(tmp_path):
     names = ("source.txt", "sibling.txt", "fresh.txt")

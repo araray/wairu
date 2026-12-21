@@ -639,6 +639,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
             entry["original_attempt_sequence"] = body["attempt_sequence"]
         if len(body.get("calls", ())) > 1:
             entry["darwin_native_calls"] = len(body["calls"])
+        if reused := body.get("darwin_reply", {}).get("reused_call_ids"):
+            entry["darwin_reused_calls"] = len(reused)
         if rejection := body.get("darwin_reply", {}).get("proposal_rejection"):
             entry["darwin_proposal_rejection"] = {
                 **rejection, **({"issue": body["darwin_proposal_issue"]} if "darwin_proposal_issue" in body else {}),

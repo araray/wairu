@@ -192,7 +192,7 @@ def read_darwin_binding(binding):
         "correct_argument_continuation",
         "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "focus_draft_repair_paths",
-        "reuse_numbered_read_probe_bytes",
+        "reuse_numbered_read_probe_bytes", "max_fully_reused_read_batches",
         "retain_numbered_reads_after_edit",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "continue_after_argument_rejection",
@@ -270,6 +270,10 @@ def read_darwin_binding(binding):
         or ("reuse_numbered_read_probe_bytes" in binding and (
             type(binding["reuse_numbered_read_probe_bytes"]) is not int
             or binding["reuse_numbered_read_probe_bytes"] < 1 or descriptor["native_calls_per_reply"] < 2
+        ))
+        or ("max_fully_reused_read_batches" in binding and (
+            type(binding["max_fully_reused_read_batches"]) is not int or binding["max_fully_reused_read_batches"] < 1
+            or "reuse_numbered_read_probe_bytes" not in binding
         ))
         or ("retain_numbered_reads_after_edit" in binding and (
             binding["retain_numbered_reads_after_edit"] is not True
@@ -607,11 +611,14 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     probe_bytes = config.get("redirect_read_probe_bytes", 0)
     excerpt_chars = config.get("redirect_read_excerpt_chars", 0)
     reuse_probe_bytes = config.get("reuse_numbered_read_probe_bytes", 0)
+    full_batch_limit = config.get("max_fully_reused_read_batches", 1)
     retain_numbered_reads = config.get("retain_numbered_reads_after_edit", True)
     if type(retain_numbered_reads) is not bool:
         raise ValueError("Set wairu.swarm_darwin.retain_numbered_reads_after_edit to true or false")
     if any(type(value) is not int or value < 0 for value in (probe_bytes, excerpt_chars, reuse_probe_bytes)):
         raise ValueError("Set the Darwin read reuse and redirect budgets to nonnegative integers")
+    if type(full_batch_limit) is not int or full_batch_limit < 0:
+        raise ValueError("Set wairu.swarm_darwin.max_fully_reused_read_batches to a nonnegative integer")
     if reuse_probe_bytes:
         from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedReplay
 
@@ -719,6 +726,8 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"max_draft_repair_turns": draft_repair_turns} if draft_repair_turns else {}),
         **({"focus_draft_repair_paths": True} if focus_draft_paths and draft_repair_turns else {}),
         **({"reuse_numbered_read_probe_bytes": reuse_probe_bytes} if reuse_probe_bytes and batch_limit > 1 else {}),
+        **({"max_fully_reused_read_batches": full_batch_limit}
+           if full_batch_limit and reuse_probe_bytes and batch_limit > 1 else {}),
         **({"retain_numbered_reads_after_edit": True}
            if retain_numbered_reads and (read_redirect or (reuse_probe_bytes and batch_limit > 1)) else {}),
         **({"complete_verified_draft": True} if complete_verified else {}),
@@ -852,6 +861,24 @@ def _remaining_tool_positions(receipts, binding, *, before=None):
         for step, row in receipts.steps.items() if before is None or step < before
     )
     return binding["max_tool_attempts"] - consumed
+
+
+def _fully_reused_read_batch(phase):
+    calls = phase.get("calls", ())
+    return len(calls) > 1 and len(calls) == len(phase.get("darwin_reply", {}).get("reused_call_ids", ()))
+
+
+def _allows_fully_reused_read_batch(receipts, binding):
+    limit = binding.get("max_fully_reused_read_batches", 0)
+    return bool(limit and sum(_fully_reused_read_batch(row) for row in receipts.steps.values()) < limit)
+
+
+def _previous_read_batch_reused(receipts, step):
+    phase = receipts.steps.get(step - 1, {})
+    return _fully_reused_read_batch(phase) and all(
+        tool_outcome_ok(call["name"], receipts.results[receipts.call_key(step - 1, call["id"])]["result"])
+        for call in phase["calls"]
+    )
 
 
 def _unreserved_tool_positions(receipts, binding, *, before=None):
@@ -990,7 +1017,7 @@ def _reserved_edit_correction(receipts, request, attempt, calls, text, *, inline
 
 def _phase_input(
     request, evidence, revisions, binding, redirected, budget, unreserved, edit_page=None, available=None,
-    *, pending_edits=None, reduced_history=False,
+    *, pending_edits=None, reused_read_batch=False, reduced_history=False,
 ):
     messages = list(request.messages)
     if not messages or messages[-1].role != "user":
@@ -1021,6 +1048,11 @@ def _phase_input(
         prompt += f"\n\nTool positions available for inspections before the required edit: {unreserved}."
     if pending_edits:
         prompt += "\n\nRequired files without a settled net edit: " + json.dumps(pending_edits, ensure_ascii=True)
+    if reused_read_batch:
+        prompt += (
+            "\n\nThe preceding read batch returned previously saved numbered rows after checking their revisions. "
+            "Use those rows to advance the task, or request a different range when more evidence is needed."
+        )
     if edit_page:
         guidance = binding["edit_correction_evidence"]["guidance"]["text"]
         if isinstance(edit_page, list):
@@ -1603,11 +1635,12 @@ def project_phase(receipts, kind, body, sequence=None):
     if bool(reused_ids) != ("darwin_reused_reads" in body) or (
         reused_ids and (
             not binding.get("reuse_numbered_read_probe_bytes") or not isinstance(reuse, dict)
-            or set(reuse) != set(reused_ids) or len(reused_ids) >= len(proposals)
+            or set(reuse) != set(reused_ids) or len(proposals) < 2
+            or (len(reused_ids) == len(proposals) and not _allows_fully_reused_read_batch(receipts, binding))
             or any(call["name"] not in {"read_file_lines", "read_file_ranges"} for call in proposals)
         )
     ):
-        raise ValueError("A mixed Darwin read must identify each reused native position and its saved pages")
+        raise ValueError("Darwin read reuse exceeds its allowance or lacks a saved page for an admitted call")
     fresh = []
     for native, call in zip(phase.tool_calls, proposals, strict=True):
         if native.id in reused_ids:
@@ -2068,6 +2101,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
         reuse = await asyncio.to_thread(
             find_mixed_read_reuse, receipts, attempt["step"], calls, reuse_readers,
             receipts.worker.engine["reuse_numbered_read_probe_bytes"],
+            allow_full_batch=_allows_fully_reused_read_batch(receipts, receipts.worker.engine),
         )
     unreserved = _unreserved_tool_positions(receipts, receipts.worker.engine)
     if _exceeds_unreserved([call for call in calls if call["id"] not in reuse], unreserved):
@@ -2418,7 +2452,9 @@ async def run_darwin_worker(dispatcher, receipts):
                     balance = await asyncio.to_thread(guard.ledger.status, guard.budget)
                     available = balance["available"]
             original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page,
-                                    available=available, pending_edits=pending_edits, reduced_history=context_retry is not None)
+                                    available=available, pending_edits=pending_edits,
+                                    reused_read_batch=bool(request.tools and _previous_read_batch_reused(receipts, step)),
+                                    reduced_history=context_retry is not None)
             reads = []
             if observe_reads:
                 try:
