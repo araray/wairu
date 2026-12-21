@@ -96,6 +96,8 @@ from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm, swarm_paren
 from wairu.sessions.swarm_retry import (
     MIXED_CHECKPOINT_RESUME,
     SCOPED_OWNER_RECOVERY,
+    WORKTREE_CHECKPOINT_RESTART,
+    can_restart_changed_writer,
     decline_retry,
     fresh_worker_selection,
     needs_replay_authority,
@@ -3214,10 +3216,16 @@ class LocalSwarm:
                 bindings = member_worktrees(manifest)
                 deferred_worktrees: list[int] = []
                 checkouts, worktree_scope = {}, None
+                writer_restart = None
                 selected_bindings = [(n, bindings[n - 1]) for n in ordinals if bindings and bindings[n - 1]]
                 if selected_bindings:
-                    if any(ordinal in fresh_members for ordinal, _ in selected_bindings):
-                        raise ValueError("Writable members must recover their original recorded effects")
+                    restarting_writer = any(ordinal in fresh_members for ordinal, _ in selected_bindings)
+                    if restarting_writer and (
+                        not standalone or manifest.get("continuations") or reviewed_at is None or len(selected) != 1
+                        or retry_unknown or retry_members or not can_restart_changed_writer(roster, selected[0])
+                    ):
+                        raise ValueError("A fresh managed writer needs its reviewed source stop, one selected member, "
+                                         "and no resend authorization. Use swarm recovery to inspect the choices.")
                     worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope, admitted=manifest["worktree_catalog"])
                     if worktree_scope[1] != manifest["worktree_catalog"]:
                         raise ValueError("The admitted worktree tool catalog changed")
@@ -3225,11 +3233,20 @@ class LocalSwarm:
                     for ordinal, binding in selected_bindings:
                         if binding["assignment"] not in self.worktree_grants:
                             raise ValueError("Reattach the original worktree grant before resuming")
+                        member = roster["members"][ordinal - 1]
+                        origin = member.get("stream_origin", 1)
+                        restart_checkpoint = member.get("restart_checkpoint")
+                        if restarting_writer:
+                            restart_checkpoint = await asyncio.to_thread(manager.worker_checkpoint, binding)
+                            writer_restart = {
+                                "member": ordinal, "previous_origin": origin, "checkpoint": restart_checkpoint,
+                            }
+                            origin = roster["generation"] + 1
                         checkout = WorkerCheckout(
                             manager, binding, baseline=manifest.get("goal_worktree_baseline"),
                             edit_baseline=manifest.get("required_edit_baselines", {}).get(str(ordinal)),
+                            restart_checkpoint=restart_checkpoint,
                         )
-                        origin = roster["members"][ordinal - 1].get("stream_origin", 1)
                         try:
                             await asyncio.to_thread(
                                 checkout.check_before_dispatch, receipt.workspace, receipt.parent, receipt.id, ordinal, origin,
@@ -3248,7 +3265,10 @@ class LocalSwarm:
                         ordinals = [member["ordinal"] for member in selected]
                 if not (attached or retry_unknown):
                     await require_saved_worker_replies(
-                        self.dispatcher._llmcore, receipt, [m for m in selected if m["ordinal"] not in retry_members],
+                        self.dispatcher._llmcore, receipt, [
+                            m for m in selected if m["ordinal"] not in retry_members
+                            and not (writer_restart and m["ordinal"] == writer_restart["member"])
+                        ],
                         guarded_budget=budget_id if guarded and parent_effect is None and owner_recovery_effect is None else None,
                     )
                 pending = [
@@ -3366,7 +3386,10 @@ class LocalSwarm:
                 if not attached:
                     checkpoint_resume = {}
                     if checkpoint:
-                        if fresh_members and len(fresh_members) < len(ordinals):
+                        if writer_restart:
+                            checkpoint_resume = {"worker_checkpoint": WORKTREE_CHECKPOINT_RESTART, "restart": True,
+                                                 "worktree_restart": writer_restart}
+                        elif fresh_members and len(fresh_members) < len(ordinals):
                             checkpoint_resume = {"worker_checkpoint": MIXED_CHECKPOINT_RESUME,
                                                  "restart_members": sorted(fresh_members)}
                             if owner_recovery_effect is not None:

@@ -647,7 +647,10 @@ def resume_swarm(
         None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",
         help="Set the HTTP read timeout for one selected direct Lite worker resend.",
     ),
-    restart: bool = typer.Option(False, "--restart", help="Start fresh sessions for explicitly selected buffered members."),
+    restart: bool = typer.Option(
+        False, "--restart",
+        help="Start fresh sessions for selected buffered members. Use the reviewed recovery command for a managed writer.",
+    ),
     restart_member: list[int] | None = typer.Option(None, "--restart-member", min=1, max=128,
                                                     help="Start a fresh session for this selected member only."),
     reviewed_at: int | None = typer.Option(None, "--at", min=1, hidden=True),

@@ -164,7 +164,14 @@ def validate_member_result_in(db, receipt, manifest, body):
     ordinal = body["ordinal"]
     bindings = member_worktrees(manifest)
     binding = bindings[ordinal - 1] if bindings else None
-    validate_required_edit_result(manifest, ordinal, binding, result)
+    restart = db.execute("""SELECT json_extract(resume.body,'$.worktree_restart.checkpoint') AS checkpoint
+        FROM events AS start JOIN events AS resume ON resume.stream=start.stream AND resume.kind='batch.resumed'
+          AND json_extract(resume.body,'$.generation')=json_extract(start.body,'$.stream_origin')
+          AND json_extract(resume.body,'$.worktree_restart.member')=?
+        WHERE start.stream=? AND start.kind='member.started' AND start.command=?""",
+        (ordinal, receipt.id, f"{receipt.generation}:start-{ordinal}")).fetchone() if binding else None
+    validate_required_edit_result(manifest, ordinal, binding, result,
+                                  restart_checkpoint=json.loads(restart["checkpoint"]) if restart else None)
     if "required_edits" in result:
         from wairu.sessions.swarm_required_paths import verify_worker_path_receipts
 

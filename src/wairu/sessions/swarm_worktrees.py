@@ -75,6 +75,44 @@ def _valid_checkpoint(checkpoint):
     )
 
 
+def recorded_worktree_restart(opened, resume, bindings):
+    if "worktree_restart" not in resume:
+        return None
+    restart = resume["worktree_restart"]
+    operator = opened.get("operator_submission")
+    if (
+        not operator or operator.get("tower") or opened.get("parent_effect")
+        or opened.get("continuations") or opened.get("peer_messages")
+        or resume.get("retry_unknown") is not False or "retry_unknown_members" in resume
+        or not isinstance(restart, dict) or restart.keys() != {"member", "previous_origin", "checkpoint"}
+        or type(ordinal := restart["member"]) is not int or not 1 <= ordinal <= len(bindings)
+        or resume.get("ordinals") != [ordinal] or not (binding := bindings[ordinal - 1])
+        or type(origin := restart["previous_origin"]) is not int or not 1 <= origin < resume["generation"]
+        or not _valid_checkpoint(checkpoint := restart["checkpoint"])
+        or checkpoint["head"] != binding.get("checkpoint", {}).get("head", binding["base"])
+    ):
+        raise ValueError("Invalid recorded managed writer restart")
+    return restart
+
+
+def require_settled_writer_effects(db, receipt, member, origin):
+    unsettled = db.execute("""SELECT 1 FROM streams AS s
+        JOIN events AS opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='turn.opened'
+        JOIN events AS effect ON effect.stream=s.id AND effect.kind='effect.started'
+        WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+          AND json_extract(opening.body,'$.worker.batch')=?
+          AND json_extract(opening.body,'$.worker.member')=?
+          AND json_extract(opening.body,'$.worker.origin')=?
+          AND NOT EXISTS (SELECT 1 FROM events AS result
+              WHERE result.stream=s.id AND result.kind='tool.result' AND result.seq>effect.seq
+              AND json_extract(result.body,'$.step') IS json_extract(effect.body,'$.step')
+              AND json_extract(result.body,'$.result.call_id')=json_extract(effect.body,'$.call_id')
+              AND json_extract(result.body,'$.pending') IS NULL)
+        LIMIT 1""", (receipt.workspace, receipt.parent, receipt.id, member, origin)).fetchone()
+    if unsettled:
+        raise ValueError("Settle the writer's recorded tool effects before starting a fresh session")
+
+
 def required_edit_members(opened):
     marker = opened.get("operator_submission", {})
     return (1,) if marker.get("require_edit") is True else tuple(
@@ -128,9 +166,11 @@ def validate_required_edit_policy(opened, *, has_required_edits):
             raise ValueError("Invalid saved read allowance for a focused required edit")
 
 
-def validate_required_edit_result(opened, ordinal, binding, result):
+def validate_required_edit_result(opened, ordinal, binding, result, *, restart_checkpoint=None):
     validate_worker_path_edits(assigned_required_paths(opened, ordinal), result)
     baseline = required_edit_baseline(opened, ordinal, binding)
+    if baseline is not None and restart_checkpoint is not None:
+        baseline = restart_checkpoint
     inherited_failure = None
     if result.get("error") in MISSING_REQUIRED_EDIT:
         if baseline is None:
@@ -480,11 +520,13 @@ def worktree_progress(journal, bindings):
 class WorkerCheckout:
     """Resolve tools within the original assignment without changing process cwd."""
 
-    def __init__(self, worktrees, binding, *, baseline=None, edit_baseline=None, required_edit_paths=()):
+    def __init__(self, worktrees, binding, *, baseline=None, edit_baseline=None, required_edit_paths=(),
+                 restart_checkpoint=None):
         self.worktrees = worktrees
         self.binding = binding
         self.baseline = baseline
-        self.edit_baseline = edit_baseline
+        self.edit_baseline = (restart_checkpoint or edit_baseline) if edit_baseline else None
+        self.restart_checkpoint = restart_checkpoint
         self.required_edit_paths = tuple(required_edit_paths)
         self.required_edit_path_progress = False
         self.root = Path(binding["path"])
@@ -516,7 +558,7 @@ class WorkerCheckout:
 
     def check_before_dispatch(self, workspace, parent, batch, member, origin):
         self.worktrees.check_worker_checkout(self.binding)
-        checkpoint = self.baseline or self.edit_baseline or self.binding.get("checkpoint")
+        checkpoint = self.restart_checkpoint or self.baseline or self.edit_baseline or self.binding.get("checkpoint")
         if checkpoint is None:
             return
         with self.worktrees.journal.transaction() as db:
@@ -554,7 +596,7 @@ class WorkerCheckout:
             raise WorkerCheckoutChanged("The worker's checkout changed after admission")
 
     def verify_review_drift(self, sources: dict[str, str]) -> dict | None:
-        checkpoint = self.baseline or self.edit_baseline or self.binding.get("checkpoint")
+        checkpoint = self.restart_checkpoint or self.baseline or self.edit_baseline or self.binding.get("checkpoint")
         if checkpoint is not None:
             return self.worktrees.verify_review_drift(self.binding, checkpoint, sources)
         return None

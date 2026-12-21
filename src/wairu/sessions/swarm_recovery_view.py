@@ -45,6 +45,7 @@ from wairu.sessions.swarm_retry import (
     WORKER_REPLY_PENDING,
     WORKER_RETRY_SOURCE_CHANGED,
     batch_retries,
+    can_restart_changed_writer,
     can_restart_rejected_reader,
     foreground_retry_mode,
     fresh_reader_reason,
@@ -375,8 +376,9 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         raise ValueError("Select each existing worker ordinal at most once.")
     positions = [worker for worker in roster["members"] if not selected or worker["ordinal"] in selected]
     submission = roster.get("submission")
-    opening = (operator_manifest(journal, workspace, batch)
-               if submission == "operator" and any(settled_tool_rejection(worker) for worker in positions) else None)
+    opening = (operator_manifest(journal, workspace, batch) if submission == "operator" and any(
+        settled_tool_rejection(worker) or can_restart_changed_writer(roster, worker) for worker in positions
+    ) else None)
     workers = [
         _worker_action(roster, worker, findings_required=member_finding_policy(opening or {}, worker["ordinal"]) is not None)
         for worker in positions
@@ -546,6 +548,12 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     "command": command_for(ordinals, [], False, retry_unknown_members=uncertain),
                 })
         for worker in workers:
+            member = roster["members"][worker["ordinal"] - 1]
+            if (opening and not opening.get("continuations") and not opening.get("parent_effect")
+                    and can_restart_changed_writer(roster, member)):
+                members = [worker["ordinal"]]
+                choices.append({"action": "restart_from_current", "members": members, "retry_unknown": False,
+                                "command": command_for(members, members, False)})
             if worker.get("replay_changes") and worker["action"] == "restart":
                 members = [worker["ordinal"]]
                 choices.append({"action": "resume", "after_restore": True, "members": members, "retry_unknown": True,
@@ -583,7 +591,9 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 choices.insert(0, {"action": "resume_admission", "members": admitted,
                                    "command": command})
     if any(member.get("retained_completion") for member in roster["members"]):
-        choices = [choice for choice in choices if choice["action"] not in {"resume", "restart", "mixed", "resume_admission"}]
+        choices = [choice for choice in choices if choice["action"] not in {
+            "resume", "restart", "restart_from_current", "mixed", "resume_admission",
+        }]
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
         "through_seq": cursor, "blockers": blockers, "workers": workers,
@@ -652,6 +662,8 @@ def format_swarm_recovery(report: dict) -> str:
     for choice in report["choices"]:
         if choice.get("after_restore"):
             lines.append("Restore the recorded settings before authorizing this resend. Another charge is possible.")
+        elif choice["action"] == "restart_from_current":
+            lines.append("Start a fresh writer on the current checkout. This can make and charge for new provider requests.")
         elif choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "settle":

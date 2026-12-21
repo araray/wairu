@@ -7127,7 +7127,8 @@ main()
 
 @pytest.mark.parametrize("storage", ["native", "literal", "exact-retry", "deleted",
                                      "grep-native", "grep-literal", "grep-exact-retry",
-                                     "blocked-current", "blocked-literal", "grep-blocked-retry"])
+                                     "blocked-current", "blocked-literal", "grep-blocked-retry",
+                                     "blocked-restart", "blocked-restart-required"])
 def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storage):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -7141,7 +7142,10 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
     grep = storage.startswith("grep-")
     literal = storage.endswith("literal")
     guarded_replay = "blocked" in storage
-    current_read = storage == "blocked-current"
+    fresh_restart = storage.startswith("blocked-restart")
+    require_path = storage == "blocked-restart-required"
+    current_read = storage == "blocked-current" or fresh_restart
+    delivered = latest + "A verified worker edit\n"
     exact_retry = storage.endswith("exact-retry") or guarded_replay
     padding = "".join(f"Line {line:02d} has retained padding. " + "x" * 95 + "\n" for line in range(1, 31))
     tail = padding if literal else ""
@@ -7177,6 +7181,10 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
                     assert "next_search" in previous
                 return "neighbour", "read_file_lines", {"path": "neighbour.txt", "limit": 1}
             if step == 3:
+                if fresh_restart:
+                    assert all(message["role"] != "tool" for message in messages)
+                    assert original.strip() not in json.dumps(messages)
+                    return "current-start", "read_file_lines", {"path": "source.txt", "limit": 1}
                 if guarded_replay:
                     assert (checkout / "source.txt").read_text() != latest, (
                         "A Lite worker sent the request after a sampled read changed"
@@ -7224,6 +7232,16 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
                     "path": str(checkout / "source.txt"), "expected_revision": expected,
                 }
                 return "fresh", "read_file_lines", {"path": "source.txt", "limit": 1}
+            if fresh_restart:
+                if step == 4:
+                    page = json.loads(fixture.native_feedback(messages, "current-start")[-1][1])
+                    assert page["lines"] == [f"1|{latest.strip()}"]
+                    return "current-edit", "patch_file", {
+                        "path": "source.txt", "old_string": latest.strip(), "new_string": delivered.strip(),
+                        "expected_revision": page["revision"],
+                    }
+                assert step == 5 and fixture.native_feedback(messages, "current-edit")
+                return "Preserved the operator row and wrote the verified edit. GOAL_COMPLETE"
             assert step == 4
             current = original if current_read else latest if exact_retry and not guarded_replay else updated
             assert current.strip() in fixture.native_feedback(messages, "fresh")[-1][1]
@@ -7266,6 +7284,8 @@ main()
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")["assignment"]
         launch = ("swarm", "run", "--task", "Inspect the assigned workspace.", "--model", f"deepseek:{fixture.MODEL}",
                   "--worktree", f"1={assignment}")
+        if require_path:
+            launch += ("--require-edit-path", "1=source.txt")
         code, expired, output, error = fixture.invoke(
             sys.executable, ["-B", "-c", "CUT = ('tool.result', 1)\n" + stop, *flags[:2], *launch], env, origin, 75,
         )
@@ -7291,9 +7311,55 @@ main()
             if guarded_replay:
                 blocked = run(*args, status=1)
                 assert blocked["members"][0]["result"]["recovery_state"] == "worker_retry_source_changed"
-                [recovery] = run("swarm", "recovery", batch["id"])["workers"]
+                report = run("swarm", "recovery", batch["id"])
+                [recovery] = report["workers"]
                 assert "source.txt" in recovery["reason"] and recovery["action"] == "resume" and not recovery["retry_unknown"]
                 assert len(worker.requests) == 2 and (checkout / "source.txt").read_text() == latest
+                if fresh_restart:
+                    [choice] = [c for c in report["choices"] if c["action"] == "restart_from_current"]
+                    restart = choice["command"].split()[1:]
+                    if require_path:
+                        cut_restart = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+original = SwarmReceipts.record
+async def record(self, command, kind, body, **kwargs):
+    result = await original(self, command, kind, body, **kwargs)
+    if kind == 'batch.resumed' and body.get('worktree_restart'):
+        os._exit(74)
+    return result
+
+SwarmReceipts.record = record
+main()
+"""
+                        code, expired, output, error = fixture.invoke(
+                            sys.executable, ["-B", "-c", cut_restart, *flags[:2], *restart], env, origin, 75,
+                        )
+                        assert (code, expired, len(worker.requests)) == (74, False, 2), (output, error)
+                        stale, expired, output, error = fixture.invoke(cli, [*flags[:2], *restart], env, origin, 75)
+                        assert stale == 2 and not expired and len(worker.requests) == 2, (output, error)
+                        assert b"generation" in error.lower()
+                        restart = ("swarm", "resume", batch["id"], "--generation", "4", "--member", "1")
+                        (checkout / "source.txt").write_text(latest + "Change after restart admission\n")
+                        refused, expired, output, error = fixture.invoke(cli, [*flags[:2], *restart], env, origin, 75)
+                        assert refused != 0 and not expired and len(worker.requests) == 2, (output, error)
+                        assert b"checkout changed" in error.lower()
+                        (checkout / "source.txt").write_text(latest)
+                    result = run(*restart)
+                    [member] = result["members"]
+                    assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
+                    if require_path:
+                        assert member["result"]["required_edits"]["missing"] == []
+                    [saved] = run("swarm", "status", batch["id"])["members"]
+                    assert saved["id"] == blocked["members"][0]["id"]
+                    assert saved["stream_origin"] == 4
+                    assert any((entry.get("result") or {}).get("recovery_state") == "worker_retry_source_changed"
+                               for entry in saved["history"])
+                    assert len(worker.requests) == 5 and (checkout / "source.txt").read_text() == delivered
+                    assert (origin / "source.txt").read_text() == original
+                    return
                 (checkout / "source.txt").write_text((original if current_read else updated) + tail)
                 args = ("swarm", "resume", batch["id"], "--generation", "3", "--member", "1")
         result = run(*args)

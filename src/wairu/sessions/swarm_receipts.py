@@ -94,6 +94,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_WORKTREE_FEEDBACK,
     WORKER_ACCOUNTING_PENDING,
     WORKER_BUDGET_WAIT,
+    WORKER_RETRY_SOURCE_CHANGED,
     admit_retry,
     resumed_fresh_members,
     select_retry_members,
@@ -120,6 +121,8 @@ from wairu.sessions.swarm_wake import admit_wake, public_wake_ancestry, require_
 from wairu.sessions.swarm_worktrees import (
     WorkerCheckout,
     deferred_worktree_members,
+    recorded_worktree_restart,
+    require_settled_writer_effects,
     member_worktrees,
     required_edit_baseline,
     required_edit_members,
@@ -271,7 +274,26 @@ class SwarmReceipts(JournalWriter):
                         require_parent_effect(db, self, validate_owner_recovery(body, manifest), opened=manifest)
                     fresh = resumed_fresh_members(body, manifest.get("worker_checkpoint", {}).get("version"))
                     bindings = member_worktrees(manifest) if fresh else ()
-                    if bindings and any(bindings[ordinal - 1] for ordinal in fresh):
+                    restart = recorded_worktree_restart(manifest, {**body, "generation": self.generation}, bindings)
+                    if restart:
+                        ordinal, origin = restart["member"], restart["previous_origin"]
+                        prior = db.execute("""SELECT kind, body FROM events WHERE stream=?
+                            AND ((kind IN ('member.result','member.started') AND json_extract(body,'$.ordinal')=?)
+                              OR (kind='batch.resumed' AND ? IN (SELECT value FROM json_each(body,'$.ordinals'))))
+                            ORDER BY seq DESC LIMIT 1""", (self.id, ordinal, ordinal)).fetchone()
+                        if not prior or prior["kind"] != "member.result":
+                            raise JournalConflict("The writer's recorded source stop changed before recovery")
+                        stopped = json.loads(prior["body"])
+                        start = db.execute(
+                            "SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
+                            (self.id, f"{stopped['generation']}:start-{ordinal}"),
+                        ).fetchone()
+                        if (not start or json.loads(start["body"]).get("stream_origin") != origin
+                                or stopped["result"].get("recovery_state") != WORKER_RETRY_SOURCE_CHANGED):
+                            raise JournalConflict("The writer's recorded source stop changed before recovery")
+                        require_settled_writer_effects(db, self, ordinal, origin)
+                        _install_checkpoint_resume_guard(db)
+                    elif bindings and any(bindings[ordinal - 1] for ordinal in fresh):
                         raise ValueError("Writable members must recover their original recorded effects")
                     if "restart_members" in body:
                         _install_checkpoint_resume_guard(db)
@@ -658,17 +680,19 @@ def swarm_parent_report(roster, result, *, allow_pending=False):
 
 
 def _install_checkpoint_resume_guard(db):
-    # The new marker makes older readers reject a mixed generation. Existing
-    # databases retain their checkpoint fence when an old trigger is replaced.
-    db.execute("""CREATE TRIGGER IF NOT EXISTS require_buffered_worker_checkpoint_v2 BEFORE INSERT ON events
+    # Extend the checkpoint fence atomically when its protocol changes.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_buffered_worker_checkpoint_v3 BEFORE INSERT ON events
         WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
           AND kind='batch.opened' AND json_extract(body,'$.worker_checkpoint.version') IS NOT NULL
           AND json_extract(body,'$.worker_checkpoint.version') IS NOT json_extract(NEW.body,'$.worker_checkpoint')
-          AND NOT (json_extract(body,'$.worker_checkpoint.version') = 1
-                   AND json_extract(NEW.body,'$.worker_checkpoint') IS 2
-                   AND json_type(NEW.body,'$.restart_members') IS 'array'
-                   AND json_array_length(NEW.body,'$.restart_members') > 0))
+          AND NOT (json_extract(body,'$.worker_checkpoint.version')=1 AND (
+              (json_extract(NEW.body,'$.worker_checkpoint') IS 2
+                 AND json_type(NEW.body,'$.restart_members') IS 'array'
+                 AND json_array_length(NEW.body,'$.restart_members')>0)
+              OR (json_extract(NEW.body,'$.worker_checkpoint') IS 3
+                 AND json_type(NEW.body,'$.worktree_restart') IS 'object'))))
         BEGIN SELECT RAISE(ABORT,'This batch requires the recorded buffered worker checkpoint'); END""")
+    db.execute("DROP TRIGGER IF EXISTS require_buffered_worker_checkpoint_v2")
     db.execute("DROP TRIGGER IF EXISTS require_buffered_worker_checkpoint")
 
 
@@ -1730,6 +1754,7 @@ def read_swarm(
             if owner_recovery:
                 validate_owner_recovery(body, opened)
             fresh = resumed_fresh_members(body, (checkpoint or {}).get("version"))
+            restart = recorded_worktree_restart(opened, body, worktrees) if fresh else None
             if (
                 body.get("worker_transport") != transport or body.get("guarded_inputs") != guarded_inputs
                 or body.get("guarded_peer_effects") != guarded_peers
@@ -1755,7 +1780,13 @@ def read_swarm(
                 prior = {"generation": member.get("generation", 1), "state": member["state"]}
                 if ordinal in fresh:
                     if member.get("worktree"):
-                        raise ValueError("A writable member cannot restart with a new worker origin")
+                        if (
+                            not restart or restart["member"] != ordinal or member["state"] != "failed"
+                            or (member.get("result") or {}).get("recovery_state") != WORKER_RETRY_SOURCE_CHANGED
+                            or restart["previous_origin"] != member.get("stream_origin")
+                        ):
+                            raise ValueError("A writable member restart requires its recorded source stop")
+                        member["restart_checkpoint"] = restart["checkpoint"]
                     prior["stream_origin"] = member.pop("stream_origin", None)
                     member["stream_origin"] = generation
                 if "result" in member:
@@ -1796,6 +1827,8 @@ def read_swarm(
                     origin = body.get("stream_origin")
                     if type(origin) is not int or not 1 <= origin <= generation:
                         raise ValueError("Missing recorded worker origin")
+                    if member.get("restart_checkpoint") and origin != member["stream_origin"]:
+                        raise ValueError("The managed writer started outside its restarted origin")
                     member["stream_origin"] = origin
             else:
                 result = body["result"]
@@ -1817,7 +1850,8 @@ def read_swarm(
                 ):
                     raise ValueError("The saved result differs from the member's required findings")
                 binding = worktrees[body["ordinal"] - 1] if worktrees else None
-                validate_required_edit_result(opened, body["ordinal"], binding, result)
+                validate_required_edit_result(opened, body["ordinal"], binding, result,
+                                              restart_checkpoint=member.get("restart_checkpoint"))
                 if "worktree_checkpoint" in result:
                     if not binding:
                         raise ValueError("A read-only member cannot settle a worktree")
