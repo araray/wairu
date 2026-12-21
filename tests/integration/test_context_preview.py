@@ -149,7 +149,7 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
             '\n[wairu.hooks]\nsession_start="touch session-started"\n')
         common = [*flags[:2], "--output-format", "jsonl", "--engine", "lite", "--record-turn",
                   "--tool-schema-budget", "3072",
-                  "--model", f"openrouter:{fixture.MODEL}", "--swarm", "--allowed-tools", "run_command,agent_swarm,edit_file",
+                  "--model", f"openrouter:{fixture.MODEL}", "--swarm", "--allowed-tools", "run_command,agent_swarm,edit_file,patch_files",
                   "--require-check", check, "-p", draft]
 
         def run(*flags):
@@ -164,8 +164,8 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert preview["context"]["provider"] == "openrouter"
         assert preview["context"]["model"] == fixture.MODEL
         assert preview["context"]["tool_schema_tokens"] > 0
-        assert {"agent_swarm", "find_tools", "edit_file"} <= set(preview["tools"]) and "web_search" not in preview["tools"]
-        assert not {"patch_file", "patch_files"} & set(preview["tools"])
+        assert {"agent_swarm", "find_tools", "edit_file", "patch_files"} <= set(preview["tools"])
+        assert not {"patch_file", "web_search"} & set(preview["tools"])
         assert "message_excerpts" not in preview["context"] and draft not in json.dumps(preview)
         _, opt_in = run("--preview-context", "--context-text")
         excerpts = "\n".join(opt_in["result"]["context"]["message_excerpts"])
@@ -192,7 +192,9 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert preview["tools"] == list(wire_tools)
         assert "starts inside the active workspace" in wire_tools["run_command"]["description"]
         items = wire_tools["edit_file"]["parameters"]["properties"]["edits"]["items"]
-        assert set(items["properties"]) == {"old", "new"} and items["required"] == ["old"]
+        assert set(items["properties"]) == set(items["required"]) == {"old", "new"}
+        patch_items = wire_tools["patch_files"]["parameters"]["properties"]["files"]["items"]
+        assert "line_edits" in patch_items["properties"]
         from wairu.sessions.trace import inspect_trace
         from wairu.sessions.trace_context import context_progression
 
@@ -491,12 +493,12 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             if custom_eager:
                 assert names == {"read_file_lines", "find_tools"}
             assert ("web_search" in names) == (schema_budget == 0)
-            assert ("read_saved_text" in names) is offload_file
+            feedback = fixture.native_feedback(messages, "context-read")
+            assert ("read_saved_text" in names) == (offload_file and bool(feedback) and draft not in messages[-1]["content"])
             assert "Use the tools declared on the current request" in messages[0]["content"]
             assert "`read_file_lines` to read a numbered range or the end of a file" in messages[0]["content"]
             assert "Available Tools" not in messages[0]["content"] and "web_search" not in messages[0]["content"]
             assert "Workspace guidance for the preview fixture." in messages[-1]["content"]
-            feedback = fixture.native_feedback(messages, "context-read")
             if draft in messages[-1]["content"]:
                 assert settled in history and evidence in feedback[-1][1]
                 return continued
@@ -576,7 +578,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             peer.send(f"/context --route preview-local:team/draft --route preview-local/team/draft {draft}\r".encode())
             peer.terminal(b"Duplicate context route preview-local:team/draft")
             peer.send(f"/context --text {draft}\r".encode())
-            peer.terminal(("Unique evidence" if offload_file else evidence).encode())
+            peer.terminal(b"Unique evidence")
             peer.terminal(draft.encode())
             assert len(script.requests) == count and session.read_bytes() == before
 
