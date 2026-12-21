@@ -174,6 +174,7 @@ SCREENS = {
     "council-records": Screen("Council records", EVENT),
     "council-edit": Screen("Compose poll", FIELD),
     "council-preview": Screen("Poll preview", DECIDE),
+    "council-tally": Screen("Vote tally", METER),
     "council-record": Screen("Council record", SOURCE),
     "council-retry-view": Screen("Council retry", DECIDE),
     "council-evidence": Screen("Council evidence", SOURCE),

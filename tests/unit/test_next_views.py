@@ -492,3 +492,24 @@ async def test_council_memo_restores_focus_after_inspecting_records(tmp_path, mo
     finally:
         host.app.stop(reason="test complete")
         await run
+
+
+def test_ballot_overview_keeps_zero_votes_and_does_not_infer_a_winner():
+    from wairu.tui.council_desk import ballot_overview
+
+    report = {
+        "options": [{"label": "Depart"}, {"label": "Wait"}],
+        "question": "Sail now?",
+        "votes": [0, 0],
+        "round": 2,
+        "seal_seq": 34,
+    }
+    empty = ballot_overview(report)
+    assert "0 votes counted" in empty and "■" not in empty
+    assert "Depart" in empty and "Wait" in empty
+    report["votes"] = [1, 1]
+    tied = ballot_overview(report)
+    assert tied.count("■■■■■■■■········") == 2
+    assert "recommend" not in tied.lower()
+    with pytest.raises(ValueError):
+        ballot_overview({**report, "votes": [2]})

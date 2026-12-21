@@ -38,6 +38,24 @@ class Entry:
     group: str | None = None
 
 
+def ballot_overview(report):
+    """Count recorded votes only. Outcome and quorum belong to the Council."""
+    rows = list(zip(report["options"], report["votes"], strict=True))
+    if any(type(count) is not int or count < 0 for _, count in rows):
+        raise ValueError("The sealed tally contains an invalid count")
+    total = sum(report["votes"])
+    lines = [
+        f"Round {report['round']}   /   Seal #{report['seal_seq']}   /   {total} votes counted",
+        report["question"],
+        "",
+    ]
+    for option, count in rows:
+        filled = round(16 * count / total) if total else 0
+        bar = "■" * filled + "·" * (16 - filled)
+        lines.append(f"  {bar}  {count:>3}   {option['label']}")
+    return "\n".join(lines)
+
+
 def read_entries(workspace, parent, tab):
     from wairu.cli.commands.council import _format_workgroups, format_evidence_requests
 
@@ -84,7 +102,9 @@ def read_entries(workspace, parent, tab):
                 *(f"  {v['name']}  ·  {v['target']}" for v in plan["voters"]),
             ]
         )
-        lines.extend(["", "Enter reads the child memo or pending receipts."])
+        lines.extend(
+            ["", "Enter reads the child memo or pending receipts. B opens sealed ballots."]
+        )
         entries.append(
             Entry(
                 f"{row['state'].upper()}  ·  {plan['name']}  ·  {len(plan['voters'])} voters",
@@ -178,6 +198,7 @@ class CouncilDesk(Stack):
         self.task = None
         self.group = self.command = None
         self.reuse = False
+        self.record_id = None
         self.heading = Label(WidgetConfig("council-desk-title", style_role="next-activity"))
         self.tabs = Label(WidgetConfig("council-desk-tabs", style_role="next-hints"))
         self.choices = _Choices(self)
@@ -233,10 +254,15 @@ class CouncilDesk(Stack):
         label = {"edit": "New poll", "preview": "Review poll", "record": "Saved record"}.get(
             self.mode, self.tab.title()
         )
-        self.heading.set_text(f"COUNCIL   /   {label.upper()}     {self.parent_id}")
+        if self.mode == "tally":
+            label = "Sealed ballots"
+        self.heading.set_text(
+            f"COUNCIL   /   {label.upper()}     {self.record_id or self.parent_id}"
+        )
         if browse:
             self.tabs.set_text(BROWSE)
-            self.hint.set_text("Enter inspect · N new poll · Tab scroll · Esc back")
+            ballots = "B ballots · " if self.tab == "polls" and self.entries else ""
+            self.hint.set_text(f"Enter inspect · {ballots}N new poll · Tab scroll · Esc back")
         elif edit:
             electorate = f"Group {self.group}" if self.group else "Parent seats"
             self.tabs.set_text(
@@ -246,6 +272,11 @@ class CouncilDesk(Stack):
         elif self.mode == "preview":
             self.tabs.set_text("PREVIEW    No ballots requested. Launch can incur charges.")
             self.hint.set_text("S stage in composer · Esc edit · Scroll to check voters and scope")
+        elif self.mode == "tally":
+            self.tabs.set_text(
+                "VOTE SHARE    Counted ballots only · See the recorded outcome below"
+            )
+            self.hint.set_text("Arrows scroll to dissent and receipts · Esc back")
         else:
             self.tabs.set_text("Read-only   /   Saved Council evidence")
             self.hint.set_text("Arrows scroll · Esc returns to the selected row")
@@ -336,9 +367,18 @@ class CouncilDesk(Stack):
     async def _read(self, verb, target):
         from wairu.cli.commands.council import council_command
 
-        result = await council_command(self.session, shlex.join([verb, target]))
+        if verb == "ballots":
+            from wairu.sessions.council_memo import format_council_ballots, read_council_ballots
+
+            report = await asyncio.to_thread(
+                read_council_ballots, default_journal(), self.workspace, target
+            )
+            result = ballot_overview(report) + "\n\n" + format_council_ballots(report)
+        else:
+            result = await council_command(self.session, shlex.join([verb, target]))
         if self.mounted:
-            self.mode = "record"
+            self.record_id = target
+            self.mode = "tally" if verb == "ballots" else "record"
             self._layout()
             self._body(result)
 
@@ -379,6 +419,7 @@ class CouncilDesk(Stack):
             self._edit()
         elif self.mode != "browse":
             self.mode = "browse"
+            self.record_id = None
             self._layout()
             self.describe()
         else:
@@ -406,6 +447,10 @@ class CouncilDesk(Stack):
             if key in "1234":
                 self.tab = TABS[int(key) - 1]
             self._start(self._load)
+        elif key in ("b", "B") and self.tab == "polls":
+            entry = self.selected_entry()
+            if entry and entry.action:
+                self._start(self._read, "ballots", entry.action[1])
         elif key in ("n", "N"):
             entry = self.selected_entry()
             self.group = entry.group if entry else None

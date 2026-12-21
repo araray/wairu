@@ -92,6 +92,8 @@ def test_next_poll_preview_and_launch_across_a_terminal(tmp_path):
                 (("Poll plan", "reader", "skeptic"), b"s"),
                 ("--expect-plan", launch),
                 ("Check the boundary first.", f"/council polls {parent}\r".encode()),
+                ("CLOSED  ·  crossing", b"b"),
+                (("VOTE SHARE", "2 votes counted", "■■■■■■■■■■■■■■■■"), b"\x1b"),
                 ("CLOSED  ·  crossing", b"\r"),
                 (("SAVED RECORD", "Check the boundary first."), b"\x1b"),
                 ("CLOSED  ·  crossing", b"\x1b"),
