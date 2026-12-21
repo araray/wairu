@@ -23,6 +23,12 @@ def test_registry_and_profile_isolation(tmp_path):
     assert profile_theme(path, next_profile=True) == "light"
     registry = REPLCommandHandler(SimpleNamespace(next_profile=True)).registry
     classic = REPLCommandHandler(SimpleNamespace()).registry
+    for command in ("/help --browse", "/usage view", "/status view"):
+        name = command.split()[0][1:]
+        assert command in registry.resolve(name).help
+        assert command in dict(registry.complete(command[:-1]))
+        assert command not in classic.resolve(name).help
+        assert command not in dict(classic.complete(command[:-1]))
     for name in NEXT_VIEWS:
         assert "/theme " + name in dict(registry.complete("/theme " + name[:2]))
         assert name not in classic.resolve("theme").options

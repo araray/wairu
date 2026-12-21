@@ -894,12 +894,14 @@ class WairuAvui:
                 return
             self.inspection = asyncio.create_task(self._copy_reply())
         elif self.stage is not None and command.casefold().split() in (
-            ["/help", "--browse"], ["/usage", "view"], ["/status", "view"]
+            ["/help", "--browse"], ["/h", "--browse"], ["/?", "--browse"],
+            ["/usage", "view"], ["/status", "view"], ["/s", "view"],
         ):
             if self._inspection_open():
                 done(False, "Close the current inspection view first")
                 return
-            asyncio.get_running_loop().call_soon(self._open_next_panel, "commands" if token == "help" else token)
+            panel = "usage" if token == "usage" else "status" if token in ("status", "s") else "commands"
+            asyncio.get_running_loop().call_soon(self._open_next_panel, panel)
         elif token in {"status", "s", "usage"}:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
