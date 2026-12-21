@@ -37,7 +37,7 @@ class CouncilHistory(Stack):
         self.marked = {}
         self.comparing = False
         self.cursors = [None]
-        self.loading = self.memo = self.selected = None
+        self.load_task = self.memo = self.selected = None
         self.memo_text = ""
         self.plan = None
         self.ballot_round = self.ballot_seat = None
@@ -58,8 +58,8 @@ class CouncilHistory(Stack):
                           for kind in ("input.key.pressed", "input.text"))
 
     def on_unmount(self):
-        if self.loading is not None:
-            self.loading.cancel()
+        if self.load_task is not None:
+            self.load_task.cancel()
         for key in self.keys:
             self.router.remove_handler(key)
         super().on_unmount()
@@ -69,17 +69,17 @@ class CouncilHistory(Stack):
         key = event.payload.get("text" if event.type == "input.text" else "key")
         if key in ("Esc", "Escape"):
             loop = asyncio.get_running_loop()
-            if self.loading is not None and self.memo is not None:
+            if self.load_task is not None and self.memo is not None:
                 self.hint.set_text("Wait for the current Council action")
             elif self.memo is None and not self.comparing:
                 loop.call_soon(self.close, self)
             else:
                 loop.call_soon(self.back)
         elif key == "d" and self.memo is None and not self.comparing and self.tree.focused_widget is self.selection:
-            if self.loading is None:
+            if self.load_task is None:
                 if len(self.marked) >= 2:
                     self.selected = self.selection.cursor_key
-                    self.loading = asyncio.create_task(self._open_comparison(tuple(self.marked.values())))
+                    self.load_task = asyncio.create_task(self._open_comparison(tuple(self.marked.values())))
                 else:
                     self.hint.set_text("Mark at least two decisions with Space.")
         elif key in ("[", "]") and self.ballot_round is not None:
@@ -145,7 +145,7 @@ class CouncilHistory(Stack):
             self._show_ballots(number, seat, select_first=seat is not None)
 
     def _toggle_comparison_mark(self, key):
-        if self.loading is not None or self.memo is not None or self.comparing:
+        if self.load_task is not None or self.memo is not None or self.comparing:
             return
         row = next((decision for decision in self.page["decisions"] if decision["id"] == key), None)
         if row is None or not row["rounds"]:
@@ -176,10 +176,10 @@ class CouncilHistory(Stack):
             self.hint.set_text("↑/↓ scroll · Esc decisions")
             self.tree.focus_manager.request_focus(self.details, "council-comparison")
         finally:
-            self.loading = None
+            self.load_task = None
 
     def activate(self, key):
-        if self.loading is not None:
+        if self.load_task is not None:
             return
         if key == "close":
             self.close(self)
@@ -206,22 +206,22 @@ class CouncilHistory(Stack):
             if recommended is None:
                 self._show_plan_choices()
             else:
-                self.loading = asyncio.create_task(self._open_plan(recommended))
+                self.load_task = asyncio.create_task(self._open_plan(recommended))
         elif key == "choose-plan-option":
             self._show_plan_choices()
         elif self.choosing_option and isinstance(key, int):
             option = next(row["label"] for row in self.memo["options"] if row["number"] == key)
-            self.loading = asyncio.create_task(self._open_plan(option))
+            self.load_task = asyncio.create_task(self._open_plan(option))
         elif key == "stage-plan":
-            self.loading = asyncio.create_task(self._update_plan(self.stage_plan))
+            self.load_task = asyncio.create_task(self._update_plan(self.stage_plan))
         elif key == "accept-plan":
-            self.loading = asyncio.create_task(self._update_plan(self.accept_plan))
+            self.load_task = asyncio.create_task(self._update_plan(self.accept_plan))
         elif key == "older":
-            self.loading = asyncio.create_task(self._load_page([*self.cursors, self.page["next_before"]]))
+            self.load_task = asyncio.create_task(self._load_page([*self.cursors, self.page["next_before"]]))
         elif key == "newer":
-            self.loading = asyncio.create_task(self._load_page(self.cursors[:-1]))
+            self.load_task = asyncio.create_task(self._load_page(self.cursors[:-1]))
         else:
-            self.loading = asyncio.create_task(self._open_memo(key))
+            self.load_task = asyncio.create_task(self._open_memo(key))
 
     async def _load_page(self, cursors):
         try:
@@ -231,7 +231,7 @@ class CouncilHistory(Stack):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)))
         finally:
-            self.loading = None
+            self.load_task = None
 
     def _follow_memo(self, identifier, *, ballot=None):
         if self.linked_from and self.linked_from[-1][1] == identifier:
@@ -239,7 +239,7 @@ class CouncilHistory(Stack):
             if ballot is not None:
                 self._show_audited_ballot(*ballot)
         else:
-            self.loading = asyncio.create_task(self._open_memo(identifier, linked=True, ballot=ballot))
+            self.load_task = asyncio.create_task(self._open_memo(identifier, linked=True, ballot=ballot))
 
     async def _open_memo(self, identifier, *, linked=False, ballot=None):
         try:
@@ -264,7 +264,7 @@ class CouncilHistory(Stack):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)))
         finally:
-            self.loading = None
+            self.load_task = None
 
     def _show_memo(self, memo, identifier):
         self.memo, self.selected = memo, identifier
@@ -354,7 +354,7 @@ class CouncilHistory(Stack):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)))
         finally:
-            self.loading = None
+            self.load_task = None
 
     async def _update_plan(self, operation):
         try:
@@ -362,7 +362,7 @@ class CouncilHistory(Stack):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)))
         finally:
-            self.loading = None
+            self.load_task = None
 
     def _show_plan(self, plan):
         self.plan, self.choosing_option = plan, False

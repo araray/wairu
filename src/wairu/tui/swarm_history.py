@@ -18,7 +18,7 @@ class SwarmHistory(Stack):
         self.journal, self.workspace = journal, workspace
         self.open_roster, self.close = open_roster, close
         self.before, self.previous = before, ()
-        self.loading = None
+        self.load_task = None
         self.finding_action = finding_action
         self.marked = {}
         self.selection = TraceEntryList(self.activate, identifier="swarm-history-entries")
@@ -40,8 +40,8 @@ class SwarmHistory(Stack):
                           for kind in ("input.key.pressed", "input.text"))
 
     def on_unmount(self):
-        if self.loading is not None:
-            self.loading.cancel()
+        if self.load_task is not None:
+            self.load_task.cancel()
         for key in self.keys:
             self.router.remove_handler(key)
         super().on_unmount()
@@ -52,7 +52,7 @@ class SwarmHistory(Stack):
         if key in ("Esc", "Escape"):
             self.close(self)
         elif (key in ("Space", " ", "a", "v") and self.finding_action is not None
-              and self.tree.focused_widget is self.selection and self.loading is None):
+              and self.tree.focused_widget is self.selection and self.load_task is None):
             cursor = self.selection.cursor_key
             if key in ("Space", " "):
                 self._toggle_finding(cursor)
@@ -111,11 +111,11 @@ class SwarmHistory(Stack):
     def activate(self, key):
         if key == "close":
             self.close(self)
-        elif self.loading is None:
+        elif self.load_task is None:
             if key == "older":
-                self.loading = asyncio.create_task(self._page(self.older, (*self.previous, self.before)))
+                self.load_task = asyncio.create_task(self._page(self.older, (*self.previous, self.before)))
             elif key == "newer":
-                self.loading = asyncio.create_task(self._page(self.previous[-1], self.previous[:-1]))
+                self.load_task = asyncio.create_task(self._page(self.previous[-1], self.previous[:-1]))
             else:
                 self.open_roster(self, self.entries[key])
 
@@ -127,4 +127,4 @@ class SwarmHistory(Stack):
         except (ValueError, OSError, sqlite3.Error) as exc:
             self.hint.set_text(_escape_terminal_controls(str(exc)))
         finally:
-            self.loading = None
+            self.load_task = None

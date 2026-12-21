@@ -4856,7 +4856,7 @@ async def test_swarm_search_stages_marked_pages_and_exact_council_findings(tmp_p
         await wait_for(lambda: len(view.marked) == 1)
         assert tuple(view.marked.values())[0].ref.batch == latest.id
         view.activate("older")
-        await wait_for(lambda: view.loading is None and view.before is not None)
+        await wait_for(lambda: view.load_task is None and view.before is not None)
         key("Space")
         await wait_for(lambda: len(view.marked) == 2)
         _, old_hit = view.marked.values()

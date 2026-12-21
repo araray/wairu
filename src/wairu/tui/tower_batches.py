@@ -16,7 +16,7 @@ class TowerBatches(Stack):
     def __init__(self, page, before, close, timeline):
         self.before, self.previous = before, []
         self.close, self.timeline = close, timeline
-        self.loading = None
+        self.load_task = None
         self.selection = TraceEntryList(self.activate, identifier="tower-batch-entries")
         self.details = TextView(WidgetConfig("tower-batch-details", focusable=True, tab_index=2), TextBuffer())
         self.details.set_wrap(TextWrap.WORD)
@@ -32,8 +32,8 @@ class TowerBatches(Stack):
                          for kind in ("input.key.pressed", "input.text")]
 
     def on_unmount(self):
-        if self.loading is not None:
-            self.loading.cancel()
+        if self.load_task is not None:
+            self.load_task.cancel()
         for handler in self.handlers:
             self.router.remove_handler(handler)
         super().on_unmount()
@@ -91,8 +91,8 @@ class TowerBatches(Stack):
         self.details.scroll_to_line(0)
 
     def _load(self, before, previous):
-        if self.loading is None:
-            self.loading = asyncio.create_task(self._read_page(before, previous))
+        if self.load_task is None:
+            self.load_task = asyncio.create_task(self._read_page(before, previous))
 
     async def _read_page(self, before, previous):
         try:
@@ -102,4 +102,4 @@ class TowerBatches(Stack):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.show_error(exc)
         finally:
-            self.loading = None
+            self.load_task = None
