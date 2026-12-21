@@ -900,15 +900,20 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
 
 
 @pytest.mark.parametrize(
-    ("enabled", "read_path", "scoped"),
+    ("enabled", "read_path", "scoped", "inline"),
     [
-        (True, "assigned.txt", True),
-        (False, "assigned.txt", False),
-        (True, "reference.txt", False),
+        (True, "assigned.txt", True, None),
+        (False, "assigned.txt", False, None),
+        (True, "reference.txt", False, None),
+        (True, "assigned.txt", True, "promise"),
+        (True, "assigned.txt", True, "unchanged"),
+        (True, "assigned.txt", True, "exhausted"),
+        (True, "assigned.txt", True, "escalation"),
     ],
-    ids=["resume-editor-correction", "disabled", "read-only-evidence"],
+    ids=["resume-editor-correction", "disabled", "read-only-evidence", "inline-promise",
+         "inline-unchanged", "inline-exhausted", "inline-escalation"],
 )
-def test_over_budget_darwin_inspections_narrow_only_after_an_owned_read(tmp_path, enabled, read_path, scoped):
+def test_over_budget_darwin_inspections_narrow_only_after_an_owned_read(tmp_path, enabled, read_path, scoped, inline):
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
 
     if "allowed_tools" not in HostedProposalRejection.model_fields:
@@ -924,7 +929,9 @@ def test_over_budget_darwin_inspections_narrow_only_after_an_owned_read(tmp_path
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
     editors = {"edit_file", "patch_file", "patch_files"}
     catalog = editors | {"glob", "grep", "read_file_lines"}
-    edit_phase = 4 if scoped else 3
+    first_editor_phase = 4 if scoped else 3
+    stops = inline in {"exhausted", "escalation"}
+    edit_phase = first_editor_phase + int(inline is not None)
 
     class Writer:
         def __init__(self):
@@ -936,12 +943,28 @@ def test_over_budget_darwin_inspections_narrow_only_after_an_owned_read(tmp_path
             names = {tool["function"]["name"] for tool in wire.get("tools", [])}
             if phase == 1:
                 return "first-read", "read_file_lines", {"path": read_path}
-            if 2 <= phase < edit_phase:
+            if 2 <= phase < first_editor_phase:
                 assert names == catalog
                 return [(f"excess-{phase}-{index}", "glob", {"pattern": f"{index}*"}) for index in range(2)]
-            if phase == edit_phase:
+            if phase == first_editor_phase:
                 assert "Only 1 tool positions are available for inspections" in wire["messages"][-1]["content"]
                 assert names == (editors if scoped else catalog)
+                if inline == "promise":
+                    return "I will update the file."
+                if inline == "exhausted":
+                    return ""
+                if inline == "escalation":
+                    return "Final Answer: NEEDS_ESCALATION: The target value requires an owner decision."
+                if inline == "unchanged":
+                    return "unchanged", "patch_file", {
+                        "path": "assigned.txt", "old_string": "pending", "new_string": "pending",
+                        "expected_revision": byte_revision(source),
+                    }
+            if phase == edit_phase:
+                if inline:
+                    assert names == editors
+                    assert ("replacement text is identical" if inline == "unchanged" else
+                            "The required edit is still pending") in wire["messages"][-1]["content"]
                 return "edit", "patch_file", {
                     "path": "assigned.txt", "old_string": "pending", "new_string": "done",
                     "expected_revision": byte_revision(source),
@@ -952,7 +975,8 @@ def test_over_budget_darwin_inspections_narrow_only_after_an_owned_read(tmp_path
             assert phase == edit_phase + 2 and not names
             return "Final Answer: I verified the new state. GOAL_COMPLETE"
 
-    cut = """
+    cut_status = "required_edit_pending" if inline else "tool_attempt_limit"
+    cut = f"CUT_STATUS = {cut_status!r}\n" + """
 import os
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
@@ -961,7 +985,7 @@ save = RecordedWorkerTurn.add
 async def commit_then_cut(self, kind, key, **body):
     result = await save(self, kind, key, **body)
     rejection = body.get("darwin_reply", {}).get("proposal_rejection") or {}
-    if (kind == "attempt.settled" and rejection.get("status") == "tool_attempt_limit"
+    if (kind == "attempt.settled" and rejection.get("status") == CUT_STATUS
         and rejection.get("allowed_tools")):
         os._exit(76)
     return result
@@ -979,8 +1003,9 @@ main()
             f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
             "\n[wairu.swarm_darwin]\nplanning_mode=\"on_failure\"\nreflection_mode=\"on_failure\"\n"
             "max_tool_attempts=3\nreserve_edit_tool_positions=1\nrevision_context_paths=2\n"
-            "max_proposal_repairs=2\nfinalize_on_tool_limit=true\n"
+            f"max_proposal_repairs={3 if inline and not stops else 2}\nfinalize_on_tool_limit=true\n"
             f"narrow_excess_inspection_corrections={json.dumps(enabled)}\n"
+            f"correct_inline_edit_proposals={json.dumps(inline is not None)}\n"
         )
         profile.write_text(config)
 
@@ -993,29 +1018,36 @@ main()
         args = ("swarm", "run", "--task", "Update and verify the assigned state", "--worktree",
                 f"1={assignment['assignment']}", "--member-engine", "1=darwin",
                 "--model", f"deepseek:{fixture.MODEL}", "--require-edit", "1")
-        if scoped:
+        if scoped and not stops:
             code, expired, out, err = fixture.invoke(sys.executable, ["-B", "-c", cut, *flags[:2], *args], env, origin, 65)
             assert not expired and code == 76, (model.failures, out, err)
-            assert len(model.requests) == 3 and (checkout / "assigned.txt").read_bytes() == source
+            assert len(model.requests) == first_editor_phase - int(inline is None)
+            assert (checkout / "assigned.txt").read_bytes() == source
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
             [saved] = journal.streams(str(origin), "swarm")
             profile.write_text(config.replace("narrow_excess_inspection_corrections=true",
-                                              "narrow_excess_inspection_corrections=false"))
+                                              "narrow_excess_inspection_corrections=false").replace(
+                                                  "correct_inline_edit_proposals=true",
+                                                  "correct_inline_edit_proposals=false"))
             batch = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1")
         else:
             batch = command(*args)
-        assert batch["state"] == "completed", batch
+        assert batch["state"] == ("completed" if not stops else "partial"), batch
         events = command("swarm", "timeline", batch["batch_id"], "--member", "1")["worker_events"]
 
-    assert len(model.requests) == edit_phase + 2 and not model.failures
-    assert (checkout / "assigned.txt").read_text() == "state=done\n"
+    assert len(model.requests) == (first_editor_phase if stops else edit_phase + 2) and not model.failures
+    assert (checkout / "assigned.txt").read_text() == ("state=pending\n" if stops else "state=done\n")
     rejected = [row for row in events if row.get("darwin_proposal_rejection")]
-    assert len(rejected) == (2 if scoped else 1)
+    corrected = inline in {"promise", "unchanged", "exhausted"}
+    assert [row["darwin_proposal_rejection"]["status"] for row in rejected] == [
+        *(["tool_attempt_limit"] * (2 if scoped else 1)),
+        *(["required_edit_pending"] if corrected else []),
+    ]
     assert all(row["proposed_tools"] == 0 for row in rejected)
     offered = [set(row["darwin_proposal_rejection"].get("allowed_tools", ())) for row in rejected]
-    assert offered == ([set(), editors] if scoped else [set()])
+    assert offered == ([set(), editors] if scoped else [set()]) + ([editors] if corrected else [])
     assert [row["tool"] for row in events if row["kind"] == "tool.result"] == [
-        "read_file_lines", "patch_file", "read_file_lines",
+        "read_file_lines", *([] if stops else ["patch_file", "read_file_lines"]),
     ]
 
 

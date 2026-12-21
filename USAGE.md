@@ -3921,6 +3921,13 @@ saved revision and original approval path. The next ordinary decision
 can spend its remaining positions on inspection or verification.
 `swarm timeline` records the rejection and the editors offered.
 
+With `correct_inline_edit_proposals` enabled, a Darwin worker whose
+inspection correction already offers only editors keeps those editors
+after a promise to edit, an empty reply, or a patch with identical
+text. It can still report `NEEDS_ESCALATION`. If its original retry
+allowance runs out, the timeline reports that the required edit is
+pending.
+
 Set `reuse_numbered_read_probe_bytes` to a positive byte limit in
 `[wairu.swarm_darwin]` to reuse saved numbered pages in a mixed batch
 of reads. Wairu checks the file revision through the worker's current

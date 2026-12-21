@@ -23,6 +23,7 @@ _DARWIN_REJECTIONS = {
     "unsupported_tool_batch": "unsupported_tool_batch",
     "tool_attempt_limit": "tool_attempt_limit",
     "redundant_read": "redundant_read",
+    "required_edit_pending": "required_edit_pending",
 }
 _REJECTION_LABELS = {
     "malformed": "malformed proposal",
@@ -35,6 +36,7 @@ _REJECTION_LABELS = {
     "unsupported_tool_batch": "unsupported tool batch",
     "tool_attempt_limit": "tool attempt limit",
     "redundant_read": "redundant read",
+    "required_edit_pending": "required edit pending",
 }
 
 

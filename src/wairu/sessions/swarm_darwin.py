@@ -182,7 +182,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
-        "narrow_excess_inspection_corrections",
+        "narrow_excess_inspection_corrections", "correct_inline_edit_proposals",
         "correct_argument_continuation",
         "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
         "focus_draft_repair_paths",
@@ -300,6 +300,9 @@ def read_darwin_binding(binding):
         or ("correct_reserved_edit_proposals" in binding and (
             binding["correct_reserved_edit_proposals"] is not True or not binding.get("scope_reserved_edit_decisions")
         ))
+        or ("correct_inline_edit_proposals" in binding and (
+            binding["correct_inline_edit_proposals"] is not True or not binding.get("narrow_edit_corrections")
+        ))
         or ("correct_argument_continuation" in binding and (
             binding["correct_argument_continuation"] is not True or not binding.get("scope_limit_continuation") or not repairs
         ))
@@ -370,6 +373,7 @@ def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations)
         engine["apply_edit_tool_reserve"] = True
     if not required_edit:
         engine.pop("correct_reserved_edit_proposals", None)
+        engine.pop("correct_inline_edit_proposals", None)
         engine.pop("correct_argument_continuation", None)
     if not (checked and required_edit):
         engine.pop("complete_verified_draft", None)
@@ -491,6 +495,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     correct_reserved = config.get("correct_reserved_edit_proposals", False)
     if type(correct_reserved) is not bool:
         raise ValueError("Set wairu.swarm_darwin.correct_reserved_edit_proposals to true or false")
+    correct_inline = config.get("correct_inline_edit_proposals", False)
+    if type(correct_inline) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.correct_inline_edit_proposals to true or false")
     correct_argument_continuation = config.get("correct_argument_continuation", False)
     if type(correct_argument_continuation) is not bool:
         raise ValueError("Set wairu.swarm_darwin.correct_argument_continuation to true or false")
@@ -591,6 +598,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
             reserve["narrow_edit_corrections"] = True
             if narrow_excess and revision_paths and repairs > 1:
                 reserve["narrow_excess_inspection_corrections"] = "repeated"
+            if correct_inline:
+                _require_reserved_edit_rejection()
+                reserve["correct_inline_edit_proposals"] = True
         if scope_edits:
             if not _supports_reserved_edit_scope():
                 raise ValueError("The installed llmcore cannot scope Darwin's reserved edit decisions")
@@ -902,15 +912,34 @@ def _can_correct_edit_decision(receipts, attempt):
     ))
 
 
-def _reserved_edit_correction(receipts, request, attempt, calls, text):
+def _inline_editors(receipts, binding, step, operation):
+    if not binding.get("correct_inline_edit_proposals") or operation != "cognitive.think":
+        return ()
+    for previous in range(step - 1, -1, -1):
+        row = receipts.steps.get(previous, {})
+        rejection = row.get("darwin_reply", {}).get("proposal_rejection")
+        if not rejection:
+            break
+        if editors := rejection.get("allowed_tools"):
+            if rejection["status"] in {"tool_attempt_limit", _RESERVED_EDIT_REJECTION}:
+                return tuple(editors)
+            break
+        if "darwin_repair_of" not in row:
+            break
+    return ()
+
+
+def _reserved_edit_correction(receipts, request, attempt, calls, text, *, inline=False):
     binding = receipts.worker.engine
     used_repairs = sum("darwin_repair_of" in phase for phase in receipts.steps.values())
-    if (not _can_correct_edit_decision(receipts, attempt) or request.ordinal >= binding["max_model_attempts"]
-            or used_repairs >= binding["descriptor"].get("max_proposal_repairs", 0)):
+    if not inline and (
+        not _can_correct_edit_decision(receipts, attempt) or request.ordinal >= binding["max_model_attempts"]
+        or used_repairs >= binding["descriptor"].get("max_proposal_repairs", 0)
+    ):
         return None
     if calls and all(_identical_patch(call) for call in calls):
         return _IDENTICAL_EDIT
-    if not calls and not request.repair_of and text.strip():
+    if not calls and (inline or (not request.repair_of and text.strip())):
         answer = re.search(r"(?:^|\n)Final Answer:\s*(.+)", text, re.IGNORECASE | re.DOTALL)
         if worker_escalation(answer.group(1).strip() if answer else text) is None:
             return _MISSING_EDIT
@@ -1466,12 +1495,14 @@ def project_phase(receipts, kind, body, sequence=None):
         )
         revisions = revision_context(receipts, step, identity["operation"], binding.get("revision_context"))
         redirected = _redirect_record(_redirect_context(receipts, step))
-        scoped = _reserved_edit_decision(receipts, binding, step, identity["operation"])
+        inline = _inline_editors(receipts, binding, step, identity["operation"])
+        scoped = bool(inline) or _reserved_edit_decision(receipts, binding, step, identity["operation"])
         editors = body.get("darwin_reserved_edit_tools")
         if scoped != ("darwin_reserved_edit_tools" in body) or (scoped and (
             not isinstance(editors, list) or not editors
             or any(not isinstance(name, str) or name not in _WRITE_TOOLS for name in editors)
             or len(set(editors)) != len(editors)
+            or (inline and set(editors) != set(inline))
             or not isinstance(context := body.get("darwin_context"), dict) or context.get("tool_count") != len(editors)
         )):
             raise ValueError("Darwin tool catalog differs from the reserved edit authority")
@@ -1534,18 +1565,24 @@ def project_phase(receipts, kind, body, sequence=None):
         not repair_limit or phase.operation != "cognitive.think" or phase.text or proposals or "darwin_read_group" in body
     ):
         raise ValueError("A rejected Darwin proposal cannot contain callable tools or answer text")
-    if allowed_tools and (
+    if allowed_tools and rejection.status != _RESERVED_EDIT_REJECTION and (
         not _narrow_inspection_correction(receipts, binding, unreserved, prior or {})
         or rejection.status != "tool_attempt_limit" or not set(allowed_tools) <= _WRITE_TOOLS
     ):
         raise ValueError("A reduced Darwin correction must preserve the required edit allowance")
-    if rejection is not None and rejection.status == _RESERVED_EDIT_REJECTION and (
-        not _can_correct_edit_decision(receipts, prior or {})
-        or (prior or {}).get("step") != step or step + 1 >= binding["max_model_attempts"]
-        or rejection.detail not in {_IDENTICAL_EDIT, _MISSING_EDIT}
-        or (rejection.detail == _MISSING_EDIT and "darwin_repair_of" in prior)
-    ):
-        raise ValueError("Darwin reserved edit correction requires an admitted edit decision")
+    if rejection is not None and rejection.status == _RESERVED_EDIT_REJECTION:
+        inline = _inline_editors(receipts, binding, step, phase.operation)
+        if (
+            (prior or {}).get("step") != step or rejection.detail not in {_IDENTICAL_EDIT, _MISSING_EDIT}
+            or set(allowed_tools) != set(inline)
+            or (inline and set(prior.get("darwin_reserved_edit_tools", ())) != set(inline))
+            or (not inline and (
+                not _can_correct_edit_decision(receipts, prior)
+                or step + 1 >= binding["max_model_attempts"]
+                or (rejection.detail == _MISSING_EDIT and "darwin_repair_of" in prior)
+            ))
+        ):
+            raise ValueError("Darwin reserved edit correction requires an admitted edit decision")
     if "darwin_proposal_issue" in body and (
         rejection is None or not valid_tool_proposal_issue(issue := body["darwin_proposal_issue"])
         or rejection.detail != format_tool_proposal_issue(issue)
@@ -1926,10 +1963,14 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                 catalog=catalog, calls=calls,
             )
             calls = []
+    inline = _inline_editors(receipts, receipts.worker.engine, attempt["step"], request.operation)
     if repairable and rejection is None and (
-        detail := _reserved_edit_correction(receipts, request, attempt, calls, reply.assistant.content or "")
+        detail := _reserved_edit_correction(receipts, request, attempt, calls, reply.assistant.content or "", inline=bool(inline))
     ):
-        rejection = HostedProposalRejection(status=_RESERVED_EDIT_REJECTION, detail=detail)
+        rejection = HostedProposalRejection(
+            status=_RESERVED_EDIT_REJECTION, detail=detail,
+            **({"allowed_tools": inline} if inline else {}),
+        )
         calls = []
     model_usage = capture_model_usage(reply)
     usage = receipts.usage_record(reply.usage, model_usage)
@@ -2074,7 +2115,9 @@ async def run_darwin_worker(dispatcher, receipts):
     if scope_edits and not _supports_reserved_edit_scope():
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen scoped Darwin edit decisions")
     try:
-        if binding.get("correct_reserved_edit_proposals") or binding.get("correct_argument_continuation"):
+        if any(binding.get(key) for key in (
+            "correct_reserved_edit_proposals", "correct_argument_continuation", "correct_inline_edit_proposals",
+        )):
             _require_reserved_edit_rejection()
         policy = require_darwin_descriptor(dispatcher._llmcore, binding)
     except ValueError as exc:
@@ -2217,7 +2260,10 @@ async def run_darwin_worker(dispatcher, receipts):
         if rejection and not rejection["retry_history"]:
             raise AdviceModelRefused("context_recovery_stopped")
         identity = phase_identity(request)
-        scoped = _reserved_edit_decision(receipts, binding, step, request.operation)
+        inline = _inline_editors(receipts, binding, step, request.operation)
+        if inline and {tool.name for tool in request.tools} != set(inline):
+            raise AdviceModelRefused("engine_changed")
+        scoped = bool(inline) or _reserved_edit_decision(receipts, binding, step, request.operation)
         budget = _decision_budget(receipts, binding, request.operation)
         if budget is not None:
             allowance = getattr(request, "budget", None)
