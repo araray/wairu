@@ -266,7 +266,8 @@ class WairuAvui:
         self.app = Application(id="wairu", title="Wairu", backend=backend)
         from wairu.tui.theme_view import ThemeController
 
-        self.theme = ThemeController(self.app, getattr(session, "config_path", None))
+        next_profile = getattr(session, "next_profile", False) is True
+        self.theme = ThemeController(self.app, getattr(session, "config_path", None), next_profile=next_profile)
         self.theme_picker = None
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(
@@ -278,7 +279,11 @@ class WairuAvui:
             setting=getattr(session, "draft_editor_command", None), steering=True,
         )
         self.composer.set_submission_handler(self.submit)
-        self.status = Label(
+        def label(identifier, role):
+            return Label(WidgetConfig(identifier, style_role=role)) if next_profile else Label("")
+
+        self.status = label("next-shortcuts", "next-hints")
+        self.status.set_text(
             "Enter sends · F6 models · F3 council · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · F8 questions"
             if self._background_enabled() else
             "Enter sends · F6 models · F3 council · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · Ctrl+C stops"
@@ -287,8 +292,8 @@ class WairuAvui:
         self.inline_view.set_visibility(Visibility.HIDDEN)
         self.followup_status = Label("")
         self.image_status = Label("")
-        self.swarm_progress = Label("")
-        self.live_activity = Label("")
+        self.swarm_progress = label("next-swarm-progress", "next-activity")
+        self.live_activity = label("next-live-activity", "next-activity")
         self.slash_menu = SlashMenu()
         self._inline_lines = 0
         self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.image_status, self.swarm_progress,
@@ -310,8 +315,13 @@ class WairuAvui:
         self.surface = _WorkspaceSurface(self.chat_page, self.notices, self.recipe_review, self._terminal_shortcut)
         self._composer_observer = self.composer.buffer.add_observer(self._composer_changed)
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
+        self.stage = None
+        if next_profile:
+            from wairu.tui.views.stage import Stage
+
+            self.stage = Stage(self.surface, self.theme, self._view_snapshot)
         self.app.set_root(InterruptSurface(
-            self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
+            self.stage if self.stage is not None else self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
             quit_terminal=self._request_exit, review_approval=self._review_approval_shortcut,
         ))
         self.picker = None
@@ -392,6 +402,37 @@ class WairuAvui:
         self.prediction = PromptPrediction(session)
         self._prediction_task: asyncio.Task | None = None
         self._prediction_hint = None
+
+    def _view_snapshot(self):
+        from wairu.tui.views.design import DETAIL, SCREENS
+        from wairu.tui.views.stage import Snapshot
+
+        if len(self.surface.children) > 3:
+            top = self.surface.children[-1]
+            screen = SCREENS.get(top.identifier, DETAIL)
+            if top.identifier == "swarm-inspector" and len(top.children) > 1:
+                screen = SCREENS.get(top.children[-1].identifier, screen)
+        elif self.side_chat is not None:
+            screen = SCREENS["side-conversation"]
+        elif self.slash_menu.rows:
+            screen = SCREENS["slash-menu"]
+        elif not self.model.empty or self._inline_lines or self.pending is not None or self.turn is not None:
+            screen = SCREENS["chat"]
+        else:
+            screen = SCREENS["home"]
+        if self.pending is not None and not self.pending.done():
+            state = "Approval pending"
+        elif self.pending_question is not None:
+            state = "Question pending"
+        elif self.streaming_block is not None:
+            state = "Streaming"
+        elif self.turn is not None and not self.turn.done():
+            state = "Working"
+        else:
+            state = ""
+        fields = (getattr(self.session, "provider", None), getattr(self.session, "model", None))
+        route = ":".join(value for value in fields if isinstance(value, str) and value)
+        return Snapshot(screen, " ".join(plain_output(redact_known_secrets(route)).split())[:160], state)
 
     def _append(
         self, role: TranscriptRole, text: str, status: TranscriptStatus = TranscriptStatus.COMPLETE
@@ -3102,6 +3143,13 @@ class WairuAvui:
             self._terminal_file_paste(context)
             return
         key = context.event.payload.get("key")
+        if key == "Alt+V" and self.stage is not None and self.theme_picker is None and self.theme.available:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not context.event.payload.get("repeat"):
+                self.theme.cycle()
+            return
         if self._prediction_hint is not None and key in ("Tab", "Esc", "Escape"):
             request, text, hint, _, expires = self._prediction_hint
             offered = (asyncio.get_running_loop().time() < expires
