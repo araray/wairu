@@ -1215,6 +1215,8 @@ def format_swarm_batch_entry(entry, parent):
         if restart := entry.get("worktree_restart"):
             lines.append(f"  Member {restart['member']} starts on the current checkout · origin {restart['origin']} · "
                          f"previous origin {restart['previous_origin']}")
+            if operator_inputs := restart.get("operator_inputs"):
+                lines.append(f"  Carried operator instructions · {len(operator_inputs)}")
         elif entry["restart"]:
             lines.append("  Selected workers restart with a new stream origin")
         elif members := entry.get("restart_members"):

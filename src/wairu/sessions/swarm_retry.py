@@ -216,15 +216,19 @@ def needs_replay_authority(member):
         SAVED_DARWIN_PHASE, SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
     }):
         return True
-    # Only the latest parked checkpoint is retried. Earlier instructions
-    # in that checkpoint are already part of its saved conversation.
+    # A restart carries earlier instructions in the assignment. Retry
+    # authority follows delivery attempts in the active origin.
+    first_generation = member["stream_origin"] if member.get("restart_checkpoint") else 1
     latest = max(
-        (msg for msg in member.get("messages", []) if msg["attempts"]),
-        key=lambda msg: (msg["attempts"][-1]["generation"], msg["sequence"]),
+        (
+            (msg["sequence"], attempts) for msg in member.get("messages", ())
+            if (attempts := [attempt for attempt in msg["attempts"] if attempt["generation"] >= first_generation])
+        ),
+        key=lambda candidate: (candidate[1][-1]["generation"], candidate[0]),
         default=None,
     )
     return latest is not None and any(
-        attempt["state"] != "budget_denied" for attempt in latest["attempts"]
+        attempt["state"] != "budget_denied" for attempt in latest[1]
     )
 
 
@@ -285,11 +289,16 @@ def fresh_reader_reason(roster: dict, member: dict) -> str | None:
 def can_restart_changed_writer(roster: dict, member: dict) -> bool:
     return bool(
         roster.get("submission") == "operator" and roster.get("worker_checkpoint") == 1
-        and roster["state"] != "open" and not roster.get("peer_messages")
+        and roster["state"] != "open"
+        and not any(roster.get(field) for field in ("peer_messages", "peer_group", "wake_request"))
         and member.get("worktree") and not member.get("source_id")
         and member["state"] == "failed" and retry_candidate(member)
         and (member.get("result") or {}).get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED
-        and all(message["state"] == "withdrawn" for message in member.get("messages", ()))
+        and all(
+            message["state"] == "withdrawn"
+            or (message["state"] in {"delivered", "parked"} and not (message.get("source") or message.get("wake_id")))
+            for message in member.get("messages", ())
+        )
     )
 
 

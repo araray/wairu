@@ -7128,7 +7128,7 @@ main()
 @pytest.mark.parametrize("storage", ["native", "literal", "exact-retry", "deleted",
                                      "grep-native", "grep-literal", "grep-exact-retry",
                                      "blocked-current", "blocked-literal", "grep-blocked-retry",
-                                     "blocked-restart", "blocked-restart-required"])
+                                     "blocked-restart", "blocked-restart-required", "blocked-restart-steered"])
 def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storage):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -7144,6 +7144,9 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
     guarded_replay = "blocked" in storage
     fresh_restart = storage.startswith("blocked-restart")
     require_path = storage == "blocked-restart-required"
+    steer_restart = storage == "blocked-restart-steered"
+    confirmed_instruction = "Keep the operator row in any edits."
+    queued_instruction = "Keep the neighbouring file unchanged."
     current_read = storage == "blocked-current" or fresh_restart
     delivered = latest + "A verified worker edit\n"
     exact_retry = storage.endswith("exact-retry") or guarded_replay
@@ -7175,6 +7178,8 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
                     {"path": "source.txt", "limit": 31 if tail else 1}, {"path": "neighbour.txt", "limit": 1},
                 ]}
             if step == 2:
+                if steer_restart:
+                    assert confirmed_instruction in json.dumps(messages)
                 previous = fixture.native_feedback(messages, "source-pair")[-1][1]
                 assert original.strip() in previous
                 if grep:
@@ -7184,6 +7189,10 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
                 if fresh_restart:
                     assert all(message["role"] != "tool" for message in messages)
                     assert original.strip() not in json.dumps(messages)
+                    if steer_restart:
+                        wire = json.dumps(messages)
+                        assert wire.count(confirmed_instruction) == 1 and wire.count(queued_instruction) == 1
+                        assert wire.index(confirmed_instruction) < wire.index(queued_instruction)
                     return "current-start", "read_file_lines", {"path": "source.txt", "limit": 1}
                 if guarded_replay:
                     assert (checkout / "source.txt").read_text() != latest, (
@@ -7250,11 +7259,16 @@ def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storag
     stop = """
 import os
 from wairu.cli.main import main
+from wairu.sessions.swarm_inbox import submit_message
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 original = RecordedWorkerTurn.add
 async def add(self, kind, key, **body):
     await original(self, kind, key, **body)
+    if globals().get('FIRST_OPERATOR') and (kind, body.get('step')) == ('tool.result', 0):
+        worker = self.worker
+        submit_message(worker.journal, worker.workspace, worker.parent, worker.batch,
+                       worker.member, worker.generation, 'confirmed-before-restart', FIRST_OPERATOR)
     if (kind, body.get('step')) == CUT:
         os._exit(74)
 
@@ -7286,8 +7300,9 @@ main()
                   "--worktree", f"1={assignment}")
         if require_path:
             launch += ("--require-edit-path", "1=source.txt")
+        opening_cut = f"FIRST_OPERATOR = {confirmed_instruction if steer_restart else None!r}\nCUT = ('tool.result', 1)\n"
         code, expired, output, error = fixture.invoke(
-            sys.executable, ["-B", "-c", "CUT = ('tool.result', 1)\n" + stop, *flags[:2], *launch], env, origin, 75,
+            sys.executable, ["-B", "-c", opening_cut + stop, *flags[:2], *launch], env, origin, 75,
         )
         assert (code, expired, len(worker.requests)) == (74, False, 2), (output, error, worker.failures)
         if storage == "deleted":
@@ -7306,6 +7321,10 @@ main()
                 sys.executable, ["-B", "-c", "CUT = ('attempt.started', 2)\n" + stop, *flags[:2], *args], env, origin, 75,
             )
             assert (code, expired, len(worker.requests)) == (74, False, 2), (output, error, worker.failures)
+            if steer_restart:
+                roster = run("swarm", "status", batch["id"])
+                run("swarm", "steer", batch["id"], queued_instruction, "--member", "1", "--generation", "2",
+                    "--parent", roster["session_id"], "--message-id", "queued-before-restart")
             (checkout / "source.txt").write_text(latest)
             args = ("swarm", "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown")
             if guarded_replay:
@@ -7317,8 +7336,10 @@ main()
                 assert len(worker.requests) == 2 and (checkout / "source.txt").read_text() == latest
                 if fresh_restart:
                     [choice] = [c for c in report["choices"] if c["action"] == "restart_from_current"]
+                    if steer_restart:
+                        assert choice["carried_operator_instructions"] == choice["queued_operator_instructions"] == 1
                     restart = choice["command"].split()[1:]
-                    if require_path:
+                    if require_path or steer_restart:
                         cut_restart = """
 import os
 from wairu.cli.main import main
@@ -7342,11 +7363,24 @@ main()
                         assert stale == 2 and not expired and len(worker.requests) == 2, (output, error)
                         assert b"generation" in error.lower()
                         restart = ("swarm", "resume", batch["id"], "--generation", "4", "--member", "1")
+                    if require_path:
                         (checkout / "source.txt").write_text(latest + "Change after restart admission\n")
                         refused, expired, output, error = fixture.invoke(cli, [*flags[:2], *restart], env, origin, 75)
                         assert refused != 0 and not expired and len(worker.requests) == 2, (output, error)
                         assert b"checkout changed" in error.lower()
                         (checkout / "source.txt").write_text(latest)
+                    if steer_restart:
+                        journal = Path(env["XDG_DATA_HOME"]) / "wairu/journal/sessions.sqlite3"
+                        update = "UPDATE swarm_messages SET text=? WHERE batch=? AND message_id='confirmed-before-restart'"
+                        with sqlite3.connect(journal) as db:
+                            db.execute(update, ("The saved correction changed.", batch["id"]))
+                        try:
+                            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *restart], env, origin, 75)
+                            assert code == 2 and not expired and len(worker.requests) == 2, (output, error)
+                            assert b"operator instructions changed" in error.lower()
+                        finally:
+                            with sqlite3.connect(journal) as db:
+                                db.execute(update, (confirmed_instruction, batch["id"]))
                     result = run(*restart)
                     [member] = result["members"]
                     assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
@@ -7360,6 +7394,14 @@ main()
                     timeline = run("swarm", "timeline", batch["id"])
                     [projection] = [event["worktree_restart"] for event in timeline["batch_events"]
                                     if "worktree_restart" in event]
+                    if steer_restart:
+                        [carried] = projection.pop("operator_inputs")
+                        assert carried["generation"] == carried["sequence"] == 1
+                        assert carried == saved["restart_operator_inputs"][0]
+                        assert [(message["message_id"], message["state"]) for message in saved["messages"]] == [
+                            ("confirmed-before-restart", "delivered"), ("queued-before-restart", "delivered"),
+                        ]
+                        assert confirmed_instruction not in json.dumps(timeline)
                     assert projection == {"member": 1, "previous_origin": 1, "origin": 4,
                                           "checkpoint": saved["restart_checkpoint"]}
                     assert len(worker.requests) == 5 and (checkout / "source.txt").read_text() == delivered

@@ -82,9 +82,11 @@ def recorded_worktree_restart(opened, resume, bindings):
     operator = opened.get("operator_submission")
     if (
         not operator or operator.get("tower") or opened.get("parent_effect")
-        or opened.get("continuations") or opened.get("peer_messages")
+        or opened.get("continuations")
+        or any(opened.get(field) for field in ("peer_messages", "peer_group", "wake_request"))
         or resume.get("retry_unknown") is not False or "retry_unknown_members" in resume
-        or not isinstance(restart, dict) or restart.keys() != {"member", "previous_origin", "checkpoint"}
+        or not isinstance(restart, dict)
+        or set(restart) - {"operator_inputs"} != {"member", "previous_origin", "checkpoint"}
         or type(ordinal := restart["member"]) is not int or not 1 <= ordinal <= len(bindings)
         or resume.get("ordinals") != [ordinal] or not (binding := bindings[ordinal - 1])
         or type(origin := restart["previous_origin"]) is not int or not 1 <= origin < resume["generation"]
@@ -92,6 +94,20 @@ def recorded_worktree_restart(opened, resume, bindings):
         or checkpoint["head"] != binding.get("checkpoint", {}).get("head", binding["base"])
     ):
         raise ValueError("Invalid recorded managed writer restart")
+    if "operator_inputs" in restart:
+        inputs = restart["operator_inputs"]
+        if not opened.get("steering") or not isinstance(inputs, list) or not inputs:
+            raise ValueError("Invalid operator inputs for a managed writer restart")
+        previous = 0
+        for item in inputs:
+            if (
+                not isinstance(item, dict) or item.keys() != {"sequence", "generation", "input_sha256"}
+                or type(item["sequence"]) is not int or item["sequence"] <= previous
+                or type(item["generation"]) is not int or not 1 <= item["generation"] < resume["generation"]
+                or not isinstance(item["input_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", item["input_sha256"])
+            ):
+                raise ValueError("Invalid operator inputs for a managed writer restart")
+            previous = item["sequence"]
     return restart
 
 

@@ -1,4 +1,4 @@
-"""Local, generation-fenced steering for a read-only swarm worker."""
+"""Local, generation-fenced steering for a Swarm worker."""
 
 from __future__ import annotations
 
@@ -320,6 +320,48 @@ def message_delivery_summary(db, sequence):
         "confirmed_generation": confirmed,
         "latest": {"generation": latest["generation"], "state": latest_state},
     }
+
+
+def restart_operator_inputs_in(db, batch, member, origin):
+    """Read the confirmed owner instructions preceding a fresh writer origin."""
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(swarm_messages)")}
+    if not columns:
+        return []
+    sender = "m.peer_sender" if "peer_sender" in columns else "NULL"
+    fields, join = _cross_peer_fields(db)
+    wake = ("EXISTS(SELECT 1 FROM swarm_wakes w WHERE w.message=m.seq)" if has_wakes(db) else "0")
+    withdrawal = (
+        "AND NOT EXISTS(SELECT 1 FROM swarm_message_withdrawals x WHERE x.message=m.seq)"
+        if _has_withdrawals(db) else ""
+    )
+    rows = db.execute(
+        f"""SELECT m.seq,m.text,{sender} AS peer_sender,{wake} AS wake{fields},
+            min(CASE WHEN d.delivered=1 AND NOT coalesce(json_extract(d.checkpoint,'$.budget_denied'),0)
+                THEN d.generation END) AS confirmed_generation,count(d.message) AS delivery_attempts
+            FROM swarm_messages m {join}
+            LEFT JOIN swarm_deliveries d ON d.message=m.seq AND d.generation<?
+            WHERE m.batch=? AND m.member=? AND m.origin<? {withdrawal}
+            GROUP BY m.seq ORDER BY m.seq""",
+        (origin, batch, member, origin),
+    )
+    instructions = []
+    for row in rows:
+        if row["wake"] or message_source(row):
+            raise ValueError("Resolve the writer's peer or wake input before starting a fresh session")
+        confirmed = row["confirmed_generation"]
+        if confirmed is not None:
+            validate_message_text(row["text"])
+            instructions.append({"sequence": row["seq"], "generation": confirmed, "text": row["text"]})
+        elif row["delivery_attempts"]:
+            raise ValueError("Resolve the writer's unconfirmed operator instruction before starting a fresh session")
+    return instructions
+
+
+def restart_operator_input_pins(instructions):
+    return [
+        {"sequence": item["sequence"], "generation": item["generation"], "input_sha256": contract_digest(item)}
+        for item in instructions
+    ]
 
 
 def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dict[int, list[dict]]:

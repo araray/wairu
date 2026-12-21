@@ -39,7 +39,13 @@ from wairu.sessions.swarm_completed_members import (
 )
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
-from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
+from wairu.sessions.swarm_inbox import (
+    enable_inbox,
+    message_receipts,
+    outgoing_peer_receipts,
+    restart_operator_input_pins,
+    restart_operator_inputs_in,
+)
 from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF, reviewed_index
 from wairu.sessions.swarm_nested import (
     nested_binding,
@@ -292,6 +298,9 @@ class SwarmReceipts(JournalWriter):
                                 or stopped["result"].get("recovery_state") != WORKER_RETRY_SOURCE_CHANGED):
                             raise JournalConflict("The writer's recorded source stop changed before recovery")
                         require_settled_writer_effects(db, self, ordinal, origin)
+                        inputs = restart_operator_inputs_in(db, self.id, ordinal, self.generation)
+                        if restart_operator_input_pins(inputs) != restart.get("operator_inputs", []):
+                            raise JournalConflict("The writer's operator instructions changed before recovery")
                         _install_checkpoint_resume_guard(db)
                     elif bindings and any(bindings[ordinal - 1] for ordinal in fresh):
                         raise ValueError("Writable members must recover their original recorded effects")
@@ -1787,6 +1796,10 @@ def read_swarm(
                         ):
                             raise ValueError("A writable member restart requires its recorded source stop")
                         member["restart_checkpoint"] = restart["checkpoint"]
+                        if "operator_inputs" in restart:
+                            member["restart_operator_inputs"] = restart["operator_inputs"]
+                        else:
+                            member.pop("restart_operator_inputs", None)
                     prior["stream_origin"] = member.pop("stream_origin", None)
                     member["stream_origin"] = generation
                 if "result" in member:

@@ -552,7 +552,11 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             if (opening and not opening.get("continuations") and not opening.get("parent_effect")
                     and can_restart_changed_writer(roster, member)):
                 members = [worker["ordinal"]]
+                carried = sum(message["state"] == "delivered" for message in member.get("messages", ()))
+                queued = sum(message["state"] == "parked" for message in member.get("messages", ()))
                 choices.append({"action": "restart_from_current", "members": members, "retry_unknown": False,
+                                **({"carried_operator_instructions": carried} if carried else {}),
+                                **({"queued_operator_instructions": queued} if queued else {}),
                                 "command": command_for(members, members, False)})
             if worker.get("replay_changes") and worker["action"] == "restart":
                 members = [worker["ordinal"]]
@@ -664,6 +668,10 @@ def format_swarm_recovery(report: dict) -> str:
             lines.append("Restore the recorded settings before authorizing this resend. Another charge is possible.")
         elif choice["action"] == "restart_from_current":
             lines.append("Start a fresh writer on the current checkout. This can make and charge for new provider requests.")
+            if count := choice.get("carried_operator_instructions"):
+                lines.append(f"Confirmed operator instructions carried into the new assignment · {count}")
+            if count := choice.get("queued_operator_instructions"):
+                lines.append(f"Operator instructions waiting in the inbox · {count}")
         elif choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "settle":

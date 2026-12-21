@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import math
 import sqlite3
@@ -23,7 +24,7 @@ from llmcore.exceptions import ConfigError
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.deferred_tools import member_tool_schema, normalize_member_eager_tools, worker_tool_schema_from_config
-from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, SessionJournal, contract_digest, default_journal
 from wairu.sessions.spending import (
     DEFAULT_CARD_SETTLEMENT_BATCH_SIZE, BudgetLedger, batch_card_settlements, format_usd, prepare_managed_coding_quote,
 )
@@ -54,7 +55,13 @@ from wairu.sessions.swarm_evidence import (
     MISSING_FOREGROUND_READS, required_read_schema, validate_foreground_reads, validate_nested_read_targets,
 )
 from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_files, reviewed_commits
-from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
+from wairu.sessions.swarm_inbox import (
+    WorkerInbox,
+    restart_operator_input_pins,
+    restart_operator_inputs_in,
+    submit_message,
+    withdraw_message,
+)
 from wairu.sessions.swarm_member_limits import MAX_MEMBERS, check_member_timeout
 from wairu.sessions.swarm_parent import (
     SWARM_BATCH_LIMIT,
@@ -3217,6 +3224,7 @@ class LocalSwarm:
                 deferred_worktrees: list[int] = []
                 checkouts, worktree_scope = {}, None
                 writer_restart = None
+                carried_inputs = {}
                 selected_bindings = [(n, bindings[n - 1]) for n in ordinals if bindings and bindings[n - 1]]
                 if selected_bindings:
                     restarting_writer = any(ordinal in fresh_members for ordinal, _ in selected_bindings)
@@ -3230,6 +3238,12 @@ class LocalSwarm:
                     if worktree_scope[1] != manifest["worktree_catalog"]:
                         raise ValueError("The admitted worktree tool catalog changed")
                     manager = await asyncio.to_thread(Worktrees, self.journal, Path(receipt.workspace))
+
+                    def restart_inputs(ordinal, origin):
+                        with self.journal.transaction() as db:
+                            db.execute("BEGIN")
+                            return restart_operator_inputs_in(db, receipt.id, ordinal, origin)
+
                     for ordinal, binding in selected_bindings:
                         if binding["assignment"] not in self.worktree_grants:
                             raise ValueError("Reattach the original worktree grant before resuming")
@@ -3242,6 +3256,16 @@ class LocalSwarm:
                                 "member": ordinal, "previous_origin": origin, "checkpoint": restart_checkpoint,
                             }
                             origin = roster["generation"] + 1
+                        if restarting_writer or "restart_operator_inputs" in member:
+                            inputs = await asyncio.to_thread(restart_inputs, ordinal, origin)
+                            pins = restart_operator_input_pins(inputs)
+                            if writer_restart is not None:
+                                if pins:
+                                    writer_restart["operator_inputs"] = pins
+                            elif pins != member["restart_operator_inputs"]:
+                                raise JournalConflict("The restarted writer's operator instructions changed")
+                            if inputs:
+                                carried_inputs[ordinal] = inputs
                         checkout = WorkerCheckout(
                             manager, binding, baseline=manifest.get("goal_worktree_baseline"),
                             edit_baseline=manifest.get("required_edit_baselines", {}).get(str(ordinal)),
@@ -3336,7 +3360,16 @@ class LocalSwarm:
                 from wairu.sessions.swarm_assignments import recorded_worker_prompt
 
                 items = [m["item"] for m in selected]
-                prompts = [recorded_worker_prompt(manifest, item, n) for item, n in zip(items, ordinals, strict=True)]
+                prompts = []
+                for item, ordinal in zip(items, ordinals, strict=True):
+                    prompt = recorded_worker_prompt(manifest, item, ordinal)
+                    if instructions := carried_inputs.get(ordinal):
+                        prompt += (
+                            "\n\nPreviously confirmed operator instructions for this assignment, in original order. "
+                            "Apply them to the task. New operator instructions take precedence.\n"
+                            + json.dumps(instructions, ensure_ascii=False)
+                        )
+                    prompts.append(prompt)
                 receipt.tail = roster["through_seq"]
                 receipt.generation = generation if attached else roster["generation"] + 1
                 duration = workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS
