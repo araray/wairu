@@ -443,11 +443,11 @@ class DarwinSourceHistory:
         if (read["tool"] in _RESEND_READERS and
                 (self._recording.pins_headless_buffered_requests or self._recording.pins_headless_stream_requests)):
             for cursor in read["cursors"]:
-                if not cursor or (observed := live.get(cursor["path"])) in (None, "unavailable"):
+                if not cursor or (observed := live.get(cursor["path"])) is None:
                     continue
                 if observed != cursor["expected_revision"]:
                     self.resend_source_drift = True
-                elif not _cursor_marker(cursor, read["through"], current, live):
+                else:
                     path = Path(cursor["path"]).relative_to(self._root).as_posix()
                     self._resend_sources[path] = {"tool": read["tool"], "path": path, "revision": observed}
         return self._project_read(summary, result, read, current, live, bound,

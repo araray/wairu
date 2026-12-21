@@ -21,8 +21,8 @@ from tests.integration.test_repl_route_picker import Script
 CLI = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
 
 
-def invoke(workspace, env, profile, *args, timeout=35):
-    return subprocess.run([*CLI, "--config", str(profile), *args], cwd=workspace, env=env,
+def invoke(workspace, env, profile, *args, timeout=35, cli=CLI):
+    return subprocess.run([*cli, "--config", str(profile), *args], cwd=workspace, env=env,
                           capture_output=True, text=True, timeout=timeout)
 
 
@@ -2831,11 +2831,12 @@ def test_headless_darwin_stops_before_dispatch_when_a_native_stream_exceeds_its_
         assert len(provider.requests) == 1 and target.read_text() == "BEFORE\n"
 
 
-@pytest.mark.parametrize("prior_read,retain_request,change_source", [
-    (False, True, False), (True, True, False), (True, False, False), (True, True, True),
-], ids=["after-plan", "after-read", "fingerprint-only", "changed-source"])
+@pytest.mark.parametrize("prior_read,retain_request,source_change", [
+    (False, True, None), (True, True, None), (True, False, None), (True, True, "changed"),
+    (True, True, "legacy-unverified"),
+], ids=["after-plan", "after-read", "fingerprint-only", "changed-source", "legacy-unverified"])
 def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(
-    tmp_path, monkeypatch, prior_read, retain_request, change_source,
+    tmp_path, monkeypatch, prior_read, retain_request, source_change,
 ):
     import sqlite3
     from contextlib import closing
@@ -2886,13 +2887,26 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(
         env, profile = profile_for(tmp_path, endpoint)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
-        profile.write_text(profile.read_text() + "headless_stream_decision_bytes = 4096\n"
-                           + ("headless_observe_file_edits = true\nheadless_read_observation_bytes = 4096\n"
-                              if change_source else "")
-                           + ("" if retain_request else "headless_stream_retry_bytes = 0\n"))
+        config = profile.read_text() + "headless_stream_decision_bytes = 4096\n"
+        if source_change:
+            config += "headless_observe_file_edits = true\nheadless_read_observation_bytes = 4096\n"
+        cli = CLI
+        if source_change == "legacy-unverified":
+            config += "withhold_unverified_restored_sources = true\nsource_live_max_bytes = 128\n"
+            cli = [sys.executable, "-c", """
+from wairu.cli.main import main
+from wairu.sessions import darwin_recording
+
+# The previous writer kept the exact stream payload without a source pin.
+darwin_recording._DARWIN_STREAM_SOURCE_OFFSET = 0
+main()
+"""]
+        if not retain_request:
+            config += "headless_stream_retry_bytes = 0\n"
+        profile.write_text(config)
         allowed = "read_file_lines,patch_file" if prior_read else "patch_file"
         run = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--allowed-tools", allowed,
-                     "--output-format", "jsonl", "-p", "Edit the candidate and report the result.", timeout=100)
+                     "--output-format", "jsonl", "-p", "Edit the candidate and report the result.", timeout=100, cli=cli)
         rows = [json.loads(line) for line in run.stdout.splitlines()]
         turn = next(row["turn_id"] for row in rows if row["type"] == "turn.opened")
         attempt = len(provider.requests)
@@ -2910,18 +2924,25 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(
 
         profile.write_text(profile.read_text() + "single_native_proposal = false\n")
         retry = ("--resume-turn", turn, "--retry-provider-at", str(attempt), "--output-format", "json")
-        if change_source:
+        if source_change:
             start = len(provider.requests)
-            target.write_text("Operator change\nBEFORE\n")
+            legacy_unverified = source_change == "legacy-unverified"
+            new_text = "Operator change\nBEFORE\n"
+            if legacy_unverified:
+                new_text += "Outside the source scan budget\n" * 8
+            target.write_text(new_text)
             refused = invoke(workspace, env, profile, *retry, timeout=100)
             assert refused.returncode != 0 and len(provider.requests) == start
-            assert json.loads(refused.stdout)["termination_reason"] == "provider_resend_source_changed"
-            recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
-            assert recovery.returncode == 0, recovery.stderr
-            assert json.loads(recovery.stdout)["stream_source_block"] == {
-                "attempt": attempt, "path": target.name, "state": "changed",
-            }
-            assert target.read_text() == "Operator change\nBEFORE\n"
+            assert target.read_text() == new_text
+            if legacy_unverified:
+                assert json.loads(refused.stdout)["termination_reason"] == "provider_resend_changed"
+            else:
+                assert json.loads(refused.stdout)["termination_reason"] == "provider_resend_source_changed"
+                recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+                assert recovery.returncode == 0, recovery.stderr
+                assert json.loads(recovery.stdout)["stream_source_block"] == {
+                    "attempt": attempt, "path": target.name, "state": "changed",
+                }
             target.write_text("BEFORE\n")
         resumed = invoke(workspace, env, profile, *retry, timeout=100)
         if not retain_request:
