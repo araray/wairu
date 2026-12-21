@@ -380,3 +380,61 @@ async def test_poll_desk_stages_only_the_reviewed_electorate(tmp_path, monkeypat
     finally:
         host.app.stop(reason="test complete")
         await run
+
+
+async def test_council_memo_restores_focus_after_inspecting_records(tmp_path, monkeypatch):
+    from wairu.cli.commands import council
+    from wairu.tui import council_desk
+
+    parent = "c" * 32
+    calls = []
+
+    async def report(session, args):
+        calls.append(args)
+        return "No charges recorded."
+
+    monkeypatch.setattr(council, "council_command", report)
+    monkeypatch.setitem(council_desk.READERS, "polls", lambda *args: [])
+    monkeypatch.setattr(council_desk, "default_journal", lambda: None)
+    host, backend, press = terminal(tmp_path / "prefs.toml")
+    run = asyncio.create_task(host.run(draft="keep this unsent"))
+    try:
+        await wait_for(lambda: "MINUANO" in backend.plain_text())
+        history = CouncilHistory(
+            {"decisions": [], "next_before": None},
+            scope="workspace",
+            read_page=None,
+            read_memo=None,
+            compare=None,
+            add_to_draft=None,
+            close=None,
+            open_followups=host._open_council_followups,
+        )
+        host._mount_view(history, history.selection)
+        host.council_history = history
+        memo = {"source": {"id": parent}, "rounds": []}
+        history._show_memo(memo, parent)
+        history.selection.move_cursor(1)
+        assert history.selection.cursor_key == "followups"
+        await wait_for(lambda: "Polls · workgroups" in backend.plain_text())
+        press("Enter")
+        await wait_for(lambda: "No polls recorded" in backend.plain_text())
+        press("4")
+        await wait_for(lambda: "Decision or pending" in backend.plain_text())
+        desk = host.council_desk
+        assert desk.choices.type_ahead("spend")
+        await wait_for(lambda: backend.plain_text().count("Spend and token coverage") == 2)
+        press("Enter")
+        await wait_for(lambda: "No charges recorded" in backend.plain_text())
+        assert calls == [f"usage {parent}"]
+        press("Esc")
+        await wait_for(lambda: desk.mode == "browse")
+        assert desk.choices.cursor_key == 3
+        press("Esc")
+        await wait_for(lambda: host.council_desk is None)
+        assert host.surface.tree.focused_widget is history.selection
+        assert history.memo is memo and history.selection.cursor_key == "followups"
+        assert host.composer.value == "keep this unsent"
+    finally:
+        host.app.stop(reason="test complete")
+        await run

@@ -147,6 +147,12 @@ class _Choices(TraceEntryList):
         self.desk = desk
         super().__init__(desk.open_record, identifier="council-desk-entries")
 
+    def type_ahead(self, inserted):
+        changed = super().type_ahead(inserted)
+        if changed:
+            self.desk.describe()
+        return changed
+
     def move_cursor(self, delta):
         changed = super().move_cursor(delta)
         if changed:
@@ -173,7 +179,7 @@ class CouncilDesk(Stack):
         self.group = self.command = None
         self.reuse = False
         self.heading = Label(WidgetConfig("council-desk-title", style_role="next-activity"))
-        self.tabs = Label(BROWSE)
+        self.tabs = Label(WidgetConfig("council-desk-tabs", style_role="next-hints"))
         self.choices = _Choices(self)
         self.body = TextView(WidgetConfig("council-desk-body", focusable=True, tab_index=2))
         self.body.set_wrap(TextWrap.WORD)
@@ -189,10 +195,14 @@ class CouncilDesk(Stack):
                 "Voting seats   ·   space-separated names or leave empty for the roster",
             )
         ):
-            field = TextInput(WidgetConfig(f"poll-field-{index}", tab_index=3 + index))
+            field = TextInput(
+                WidgetConfig(f"poll-field-{index}", tab_index=3 + index, style_role="next-input")
+            )
             field.set_max_length(4096)
             self.fields.append(field)
-            form.extend((Label(label), field))
+            caption = Label(WidgetConfig(f"poll-caption-{index}", style_role="next-hints"))
+            caption.set_text(label)
+            form.extend((caption, field))
         self.form = Stack(*form, id="poll-fields")
         self.form.set_tracks([Length.cells(1)] * len(form))
         super().__init__(
@@ -214,7 +224,7 @@ class CouncilDesk(Stack):
             [
                 Length.cells(1),
                 Length.cells(1),
-                Length.cells(6 if browse else 0),
+                Length.cells(min(len(self.entries), 6) if browse else 0),
                 Length.cells(8 if edit else 0),
                 Length.fill(),
                 Length.cells(1),
@@ -229,7 +239,9 @@ class CouncilDesk(Stack):
             self.hint.set_text("Enter inspect · N new poll · Tab scroll · Esc back")
         elif edit:
             electorate = f"Group {self.group}" if self.group else "Parent seats"
-            self.tabs.set_text(f"{electorate}   /   Prior evidence {'on' if self.reuse else 'off'}")
+            self.tabs.set_text(
+                f"{plain_output(redact_known_secrets(electorate))}   /   Prior evidence {'on' if self.reuse else 'off'}"
+            )
             self.hint.set_text("Tab field · F2 reuse evidence · Enter preview · Esc back")
         elif self.mode == "preview":
             self.tabs.set_text("PREVIEW    No ballots requested. Launch can incur charges.")
@@ -258,7 +270,7 @@ class CouncilDesk(Stack):
         super().on_unmount()
 
     def _start(self, operation, *args):
-        self.hint.set_text("Reading local records…")
+        self.hint.set_text("Checking local records…   Esc cancel")
         self.task = asyncio.create_task(self._run(operation, *args))
         self.task.add_done_callback(self._settled)
 
@@ -284,7 +296,8 @@ class CouncilDesk(Stack):
         self.entries = []
         self.choices.model.replace_all([])
         self._layout()
-        self._body("Reading local records…")
+        self.hint.set_text("Reading local records…   Esc cancel")
+        self._body("")
         entries = await asyncio.to_thread(read_entries, self.workspace, self.parent_id, self.tab)
         if self.mounted:
             self.entries = entries
