@@ -117,6 +117,8 @@ def test_darwin_reports_revision_pinned_anchor_candidates(tmp_path, editor, inte
             assert len(writer.requests) == 2
             [batch] = command("swarm", "list")
             config.write_text(config.read_text().replace("anchor_repair_feedback=true", "anchor_repair_feedback=false"))
+            [recovery] = command("swarm", "recovery", batch["id"])["workers"]
+            assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
             result = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         timeline = command("swarm", "timeline", result["batch_id"])
         events = timeline["worker_events"]

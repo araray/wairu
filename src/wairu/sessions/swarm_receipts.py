@@ -140,7 +140,7 @@ from wairu.sessions.swarm_worktrees import (
     worker_settlement,
     worktree_progress,
 )
-from wairu.sessions.tool_outcomes import TOOL_REJECTED
+from wairu.sessions.tool_outcomes import EDIT_ANCHOR_MISMATCH, TOOL_REJECTED
 
 if TYPE_CHECKING:
     from wairu.subagents import SubagentResult
@@ -1188,6 +1188,14 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                 calls = phase["calls"]
                 if last["kind"] == "attempt.settled" and not calls:
                     return {"dispatch_state": SAVED_DARWIN_PHASE}
+                if (last["kind"] == "tool.result" and len(calls) == 1 and worker.engine.get("anchor_repair_feedback")
+                        and not (turn.effects.keys() - turn.results.keys())):
+                    key = turn.call_key(step, calls[0]["id"])
+                    saved = turn.results.get(key, {})
+                    if (turn.result_sequences.get(key) == turn.tail and saved.get("executed") is False
+                            and saved.get("pending") is None and key not in (turn.effects.keys() | turn.approvals.keys())
+                            and key not in turn.requests and saved["result"].get("error_code") == EDIT_ANCHOR_MISMATCH):
+                        return {"dispatch_state": SAVED_DARWIN_PHASE}
                 if (calls and worker.engine.get("recall_source_reads")
                         and not (turn.effects.keys() - turn.results.keys())
                         and all(call["name"] == READ_WORKER_HISTORY for call in calls)):
