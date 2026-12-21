@@ -2483,6 +2483,26 @@ def _run_tally(session, main: UsageTally | None) -> tuple[UsageTally | None, Usa
     return run, side
 
 
+@dataclass(frozen=True)
+class RouteTokens:
+    engine: str
+    label: str
+    inputs: int
+    outputs: int
+    incomplete: int
+
+
+def run_route_tokens(session) -> tuple[RouteTokens, ...]:
+    """Copy the named route meters before the local run report awaits budget I/O."""
+    lite, _ = _run_tally(session, _tally(session))
+    darwin = getattr(session, "_darwin_usage_tally", None)
+    return tuple(
+        RouteTokens(engine, label, usage.input_tokens, usage.output_tokens, usage.partial_calls + usage.unmetered_calls)
+        for engine, tally in (("Lite", lite), ("Darwin", darwin)) if isinstance(tally, UsageTally)
+        for label, usage in _named_routes(tally.routes)
+    )
+
+
 def usage_turn_number(session) -> int:
     tally = _tally(session)
     darwin = getattr(session, "_darwin_usage_tally", None)

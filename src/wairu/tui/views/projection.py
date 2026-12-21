@@ -34,6 +34,8 @@ def _safe(value):
 def _active_screen(host):
     if len(host.surface.children) > 3:
         top = host.surface.children[-1]
+        if top.identifier == "activity-dashboard":
+            return SCREENS[top.screen_id]
         if top.identifier == "council-desk":
             return SCREENS["council-" + (top.tab if top.mode == "browse" else top.mode)]
         if top.identifier == "council-history":

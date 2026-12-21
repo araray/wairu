@@ -102,6 +102,8 @@ class Inspector(Stack):
     def _key(self, context):
         event = context.event
         key = event.payload.get("text" if event.type == "input.text" else "key", "")
+        if event.type == "input.text" and (self.query or len(key) != 1):
+            return
         if key in ("Esc", "Escape"):
             self.back()
         elif not self.handle(key):
@@ -141,6 +143,12 @@ class Inspector(Stack):
         self.body.scroll_to_line(0)
         self.mark_content_paint_invalidated()
 
+    def chart_height(self, width, available):
+        return 0
+
+    def paint_chart(self, put, width, height):
+        pass
+
     def on_arrange(self, context, content):
         w, h = content.size.width, content.size.height
 
@@ -158,6 +166,8 @@ class Inspector(Stack):
             place(self.query, y, 1)
             y += 1
 
+        self.chart = self.chart_height(w, max(0, h - y - 13))
+        y += self.chart
         count = min(len(self.rows), max(1, h - y - 7))
         place(self.choices, y, count)
         self.divider = y + count
@@ -188,6 +198,8 @@ class Inspector(Stack):
                 put(x, 2, "┃ " + line(title), color, width + 1)
                 put(x, 3, "┃", color, 1)
                 put(x + 2, 3, line(value), self.resolved_style(), width - 1)
+        if self.chart:
+            self.paint_chart(put, w, self.chart)
         index = self.choices.cursor_key
         position = f"{index + 1} / {len(self.rows)}" if self.selected else "—"
         caption = "  " + line(self.caption)

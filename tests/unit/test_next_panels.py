@@ -89,3 +89,159 @@ async def test_plugin_alias_and_draft_guard(tmp_path):
         press("Enter")
         await wait_for(lambda: "Commands changed" in backend.plain_text())
         assert not host.composer.value
+
+
+async def add_turn(journal, workspace, count, *, parent="owner", source="provider-reported"):
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    turn = CodingReceipts(journal, str(workspace), parent=parent)
+    await turn.open_interactive(
+        llmcore_session_id=parent, display_prompt="private-prompt", provider="sul", model="coder"
+    )
+    await turn.add("attempt.started", "0", step=0)
+    await turn.add(
+        "attempt.settled",
+        "0",
+        step=0,
+        text="private-response",
+        calls=[],
+        model_usage={
+            "version": 1,
+            "source": source,
+            "fields": {
+                "provider": "sul",
+                "configured_instance": "review",
+                "model": "coder",
+                "prompt_tokens": count,
+                "completion_tokens": count // 4,
+                "reported_cost_usd": count * 0.000001,
+            },
+        },
+    )
+    await turn.add("turn.closed", "", response="private-response")
+    return turn.id
+
+
+async def test_activity_uses_real_history_and_compares_across_pages(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.usage import UsageRoute, UsageTally
+
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr("wairu.tui.views.activity.default_journal", lambda: journal)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    left = await add_turn(journal, tmp_path, 20)
+    monkeypatch.setattr("wairu.tui.views.activity.HISTORY_LIMIT", 2)
+    right = await add_turn(journal, tmp_path, 400)
+    await add_turn(journal, tmp_path, 999, parent="other")
+    await add_turn(journal, tmp_path, 800, source="locally estimated")
+    async with opened(tmp_path) as (host, backend, press, type_text):
+        host.session.get_session_info = lambda: {"session_id": "owner"}
+        tally = UsageTally()
+        tally.record_call(1600, 200, cost_usd=0.032, route=UsageRoute("sul", "coder"))
+        host.session._tool_dispatcher = SimpleNamespace(usage_tally=tally)
+        host.composer.set_text("keep this draft")
+        press("Alt+U")
+        await wait_for(lambda: "1,600 / 200 tokens" in backend.plain_text())
+        panel = host.next_panel
+        assert "ROUTE TOKENS" in backend.plain_text()
+        tally.record_call(800, 60, complete=False, route=UsageRoute("sul", "coder"))
+        type_text("r")
+        await wait_for(lambda: "2,400 / 260 tokens" in backend.plain_text())
+        assert "Partial coverage" in backend.plain_text()
+        type_text("5")
+        await wait_for(
+            lambda: "PAGE 1" in backend.plain_text() and "incomplete" in backend.plain_text()
+        )
+        assert len(panel.rows) == 2
+        assert panel.rows[1].key == right and "500 tokens" in panel.rows[1].summary
+        assert "private-" not in backend.plain_text()
+        type_text("n")
+        await wait_for(lambda: "PAGE 2" in backend.plain_text())
+        assert panel.selected.key == left
+        type_text("a")
+        await wait_for(lambda: panel.left == left)
+        type_text("p")
+        await wait_for(lambda: "PAGE 1" in backend.plain_text())
+        press("Down")
+        await wait_for(lambda: panel.selected.key == right)
+        type_text("c")
+        await wait_for(lambda: "COMPARE / SNAPSHOT" in backend.plain_text())
+        assert any(row.summary == "20 (1/1) → 400 (1/1) · +380" for row in panel.rows)
+        for theme in ("farol", "revoada", "cais"):
+            press("Alt+V")
+            await wait_for(lambda theme=theme: theme.upper() in backend.plain_text())
+            assert host.next_panel is panel and panel.drill == ("compare", left, right)
+        press("Esc")
+        await wait_for(lambda: "PAGE 1" in backend.plain_text() and panel.selected.key == right)
+        press("Enter")
+        await wait_for(lambda: "TURN / SNAPSHOT" in backend.plain_text())
+        assert any(row.title == "Recorded turn" for row in panel.rows)
+        press("Esc")
+        await wait_for(lambda: "PAGE 1" in backend.plain_text())
+        host.session.get_session_info = lambda: {"session_id": "other"}
+        type_text("r")
+        await wait_for(lambda: "workspace changed" in backend.plain_text())
+        assert not panel.rows and not panel.cards
+        press("Esc")
+        await wait_for(lambda: host.next_panel is None)
+        assert host.composer.value == "keep this draft"
+
+
+async def test_stale_refresh_never_replaces_new_page_or_resolves_approval(tmp_path, monkeypatch):
+    started = asyncio.Event()
+    late = asyncio.Event()
+
+    async def read(token, args):
+        if args == "run":
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # A delayed implementation may have already prepared its result.
+                await late.wait()
+                return [("Expired", "old snapshot")]
+        assert token == "status" and not args
+        return [("Engine", "Lite"), ("Model route", "sul:coder")]
+
+    async with opened(tmp_path) as (host, backend, press, type_text):
+        host.session.get_session_info = lambda: {"session_id": "owner"}
+        monkeypatch.setattr(host, "_statistics_rows", read)
+        host.composer.set_text("source.py")
+        assert host.composer.submit()
+        await wait_for(lambda: "Alt+R review" in backend.plain_text())
+        pending, turn = host.pending, host.turn
+        host.composer.set_text("unfinished decision")
+        press("Alt+U")
+        await wait_for(started.is_set)
+        task = host.next_panel.task
+        type_text("3")
+        await wait_for(lambda: "STATUS / SNAPSHOT" in backend.plain_text())
+        late.set()
+        await task
+        assert host.next_panel.rows[0].title == "Engine"
+        press("Alt+V")
+        await wait_for(lambda: "FAROL" in backend.plain_text())
+        press("Esc")
+        await wait_for(lambda: host.next_panel is None)
+        assert host.pending is pending and not pending.done()
+        assert host.turn is turn and not turn.done()
+        assert host.composer.value == "unfinished decision"
+        pending.set_result(False)
+        await turn
+
+
+async def test_empty_results_never_stage_an_old_match(tmp_path):
+    async with opened(tmp_path) as (host, backend, press, type_text):
+        press("Alt+K")
+        await wait_for(lambda: "COMMAND HELP" in backend.plain_text())
+        type_text("zz-no-such-command")
+        await wait_for(lambda: "No matching commands" in backend.plain_text())
+        press("Enter")
+        press("Tab")
+        await wait_for(lambda: host.surface.tree.focused_widget is host.next_panel.body)
+        assert not host.composer.value and host.next_panel.selected is None
+        press("Tab")
+        await wait_for(lambda: host.surface.tree.focused_widget is host.next_panel.query)

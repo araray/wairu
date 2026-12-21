@@ -90,6 +90,10 @@ class CommandBrowser(Inspector):
         super().describe()
 
     def handle(self, key):
+        if key == "Tab":
+            target = self.query if self.tree.focused_widget is self.body else self.body
+            self.tree.focus_manager.request_focus(target, "command-help")
+            return True
         if self.tree.focused_widget is not self.query:
             return False
         if key in ("Up", "Down"):
