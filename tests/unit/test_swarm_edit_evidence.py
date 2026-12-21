@@ -82,6 +82,19 @@ def test_edit_correction_windows_reuse_complete_rows_for_pending_files(tmp_path)
     with pytest.raises(ValueError, match="exceeds its numbered page"):
         restore_edit_correction_windows(turn, 1, policy, record, scoped=True)
 
+    (tmp_path / "first.txt").write_text(data["first.txt"])
+    turn.steps[1] = {"calls": [{"id": "rejected", "name": "patch_file", "arguments": {"path": "first.txt"}}]}
+    key = 1, "rejected"
+    turn.results[key] = {"step": 1, "executed": False, "pending": None,
+                         "result": {"tool_name": "patch_file", "success": False, "error_code": "denied"}}
+    turn.result_sequences[key] = 4
+    turn.approvals[key] = {"approved": False}
+    assert edit_correction_windows(turn, 2, policy, readers, scoped=True) is None
+    policy["keep_unapplied"] = True
+    assert edit_correction_windows(turn, 2, policy, readers, scoped=True) == packet
+    turn.requests[key] = {"review": True}
+    assert edit_correction_windows(turn, 2, policy, readers, scoped=True) is None
+
 
 def test_named_darwin_edit_reserve_follows_net_approved_images(tmp_path):
     checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["app"]},

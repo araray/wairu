@@ -66,7 +66,7 @@ def _request_key(checkout, arguments, equivalent):
     return contract_digest({"path": path, **coordinates})
 
 
-def _settled_edit_targets(receipts, ordinal, call):
+def _settled_edit_targets(receipts, ordinal, call, *, keep_unapplied=False):
     """Return known changed paths, or None when the effect scope is uncertain."""
     tool = call["name"]
     if tool not in WORKTREE_EDITS and tool != PATCH_FILES:
@@ -77,9 +77,13 @@ def _settled_edit_targets(receipts, ordinal, call):
     if saved.get("pending") is not None or result.get("tool_name") != tool:
         return None
     effect = receipts.effects.get(key)
-    if (key not in receipts.effects and result.get("error_code") == EDIT_ANCHOR_MISMATCH and saved.get("executed") is False
-            and result.get("success") is False and key not in receipts.approvals and key not in receipts.requests):
-        return set()
+    if (key not in receipts.effects and key not in receipts.requests
+            and saved.get("executed") is False and result.get("success") is False):
+        if key not in receipts.approvals and (keep_unapplied or result.get("error_code") == EDIT_ANCHOR_MISMATCH):
+            return set()
+        approval = receipts.approvals.get(key, {})
+        if keep_unapplied and approval.get("approved") is False and "source" not in approval:
+            return set()
     payload = result.get("result")
     if (saved.get("executed") is not True or result.get("success") is not True or not isinstance(payload, dict)
             or payload.get("error") or (tool == PATCH_FILES and payload.get("status") != "applied")):
@@ -92,7 +96,7 @@ def _settled_edit_targets(receipts, ordinal, call):
     return {_relative_path(checkout, image["path"]) for image, _ in images}
 
 
-def _saved_pages(receipts, step, equivalent, *, for_edit=False):
+def _saved_pages(receipts, step, equivalent, *, for_edit=False, keep_unapplied=False):
     pages = {}
     checkout = receipts.worker.checkout
     retain = for_edit or (receipts.worker.engine or {}).get("retain_numbered_reads_after_edit")
@@ -104,7 +108,7 @@ def _saved_pages(receipts, step, equivalent, *, for_edit=False):
             if tool in WORKTREE_SEARCHES:
                 continue
             if tool not in READERS:
-                targets = _settled_edit_targets(receipts, ordinal, call) if retain else None
+                targets = _settled_edit_targets(receipts, ordinal, call, keep_unapplied=keep_unapplied) if retain else None
                 if targets is None:
                     pages.clear()
                 elif targets:
@@ -347,7 +351,7 @@ def edit_correction_page(receipts, step, policy, *, verify_now=False, scoped=Fal
     return None
 
 
-def _edit_window_candidates(receipts, step, scoped):
+def _edit_window_candidates(receipts, step, policy, scoped):
     rejected = receipts.steps.get(step - 1, {}).get("darwin_reply", {}).get("proposal_rejection") or {}
     if not scoped and not rejected.get("allowed_tools"):
         return {}
@@ -355,7 +359,7 @@ def _edit_window_candidates(receipts, step, scoped):
     pending = pending_reserved_edit_paths(receipts)
     required = pending if pending is not None else checkout.required_edit_paths
     candidates = {}
-    saved = _saved_pages(receipts, step, True, for_edit=True)
+    saved = _saved_pages(receipts, step, True, for_edit=True, keep_unapplied=policy.get("keep_unapplied", False))
     for (tool, _), (reference, page) in sorted(saved.items(), key=lambda item: item[1][0], reverse=True):
         path = _relative_path(checkout, page.get("path"))
         if not path or not checkout.owns(checkout.root / path) or (required and path not in required):
@@ -381,7 +385,7 @@ def _current_edit_window(receipts, candidate, policy, readers, checked):
 
 def edit_correction_windows(receipts, step, policy, readers, *, scoped=False):
     """Share the excerpt allowance across current owned paths, retaining whole rows."""
-    candidates = _edit_window_candidates(receipts, step, scoped)
+    candidates = _edit_window_candidates(receipts, step, policy, scoped)
     selected, checked = {}, {}
     remaining = policy["excerpt_chars"]
     for candidate in candidates.values():
@@ -414,7 +418,7 @@ def restore_edit_correction_windows(receipts, step, policy, record, *, scoped=Fa
     references = record.get("windows") if isinstance(record, dict) else None
     if not isinstance(references, list) or not 1 <= len(references) <= policy["max_paths"]:
         raise ValueError("Invalid Darwin edit correction windows")
-    candidates = _edit_window_candidates(receipts, step, scoped)
+    candidates = _edit_window_candidates(receipts, step, policy, scoped)
     windows, paths, checked = [], set(), {}
     remaining = policy["excerpt_chars"]
     for reference in references:

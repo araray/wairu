@@ -144,9 +144,10 @@ def _valid_revision_context(policy):
 
 def _valid_edit_correction_evidence(policy):
     return (
-        isinstance(policy, dict) and policy.keys() - {"max_paths"} == {"excerpt_chars", "probe_bytes", "guidance"}
+        isinstance(policy, dict) and policy.keys() - {"max_paths", "keep_unapplied"} == {"excerpt_chars", "probe_bytes", "guidance"}
         and all(type(policy[key]) is int and policy[key] > 0 for key in ("excerpt_chars", "probe_bytes"))
         and ("max_paths" not in policy or type(policy["max_paths"]) is int and 1 <= policy["max_paths"] <= MAX_FILES)
+        and ("keep_unapplied" not in policy or policy["keep_unapplied"] is True and "max_paths" in policy)
         and _valid_guidance(policy["guidance"])
     )
 
@@ -529,8 +530,11 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
     edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
     edit_max_paths = config.get("edit_correction_max_paths", 4)
+    keep_unapplied = config.get("edit_correction_keep_unapplied", True)
     if type(edit_max_paths) is not int or not 0 <= edit_max_paths <= MAX_FILES:
         raise ValueError(f"Set wairu.swarm_darwin.edit_correction_max_paths to an integer from 0 to {MAX_FILES}")
+    if type(keep_unapplied) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.edit_correction_keep_unapplied to true or false")
     if (
         any(type(value) is not int or value < 0 for value in (edit_excerpt_chars, edit_probe_bytes))
         or (edit_excerpt_chars and not edit_probe_bytes)
@@ -682,6 +686,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
                 "excerpt_chars": edit_excerpt_chars, "probe_bytes": edit_probe_bytes,
                 "guidance": runtime.capture_spell(_EDIT_CORRECTION_SPELL, system=True),
                 **({"max_paths": edit_max_paths} if edit_max_paths else {}),
+                **({"keep_unapplied": True} if edit_max_paths and keep_unapplied else {}),
             }
     recall_source_reads = config.get("recall_source_reads", False)
     if type(recall_source_reads) is not bool:

@@ -1771,7 +1771,7 @@ main()
 
 
 
-@pytest.mark.parametrize("mode", ["legacy", "bounded", "resume"])
+@pytest.mark.parametrize("mode", ["legacy", "bounded", "resume", "broker-rejected"])
 def test_darwin_preserves_bounded_source_for_two_required_edits(tmp_path, mode):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -1786,6 +1786,8 @@ def test_darwin_preserves_bounded_source_for_two_required_edits(tmp_path, mode):
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
     enabled = mode != "legacy"
     interrupted = mode == "resume"
+    rejected = mode == "broker-rejected"
+    edit_request = 5 if rejected else 2
     excerpt_chars = 180
     marker = "Verified numbered source for this edit decision."
 
@@ -1799,7 +1801,17 @@ def test_darwin_preserves_bounded_source_for_two_required_edits(tmp_path, mode):
             text = "\n".join(message["content"] or "" for message in wire["messages"])
             if count == 1:
                 return [(f"read-{path}", "read_file_lines", {"path": path, "limit": 52}) for path in sources]
-            if count == 2:
+            if rejected and count == 2:
+                return "invalid-atomic", "patch_files", {"files": [{
+                    "path": "first.txt", "expected_revision": byte_revision(sources["first.txt"]),
+                }]}
+            if rejected and count == 3:
+                assert not wire.get("tools")
+                return "Evaluation: The patch lacked an action.\nProgress: 0%\nStep_Completed: no"
+            if rejected and count == 4:
+                assert not wire.get("tools")
+                return "Plan:\n1. Use the saved reads to replace both settings.\nReasoning:\nThe rejected proposal had no effect."
+            if count == edit_request:
                 assert {tool["function"]["name"] for tool in wire["tools"]} == {"edit_file", "patch_file", "patch_files"}
                 if not enabled:
                     assert marker not in text
@@ -1817,7 +1829,7 @@ def test_darwin_preserves_bounded_source_for_two_required_edits(tmp_path, mode):
                     files.append({"path": path, "expected_revision": window["revision"],
                                   "edits": [{"old": window["lines"][0].split("|", 1)[1], "new": f"{name}=approved"}]})
                 return "atomic", "patch_files", {"files": files}
-            assert count == 3 and not wire.get("tools")
+            assert count == edit_request + 1 and not wire.get("tools")
             return "Final Answer: Updated both required settings. GOAL_COMPLETE"
 
     writer = Writer()
@@ -1844,7 +1856,8 @@ main()
         with config.open("a") as profile:
             profile.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
                           '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
-                          'max_tool_attempts=3\nreserve_edit_tool_positions=1\nscope_reserved_edit_decisions=true\n'
+                          f'max_tool_attempts={4 if rejected else 3}\n'
+                          'reserve_edit_tool_positions=1\nscope_reserved_edit_decisions=true\n'
                           f'edit_correction_max_paths={2 if enabled else 0}\nedit_correction_excerpt_chars={excerpt_chars}\n'
                           '\n[wairu.subagents]\nrequired_edit_retry_turns=0\n')
 
@@ -1879,7 +1892,10 @@ main()
             assert len(phases[0]["windows"]) == 2 and all(phase == phases[0] for phase in phases)
         if mode == "bounded":
             assert "Edit source · 2 saved reads" in command("swarm", "timeline", run["batch_id"], "--tree", raw=True)
-        assert len(writer.requests) == (3 if enabled else 2)
+        if rejected:
+            assert [event["outcome"] for event in timeline["worker_events"]
+                    if event["kind"] == "tool.result" and event["tool"] == "patch_files"] == ["skipped", "succeeded"]
+        assert len(writer.requests) == edit_request + int(enabled)
         assert not fixture.git(origin, "status", "--porcelain")
 
 
