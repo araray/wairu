@@ -637,7 +637,8 @@ class TestSkillsCommand:
         assert "Unknown recipe" in buffer.getvalue()
 
 
-async def test_avui_recipe_review_renders_only_after_explicit_selection(source, monkeypatch):
+@pytest.mark.parametrize("theme", [None, "minuano", "farol", "revoada", "cais"])
+async def test_avui_recipe_review_renders_only_after_explicit_selection(source, monkeypatch, tmp_path, theme):
     import asyncio
     from threading import Event as ThreadEvent
     from types import SimpleNamespace
@@ -665,8 +666,16 @@ async def test_avui_recipe_review_renders_only_after_explicit_selection(source, 
 
     monkeypatch.setattr(RitualEvaluator, "evaluate", evaluate)
     session = SimpleNamespace(_grimoire_sources=[source], get_transcript=lambda: [], attach_ui=lambda ui: None)
+    if theme:
+        from wairu.repl.appearance import save_theme
+
+        session.next_profile = True
+        session.config_path = tmp_path / "wairu.toml"
+        save_theme(session.config_path, theme, next_profile=True)
     backend = HeadlessBackend(HeadlessConfig(Size(90, 28)))
     host = WairuAvui(session, backend)
+    if theme:
+        assert host.theme.current == theme
     run = asyncio.create_task(host.run())
     emitter = EventEmitter(lambda: 1, VirtualClock(), "recipe-test")
 
@@ -689,8 +698,9 @@ async def test_avui_recipe_review_renders_only_after_explicit_selection(source, 
         await wait_for(lambda: "Render" in backend.plain_text())
 
     async def render():
-        for index in range(2):
-            key("Tab")
+        # Exercise both directions as soon as the dialog is visible.
+        for index, shortcut in ((0, "Tab"), (1, "Tab"), (0, "Shift+Tab"), (1, "Tab")):
+            key(shortcut)
             target = f"/action/{index}"
             await wait_for(lambda target=target: host.surface.tree.focused_widget.identifier.endswith(target))
         key("Enter")
