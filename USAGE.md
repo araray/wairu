@@ -14303,11 +14303,13 @@ Tower activity in the main terminal also appears in this history.
 
 ### Keep working on a conversation goal
 
-In recorded Lite, type `/goal OBJECTIVE` to start working in the current
-checkout and conversation. For example, `/goal Fix the parser regression
-and run the relevant checks`. Wairu uses the active model, tools, and
-approval settings. It runs up to four ordinary recorded turns per run.
-In AVUI, it waits while you have a draft or a queued prompt to send.
+In recorded Lite or Auto, type `/goal OBJECTIVE` to start working in the
+current checkout and conversation. For example, `/goal Fix the parser
+regression and run the relevant checks`. Goal rounds use Lite with the
+active model, tools, and approval settings. In Auto, they can use settled
+Darwin findings from the same conversation. A run admits up to four
+rounds. Ready follow-ups take precedence. NEXT also waits while you have
+an unsent draft or an open inspector.
 
 Use `/goal status` to inspect the objective and round count. In AVUI,
 `/goal pause` lets the current round settle and holds the next one. Closing
@@ -14315,7 +14317,9 @@ Wairu saves the goal. Reopen the same conversation and use `/goal resume`
 to authorize up to four more rounds. Recover an interrupted turn through
 `/recovery` first. When the assistant says the work is ready, inspect its
 results and use `/goal complete` or `/goal resume`. Use `/goal cancel` to stop
-continuation while keeping the recorded conversation.
+continuation while keeping the recorded conversation. Switching to explicit
+Darwin disarms continuation. Switch back to recorded Lite or Auto and use
+`/goal resume` when you want the objective to continue.
 
 The existing `/goal track` and `/goal run AT` commands support goals that
 require a pinned worktree verifier. `/goal set TEXT` retains its legacy behavior.
@@ -14335,8 +14339,8 @@ and the arrow keys to reorder goals, E to edit, and D to remove the selected goa
 In an AVUI companion attached with `--conversation`, the same commands show
 and edit the owner's queue. Adding a goal from an attachment saves it for
 later. Use `/goal next start` to request the head of the queue and `/goal next
-withdraw` to withdraw the request before admission. An AVUI owner on the same
-recorded Lite session with `accept_attached_prompts = true` starts it once the
+withdraw` to withdraw the request before admission. An AVUI owner in recorded
+Lite or Auto with `accept_attached_prompts = true` starts it once the
 conversation is idle. A read-only companion can browse the queue and use
 `/goal status`.
 

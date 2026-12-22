@@ -124,6 +124,17 @@ class TestSetEngine:
         assert not changed and "budgeted run" in message
         assert session.active_engine == "lite" and session._record_coding_turns
 
+    def test_goal_activation_survives_lite_auto_switch_and_disarms_for_darwin(self):
+        session = REPLSession(record_turns=True, engine="lite")
+        session._llmcore = MagicMock()
+        session.conversation_goal_armed = "active-goal"
+
+        assert session.set_engine("auto")[0]
+        assert session.conversation_goal_armed == "active-goal"
+        changed, message = session.set_engine("darwin")
+        assert changed and "/goal resume" in message
+        assert session.conversation_goal_armed is None
+
     @pytest.mark.parametrize(("allow_fork", "task_board"), [(True, None), (False, {"id": "work"})])
     async def test_recorded_auto_keeps_lite_swarm_authority(self, allow_fork, task_board):
         session = make_session()

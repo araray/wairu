@@ -1344,7 +1344,7 @@ class HostService:
         else:
             require_fields(params, ("anchor_turn_id", "at", "action"), ("identifier", "value"))
         anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
-        store = ConversationGoal(self.journal, self.workspace, self._parent(anchor))
+        store = ConversationGoal(self.journal, self.workspace, self._parent(anchor, include_darwin=True))
         if method == "goal.queue.read":
             view = store.queue_view()
         else:
@@ -1391,7 +1391,7 @@ class HostService:
             elif any(not isinstance(value, str) or not value.strip() for value in values):
                 raise HostError("invalid_params", "Verified goal arguments must be nonempty text")
         anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
-        scope = self.journal, self.workspace, self._parent(anchor)
+        scope = self.journal, self.workspace, self._parent(anchor, include_darwin=action != "change")
         try:
             if action == "change":
                 result = goal_view(change_verified_goal(*scope, change, at, *values))
@@ -1421,7 +1421,7 @@ class HostService:
             require_fields(params, ("anchor_turn_id",), ("command_id",))
         anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
         command = _stream_id(params["command_id"], "command_id") if "command_id" in params else None
-        scope = self.journal, self.workspace, self._parent(anchor)
+        scope = self.journal, self.workspace, self._parent(anchor, include_darwin=action == "status")
         if action == "status":
             receipt = goal_run_status(*scope, command)
             if receipt is None and command is not None:

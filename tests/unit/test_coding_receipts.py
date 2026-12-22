@@ -590,6 +590,46 @@ async def test_goal_round_admission_fences_pause_and_stops_at_the_round_limit(tm
     assert goal.next_round(started["id"]) is None and goal.read()["phase"] == "limit"
 
 
+async def test_conversation_goal_waits_for_a_pending_darwin_turn(tmp_path):
+    from wairu.sessions.conversation_goals import ConversationGoal
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent = str(tmp_path), "owner"
+    goal = ConversationGoal(journal, workspace, parent)
+    writer = JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING)
+    pending = DarwinRecording(writer)
+    await pending.open({"prompt": "Review the current source."}, FlyDarwinRoute("fixture", "model", "0" * 64), None)
+
+    with pytest.raises(ValueError, match=f"Recover recorded turn {writer.id}"):
+        goal.control("start", "Check a second result.")
+    entries, active = goal.change_upcoming("add", value="Check the exact result after the review.")
+    assert len(entries) == 1 and active is None
+    with pytest.raises(ValueError, match="Settle the current goal or turn"):
+        goal.change_upcoming("start")
+    view = goal.queue_view()
+    goal.change_attached("start", None, None, at=view["at"])
+    assert goal.next_queued_round() is None and goal.read() is None
+
+    await pending.abandon(pending.cursor)
+    selection = goal.next_queued_round()
+    round_ = CodingReceipts(journal, workspace, selection.turn_id, parent=parent)
+    await round_.open_interactive(submission=selection, display_prompt=selection.text, llmcore_session_id=parent)
+    assert round_.opened["goal_round"] == {"goal_id": entries[0]["id"], "ordinal": 1}
+    await round_.add("turn.closed", "", response="Work remains.")
+
+    writer = JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING)
+    another = DarwinRecording(writer)
+    await another.open({"prompt": "Review a new result."}, FlyDarwinRoute("fixture", "model", "0" * 64), None)
+    assert goal.next_round(entries[0]["id"]) is None
+    for action in ("resume", "complete"):
+        with pytest.raises(ValueError, match=f"Recover recorded turn {writer.id}"):
+            goal.control(action)
+    assert goal.read()["rounds"] == 1
+
+
 async def test_upcoming_goal_edits_leave_current_admission_valid_and_promote_once(tmp_path):
     from wairu.sessions.conversation_goals import ConversationGoal
 

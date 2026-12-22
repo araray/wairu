@@ -168,7 +168,7 @@ class ConversationGoal:
         if action in {"add", "start"}:
             previous = self._read(db)
             idle = (can_start and not _open(previous)
-                    and not pending_interactive_in(db, self.workspace, self.parent))
+                    and not pending_interactive_in(db, self.workspace, self.parent, include_darwin=True))
             if action == "start":
                 if not entries:
                     raise ValueError("There are no queued goals.")
@@ -236,7 +236,7 @@ class ConversationGoal:
         with self.journal.transaction(write=True) as db:
             previous = self._read(db)
             if action in {"start", "resume", "complete"} and (
-                pending := pending_interactive_in(db, self.workspace, self.parent)
+                pending := pending_interactive_in(db, self.workspace, self.parent, include_darwin=True)
             ):
                 raise ValueError(f"Recover recorded turn {pending} before advancing the goal.")
             if action == "start":
@@ -292,7 +292,7 @@ class ConversationGoal:
             db.execute("BEGIN")
             goal = self._read(db)
             if (goal and goal["id"] == goal_id
-                    and not pending_interactive_in(db, self.workspace, self.parent)):
+                    and not pending_interactive_in(db, self.workspace, self.parent, include_darwin=True)):
                 return self._next(db, goal)
         return None
 
@@ -312,7 +312,9 @@ class ConversationGoal:
             with self.journal.transaction() as db:
                 db.execute("BEGIN")
                 queue = self._queue(db)
-                if queue.get("start_requested") and not pending_interactive_in(db, self.workspace, self.parent):
+                if queue.get("start_requested") and not pending_interactive_in(
+                    db, self.workspace, self.parent, include_darwin=True,
+                ):
                     return self._queued_round(db, queue, self._read(db))
         except (FileNotFoundError, UninitializedJournal):
             return None

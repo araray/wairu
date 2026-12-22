@@ -3470,12 +3470,14 @@ _interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], Event(), None, False, t
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4 + ["redraft"]
 
 
-def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(tmp_path, monkeypatch):
+@pytest.mark.parametrize("engine", ["lite", "auto"])
+def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(tmp_path, monkeypatch, engine):
     from threading import Event
 
     from benchmarks import replacement
     from tests.integration.test_repl_route_picker import Script
     from wairu.sessions.conversation_goals import ConversationGoal
+    from wairu.sessions.darwin_dialogue import read_dialogue
 
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -3485,17 +3487,27 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
     from replacement_interactive import Peer
 
     first_inflight, release = Event(), Event()
-    objective = "Check the source and report the exact value"
+    objective = "Analyze the source and create a comprehensive report with recommendations. Check the exact value."
     upcoming = "Check the verifier as a separate goal"
+    prior = "The earlier review identified answer.py as the source of truth."
+    earlier_requests = None if engine == "auto" else 0
     (tmp_path / "answer.py").write_text("value = 17\n")
 
     class GoalScript(Script):
         def answer(self, body):
-            number = len(self.requests)
+            wire = json.dumps(body["messages"])
+            if earlier_requests is None:
+                if "strategic planning agent" in wire:
+                    return "1. Identify the source of the answer."
+                return f"Final Answer: {prior}"
+            assert "strategic planning agent" not in wire
+            if engine == "auto":
+                assert prior in wire
+            number = len(self.requests) - earlier_requests
             if number == 5:
                 assert upcoming in body["messages"][-1]["content"]
                 return "The verifier is available.\nGOAL_READY_FOR_REVIEW"
-            assert upcoming not in json.dumps(body["messages"])
+            assert upcoming not in wire
             if number == 1:
                 assert objective in body["messages"][-1]["content"]
                 return "goal-read", "read_file_lines", {"path": "answer.py", "offset": 1, "limit": 1}
@@ -3511,24 +3523,39 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
             assert objective in body["messages"][-1]["content"]
             if number == 3:
                 return "The retained result still shows 17. I will summarize next."
-            assert number == 4 and "value = 17" in json.dumps(body["messages"])
+            assert number == 4 and "value = 17" in wire
             return "The recorded source read verifies value 17.\nGOAL_READY_FOR_REVIEW"
 
     with replacement.serve(script := GoalScript()) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
-        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1", PROMPT_TOOLKIT_NO_CPR="1")
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as profile:
+            profile.write("\n[wairu.interactive]\nnext_motion=false\n")
         journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
         goal = ConversationGoal(journal, str(tmp_path), "owner")
-        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--session", "owner",
-                   "--engine", "lite", "--tui-backend", "avui", "--record-turns"]
-        with Peer(command, env, tmp_path, 50, tmp_path / "goal-start.log") as peer:
+        args = ["--config", str(config), "run", "--session", "owner", "--engine", engine, "--record-turns"]
+        command = [str(entry), *args, "--tui-backend", "avui"]
+        with Peer(command, env, tmp_path, 65, tmp_path / "goal-start.log", dimensions=(24, 80)) as peer:
             try:
                 peer.terminal(b"Enter sends")
+                if engine == "auto":
+                    peer.send(b"Analyze the workspace and create a comprehensive report with recommendations.\r")
+                    peer.terminal(prior.encode())
+                    while not (rows := read_dialogue(journal, str(tmp_path), "owner", limit=1, lite_session="owner")):
+                        assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                        time.sleep(0.02)
+                    assert rows[0]["engine"] == "darwin" and rows[0]["response"] == prior
+                    earlier_requests = len(script.requests)
                 peer.send(f"/goal {objective}\r".encode())
                 assert first_inflight.wait(25)
                 peer.send(f"/goal next {upcoming}\r".encode())
                 peer.terminal(b"Upcoming conversation goals")
-                peer.send(b"/goal pause\r")
+                peer.send(b"/goal pause")
+                if engine == "auto":
+                    peer.send(b"\x1bv")
+                    peer.terminal(b"FAROL")
+                peer.send(b"\r")
                 peer.terminal("Conversation goal · paused".encode())
                 release.set()
                 peer.terminal(b"One more check remains.")
@@ -3546,13 +3573,16 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
             finally:
                 release.set()
 
-        with Peer(command, env, tmp_path, 50, tmp_path / "goal-resume.log") as peer:
-            peer.terminal(b"Enter sends")
+        if engine == "auto":
+            command = [str(entry.with_name("wairu")), *args, "--no-tui"]
+        ready = b"wairu [owner]>" if engine == "auto" else b"Enter sends"
+        with Peer(command, env, tmp_path, 55, tmp_path / "goal-resume.log", dimensions=(24, 80)) as peer:
+            peer.terminal(ready)
             peer.send(b"/goal status\r")
             peer.terminal("Conversation goal · paused".encode())
             [queued] = goal.upcoming()
             assert queued["objective"] == upcoming
-            assert len(script.requests) == 2
+            assert len(script.requests) == earlier_requests + 2
             peer.send(b"/goal resume\r")
             peer.terminal(b"for your review")
             snapshot = goal.read()
@@ -3569,13 +3599,14 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-    assert not script.failures and len(script.requests) == 5
+    assert not script.failures and len(script.requests) == earlier_requests + 5
     assert goal.read()["state"] == "completed"
     assert len(journal.streams(str(tmp_path), "coding")) == 4
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
-def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_path, monkeypatch):
+@pytest.mark.parametrize("engine", ["lite", "auto"])
+def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_path, monkeypatch, engine):
     from benchmarks import replacement
     from tests.integration.test_repl_route_picker import Script
     from wairu.sessions.conversation_goals import ConversationGoal
@@ -3588,12 +3619,19 @@ def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_pat
     from replacement_interactive import Peer
 
     objective, edited = "Verify the queue handoff", "Verify the exact companion revision"
+    anchor_requests = None
 
     class GoalScript(Script):
         def answer(self, body):
-            if len(self.requests) == 1:
+            if anchor_requests is None:
+                if engine == "auto":
+                    if "strategic planning agent" in json.dumps(body["messages"]):
+                        return "1. Establish the owner context for review."
+                    return "Final Answer: Owner anchor settled."
                 return "Owner anchor settled."
-            assert len(self.requests) == 2 and edited in body["messages"][-1]["content"]
+            assert len(self.requests) == anchor_requests + 1 and edited in body["messages"][-1]["content"]
+            if engine == "auto":
+                assert "Owner anchor settled." in json.dumps(body["messages"])
             return "Companion objective verified.\nGOAL_READY_FOR_REVIEW"
 
     with replacement.serve(script := GoalScript()) as base, TemporaryDirectory(prefix="wairu-goal-") as directory:
@@ -3607,12 +3645,16 @@ def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_pat
         goal = ConversationGoal(journal, str(tmp_path), "owner")
         endpoint = Path(directory) / "host.sock"
         owner = [str(launcher), "--config", str(config), "run", "--session", "owner",
-                 "--engine", "lite", "--tui-backend", "avui", "--record-turns"]
+                 "--engine", engine, "--tui-backend", "avui", "--record-turns"]
         with Peer(owner, env, tmp_path, 45, tmp_path / "goal-owner.log") as terminal:
             terminal.terminal(b"Enter sends")
-            terminal.send(b"Establish the owner anchor.\r")
+            if engine == "auto":
+                terminal.send(b"Analyze the workspace and create a comprehensive report with recommendations.\r")
+            else:
+                terminal.send(b"Establish the owner anchor.\r")
             terminal.terminal(b"Owner anchor settled.")
-            [opened] = journal.streams(str(tmp_path), "coding")
+            anchor_requests = len(script.requests)
+            [opened] = journal.streams(str(tmp_path), "darwin-interactive" if engine == "auto" else "coding")
             anchor = opened["id"]
             terminal.send(b"Keep an unfinished owner draft")
             terminal.terminal(b"Keep an unfinished owner draft")
@@ -3625,8 +3667,11 @@ def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_pat
                 empty = asyncio.run(inspect())
                 assert empty["at"] == 0 and empty["goal"] is None
                 attach = [str(launcher), "turn", "attach", anchor, "--socket", str(endpoint), "--conversation"]
+                if engine == "auto":
+                    attach.append("--include-darwin")
+                connected = b"Mixed transcript connected" if engine == "auto" else b"Shared host connected"
                 with Peer(attach, env, tmp_path, 35, tmp_path / "goal-attach.log") as companion:
-                    companion.terminal(b"Shared host connected")
+                    companion.terminal(connected)
                     companion.send(f"/goal next {objective}\r".encode())
                     companion.terminal(b"Upcoming conversation goals")
                     companion.send(b"/goal next manage\r")
@@ -3637,14 +3682,16 @@ def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_pat
                     companion.terminal(b"Space move")
                     assert asyncio.run(inspect())["entries"][0]["objective"] == edited
                     companion.send(b"\x1b")
-                    companion.terminal(b"Shared host connected")
+                    companion.terminal(connected)
                     companion.send(b"/goal next start\r")
                     companion.terminal(b"waiting for the owner")
+                    companion.send(b"/goal status\r")
+                    companion.terminal(b"No conversation goal.")
                     queued = asyncio.run(inspect())
                     assert queued["start_requested"] and queued["goal"] is None
                     companion.send(b"/quit\r")
                     assert companion.process.wait(timeout=8) == 0
-                assert len(script.requests) == 1 and goal.queue_view()["start_requested"]
+                assert len(script.requests) == anchor_requests and goal.queue_view()["start_requested"]
             terminal.kill()
 
         with Peer(owner, env, tmp_path, 35, tmp_path / "goal-reopened.log") as terminal:
@@ -3658,7 +3705,7 @@ def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_pat
             assert turn.opened["goal_round"] == {"goal_id": snapshot["goal"]["id"], "ordinal": 1}
             terminal.send(b"/quit\r")
             assert terminal.process.wait(timeout=8) == 0
-    assert not script.failures and len(script.requests) == 2
+    assert not script.failures and len(script.requests) == anchor_requests + 1
 
 
 def test_avui_workspace_edit_permission_records_exact_edit_and_still_asks_for_shell(workspace, monkeypatch):

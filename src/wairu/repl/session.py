@@ -191,8 +191,11 @@ class _UnavailableReply(str):
 
 
 def _includes_recorded_dialogue(submission) -> bool:
-    """Direct and locally queued prompts share the owner's settled dialogue."""
-    return submission is None or isinstance(submission, Followup) or getattr(submission, "include_darwin", False)
+    """Owner prompts and goal rounds share the conversation's settled dialogue."""
+    from wairu.sessions.conversation_goals import GoalRound
+
+    return (submission is None or isinstance(submission, (Followup, GoalRound))
+            or getattr(submission, "include_darwin", False))
 
 
 # Display cleanup for model output shown in the REPL.  Reasoning models
@@ -716,7 +719,7 @@ class REPLSession:
                         attempted_followup = followup.turn_id
                         await self.accept_attached_prompt(followup)
                         continue
-                if self.conversation_goal_armed and not retained_draft:
+                if self.conversation_goal_armed and not retained_draft and not self.staged_images:
                     try:
                         goal_round = await self.next_conversation_goal_round()
                     except sqlite3.OperationalError:
@@ -1009,6 +1012,7 @@ class REPLSession:
 
     async def _recorded_auto_engine(self, message: str, options: dict[str, Any], *, preview=False) -> str:
         from wairu.sessions.background_questions import BackgroundFollowup
+        from wairu.sessions.conversation_goals import GoalRound
         from wairu.sessions.turn_submissions import TurnSubmission
 
         submission = options.get("submission")
@@ -1016,7 +1020,8 @@ class REPLSession:
             return submission.engine
         if options.get("darwin_findings") is not None:
             return "darwin"
-        if (isinstance(submission, TurnSubmission) or options.get("participant_guidance") or options.get("spec_workflow_scope")
+        if (isinstance(submission, (TurnSubmission, GoalRound)) or options.get("participant_guidance")
+                or options.get("spec_workflow_scope")
                 or self.required_check or self._required_edit_paths or self._swarm_needs_lite()):
             return "lite"
         images = options.get("draft_images") or (
@@ -1489,8 +1494,8 @@ class REPLSession:
         if action == "status":
             goal = await asyncio.to_thread(store.read)
         else:
-            if not self._record_coding_turns or self.active_engine != "lite":
-                raise ValueError("Conversation goal rounds require recorded Lite.")
+            if not self._record_coding_turns:
+                raise ValueError("Conversation goal rounds require recorded Lite or Auto.")
             if action in {"start", "resume"} and self.response_schema is not None:
                 raise ValueError("Use an ordinary text conversation for goal rounds.")
             goal = await asyncio.to_thread(store.control, action, objective, promote=self.response_schema is None)
@@ -1502,8 +1507,8 @@ class REPLSession:
         store = self._conversation_goal()
         if action == "list":
             return await asyncio.to_thread(store.upcoming), None
-        if not self._record_coding_turns or self.active_engine != "lite":
-            raise ValueError("Upcoming goal rounds require recorded Lite.")
+        if not self._record_coding_turns:
+            raise ValueError("Upcoming goal rounds require recorded Lite or Auto.")
         entries, started = await asyncio.to_thread(
             store.change_upcoming, action, identifier, value, can_start=self.response_schema is None, expected=expected,
         )
@@ -1528,6 +1533,10 @@ class REPLSession:
 
         armed = self.conversation_goal_armed
         if armed is None:
+            return None
+        if not self._can_run_conversation_goals:
+            self.conversation_goal_armed = None
+            self._recorded_notice("Use /goal resume in a recorded Lite or Auto text conversation.")
             return None
         try:
             store = self._conversation_goal()
@@ -1555,6 +1564,8 @@ class REPLSession:
             return False
         result = False
         try:
+            if not self._can_run_conversation_goals:
+                return False
             result = await self._chat(selection.text, submission=selection)
             return result
         finally:
@@ -1562,9 +1573,12 @@ class REPLSession:
                 self.conversation_goal_armed = None
 
     @property
+    def _can_run_conversation_goals(self):
+        return self._record_coding_turns and self.response_schema is None
+
+    @property
     def accepts_queued_goal_start(self):
-        return (self.active_engine == "lite" and self.accepts_attached_prompts
-                and self.response_schema is None and not self.needs_model_selection)
+        return self._can_run_conversation_goals and self.accepts_attached_prompts and not self.needs_model_selection
 
     async def next_queued_goal_round(self):
         return await asyncio.to_thread(self._conversation_goal().next_queued_round)
@@ -4621,6 +4635,9 @@ class REPLSession:
         if self._swarm is not None and not auto_switch:
             self._swarm.set_enabled(False)
         self._engine_override = normalized
+        if self.conversation_goal_armed and not recorded:
+            self.conversation_goal_armed = None
+            return True, f"Engine switched to '{normalized}'. Use /goal resume in recorded Lite or Auto to continue the goal."
         return True, f"Engine switched to '{normalized}'."
 
     # ------------------------------------------------------------------
