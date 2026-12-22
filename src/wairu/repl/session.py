@@ -6418,7 +6418,7 @@ class REPLSession:
             try:
                 prior_darwin = await asyncio.to_thread(
                     read_dialogue, default_journal(), workspace, self.session_id, limit=-1, before_turn=before_turn,
-                    include_darwin_diagnostics=True,
+                    include_darwin_diagnostics=True, include_forks=True,
                 )
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.debug("Recorded Darwin display transcript unavailable (%s)", type(exc).__name__)

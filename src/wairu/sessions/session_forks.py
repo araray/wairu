@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_receipts import CodingReceipts, history_receipt
-from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.conversation_index import INTERACTIVE_TURN, MIXED_INTERACTIVE_TURN
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest
 from wairu.sessions.swarm_history import content_digest
 from wairu.sessions.tool_outcomes import TOOL_SYNTHESIS_EMPTY
@@ -125,29 +125,116 @@ async def _source_prefix(client, turn, storage):
     return prefix
 
 
-def _read_branch(journal, workspace, ident):
+def _read_branch_in(db, journal, workspace, ident):
     try:
         stream = UUID(ident).hex
     except (ValueError, TypeError, AttributeError):
         return None, False
-    try:
-        with journal.transaction() as db:
-            db.execute("BEGIN")
-            owner = db.execute("SELECT workspace,parent FROM streams WHERE id=? AND category=?",
-                               (stream, FORK_CATEGORY)).fetchone()
-            if owner is None:
-                return None, False
-            if owner["workspace"] != workspace or owner["parent"] != ident:
-                raise ValueError("Open this fork from its recorded workspace")
-            events = list(journal.replay_in(db, workspace, FORK_CATEGORY, stream))
-    except (FileNotFoundError, UninitializedJournal):
+    owner = db.execute("SELECT workspace,parent FROM streams WHERE id=? AND category=?",
+                       (stream, FORK_CATEGORY)).fetchone()
+    if owner is None:
         return None, False
+    if owner["workspace"] != workspace or owner["parent"] != ident:
+        raise ValueError("Open this fork from its recorded workspace")
+    events = list(journal.replay_in(db, workspace, FORK_CATEGORY, stream))
     if [row["kind"] for row in events] not in (["fork.reserved"], ["fork.reserved", "fork.completed"]):
         raise ValueError("Invalid recorded session fork")
     binding = events[0]["body"]
     if binding.get("session_id") != ident or (len(events) == 2 and events[1]["body"] != binding):
         raise ValueError("Invalid recorded session fork binding")
     return binding, len(events) == 2
+
+
+def _read_branch(journal, workspace, ident):
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            return _read_branch_in(db, journal, workspace, ident)
+    except (FileNotFoundError, UninitializedJournal):
+        return None, False
+
+
+def _cut_in(db, workspace, turn_id):
+    row = db.execute(f"""
+        SELECT s.parent, opening.rowid AS started, closing.rowid AS position,
+               closing.seq, closing.body, closing.kind
+        FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        JOIN events closing ON closing.stream=s.id
+        WHERE s.workspace=? AND s.id=? AND {MIXED_INTERACTIVE_TURN}
+          AND closing.kind=CASE opening.kind WHEN 'darwin.opened' THEN 'darwin.completed' ELSE 'turn.closed' END
+        ORDER BY closing.seq DESC LIMIT 1
+    """, (workspace, turn_id)).fetchone()
+    if row is None:
+        raise ValueError("Choose a settled interactive turn in this workspace")
+    return {
+        "source_parent": row["parent"], "source_turn": turn_id,
+        "source_engine": "darwin" if row["kind"] == "darwin.completed" else "lite",
+        "source_sequence": row["seq"], "source_reply": contract_digest(json.loads(row["body"])),
+        "position": row["position"], "started": row["started"],
+    }
+
+
+_CUT_FIELDS = ("source_parent", "source_turn", "source_engine", "source_sequence", "source_reply")
+
+
+def fork_history_scopes(db, journal, workspace, parent, lite_session):
+    """Resolve immutable ancestor cuts without treating their turns as child's own."""
+    scopes = [(parent, lite_session, None)]
+    seen = {parent}
+    while True:
+        binding, completed = _read_branch_in(db, journal, workspace, parent)
+        if not completed or binding.get("version") != 2:
+            return scopes
+        cut = _cut_in(db, workspace, binding["source_turn"])
+        parent = cut["source_parent"]
+        if parent in seen or any(binding.get(key) != cut[key] for key in _CUT_FIELDS):
+            raise ValueError("The recorded branch boundary has changed")
+        seen.add(parent)
+        scopes.append((parent, binding["source_session"] if lite_session is not None else None, cut["position"]))
+
+
+def _read_cut(journal, workspace, turn_id):
+    try:
+        with journal.transaction() as db:
+            return _cut_in(db, workspace, turn_id)
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError("Choose a settled interactive turn in this workspace") from None
+
+
+def _darwin_native_turn(journal, workspace, cut):
+    from wairu.sessions.darwin_recording import load_darwin_turn_in
+
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        recording = load_darwin_turn_in(db, journal, workspace, cut["source_turn"], parent=cut["source_parent"])
+        reply = recording.completed if recording else None
+        if (not reply or not reply.get("response", "").strip() or "response_validation" in reply
+                or recording.writer.tail != cut["source_sequence"]):
+            raise ValueError("Choose a completed Darwin reply with settled text")
+        row = db.execute(f"""
+            SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+            JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
+            WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN} AND closing.rowid<?
+            ORDER BY closing.rowid DESC LIMIT 1
+        """, (workspace, cut["source_parent"], cut["started"])).fetchone()
+        return row["id"] if row else None
+
+
+async def _native_fork_prefix(client, journal, workspace, cut, storage):
+    parent, turn_id = cut["source_parent"], cut["source_turn"]
+    if cut["source_engine"] == "darwin":
+        turn_id = await asyncio.to_thread(_darwin_native_turn, journal, workspace, cut)
+        if turn_id is None:
+            inherited, completed = await asyncio.to_thread(_read_branch, journal, workspace, parent)
+            if completed:
+                history = await _verify_child(client, inherited, allow_appended=True)
+                return parent, history[:inherited["messages"]]
+            return None, []
+    turn = CodingReceipts(journal, workspace, turn_id)
+    await asyncio.to_thread(turn.load)
+    if not turn.interactive or not turn.closed or turn.archived or turn.opened["parent_session"] != parent:
+        raise ValueError("Choose a settled interactive turn in this workspace")
+    return turn.opened["llmcore_session_id"], await _source_prefix(client, turn, storage)
 
 
 async def _verify_child(client, binding, *, allow_appended):
@@ -171,15 +258,27 @@ async def _verify_child(client, binding, *, allow_appended):
         or (not allow_appended and (len(child.messages) != count or child.context_items))
     ):
         raise ValueError("The saved fork does not match its recorded history")
+    return history
 
 
-async def validate_session_fork(journal, workspace, session_id, client):
-    binding, completed = await asyncio.to_thread(_read_branch, journal, workspace, session_id)
+async def validate_session_fork(journal, workspace, session_id, client, *, allow_appended=True):
+    def read():
+        try:
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                binding, completed = _read_branch_in(db, journal, workspace, session_id)
+                if completed:
+                    fork_history_scopes(db, journal, workspace, session_id, session_id)
+                return binding, completed
+        except (FileNotFoundError, UninitializedJournal):
+            return None, False
+
+    binding, completed = await asyncio.to_thread(read)
     if binding is None:
         return False
     if not completed:
         raise ValueError("The fork is still reserved. Repeat the original fork command.")
-    await _verify_child(client, binding, allow_appended=True)
+    await _verify_child(client, binding, allow_appended=allow_appended)
     return True
 
 
@@ -187,7 +286,8 @@ def read_rewind_guard(journal, workspace, session_id):
     binding, _ = _read_branch(journal, workspace, session_id)
     guard = (binding or {}).get("rewind_guard")
     if guard is not None and (
-        not isinstance(guard, dict) or set(guard) != {"budget", "pool"}
+        not isinstance(guard, dict) or (guard.keys() - {"engine"}) != {"budget", "pool"}
+        or guard.get("engine", "lite") not in ("lite", "darwin")
         or not isinstance(guard["budget"], str) or not guard["budget"]
         or (guard["pool"] is not None and (not isinstance(guard["pool"], str) or not guard["pool"]))
     ):
@@ -200,14 +300,15 @@ async def fork_conversation(client, journal, workspace, turn_id, name=None, *,
     """Reuse one durable reservation for the source turn and chosen fork name."""
     from llmcore.exceptions import SessionNotFoundError
 
-    turn = CodingReceipts(journal, workspace, turn_id)
-    await asyncio.to_thread(turn.load)
-    if not turn.interactive or not turn.closed or turn.archived:
-        raise ValueError("Choose a settled interactive turn in this workspace")
-    parent = turn.opened["parent_session"]
+    try:
+        turn_id = UUID(turn_id).hex
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Choose a settled interactive turn by its full ID") from None
+    cut = await asyncio.to_thread(_read_cut, journal, workspace, turn_id)
+    parent = cut["source_parent"]
     if source_parent is not None and parent != source_parent:
         raise ValueError("Choose a settled turn from the current conversation")
-    name = f"Fork of {parent} · {turn.id[:8]}" if name is None else name.strip()
+    name = f"Fork of {parent} · {turn_id[:8]}" if name is None else name.strip()
     if not 1 <= len(name) <= 160 or not name.isprintable():
         raise ValueError("Fork names must contain 1 to 160 printable characters")
     fork = getattr(client, "fork_session", None)
@@ -217,49 +318,63 @@ async def fork_conversation(client, journal, workspace, turn_id, name=None, *,
     storage = storage_binding(client)
     identity = {
         "kind": FORK_CATEGORY, "journal": str(journal.path.resolve()), "workspace": workspace,
-        "turn": turn.id, "name": name,
+        "turn": turn_id, "name": name,
     }
     if rewind_id is not None:
         identity["rewind"] = str(rewind_id)
     ident = str(uuid5(NAMESPACE_URL, contract_digest(identity)))
     writer = JournalWriter(journal, workspace, ident, FORK_CATEGORY, ident)
+
+    def verify_cut(db):
+        current = _cut_in(db, workspace, turn_id)
+        if any(cut[key] != current[key] for key in _CUT_FIELDS):
+            raise ValueError("The recorded branch boundary has changed")
+        fork_history_scopes(db, journal, workspace, parent, parent)
+
     with writer.claim(wait_seconds=2):
         binding, published = await asyncio.to_thread(_read_branch, journal, workspace, ident)
         if binding is not None and binding["storage"] != storage:
             raise ValueError("Repeat the fork with its original llmcore session store")
         if binding is not None and binding.get("rewind_guard") != rewind_guard:
             raise ValueError("Repeat the rewind under its original spending guard")
+        if binding and binding.get("version") == 2 and any(binding.get(key) != cut[key] for key in _CUT_FIELDS):
+            raise ValueError("The recorded branch boundary has changed")
         if published:
-            await _verify_child(client, binding, allow_appended=rewind_id is None)
+            await validate_session_fork(journal, workspace, ident, client, allow_appended=rewind_id is None)
             return {**binding, "reused": True}
 
         prefix = None
         if binding is None:
-            prefix = await _source_prefix(client, turn, storage)
+            source_session, prefix = await _native_fork_prefix(client, journal, workspace, cut, storage)
             copied = [message for message in prefix if message.role != "system"]
             binding = {
-                "version": 1, "session_id": ident, "name": name, "source_parent": parent,
-                "source_turn": turn.id, "source_session": turn.opened["llmcore_session_id"], "storage": storage,
+                "version": 2, "session_id": ident, "name": name, **{key: cut[key] for key in _CUT_FIELDS},
+                "source_session": source_session, "storage": storage,
                 "source": history_receipt(prefix, exclude_tokens=True),
                 "messages": len(copied), "digest": content_digest(copied),
             }
             if rewind_guard is not None:
                 binding["rewind_guard"] = rewind_guard
-            await writer.record("reserve", "fork.reserved", binding)
+            await writer.record("reserve", "fork.reserved", binding, before_insert=verify_cut)
         else:
             writer.tail = 1
         try:
             await client.get_session(ident)
         except SessionNotFoundError:
             if prefix is None:
-                prefix = await _source_prefix(client, turn, storage)
-                if history_receipt(prefix, exclude_tokens=True) != binding["source"]:
-                    raise ValueError("The reserved source history has changed")
-            copy = asyncio.create_task(fork(
-                binding["source_session"], destination_id=ident, new_name=name,
-                message_ids=[message.id for message in prefix], include_context_items=False, system_message="",
-                metadata={"wairu_conversation_fork": contract_digest(binding)},
-            ))
+                source_session, prefix = await _native_fork_prefix(client, journal, workspace, cut, storage)
+                if (source_session != binding["source_session"]
+                        or history_receipt(prefix, exclude_tokens=True) != binding["source"]):
+                    raise ValueError("The reserved source history has changed") from None
+            metadata = {"wairu_conversation_fork": contract_digest(binding)}
+            if binding["source_session"] is None:
+                operation = client.import_session({"messages": []}, format="dict", new_name=name, destination_id=ident,
+                                                  destination_metadata=metadata)
+            else:
+                operation = fork(binding["source_session"], destination_id=ident, new_name=name,
+                                 message_ids=[message.id for message in prefix], include_context_items=False,
+                                 system_message="", metadata=metadata)
+            copy = asyncio.create_task(operation)
             # The driver's atomic save can still be running in a thread.
             # Keep the destination lease until that save has finished.
             cancelled = False
@@ -270,7 +385,7 @@ async def fork_conversation(client, journal, workspace, turn_id, name=None, *,
                     cancelled = True
             copy.result()
             if cancelled:
-                raise asyncio.CancelledError
+                raise asyncio.CancelledError from None
         await _verify_child(client, binding, allow_appended=False)
-        await writer.record("publish", "fork.completed", binding)
+        await writer.record("publish", "fork.completed", binding, before_insert=verify_cut)
         return {**binding, "reused": False}

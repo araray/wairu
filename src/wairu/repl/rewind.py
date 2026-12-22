@@ -29,7 +29,8 @@ def parse_rewind(args):
 
 def turn_label(row):
     prompt = " ".join(plain_output(row["prompt"] or "").split())
-    return f"{row['turn_id'][:8]} · {prompt[:100] or '(empty prompt)'}"
+    engine = "Darwin" if row.get("engine") == "darwin" else "Lite"
+    return f"{row['turn_id'][:8]} · {engine} · {prompt[:100] or '(empty prompt)'}"
 
 
 def turn_preview(row):
@@ -43,10 +44,9 @@ def turn_preview(row):
 
 class ConversationRewind:
     def __init__(self, session, name=None):
-        if not session._record_coding_turns:
+        recorded_darwin = session.active_engine == "darwin" and session.darwin_recording_enabled
+        if not session._record_coding_turns and not recorded_darwin:
             raise ValueError("Rewind requires a recorded conversation")
-        if session.active_engine != "lite":
-            raise ValueError("Switch to Lite before rewinding a recorded conversation")
         session.check_conversation_switch()
         self.session = session
         self.parent = session.session_id
@@ -75,6 +75,8 @@ class ConversationRewind:
             raise ValueError("Choose a model to reopen the verified history in its session store")
         budget, pool = self.session._recorded_budget, self.session.recorded_pool_name
         guard = {"budget": budget, "pool": pool} if budget or pool else None
+        if guard is not None and self.session.active_engine == "darwin":
+            guard["engine"] = "darwin"
         try:
             result = await fork_conversation(
                 client, self.journal, self.workspace, turn, self.name, source_parent=self.parent, rewind_id=request_id,

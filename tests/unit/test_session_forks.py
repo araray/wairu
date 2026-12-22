@@ -31,6 +31,9 @@ async def test_repeated_cancellation_keeps_the_reserved_copy_lease(tmp_path, mon
     async def prefix(*args):
         return [Message(role="assistant", content="Settled test reply")]
 
+    recorded = JournalWriter(journal, workspace, "original", "coding", source)
+    await recorded.record("open", "turn.opened", {"parent_session": "original", "llmcore_session_id": "source"})
+    await recorded.record("close", "turn.closed", {"response": "Settled test reply", "session_id": "source"})
     turn = SimpleNamespace(id=source, load=lambda: None, interactive=True, closed=True, archived=False,
                            opened={"parent_session": "original", "llmcore_session_id": "source"})
     monkeypatch.setattr(session_forks, "CodingReceipts", lambda *args: turn)
@@ -55,7 +58,8 @@ async def test_repeated_cancellation_keeps_the_reserved_copy_lease(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_cold_rewind_launch_uses_its_recorded_spending_guard(tmp_path, monkeypatch):
+@pytest.mark.parametrize("guard_engine", ["lite", "darwin"])
+async def test_cold_rewind_launch_uses_its_recorded_spending_guard(tmp_path, monkeypatch, guard_engine):
     from wairu.cli.commands import run
     from wairu.exceptions import ConfigurationError
     from wairu.sessions import journal as journal_module
@@ -63,7 +67,11 @@ async def test_cold_rewind_launch_uses_its_recorded_spending_guard(tmp_path, mon
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
     parent = str(uuid4())
-    binding = {"session_id": parent, "rewind_guard": {"budget": "workspace-budget", "pool": "review-pool"}}
+    pool = "review-pool" if guard_engine == "lite" else None
+    guard = {"budget": "workspace-budget", "pool": pool}
+    if guard_engine == "darwin":
+        guard["engine"] = guard_engine
+    binding = {"session_id": parent, "rewind_guard": guard}
     writer = JournalWriter(journal, workspace, parent, session_forks.FORK_CATEGORY, parent)
     with writer.claim():
         await writer.record("reserve", "fork.reserved", binding)
@@ -79,10 +87,14 @@ async def test_cold_rewind_launch_uses_its_recorded_spending_guard(tmp_path, mon
                "enable_tui": False, "early_config": {}}
     for engine in (None, "auto"):
         await run._run_interactive(**options, engine=engine)
-        assert captured[-1]["budget"] == "workspace-budget" and captured[-1]["pool"] == "review-pool"
-        assert captured[-1]["record_turns"] and captured[-1]["engine"] == "lite"
+        assert captured[-1]["budget"] == "workspace-budget" and captured[-1].get("pool") == pool
+        assert captured[-1].get("record_turns", False) is (guard_engine == "lite")
+        assert captured[-1]["engine"] == guard_engine
     with pytest.raises(ConfigurationError, match="recorded budget"):
         await run._run_interactive(**options, budget="another-budget")
-    with pytest.raises(ConfigurationError, match="without route overrides"):
-        await run._run_interactive(**{**options, "provider": "deepseek"})
+    with pytest.raises(ConfigurationError, match="uses its recorded budget"):
+        await run._run_interactive(**{**options, "provider": "deepseek"}, resume_route_override=True)
+    if pool is not None:
+        with pytest.raises(ConfigurationError, match="without route overrides"):
+            await run._run_interactive(**{**options, "provider": "deepseek"})
     assert len(captured) == 2

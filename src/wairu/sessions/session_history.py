@@ -89,7 +89,8 @@ _TURNS = f"""
     ), forks AS MATERIALIZED (
         SELECT s.parent,e.rowid AS position,e.at,json_extract(e.body,'$.name') AS name,
                json_extract(e.body,'$.source_parent') AS source_parent,
-               json_extract(e.body,'$.source_turn') AS source_turn_id
+               json_extract(e.body,'$.source_turn') AS source_turn_id,
+               json_extract(e.body,'$.rewind_guard.engine') AS guarded_engine
         FROM streams s JOIN events e ON e.stream=s.id AND e.kind='fork.completed'
         WHERE s.workspace=:workspace AND s.category='{FORK_CATEGORY}' AND e.rowid<=:through
           AND (:parent IS NULL OR s.parent=:parent)
@@ -129,7 +130,8 @@ _TURNS = f"""
         LEFT JOIN titles ON titles.parent=parents.parent
         LEFT JOIN imports ON imports.parent=parents.parent
         UNION ALL
-        SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',NULL,0,coalesce(titles.title,forks.name),
+        SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',forks.guarded_engine,0,
+               coalesce(titles.title,forks.name),
                NULL,forks.source_parent,forks.source_turn_id,NULL,NULL,titles.title_source
         FROM forks LEFT JOIN titles ON titles.parent=forks.parent
         WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=forks.parent)

@@ -617,11 +617,12 @@ async def _prepare_interactive(
             budget, pool = guard["budget"], guard["pool"]
             if named_launch_route is not None:
                 raise ConfigurationError("Open this guarded branch without --route.")
-            if engine is not None and normalize_engine(engine) not in ("lite", "auto"):
-                raise ConfigurationError("Open this guarded branch in recorded Lite.")
+            guard_engine = guard.get("engine", "lite")
+            if engine is not None and not engine_is_default and normalize_engine(engine) not in (guard_engine, "auto"):
+                raise ConfigurationError(f"Open this guarded branch in recorded {guard_engine.title()}.")
             if pool is not None and any(value is not None for value in (provider, model, launch_effort)):
                 raise ConfigurationError("Open this guarded branch without route overrides.")
-            engine, record_turns = "lite", True
+            engine, record_turns = guard_engine, guard_engine == "lite"
 
     if darwin is not None:
         from wairu.sessions.darwin_parent_spending import PARENT_SPEND

@@ -567,17 +567,22 @@ saved messages.
 
 In AVUI or the REPL, enter `/fork` to branch from the latest settled turn in
 the current conversation. Use `/fork TURN --name "Alternative approach"`
-to branch at an earlier reply. `wairu session show SESSION` lists recent
-settled turn IDs.
+to branch at an earlier Lite or Darwin reply. `/rewind TURN` creates the
+branch and opens it immediately. Omit the turn to select from recent
+replies. `wairu session show SESSION` lists settled turn IDs.
 
 ```sh
 wairu session fork "$turn_id" --name "Alternative approach"
-wairu --config "$profile" run --record-turns --session "$new_session_id"
+wairu --config "$profile" run --resume "$new_session_id" --engine auto
 ```
 
 The new branch also appears in `/sessions` in the same working directory.
 It keeps the conversation and paired tool history up to the chosen reply.
+Saved Darwin exchanges follow the branch through their original journal
+addresses. Both engines can use that dialogue under the active context
+limits. Reopen the branch in its original workspace and journal to read it.
 It uses the checkout's current files, instructions, and approval policy.
+Pending work and tool decisions stay with the original conversation.
 Repeat the same turn and name to recover or reopen the same copy.
 
 #### Reopen a legacy conversation in recorded Lite

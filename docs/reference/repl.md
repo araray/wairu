@@ -100,7 +100,7 @@ consultation and the action to continue it on its saved engine.
 | `/effort` | — | Show reasoning levels or use `/effort` LEVEL (default clears) |
 | `/engine` | — | Show the engine and recording mode, or switch with `/engine lite`, `/engine darwin` or `/engine auto`. Auto can route recorded turns |
 | `/export-md` | `/export` | Export the visible conversation. `/export-md` [PATH] |
-| `/fork` | — | Fork a settled turn with `/fork` [TURN] [--name NAME] |
+| `/fork` | — | Fork a settled Lite or Darwin reply with `/fork` [TURN] [--name NAME] |
 
 [Index ↑](#alphabetical-index)
 
@@ -149,7 +149,7 @@ consultation and the action to continue it on its saved engine.
 | `/resume-turn` | — | Reopen the pending recorded turn in this terminal |
 | `/retry-provider` | — | Authorize one resend with `/retry-provider` CURSOR [--retry-read-timeout SECONDS] [--resume] from `/recovery` |
 | `/review` | — | Review the complete tracked Git change. AVUI opens a draft with the captured patch |
-| `/rewind` | — | Open a new branch at a settled reply. `/rewind` [TURN] [--name NAME] |
+| `/rewind` | — | Open a new branch at a settled Lite or Darwin reply. `/rewind` [TURN] [--name NAME] |
 
 [Index ↑](#alphabetical-index)
 
