@@ -371,7 +371,8 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
             await _verify_saved_checkout(receipt, worker, checkout)
 
     def verified_spend(saved_reply):
-        return saved_completion_spend(saved_reply, key, turn, pool=turn.pool, route=worker.route)
+        route = None if turn.pool is not None else worker.route
+        return saved_completion_spend(saved_reply, key, turn, pool=turn.pool, route=route)
 
     def completed_answer(saved_reply):
         terminal = saved_terminal_answer(turn, saved_reply)

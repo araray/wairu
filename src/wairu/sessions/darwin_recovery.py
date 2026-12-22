@@ -147,6 +147,7 @@ def _next_boundary(recording, snapshot):
                 from wairu.sessions.swarm_receipts import (
                     SwarmReceipts,
                     read_swarm,
+                    saved_worker_reply,
                     unresolved_parent_members,
                 )
 
@@ -154,8 +155,16 @@ def _next_boundary(recording, snapshot):
                 receipt = SwarmReceipts(writer.journal, writer.workspace, recording.opening["swarm_session_id"], batch)
                 if not receipt.claimed():
                     roster = read_swarm(writer.journal, writer.workspace, batch, reconcile_stops=True)
-                    if not unresolved_parent_members(roster):
+                    pending = set(unresolved_parent_members(roster))
+                    if not pending:
                         return "resume", f"Resume seals the finished Swarm {batch} and observes its original result.", resume
+                    if roster["state"] == "open" and "dispatch_paused_at" not in roster and pending <= {
+                        member["ordinal"] for member in roster["members"]
+                        if member.get("retained_completion") or saved_worker_reply(member, roster["generation"])
+                        or (member["state"] == "started" and member.get("generation", 1) == roster["generation"]
+                            and "stop_requested_at" not in member and member.get("saved_checked_draft"))
+                    }:
+                        return "resume", f"Resume checks each saved worker reply for Swarm {batch} before continuing.", resume
                 return ("review_swarm", f"Inspect Swarm {batch} before selecting its generation for --swarm-retry.",
                         ["wairu", "swarm", "recovery", batch, "--text"])
             return ("recover_swarm", f"Open the approved Swarm {batch} under its recorded scope.",

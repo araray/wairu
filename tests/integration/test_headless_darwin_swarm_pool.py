@@ -19,7 +19,7 @@ from wairu.sessions.swarm_parent import darwin_parent_start
 from wairu.sessions.swarm_receipts import read_swarm
 
 
-@pytest.mark.parametrize("boundary", ["launch", "partial", "saved-fallback"])
+@pytest.mark.parametrize("boundary", ["launch", "partial", "saved-fallback", "saved-final"])
 def test_headless_darwin_recovers_the_original_swarm_pool(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -92,10 +92,11 @@ save = SessionManager.save_session
 
 async def save_reply(self, session):
     await save(self, session)
-    if {boundary!r} == 'saved-fallback' and session.messages:
+    if {boundary!r} in ('saved-fallback', 'saved-final') and session.messages:
         message = session.messages[-1]
         completion = message.metadata.get('llmcore_saved_completion', {{}})
-        if completion.get('version') == 4 and completion.get('tool_results') and 'Verified POOL-ALPHA-048' in message.content:
+        target = 'POOL-ALPHA-048' if {boundary!r} == 'saved-fallback' else 'POOL-BETA-582'
+        if completion.get('version') == 4 and completion.get('tool_results') and f'Verified {{target}}' in message.content:
             Path({str(marker)!r}).touch()
             await asyncio.Event().wait()
 
@@ -172,6 +173,25 @@ allow_tools=["read_file_lines"]
         if boundary == "launch":
             assert not calls and status["recovery"]["kind"] == "recover_swarm"
             selection = ["--swarm-retry", batch]
+        elif boundary == "saved-final":
+            assert [(name, used_tool) for _, name, used_tool in calls[3:]] == [("beta.txt", False), ("beta.txt", True)]
+            assert calls[:3] == alpha and status["recovery"]["kind"] == "resume"
+            assert "saved worker reply" in status["recovery"]["detail"]
+            roster = read_swarm(journal, str(workspace), batch)
+            assert roster["generation"] == 1 and not roster.get("coding_result_sealed")
+            assert [row["state"] for row in roster["members"]] == ["completed", "started"]
+            before = list(calls)
+            attempts = ledger.status(budget, attempts=True)["attempts"]
+            result = read(*resume)
+            assert calls == before and result["response"] == final
+            assert ledger.status(budget, attempts=True)["attempts"] == attempts
+            roster = read_swarm(journal, str(workspace), batch)
+            assert roster["generation"] == 1 and roster["coding_result_sealed"]
+            assert [row["state"] for row in roster["members"]] == ["completed", "completed"]
+            [effect] = result["native_effects"]
+            assert effect["tool"] == "agent_swarm" and effect["recovered"]
+            assert not (parent.failures or primary.failures or fallback.failures)
+            return
         else:
             assert calls == alpha and status["recovery"]["kind"] == "review_swarm"
             selection = reviewed_selection(1 if boundary == "saved-fallback" else 2)

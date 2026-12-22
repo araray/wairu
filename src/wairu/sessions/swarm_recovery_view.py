@@ -14,6 +14,7 @@ from wairu.sessions.swarm_receipts import (
     operator_settlement_command,
     operator_settlement_offer,
     read_swarm,
+    saved_worker_reply,
     unresolved_parent_members,
 )
 from wairu.sessions.swarm_retry import (
@@ -631,11 +632,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             ready_to_seal or ((submission == "operator" or parent_turn) and roster["state"] == "open")
         ):
             saved_replies = [
-                member["ordinal"] for member in positions
-                if member["state"] == "started" and member.get("generation", 1) == generation
-                and (member.get("saved_reply_charge_settled") or member.get("saved_card_reply"))
-                and not member.get("engine")
-                and (not member.get("worktree") or member.get("draft_check"))
+                member["ordinal"] for member in positions if saved_worker_reply(member, generation)
             ]
             saved = {member["ordinal"] for member in positions if parent_turn and member.get("retained_completion")}
             if parent_turn:

@@ -45,7 +45,7 @@ import json
 import logging
 import math
 import time
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -575,6 +575,7 @@ async def run_headless_darwin_turn(
             diagnostic_prefix_bytes=darwin_config.get("repl_diagnostic_prefix_bytes", 0),
             grouped_patch=grouped_patch,
             editor_handoff=handoff,
+            swarm_sessions=partial(nullcontext, llmcore),
         )
         if interactive is not None:
             supports_act_resume = getattr(cycle, "supports_act_resume", False) is True

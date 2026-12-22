@@ -661,6 +661,14 @@ def unresolved_parent_members(roster):
     )]
 
 
+def saved_worker_reply(member, generation):
+    """A guarded Lite reply which settlement can check in the original store."""
+    return (member["state"] == "started" and member.get("generation", 1) == generation
+            and "stop_requested_at" not in member and not member.get("engine")
+            and (not member.get("worktree") or member.get("draft_check"))
+            and bool(member.get("saved_reply_charge_settled") or member.get("saved_card_reply")))
+
+
 def swarm_parent_report(roster, result, *, allow_pending=False):
     unresolved = unresolved_parent_members(roster)
     if unresolved and not allow_pending:

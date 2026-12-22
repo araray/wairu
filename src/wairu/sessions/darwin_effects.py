@@ -115,7 +115,7 @@ class DarwinEffectCheckpoint:
         observe_coordination_results: bool = False,
         bind_coordination_at_dispatch: bool = False,
         compiler_resolver=None, diagnostic_context_lines: int = DEFAULT_DIAGNOSTIC_CONTEXT_LINES,
-        diagnostic_prefix_bytes: int = 0, grouped_patch=None, editor_handoff=None,
+        diagnostic_prefix_bytes: int = 0, grouped_patch=None, editor_handoff=None, swarm_sessions=None,
     ):
         self._manager = manager
         self.workspace = str(workspace.resolve())
@@ -135,6 +135,7 @@ class DarwinEffectCheckpoint:
         self._diagnostic_prefix_bytes = diagnostic_prefix_bytes
         self.grouped_patch = grouped_patch
         self.editor_handoff = editor_handoff
+        self._swarm_sessions = swarm_sessions
         self._effect: dict | None = None
         self._history: dict[str, dict] = {}
         self._recovered: dict[str, dict] = {}
@@ -294,7 +295,7 @@ class DarwinEffectCheckpoint:
             writer = self._manager.writer
             effect = receipt["swarm"]
             batch = SwarmReceipts(writer.journal, writer.workspace, self._manager.opening["swarm_session_id"], effect["batch"])
-            result = await batch.reconcile_parent(effect)
+            result = await batch.reconcile_parent(effect, open_sessions=self._swarm_sessions)
         if result is None:
             return admitted, None
         if swarm_report_context_limit(self._manager.opening["darwin_config"]):
