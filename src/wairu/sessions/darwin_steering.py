@@ -244,7 +244,7 @@ class DarwinSteering:
         except ValueError as exc:
             raise DarwinStop("steering_changed", str(exc)) from exc
 
-    async def begin(self, checkpoint, provider, model, *, instance, phase, trace, wire, iteration=None):
+    async def begin(self, checkpoint, provider, model, *, instance, phase, trace, wire, iteration=None, history_retry=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         replacement = self.retry_at is not None and phase == self.retry_phase
@@ -273,6 +273,10 @@ class DarwinSteering:
                 pin_field, block_field = self._source_fields
                 sources = await self._request_sources(replacement, block_field)
                 extra[pin_field] = {"attempt": checkpoint.started + 1, "sources": sources}
+            if history_retry is not None:
+                from wairu.sessions.darwin_history_retry import history_retry_binding
+
+                extra.update(history_retry_binding(history_retry, (provider, instance, model), phase, guided))
             if self._pins_requests or must_pin or self.matching_resend_pending:
                 if self.matching_resend_pending and replacement and must_pin:
                     # Older recorded requests only have the current projection to detect drift.

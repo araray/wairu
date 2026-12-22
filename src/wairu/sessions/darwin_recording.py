@@ -30,6 +30,13 @@ from wairu.sessions.darwin_edit_gate import (
     terminal_verifier_edit_images, terminal_verifier_edit_plan,
 )
 from wairu.sessions.darwin_history import darwin_history_limits
+from wairu.sessions.darwin_history_retry import (
+    HISTORY_RETRY,
+    HISTORY_RETRY_OF,
+    rejection_receipt,
+    retry_history_iterations,
+    valid_replacement_digest,
+)
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import (
     PARENT_ATTEMPT, PARENT_POOL_RETRY, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED,
@@ -139,6 +146,7 @@ _DARWIN_TERMINAL_RETRY_OFFSET = 274877906944
 _DARWIN_TERMINAL_IMAGES_OFFSET = 549755813888
 _DARWIN_PARTICIPANT_REVIEW_OFFSET = 1 << 40
 _DARWIN_HISTORY_LIMITS_OFFSET = 1 << 41
+_DARWIN_HISTORY_RETRY_OFFSET = 1 << 42
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -161,6 +169,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_BUFFERED_RETRY_OFFSET | _DARWIN_BUFFERED_SOURCE_OFFSET | _DARWIN_STREAM_SOURCE_OFFSET
     | _DARWIN_TERMINAL_RETRY_OFFSET
     | _DARWIN_TERMINAL_IMAGES_OFFSET | _DARWIN_PARTICIPANT_REVIEW_OFFSET | _DARWIN_HISTORY_LIMITS_OFFSET
+    | _DARWIN_HISTORY_RETRY_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -307,6 +316,8 @@ class DarwinRecording:
         self.native_inputs: dict[int, dict] = {}
         self.native_stream_timings: dict[int, dict] = {}
         self.input_preflights: dict[int, dict] = {}
+        self.history_retries: dict[int, dict] = {}
+        self.history_retry_origins: dict[int, int] = {}
         self.input_pool_exhausted: int | None = None
         self.parent_attempts: dict[int, dict] = {}
         self.parent_rejections: dict[int, dict] = {}
@@ -596,6 +607,8 @@ class DarwinRecording:
                 raise ValueError("Invalid recorded Darwin configuration.")
             if bool(body["version"] & _DARWIN_HISTORY_LIMITS_OFFSET) != bool(darwin_history_limits(config)):
                 raise ValueError("The Darwin recording version and history limits disagree.")
+            if bool(body["version"] & _DARWIN_HISTORY_RETRY_OFFSET) != bool(retry_history_iterations(config)):
+                raise ValueError("The Darwin recording version and shorter-history policy disagree.")
             from wairu.sessions.darwin_swarm_reports import (
                 SWARM_COVERAGE_LIMIT,
                 SWARM_REPORT_CARRY,
@@ -1011,6 +1024,8 @@ class DarwinRecording:
                     self._validate_settled_focused_decline(body, saved)
                 if INPUT_PREFLIGHT in body:
                     self._save_input_preflight(body, saved, sequence)
+                if HISTORY_RETRY in body or HISTORY_RETRY_OF in body:
+                    self._apply_history_retry(body, saved, sequence)
                 if NATIVE_STREAM_TIMING in body:
                     self._save_native_stream_timing(body, saved, sequence)
                 if POOL_INPUT_EXHAUSTED in body:
@@ -1566,6 +1581,8 @@ class DarwinRecording:
             version += _DARWIN_INPUT_LIMIT_OFFSET
         if darwin_history_limits(body.get("darwin_config", {})):
             version += _DARWIN_HISTORY_LIMITS_OFFSET
+        if retry_history_iterations(body.get("darwin_config", {})):
+            version += _DARWIN_HISTORY_RETRY_OFFSET
         if recover_read_decisions(body.get("darwin_config", {})):
             version += _DARWIN_READ_DECISION_OFFSET
         if self.writer.category == DARWIN_RECORDING and pin_headless_buffered_requests(body.get("darwin_config", {})):
@@ -2068,6 +2085,7 @@ class DarwinRecording:
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             **({"history_limits": history} if (history := darwin_history_limits(config)) else {}),
+            **({"history_retry": retry} if (retry := self.history_retry_status()) else {}),
             **({"required_findings": self.completed["required_findings"],
                 "findings_repair_attempts": self.completed["findings_repair_attempts"]}
                if self.findings is not None and self.completed is not None else {}),
@@ -2205,6 +2223,10 @@ class DarwinRecording:
             exhausted = "The recorded pool has no remaining eligible route. " if self.input_pool_exhausted else ""
             raise ValueError(f"{format_input_refusal(preflight['rejection'])} {exhausted}"
                              "The turn keeps its original limit. Start a new turn with less input or a higher limit.")
+        if (retry := self.history_retry_status()) and retry.get("outcome") in {
+            "started", "unconfirmed", "interrupted", "failed",
+        }:
+            raise ValueError("The shorter Darwin decision did not settle. Review its attempt before starting a new turn.")
         if self.extra.get("session_start") == "started":
             raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
         if self.extra.get("pending_verifier") and not pending_verifier_job(self):
@@ -2328,6 +2350,53 @@ class DarwinRecording:
     def last_input_preflight(self) -> dict | None:
         return next(reversed(self.input_preflights.values()), None)
 
+    def _apply_history_retry(self, body, saved, sequence):
+        latest = saved["recent"][-1] if saved and saved["recent"] else {}
+        number = latest.get("number")
+        if (not self.opening["version"] & _DARWIN_HISTORY_RETRY_OFFSET or PARENT_SPEND in self.opening
+                or latest.get("phase") != "think"):
+            raise ValueError("Unexpected shorter-history receipt for this Darwin attempt.")
+        route = tuple(latest.get(key) for key in ("provider", "configured_instance", "model"))
+        if HISTORY_RETRY in body:
+            receipt = body[HISTORY_RETRY]
+            if (HISTORY_RETRY_OF in body or not isinstance(receipt, dict)
+                    or receipt.keys() != {"attempt", "rejection", "replacement"}
+                    or type(receipt["attempt"]) is not int or receipt["attempt"] != number
+                    or not valid_replacement_digest(receipt["replacement"])
+                    or self.attempts.get(number, {}).get("outcome") != "started"
+                    or latest["outcome"] != "failed" or number in self.history_retry_origins
+                    or number in self.history_retries):
+                raise ValueError("Invalid shorter-history receipt for this Darwin rejection.")
+            proof = rejection_receipt(receipt["rejection"])
+            local = self.input_preflights.get(number)
+            if (route != (proof.provider, proof.instance, proof.model)
+                    or (local is None and ("input_limit" in receipt["rejection"]
+                                           or (latest.get("failure") or {}).get("kind") != "context_limit"))
+                    or (local is not None and local["rejection"] != receipt["rejection"])):
+                raise ValueError("The shorter-history receipt differs from the recorded Darwin attempt.")
+            self.history_retries[number] = {**receipt, "sequence": sequence}
+        else:
+            origin = body[HISTORY_RETRY_OF]
+            pending = self.pending_history_retry()
+            if (not pending or type(origin) is not int or origin != pending["attempt"]
+                    or number != origin + 1 or number in self.attempts or latest["outcome"] != "started"
+                    or route != tuple(self.attempts[origin][key] for key in ("provider", "configured_instance", "model"))):
+                raise ValueError("The shorter Darwin decision does not follow its recorded rejection.")
+            self.history_retry_origins[number] = origin
+
+    def pending_history_retry(self):
+        return self.history_retries.get(len(self.attempts))
+
+    def history_retry_status(self):
+        if not self.history_retries:
+            return None
+        origin = next(reversed(self.history_retries))
+        receipt = self.history_retries[origin]
+        report = {key: receipt[key] for key in ("attempt", "sequence", "rejection")}
+        if self.history_retry_origins.get(origin + 1) == origin:
+            report.update(retry_attempt=origin + 1, outcome=self.attempts[origin + 1]["outcome"])
+        return report
+
     @property
     def pool_input_limit_failover(self) -> bool:
         return self.opening.get(PARENT_SPEND, {}).get("input_limit_failover") is True
@@ -2335,7 +2404,8 @@ class DarwinRecording:
     def blocking_input_preflight(self) -> dict | None:
         if self.pool_input_limit_failover:
             return self.input_preflights.get(self.input_pool_exhausted)
-        return self.last_input_preflight()
+        return next((self.input_preflights[number] for number in reversed(self.input_preflights)
+                     if number not in self.history_retries), None)
 
     def require_pool_input_exhaustion(self, number: int) -> dict:
         latest_number = len(self.parent_attempts)

@@ -140,6 +140,12 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
     if proof := turn.last_input_preflight():
         rows.append(f"Request #{proof['attempt']} · {proof['phase'].replace('_', ' ')} · receipt {proof['sequence']}")
         rows.append(format_input_refusal(proof["rejection"]))
+    if retry := turn.history_retry_status():
+        source = f"Shorter history · request #{retry['attempt']} · receipt {retry['sequence']}"
+        if attempt := retry.get("retry_attempt"):
+            rows.extend((source, f"Replacement request #{attempt} · {retry['outcome']}"))
+        else:
+            rows.extend((source, "Replacement awaiting recovery"))
     if pending := turn.unconfirmed_provider_attempt:
         rows.append(f"Request #{pending} is awaiting a verified model result.")
     rows.append(f"Full receipt status · wairu turn show {turn_id}")

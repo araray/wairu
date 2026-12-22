@@ -6751,6 +6751,17 @@ request size. The limits apply to iteration history. The current task,
 tool definitions and other admitted context still contribute to each
 request's total size.
 
+For recorded Darwin turns on a direct route, set
+`retry_history_iterations = 1` under `[wairu.darwin]` to allow one
+shorter request after a decision exceeds the input allowance. The value
+controls how many recent iterations the replacement keeps. Use zero to
+disable this option, which is the default. The transport must supply a
+definite context rejection or a verified local input refusal. The
+replacement keeps the task, tool catalog and route and must be smaller
+on the wire. Classic, NEXT and headless recovery read the original
+setting from the turn. `/context --recovery` and `wairu turn show` link
+the refusal to its replacement.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

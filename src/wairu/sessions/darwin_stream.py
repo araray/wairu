@@ -343,20 +343,23 @@ class _MeteredDarwinProvider:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
 
-    def _input_options(self, adapter, instance, model, wire, *, output_limit=None):
-        if not self._usage.max_phase_input_tokens:
+    def _input_options(self, adapter, instance, model, wire, *, output_limit=None, history=False, prior=None):
+        limit = self._usage.max_phase_input_tokens
+        if not (limit or history or prior):
             return {}
         from llmcore.context.recovery import ContextRecovery, supports_recovery_dispatch
         from llmcore.models import ContextPreparationDetails
 
         if not instance or not supports_recovery_dispatch(adapter, model, stream=bool(wire.get("stream"))):
+            if not (limit or prior):
+                return {}
             raise DarwinStop("limits_unavailable", "This route cannot enforce a native Darwin input limit.")
         window, known = adapter.describe_max_context_length(model)
         if output_limit is None:
             output_limit = next((wire[key] for key in ("max_completion_tokens", "max_tokens", "max_output_tokens")
                                  if type(wire.get(key)) is int and wire[key] > 0), 0)
         return {
-            "context_recovery": ContextRecovery(max_input_tokens=self._usage.max_phase_input_tokens),
+            "context_recovery": ContextRecovery(max_input_tokens=limit or None, retry_after=prior),
             "observed_context": ContextPreparationDetails(
                 max_tokens_for_model=window, max_context_length=window,
                 max_context_length_source="provider" if known else "default",
@@ -390,7 +393,46 @@ class _MeteredDarwinProvider:
                 return await self._guarded_chat(model, kwargs, wire_kwargs, native_budget)
             except Exception as exc:
                 raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the guarded Darwin phase.") from exc
-        input_options = self._input_options(self._provider, self._instance, model, wire_kwargs)
+        history = self._usage.history_retry
+        if history is None:
+            return await self._direct_phase(model, kwargs, wire_kwargs, native_budget)
+
+        from llmcore.context.recovery import ContextRequestRejected, ContextRetryRefused
+
+        prior = history.pending
+        if prior is None:
+            try:
+                return await self._direct_phase(
+                    model, kwargs, wire_kwargs, native_budget, history=history if self._phase == "think" else None,
+                )
+            except ContextRequestRejected:
+                prior = history.pending
+                if prior is None:
+                    raise
+        shorter = history.shorter(wire_kwargs) if self._phase == "think" else None
+        if shorter is None:
+            raise DarwinStop("history_retry_changed", "The saved shorter Darwin decision cannot be rebuilt. Review the turn.")
+        self._native_input = None
+        try:
+            return await self._direct_phase(model, kwargs, shorter, native_budget, prior=prior)
+        except (ContextRequestRejected, ContextRetryRefused) as exc:
+            raise DarwinStop("history_retry_refused") from exc
+        except Exception as exc:
+            raise DarwinStop("history_retry_failed", "The shorter Darwin decision did not settle. Review its attempt.") from exc
+
+    async def _direct_phase(self, model, kwargs, wire_kwargs, native_budget, *, history=None, prior=None):
+        from wairu.sessions.darwin_history_retry import (
+            HISTORY_RETRY,
+            history_retry_binding,
+            rejection_receipt,
+        )
+
+        steering = self._usage.steering
+        input_options = self._input_options(
+            self._provider, self._instance, model, wire_kwargs,
+            history=history is not None and history.shorter(wire_kwargs) is not None,
+            prior=rejection_receipt(prior["rejection"]) if prior else None,
+        )
         provider_name = self._provider.get_name()
         if input_options:
             from llmcore.providers.base import adapter_name
@@ -399,6 +441,7 @@ class _MeteredDarwinProvider:
         self._usage.admit_model_attempt()
         checkpoint = self._usage.fly_attempts
         exact_resend = steering is not None and steering.matching_resend_pending
+        route = provider_name, self._instance, model
         number = None
         if checkpoint is not None:
             trace = self._usage.trace
@@ -410,13 +453,17 @@ class _MeteredDarwinProvider:
                     checkpoint, provider_name, model, instance=self._instance,
                     phase=self._phase, trace=link, wire=wire_kwargs,
                     iteration=current.iteration_number if current is not None else None,
+                    **({"history_retry": prior} if prior is not None else {}),
                 )
             else:
+                binding = history_retry_binding(prior, route, self._phase, wire_kwargs) if prior else None
                 number = await checkpoint.begin(provider_name, model, instance=self._instance,
-                                                phase=self._phase, **({"trace": link} if link is not None else {}))
+                                                phase=self._phase, **({"extra": binding} if binding else {}),
+                                                **({"trace": link} if link is not None else {}))
         started = monotonic_ns()
         response = None
         failure = None
+        history_refusal = None
         timing = None
         async with self._usage.live_phase(number) as progress:
             try:
@@ -442,7 +489,10 @@ class _MeteredDarwinProvider:
                 return response
             except BaseException as exc:
                 failure = exc
-                self._stop_on_input_refusal(exc)
+                if history is not None and not exact_resend:
+                    history_refusal = history.refusal(number, route, self._phase, wire_kwargs, exc)
+                if history_refusal is None:
+                    self._stop_on_input_refusal(exc)
                 if exact_resend and isinstance(exc, Exception):
                     raise DarwinStop("provider_resend_failed") from exc
                 raise
@@ -463,13 +513,13 @@ class _MeteredDarwinProvider:
                                 record["request_not_sent"] = True
                             else:
                                 record["outcome"] = "unconfirmed"
-                                require_resend = isinstance(failure, Exception) and not exact_resend
+                                require_resend = isinstance(failure, Exception) and not exact_resend and prior is None
                     if timing is not None:
                         record[NATIVE_STREAM_TIMING] = timing.receipt(confirmed=response is not None and failure is None)
                     if self._native_input is not None:
                         record["native_input"] = self._native_input
                     if checkpoint is not None:
-                        extra = None
+                        extra = {HISTORY_RETRY: history_refusal} if history_refusal is not None else None
                         if response is not None and failure is None:
                             if self._checkpoint_result is not None:
                                 extra = self._checkpoint_result(response)
@@ -1004,6 +1054,7 @@ class DarwinUsage:
         interactive_recording: DarwinRecording | None = None, capture_native_input: bool = False,
         max_phase_input_tokens: int = 0,
         question_feedback: DarwinQuestions | None = None,
+        history_retry=None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -1032,6 +1083,7 @@ class DarwinUsage:
         self.capture_native_input = capture_native_input
         self.max_phase_input_tokens = max_phase_input_tokens
         self.question_feedback = question_feedback
+        self.history_retry = history_retry
         self.stage_deferred_reply = None
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
@@ -1475,6 +1527,9 @@ async def stream_cognitive_updates(
         from wairu.sessions.darwin_history import limit_darwin_history
 
         cycle = limit_darwin_history(cycle, history_limits)
+    if usage is not None and usage.history_retry is not None:
+        cycle = copy(cycle)
+        cycle.prompt_registry = usage.history_retry.registry(cycle.prompt_registry)
     if history_summary_projection is not None:
         cycle = cycle.with_history_summary_projection(
             history_summary_projection,
