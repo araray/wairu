@@ -361,10 +361,13 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
 
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
-@pytest.mark.parametrize(("writer_engine", "escalated"), [
-    ("lite", False), ("darwin", False), ("lite", True), ("darwin", True),
-], ids=["lite", "darwin", "lite-escalated", "darwin-escalated"])
-def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch, launcher, writer_engine, escalated):
+@pytest.mark.parametrize(("writer_engine", "stop"), [
+    ("lite", None), ("darwin", None), ("lite", "escalated"), ("darwin", "escalated"),
+    ("lite", "cutoff"), ("darwin", "cutoff"),
+], ids=["lite", "darwin", "lite-escalated", "darwin-escalated", "lite-cutoff", "darwin-cutoff"])
+def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch, launcher, writer_engine, stop):
+    escalated = stop == "escalated"
+    cutoff = stop == "cutoff"
     cut_after_edit = launcher == "wairu-next"
     if cut_after_edit:
         pytest.importorskip("avui")
@@ -387,6 +390,24 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
     follow = answer + "Finish the missing regression without repeating the source edit."
     assignment_follow = answer + "Continue the saved draft and add its missing regression file."
     paths = ["answer.txt", "regression check.txt"]
+    partial_answer = "The source edit is verified and the regression is pending. GOAL_COMPLETE"
+    clipped_patch = ("clipped-patch", "patch_file", {
+        "path": paths[1], "old_string": "", "new_string": "must not execute\n", "expected_revision": "absent",
+    })
+    if cutoff:
+        original_completion = fixture.completion
+
+        def mark_output_cutoff(body, answer):
+            mime, payload = original_completion(body, answer)
+            if answer == partial_answer:
+                assert '"finish_reason": "stop"' in payload
+                payload = payload.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+            if answer == clipped_patch:
+                assert '"finish_reason": "tool_calls"' in payload
+                payload = payload.replace('"finish_reason": "tool_calls"', '"finish_reason": "length"')
+            return mime, payload
+
+        monkeypatch.setattr(fixture, "completion", mark_output_cutoff)
 
     class PartialWriter(Script):
         assignment = None
@@ -405,6 +426,8 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
             if phase == 1:
                 if repair:
                     assert "previous assignment" in raw and "Verified edits from your partial draft" in raw
+                    if cutoff:
+                        assert "The previous reply was truncated at the output limit" in raw
                 return "Plan:\n1. Read the source.\n2. Apply and check the assigned change.\nReasoning:\nKeep the worktree isolated."
             if phase == 2:
                 return "assigned-read", "read_file_lines", {"path": paths[0]}
@@ -423,6 +446,8 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
             assert phase == 5 and ("covers done" if repair else "state=done") in raw
             if escalated and not repair:
                 return f"Final Answer: Verified the source change.\n\nNEEDS_ESCALATION: {question}"
+            if cutoff and not repair:
+                return clipped_patch
             return "Final Answer: Verified my assigned file. GOAL_COMPLETE"
 
         def answer(self, body):
@@ -444,6 +469,8 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
                     assert reader["ok"] and not writer["ok"] and writer["required_edits"]["missing"] == paths[1:]
                     if escalated:
                         assert question in writer["summary"] and writer["error"] == "subagent requested escalation"
+                    if cutoff:
+                        assert writer["output_truncated"] and "GOAL_COMPLETE" not in writer["summary"]
                     self.writer_id = writer["agent_id"]
                     if escalated:
                         if stopped := fixture.native_feedback(messages, "premature"):
@@ -472,6 +499,8 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
                         "path": paths[1], "old_string": "", "new_string": "covers done\n", "expected_revision": "absent",
                     }
                 assert "Verified edits from your partial draft" in users[-1]
+                if cutoff:
+                    assert "The previous reply was truncated at the output limit" in users[-1]
                 return "rewrite", "patch_file", {
                     "path": paths[0], "old_string": "state=done", "new_string": "state=pending",
                     "expected_revision": byte_revision(b"state=done\n"),
@@ -483,6 +512,8 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
             if fixture.native_feedback(messages, "edit"):
                 if escalated:
                     return f"Verified the source change.\n\nNEEDS_ESCALATION: {question}"
+                if cutoff:
+                    return partial_answer
                 return "Both changes are done. GOAL_COMPLETE"
             if fixture.native_feedback(messages, "read"):
                 return "edit", "patch_file", {
@@ -550,14 +581,15 @@ next_main()
                 peer.terminal(f"/deny {number}".encode())
                 peer.send(f"/allow {number}\r".encode())
 
-        with Peer(args, env, workspace, 360 if escalated else 210, tmp_path / "terminal.log") as peer:
+        with Peer(args, env, workspace, 360 if stop else 210, tmp_path / "terminal.log") as peer:
             peer.terminal(b"wairu [" if launcher == "wairu" else b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
             peer.send((prompt + "\r").encode())
             peer.terminal(b"regression check.txt")
             approve(peer, 1)
-            peer.terminal(b"RETAINED_PARTIAL_DRAFT")
+            initial_delivery = peer.terminal(b"RETAINED_PARTIAL_DRAFT", b"Check the route and whether")
+            assert initial_delivery == b"RETAINED_PARTIAL_DRAFT", model.failures
             assert (checkout / paths[0]).read_text() == "state=done\n" and not (checkout / paths[1]).exists()
             previous_id = model.writer_id.partition("/")[0]
             plan = read_swarm_recovery(journal, str(workspace), previous_id, [2], conversation="owner")
@@ -567,6 +599,9 @@ next_main()
                 assert pending["owner_input_required"] and (checkout / paths[0]).read_text() == "state=done\n"
                 assert pending["owner_question"] == question
                 with pytest.raises(ValueError, match="waiting for an answer"):
+                    select_retry_members(read_swarm(journal, str(workspace), previous_id), [2], retry_unknown=True)
+            if cutoff:
+                with pytest.raises(ValueError, match="settled at its output limit"):
                     select_retry_members(read_swarm(journal, str(workspace), previous_id), [2], retry_unknown=True)
             peer.send((follow + "\r").encode())
             approve(peer, 2)

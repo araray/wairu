@@ -1634,7 +1634,7 @@ class SubagentRunner:
                                  and receipts.can_repair_output_cutoff())
                 if (not result.darwin_host_handoff and receipts.allows_draft_repair() and iteration + 1 < iteration_limit
                         and (complete or capped or focus_partial or repair_cutoff
-                             or self._recorded_worker.engine is not None)):
+                             or (self._recorded_worker.engine is not None and not result.output_truncated))):
                     result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                     result.focus_draft_repair = bool(result.draft_repair and receipts.opened.get("focus_failed_draft"))
                 if (previous_edit is not None and escalation is None and not result.draft_repair

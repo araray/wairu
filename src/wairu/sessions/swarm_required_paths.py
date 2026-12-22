@@ -13,6 +13,7 @@ from wairu.sessions.required_edits import (
     valid_edit_paths,
 )
 from wairu.sessions.signals import WORKER_ESCALATED, worker_can_continue_after_tool_limit, worker_escalation
+from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_NOTICE
 
 MISSING_REQUIRED_PATH_EDITS = "The writer did not settle every required file edit"
 ESCALATION_NEEDS_NEW_TURN = "Reply to the worker's escalation in a new user turn before continuing it."
@@ -90,14 +91,24 @@ def missing_partial_paths(result) -> list[str]:
     missing = report.get("missing", [])
     if result.get("error") == MISSING_REQUIRED_PATH_EDITS:
         return missing
-    if (result.get("error") == WORKER_ESCALATED and missing and (report.get("edits") or report.get("retained"))
-            and (reason := worker_escalation(result.get("summary"))) and not worker_can_continue_after_tool_limit(reason)):
+    if not missing or not (report.get("edits") or report.get("retained")):
+        return []
+    if result.get("error") == OUTPUT_LIMIT_NOTICE and result.get("output_truncated") is True:
+        return missing
+    if (result.get("error") == WORKER_ESCALATED and (reason := worker_escalation(result.get("summary")))
+            and not worker_can_continue_after_tool_limit(reason)):
         return missing
     return []
 
 
 def partial_writer_waits_for_owner(result) -> bool:
     return (result.get("error") == WORKER_ESCALATED and bool(missing_partial_paths(result))
+            and bool(result.get("worktree_checkpoint") or result.get("incomplete_draft")))
+
+
+def settled_partial_cutoff(result) -> bool:
+    return (result.get("error") == OUTPUT_LIMIT_NOTICE and result.get("output_truncated") is True
+            and bool(missing_partial_paths(result))
             and bool(result.get("worktree_checkpoint") or result.get("incomplete_draft")))
 
 

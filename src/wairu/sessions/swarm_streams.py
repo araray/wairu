@@ -1417,6 +1417,10 @@ class RecordedWorkerTurn(CodingReceipts):
     def executed_tool_results(self) -> list[dict]:
         return [entry["result"] for entry in self.results.values() if entry["executed"]]
 
+    @property
+    def worker_reports_output_limit(self) -> bool:
+        return self.worker.engine is not None or super().worker_reports_output_limit
+
     def read_executed_tools(self) -> list[dict]:
         """Read confirmed executions even after this worker's dispatch was stopped."""
         with self.journal.transaction() as db:

@@ -321,6 +321,7 @@ class ContinuedWriter:
     exact_checkpoint: bool
     retained_edits: list[dict] | None
     darwin_engine: dict | None
+    output_truncated: bool
 
 
 class LocalSwarm:
@@ -1855,7 +1856,7 @@ class LocalSwarm:
                 )
                 writers[position] = ContinuedWriter(
                     binding, checkpoint, manifest, requires_exact_continuation(result, manifest), retained_edits,
-                    original_engine,
+                    original_engine, result.get("output_truncated") is True,
                 )
             resolved, authority = await asyncio.to_thread(
                 self._continuation_route, member, manifest, ordinal, budget_id,
@@ -2427,6 +2428,11 @@ class LocalSwarm:
                                 "\n\nVerified edits from your partial draft remain in these files: "
                                 + json.dumps(retained, ensure_ascii=True) + ". Preserve them and finish the remaining files."
                             )
+                            if prior_writer.output_truncated:
+                                prompts[int(position) - 1] += (
+                                    " The previous reply was truncated at the output limit. Use the saved tool receipts "
+                                    "as the record of delivered changes."
+                                )
                         prompts[int(position) - 1] += "\n\n" + edit_requirement([path for path in paths if path not in retained])
                 if (_operator_submission
                         and (_operator_submission.source_pins is not None or _operator_submission.destinations is not None)
@@ -4097,7 +4103,7 @@ class LocalSwarm:
                 result and result.error == TOOL_REJECTED and worker is not None and result.iterations > 0
                 and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)
             )
-            escalation_pinned = False
+            partial_stop_pinned = False
             checkout = (checkouts or {}).get(ordinal)
             if result and checkout:
                 result.worktree_writes = await asyncio.to_thread(
@@ -4129,7 +4135,9 @@ class LocalSwarm:
                     result.transcript = await self.plugin.review_transcript(
                         {**result.to_dict(), "session_id": session_id}, output_pin=output_pin,
                     )
-                    escalation_pinned = result.error == WORKER_ESCALATED and output_pin is not None
+                    partial_stop_pinned = output_pin is not None and (
+                        result.error == WORKER_ESCALATED or result.output_truncated
+                    )
                     result.session_id = session_id
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     logging.getLogger(__name__).debug(
@@ -4216,7 +4224,7 @@ class LocalSwarm:
                         result.error = "The writer could not seal a passing draft check"
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
             incomplete_paths = path_checkpoint is not None and (
-                result.error == MISSING_REQUIRED_PATH_EDITS or (escalation_pinned and missing_partial_paths(result.to_dict()))
+                result.error == MISSING_REQUIRED_PATH_EDITS or (partial_stop_pinned and missing_partial_paths(result.to_dict()))
             )
             if (incomplete_paths and result.transcript and not draft_check and not result.timed_out
                     and not result.recovery_state):

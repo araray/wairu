@@ -6709,12 +6709,13 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert len(script.council_packets) == 2
 
 
-@pytest.mark.parametrize(("retry", "checked", "surface", "escalated"), [
-    (True, False, "cli", False), (False, True, "cli", False), (False, False, "cli", False),
-    (False, False, "classic", False), (False, False, "next", False), (False, True, "cli", True),
+@pytest.mark.parametrize(("retry", "checked", "surface", "stop"), [
+    (True, False, "cli", None), (False, True, "cli", None), (False, False, "cli", None),
+    (False, False, "classic", None), (False, False, "next", None), (False, True, "cli", "escalated"),
+    (False, False, "cli", "cutoff"),
 ], ids=["same-writer-iteration", "checked-follow-up", "unchecked-follow-up", "classic-follow-up", "next-follow-up",
-        "checked-escalation"])
-def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, monkeypatch, retry, checked, surface, escalated):
+        "checked-escalation", "darwin-guarded-cutoff"])
+def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, monkeypatch, retry, checked, surface, stop):
     import asyncio
 
     from benchmarks import replacement as fixture
@@ -6725,7 +6726,9 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.swarm_worktrees import _settled_worktree
 
-    darwin = surface == "next"
+    escalated = stop == "escalated"
+    cutoff = stop == "cutoff"
+    darwin = surface == "next" or cutoff
 
     origin = tmp_path / "origin"
     origin.mkdir()
@@ -6737,6 +6740,18 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
     profile = tmp_path / "profile.toml"
     check = [sys.executable, "-B", "-c", "assert open('source.txt').read() == 'verified\\n'"]
     profile.write_text(f'version=1\n[[checks]]\nname="contract"\ntimeout_seconds=15\nargv={json.dumps(check)}\n')
+    truncated = "Final Answer: Source is ready. Still missing the regression. GOAL_COMPLETE"
+    if cutoff:
+        original_completion = fixture.completion
+
+        def completion(body, answer):
+            mime, payload = original_completion(body, answer)
+            if answer == truncated:
+                assert mime == "text/event-stream" and '"finish_reason": "stop"' in payload
+                payload = payload.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+            return mime, payload
+
+        monkeypatch.setattr(fixture, "completion", completion)
 
     class Writer:
         def __init__(self):
@@ -6768,6 +6783,8 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
             if phase == 4:
                 return "verify", "read_file_lines", {"path": test_path if continuing else "source.txt"}
             assert phase == 5 and ("regression proof" if continuing else "verified") in raw, (continuing, phase)
+            if cutoff and not continuing:
+                return truncated
             return "Final Answer: Verified the assigned file. GOAL_COMPLETE"
 
         def answer(self, body):
@@ -6811,7 +6828,7 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
-        if darwin:
+        if darwin and not cutoff:
             config_path = Path(flags[1])
             configured = config_path.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
             config_path.write_text(configured.replace('thinking="disabled"\n', ""))
@@ -6821,11 +6838,11 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
                          "required_edit_retry_turns=1\n")
             if darwin:
                 config.write('\n[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
-                             "observe_source_reads=true\nmax_tool_attempts=6\n")
+                             f"observe_source_reads={'false' if cutoff else 'true'}\nmax_tool_attempts=6\n")
 
-        def run(*args):
+        def run(*args, expected=0):
             code, expired, out, err = fixture.invoke(cli, [*flags[:2], *args], env, origin, 90)
-            assert not expired and code == 0 and not script.failures, (out, err, script.failures)
+            assert not expired and code == expected and not script.failures, (out, err, script.failures)
             return json.loads(out)
 
         writer = tmp_path / "writer"
@@ -6841,8 +6858,45 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
             )
             assert not expired and b"Required file edits must belong" in out + err
             assert not script.requests
-        first = run(*launch, "--require-edit-path", "1=source.txt", "--require-edit-path", f"1={test_path}",
-                    *(("--draft-check", "1=contract") if checked else ()))
+        launch += ("--require-edit-path", "1=source.txt", "--require-edit-path", f"1={test_path}")
+        if checked:
+            launch += ("--draft-check", "1=contract")
+        if cutoff:
+            from wairu.sessions.spending import BudgetLedger
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            ledger = BudgetLedger(journal, str(origin))
+            budget = ledger.create(50_000_000_000, 1024)
+            launch += ("--budget", budget)
+            cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+
+async def cut_after_capped_reply(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if kind == 'attempt.settled' and body.get('stream_finish_reason') == 'length':
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+RecordedWorkerTurn.add = cut_after_capped_reply
+main()
+"""
+            status, expired, out, err = fixture.invoke(sys.executable, ["-c", cut, *flags[:2], *launch], env, origin, 120)
+            assert not expired and status == -signal.SIGKILL, (out, err, script.failures)
+            assert not (writer / test_path).exists()
+            attempts = ledger.status(budget, attempts=True)["attempts"]
+            assert len(attempts) == 5 and all(attempt["state"] == "settled" for attempt in attempts)
+            [batch] = run("swarm", "list")
+            [pending] = run("swarm", "recovery", batch["id"])["workers"]
+            assert pending["action"] == "resume" and not pending["retry_unknown"]
+            first = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", expected=1)
+            assert len(script.requests) == 5
+            assert ledger.status(budget, attempts=True)["attempts"] == attempts and not (writer / test_path).exists()
+        else:
+            first = run(*launch)
         [member] = first["members"]
         report = member["result"]["required_edits"]
         if retry:
@@ -6863,12 +6917,15 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
                 assert recovery["workers"][0]["owner_question"] == "Should the regression check the verified value?"
                 assert member["result"]["error"] == "subagent requested escalation"
                 assert "Should the regression check the verified value?" in member["result"]["summary"]
+            if cutoff:
+                assert member["result"]["output_truncated"] and member["result"]["transcript"]
+                assert "GOAL_COMPLETE" not in member["result"]["summary"]
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
             request = uuid.uuid4().hex
             response = "Yes, assert the verified value. " if escalated else ""
             follow = ["swarm", "follow", member["agent_id"], response + "Finish the requested regression.", "--finish-partial",
                       "--request-id", request]
-            if surface == "cli" and checked:
+            if surface == "cli" and (checked or cutoff):
                 followed = run(*follow)
                 replay = run(*follow)
                 assert replay["batch_id"] == followed["batch_id"] and replay["submission_reused"]

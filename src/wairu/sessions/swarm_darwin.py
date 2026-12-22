@@ -60,7 +60,7 @@ from wairu.sessions.swarm_required_paths import pending_reserved_edit_paths
 from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import (
-    TOOL_REJECTED, format_tool_argument_contract, format_tool_proposal_issue, tool_error_summary,
+    TOOL_REJECTED, format_tool_argument_contract, format_tool_proposal_issue, output_limited_answer, tool_error_summary,
     tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
@@ -1543,6 +1543,8 @@ def project_phase(receipts, kind, body, sequence=None):
     ):
         raise ValueError("Darwin phase does not match its recorded worker turn")
     if kind == "attempt.started":
+        if output_limited_answer(receipts.steps.get(step - 1, {})):
+            raise ValueError("A settled Darwin output cutoff ends this turn")
         completion = body.get("completion", {})
         limits = binding.get(LIVE_SOURCE_LIMITS)
         if bool(limits) != (LIVE_SOURCE_RECEIPT in body) or (
@@ -1678,6 +1680,11 @@ def project_phase(receipts, kind, body, sequence=None):
         return
     phase = HostedPhaseReceipt.model_validate_json(json.dumps(body["darwin_reply"], allow_nan=False))
     proposals = phase_calls(receipts, step, phase.tool_calls)
+    if finish_fields := body.keys() & {"buffered_finish_reason", "stream_finish_reason"}:
+        finish = "stream_finish_reason" if (prior or {}).get("completion", {}).get("stream") else "buffered_finish_reason"
+        if (finish_fields != {finish} or body[finish] != "length" or receipts.worker.checkout is None
+                or proposals or phase.proposal_rejection or phase.reused_call_ids):
+            raise ValueError("A Darwin output cutoff requires a settled reply without executable proposals")
     reused_ids = getattr(phase, "reused_call_ids", ())
     reuse = body.get("darwin_reused_reads")
     if bool(reused_ids) != ("darwin_reused_reads" in body) or (
@@ -1869,6 +1876,13 @@ def validate_darwin_close(receipts, body):
     latest = receipts.steps.get(step, {})
     phase = latest.get("darwin_input", {}).get("operation")
     binding = receipts.worker.engine
+    if body.get("output_truncated") or output_limited_answer(latest):
+        if (not output_limited_answer(latest) or body.get("output_truncated") is not True
+                or receipts.inflight is not None or body["response"] != latest["text"]
+                or body.keys() & {"tool_stop", "draft_repair", "darwin_host_handoff", "darwin_limit_reason",
+                                  "verified_draft_completion"}):
+            raise ValueError("Darwin output cutoff closure differs from its settled model phase")
+        return
     if receipts.workflow_review_source_changed():
         if (not binding.get("workflow_reader") or (phase != "cognitive.think" and receipts.review_invalidation is None)
                 or body.get("tool_stop") != WORKFLOW_REVIEW_REVISION_CHANGED
@@ -1929,6 +1943,27 @@ def _proposal_rejection(status, issue, fallback, *, catalog=None, calls=()):
     return HostedProposalRejection(status=status, detail=fallback), None
 
 
+async def _recorded_phase_usage(dispatcher, receipts, completion, reply):
+    from wairu.sessions.turn_usage import capture_model_usage
+
+    model_usage = capture_model_usage(reply)
+    usage = receipts.usage_record(reply.usage, model_usage)
+    priced = UsageRoute.observed(usage["adapter_provider"], usage["model"], usage["configured_instance"])
+    prompt_count, completion_count = usage["prompt_tokens"], usage["completion_tokens"]
+    fields = {
+        "worker_usage": usage, "model_usage": model_usage,
+        "worker_estimated_cost_usd": (
+            estimate_route_cost(dispatcher._llmcore, priced, prompt_count, completion_count)
+            if priced and prompt_count is not None and completion_count is not None else None
+        ),
+    }
+    if receipts.worker.guarded:
+        spend = dispatcher._recorded_spending(reply, completion["key"], receipts)
+        await dispatcher._require_coding_settlement(spend, receipts)
+        fields["spend"] = spend
+    return fields
+
+
 async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers, reuse_readers, saved_reply):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
@@ -1943,8 +1978,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     from wairu.sessions.managed_accounting import saved_reply_accounting_pending
     from wairu.sessions.recorded_provider import record_provider_outcomes
     from wairu.sessions.stream_idle import StreamIdleExpiry, attach_stream_idle_watchdog
-    from wairu.sessions.tool_dispatch import _ToolProposalError, _validate_coding_group, extract_tool_calls
-    from wairu.sessions.turn_usage import capture_model_usage
+    from wairu.sessions.tool_dispatch import _ToolProposalError, _accepts_kwarg, _validate_coding_group, extract_tool_calls
 
     client = dispatcher._llmcore
     route = receipts.worker.route
@@ -1978,6 +2012,9 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             if attempt.get("capacity_queue"):
                 schedule = schedule.for_request(receipts.id, attempt["sequence"])
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
+            if (request.tools and spend_guard is None and receipts.worker.checkout is not None
+                    and _accepts_kwarg(client.chat, "accept_truncated_tool_stream")):
+                options["accept_truncated_tool_stream"] = True
         input_limit = receipts.worker.engine.get("max_phase_input_tokens")
         if input_limit or receipts.worker.engine["descriptor"].get("retry_history_iterations"):
             rejection = receipts.darwin_context_rejection if attempt.get("darwin_context_retry") else None
@@ -2066,7 +2103,15 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     if not pool:
         dispatcher._verify_worker_reply(route, reply.usage)
     if reply.stream_finish_reason == "length" or getattr(reply.usage, "finish_reason", None) == "length":
-        raise AdviceModelRefused("output_limit")
+        if receipts.worker.checkout is None:
+            raise AdviceModelRefused("output_limit")
+        text = reply.assistant.content or ""
+        if await dispatcher._moderate_model_output(text, []):
+            raise AdviceModelRefused("policy_blocked")
+        fields = await _recorded_phase_usage(dispatcher, receipts, completion, reply)
+        fields["stream_finish_reason" if completion["stream"] else "buffered_finish_reason"] = "length"
+        usage = fields["worker_usage"]
+        return HostedToolModelReply(text, usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0), fields, reply
     descriptor = receipts.worker.engine["descriptor"]
     repairable = bool(descriptor.get("max_proposal_repairs") and request.operation == "cognitive.think" and request.tools)
     rejection = issue = None
@@ -2109,21 +2154,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             **({"allowed_tools": inline} if inline else {}),
         )
         calls = []
-    model_usage = capture_model_usage(reply)
-    usage = receipts.usage_record(reply.usage, model_usage)
-    priced = UsageRoute.observed(usage["adapter_provider"], usage["model"], usage["configured_instance"])
-    prompt_count, completion_count = usage["prompt_tokens"], usage["completion_tokens"]
-    fields = {
-        "worker_usage": usage, "model_usage": model_usage,
-        "worker_estimated_cost_usd": (
-            estimate_route_cost(client, priced, prompt_count, completion_count)
-            if priced and prompt_count is not None and completion_count is not None else None
-        ),
-    }
-    if receipts.worker.guarded:
-        spend = dispatcher._recorded_spending(reply, completion["key"], receipts)
-        await dispatcher._require_coding_settlement(spend, receipts)
-        fields["spend"] = spend
+    fields = await _recorded_phase_usage(dispatcher, receipts, completion, reply)
+    usage = fields["worker_usage"]
     if (repairable and not request.repair_of and redirect_readers and calls
             and len({call["id"] for call in calls}) == len(calls) <= descriptor["native_calls_per_reply"]
             and request.ordinal < receipts.worker.engine["max_model_attempts"]
@@ -2175,7 +2207,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
     if reuse:
         fields["darwin_reused_reads"] = reuse
     return HostedToolModelReply(
-        reply.assistant.content if rejection is None else "", prompt_count or 0, completion_count or 0,
+        reply.assistant.content if rejection is None else "", usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0,
         tuple(ToolCall.model_validate(call) for call in calls),
         **({"proposal_rejection": rejection} if rejection is not None else {}),
         **({"reused_call_ids": tuple(reuse)} if reuse else {}),
@@ -2341,6 +2373,16 @@ async def run_darwin_worker(dispatcher, receipts):
     phase_usage = {}
     completed_phase = None
     await dispatcher.restore_worker_usage(receipts)
+
+    def output_cutoff_result():
+        latest = receipts.steps.get(len(receipts.steps) - 1, {})
+        if output_limited_answer(latest):
+            return ToolTurnResult(response_text=latest["text"], tools_executed=receipts.executed_tool_results(),
+                                  output_truncated=True)
+        return None
+
+    if recorded_cutoff := output_cutoff_result():
+        return recorded_cutoff
 
     recovered_phase = False
     local_failure = None
@@ -2613,7 +2655,13 @@ async def run_darwin_worker(dispatcher, receipts):
 
     async def dispatch(request):
         reply = await dispatch_phase(request)
-        return await dispatch_phase(request) if reply is None else reply
+        if reply is None:
+            reply = await dispatch_phase(request)
+        if output_limited_answer(phase_usage):
+            await save(HostedPhaseReceipt(**phase_identity(request), text=reply.text,
+                                          prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens))
+            raise AdviceModelRefused("output_limit")
+        return reply
 
     async def save(phase):
         step = len(receipts.steps)
@@ -2870,6 +2918,8 @@ async def run_darwin_worker(dispatcher, receipts):
         )
     if result.status == "host_handoff" and result.host_handoff is not None and handoff_repair is not None:
         return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
+    if result.status == "output_limit" and (recorded_cutoff := output_cutoff_result()):
+        return recorded_cutoff
     if result.status in {"model_attempt_limit", "tool_attempt_limit"}:
         host_completion = await check_host_completion(len(receipts.steps))
     if host_completion is not None and result.status in {

@@ -465,6 +465,13 @@ continue. For an operator worker, put the answer in the `--finish-partial`
 instruction. The continued worker sees its original question and the
 verified file changes.
 
+If a recorded worker reaches the model's output limit after verifying
+part of a named-file draft, recovery can offer the same saved-draft
+continuation. Wairu preserves the earlier verified edits and treats the
+capped reply as incomplete. A native edit proposal clipped by the
+provider has no file effect. The recovery report still distinguishes a
+settled cutoff from a reply whose outcome is unknown.
+
 ## 3. Hand swarm evidence to the council
 
 Preview first. Nothing is sent to a model:
