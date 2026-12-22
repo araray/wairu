@@ -111,6 +111,7 @@ from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
     keep_coding_journal_open_from_config,
+    recorded_response_token_reserve,
     stream_text_from_config,
     tool_role_mode_from_config,
 )
@@ -1923,6 +1924,7 @@ class REPLSession:
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         max_output_tokens: int | None = None,
+        response_token_reserve: int | None = None,
         reasoning_tokens: int = 0,
         tool_limit_synthesis: int | None = None,
         offload_shell_feedback: bool | int | None = None,
@@ -1940,6 +1942,15 @@ class REPLSession:
         else:
             project = project_context.prompt
         config = self._config if config is None else config
+        if response_token_reserve is not None and isinstance(config, dict):
+            context = config.get("context_management")
+            if isinstance(context, dict) and "reserved_response_tokens" in context:
+                config = dict(config)
+                remaining = {key: value for key, value in context.items() if key != "reserved_response_tokens"}
+                if remaining:
+                    config["context_management"] = remaining
+                else:
+                    config.pop("context_management")
         if (policy == RECORDED_SQLITE_CONNECTION_BINDING and isinstance(config, dict)
                 and isinstance(storage := config.get("storage"), dict)
                 and isinstance(sqlite_options := storage.get("sqlite"), dict)):
@@ -2000,6 +2011,8 @@ class REPLSession:
                            "tool_schema_eager",
                            "tool_search_exact_names",
                            *RESERVED_CHECK_FIELDS}
+            if response_token_reserve is not None:
+                frozen_keys.add("reserve_output_context")
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if not legacy_check_reservation_config:
@@ -2094,6 +2107,7 @@ class REPLSession:
             **({"reference_dirs": self._reference_dirs} if self._reference_dirs else {}),
             **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
             **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
+            **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens else {}),
             **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
             **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
@@ -2390,6 +2404,10 @@ class REPLSession:
             omissions.append("Saved image references are resolved against the committed handoff at send time.")
         if any("data" in image or "url" in image for image in self._pending_attachments):
             omissions.append("Staged image positions are included. Image token costs require provider accounting.")
+        protocol = self._wairu_config_section("protocol")
+        capped_turn = self._record_coding_turns and not planning and self._recorded_budget is None
+        output_limit = max_output_tokens_from_config(protocol) if capped_turn else None
+        reserve = recorded_response_token_reserve(self._llmcore, output_limit, protocol)
         instance = model = pressure_preview = None
         if not routes:
             route = self._maybe_route(draft, announce=False, require_vision=bool(self.staged_images))
@@ -2415,11 +2433,12 @@ class REPLSession:
 
                 exact = (
                     self._recorded_budget is not None or (route is None and self.manual_route)
-                    or (not planning and max_output_tokens_from_config(self._wairu_config_section("protocol")) is not None)
+                    or output_limit is not None
                 )
                 pressure_preview = partial(
                     preview_context_pressure, self._llmcore, default_journal(), str(workspace), self.session_id,
                     self.llmcore_session_id, compaction, exact=exact, pool_input_limit=pool_input_limit,
+                    response_token_reserve=reserve,
                 )
         try:
             details, tools, pressure = await self._tool_dispatcher.preview_context(
@@ -2431,6 +2450,7 @@ class REPLSession:
                 draft_context=tracked,
                 guarded_input_limit=quote.input_limit if quote is not None else None,
                 pool_input_limit=pool_input_limit,
+                response_token_reserve=reserve,
                 offload_file_feedback=offload_file_feedback_from_config(self._wairu_config_section("protocol")),
                 revisioned_line_patches=(self._record_coding_turns and not planning
                                          and getattr(self._ui, "requires_editor_buffer_check", False) is not True
@@ -2439,7 +2459,10 @@ class REPLSession:
             )
         except RequiredContextOverflow as exc:
             if quote is None:
-                raise
+                if reserve is None:
+                    raise
+                return (f"Required input needs {exc.required_input:,} tokens with {exc.available_input:,} available locally. "
+                        f"Reserved for output · {reserve:,} tokens.")
             return (f"{format_guarded_limits(quote, balance)}\n"
                     f"Required input needs {exc.required_input:,} tokens with {exc.available_input:,} available locally.")
         if tracked is not None:
@@ -2636,6 +2659,7 @@ class REPLSession:
             budget_fields = {}
             direct_turn = not planning and self._recorded_budget is None
             output_limit = max_output_tokens_from_config(protocol) if direct_turn else None
+            reserve = recorded_response_token_reserve(self._llmcore, output_limit, protocol)
             reasoning_tokens = reasoning_tokens_from_config(protocol, output_limit) if direct_turn else 0
             if reasoning_tokens:
                 provider = options.get("provider") or self.provider
@@ -2811,6 +2835,8 @@ class REPLSession:
                 tool_limits["max_tool_rounds"] = max_tool_rounds
             if output_limit is not None:
                 tool_limits["max_output_tokens"] = output_limit
+            if reserve is not None:
+                tool_limits["response_token_reserve"] = reserve
             if reasoning_tokens:
                 tool_limits["reasoning_tokens"] = reasoning_tokens
             runtime = getattr(self._llmcore, "config", None)
@@ -3376,6 +3402,7 @@ class REPLSession:
                            "frozen_saved_text_catalog": "saved_text_requires_selector" in opened,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
+                           "response_token_reserve": opened.get("response_token_reserve"),
                            "reasoning_tokens": opened.get("reasoning_tokens", 0),
                            "tool_limit_synthesis": opened.get("tool_limit_synthesis"),
                            "offload_shell_feedback": opened.get("offload_shell_feedback"),

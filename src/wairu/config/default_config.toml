@@ -526,6 +526,8 @@ interactive_native_response_repair = false
 # Set the requested output-token limit for each model call in a new,
 # unbudgeted recorded Lite turn. Guarded runs use the selected budget's limit.
 # max_output_tokens = 8192  # recorded direct turns, including unguarded Swarm workers
+# Reserve the larger of the output limit and llmcore's configured response reserve.
+# reserve_output_context = true
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 # worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
 # worker_retry_unsent_once = true  # retry one direct buffered worker request when the transport proves it never sent

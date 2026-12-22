@@ -418,6 +418,14 @@ class UnsettledTurn(ValueError):
                 **({"replay_changes": list(self.replay_changes)} if self.replay_changes else {})}
 
 
+class ResponseReserveOverflow(UnsettledTurn):
+    """The admitted output reserve alone consumes the local context window."""
+
+    def __init__(self, state: str, reserve: int, window: int) -> None:
+        super().__init__(state, f"The {reserve:,}-token response reserve leaves no input space in the "
+                         f"{window:,}-token context window. Reduce the output cap or choose a larger window.")
+
+
 class DialogueAdvanced(UnsettledTurn):
     def __init__(self) -> None:
         super().__init__("conversation_history_changed", "Conversation history advanced while preparing this prompt.")
@@ -1885,7 +1893,7 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded Lite reasoning token limit")
             if "response_token_reserve" in body and (
-                self.stream_category != "swarm-turn" or "max_output_tokens" not in body
+                self.stream_category not in {"coding", "swarm-turn"} or "max_output_tokens" not in body
                 or type(body["response_token_reserve"]) is not int
                 or not body["max_output_tokens"] <= body["response_token_reserve"] < 2**53
             ):

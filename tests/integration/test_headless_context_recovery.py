@@ -537,7 +537,8 @@ main()
             config = config.replace('default_provider="deepseek"', 'default_provider="vllm"')
             config = config.replace("[providers.deepseek]", '[providers.vllm]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=65536')
             config = config.replace('thinking="disabled"\n', "")
-        config += "max_output_tokens=320\nreasoning_tokens=96\nstream_tools=true\n"
+        config += ("max_output_tokens=320\nreasoning_tokens=96\nstream_tools=true\n"
+                   "[context_management]\nreserved_response_tokens=640\n")
         profile.write_text(config)
         common = ["--config", str(profile), "--engine", "lite", "--output-format", "jsonl"]
         initial = [*common, "--provider", provider, "--model", fixture.MODEL, "--record-turn",
@@ -555,13 +556,18 @@ main()
         [turn] = journal.streams(str(workspace), "coding")
         opening = journal.events(str(workspace), "coding", turn["id"])[0]["body"]
         assert opening["reasoning_tokens"] == 96 and opening["max_output_tokens"] == 320
-        profile.write_text(config.replace("reasoning_tokens=96", "reasoning_tokens=400"))
+        assert opening["response_token_reserve"] == 640
+        profile.write_text(config.replace("reasoning_tokens=96", "reasoning_tokens=400\nreserve_output_context=false")
+                           .replace("reserved_response_tokens=640", "reserved_response_tokens=1200"))
         code, expired, stdout, stderr = fixture.invoke(entry, [*common, "--resume-turn", turn["id"]], env, workspace, 40)
         assert (code, expired) == (0, False), (stdout, stderr)
         frames = [json.loads(line) for line in stdout.splitlines()]
         assert frames[-1]["result"]["response"] == '{"verified":true}'
         assert [row["finish_reason"] for row in frames if row["type"] == "model.settled"] == ["length", "stop"]
         assert len(script.requests) == 2 and not script.failures
+        settled = [row["body"] for row in journal.events(str(workspace), "coding", turn["id"])
+                   if row["kind"] == "attempt.settled"]
+        assert [row["headless_context_observation"]["reserved_response_tokens"] for row in settled] == [640, 640]
         code, expired, stdout, stderr = fixture.invoke(
             entry, ["--config", str(profile), "turn", "usage", turn["id"], "--json"], env, workspace, 40,
         )

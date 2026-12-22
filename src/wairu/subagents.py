@@ -49,6 +49,7 @@ from wairu.plugins.line_reader import compact_numbered_feedback_from_config
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.correlation import correlation_scope, current_correlation_id
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
+from wairu.sessions.coding_receipts import ResponseReserveOverflow
 from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata
 from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.signals import (
@@ -87,7 +88,9 @@ from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedW
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.swarm_streams import DEFAULT_FEEDBACK_GUIDANCE_AFTER_BYTES, RecordedWorker
 from wairu.sessions.swarm_worktrees import FRESH_EDIT_MISSING, REQUIRED_EDIT_MISSING, WORKTREE_EDITS
-from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult, supports_request_guidance
+from wairu.sessions.tool_dispatch import (
+    ToolDispatcher, ToolTurnResult, recorded_response_token_reserve, supports_request_guidance,
+)
 from wairu.sessions.tool_outcomes import (
     CONTINUABLE_WORKER_SYNTHESIS_POLICY, OUTPUT_LIMIT_NOTICE, TOOL_REJECTED, format_tool_proposal_issue,
     max_output_tokens_from_config, tool_outcome_ok,
@@ -895,7 +898,8 @@ class SubagentRunner:
                 break
             except Exception as e:
                 turns += 1
-                failure = provider_failure_metadata(e) if self._recorded_worker else None
+                failure = (provider_failure_metadata(e)
+                           if self._recorded_worker and not isinstance(e, ResponseReserveOverflow) else None)
                 pending_error = format_provider_failure(failure) if failure else str(e)
                 result.error = pending_error
                 if self._recorded_worker:
@@ -1425,8 +1429,8 @@ class SubagentRunner:
                     and not self._recorded_worker.guarded and route.openrouter_quote is None else None
                 )
                 defaults = ((self._recorded_worker.compaction or {}).get("policy", {}).get("context_reserves") or {})
-                reserve = dispatcher.worker_response_token_reserve(
-                    output_limit, protocol, default_reserve=defaults.get("reserved_response_tokens"),
+                reserve = recorded_response_token_reserve(
+                    self._llmcore, output_limit, protocol, default_reserve=defaults.get("reserved_response_tokens"),
                 )
                 retry_buffered = (protocol or {}).get("worker_retry_buffered_once", False)
                 retry_unsent = (protocol or {}).get("worker_retry_unsent_once", True)

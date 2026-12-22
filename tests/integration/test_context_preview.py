@@ -11,6 +11,172 @@ from threading import Lock
 import pytest
 
 
+@pytest.fixture
+def capped_context(tmp_path):
+    from benchmarks import replacement as fixture
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            raise AssertionError("An opening context refusal must precede provider dispatch")
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            '[llmcore]\n', '[llmcore]\nprovider_warm_up_enabled=false\n',
+        ).replace(
+            '[providers.deepseek]', '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\nfallback_context_length=8192',
+        ).replace('thinking="disabled"\n', '') + 'max_output_tokens=3600\nmax_tool_rounds=0\n')
+        yield env, profile, checkout, script, f"deepseek:{fixture.MODEL}"
+        assert not script.requests and not script.failures
+
+
+def test_capped_headless_preview_and_send_reserve_the_same_input_window(capped_context):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    env, profile, checkout, script, route = capped_context
+    entry = Path(sys.executable).with_name("wairu.exe" if os.name == "nt" else "wairu")
+    common = ["--config", str(profile), "--engine", "lite", "--record-turn", "--model", route,
+              "--output-format", "json"]
+    draft = "Summarize this draft." + " sample" * 3_600
+
+    def run(*args, expected=0):
+        code, expired, stdout, stderr = fixture.invoke(entry, [*common, *args], env, checkout, 45)
+        assert (code, expired) == (expected, False), (stdout[:1500], stderr, script.failures)
+        return json.loads(stdout)
+
+    original = profile.read_text()
+    profile.write_text(original + "reserve_output_context=false\n")
+    control = run("--preview-context", "-p", draft)
+    assert control["status"] == "ready" and control["context"]["remaining_input_tokens"] > 0
+    assert control["context"]["reserved_response_tokens"] < 3600
+    profile.write_text(original)
+
+    ready = run("--preview-context", "-p", "Summarize the draft.")
+    assert ready["context"]["max_context_length"] == 8192
+    assert ready["response_token_reserve"] == ready["context"]["reserved_response_tokens"] == 3600
+    preview = run("--preview-context", "-p", draft, expected=1)
+    assert preview["status"] == "context_overflow" and preview["response_token_reserve"] == 3600
+    assert 0 < preview["available_input_tokens"] <= 8192 - 3600 < preview["required_input_tokens"]
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    assert not journal.path.exists() or journal.streams(str(checkout), "coding") == []
+    result = run("-p", draft, expected=1)
+    assert result["state"] == "context_request_overflow"
+    events = journal.events(str(checkout), "coding", result["turn_id"])
+    opening = events[0]["body"]
+    assert opening["response_token_reserve"] == opening["max_output_tokens"] == 3600
+    [refusal] = [row["body"] for row in events if row["kind"] == "attempt.not_sent"]
+    assert refusal["available_input_tokens"] == preview["available_input_tokens"]
+    assert refusal["required_input_tokens"] > refusal["available_input_tokens"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses a Linux terminal fixture")
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
+def test_terminal_context_refuses_a_capped_turn_before_sending(capped_context, tmp_path, monkeypatch, launcher):
+    from wairu.sessions.journal import SessionJournal
+
+    if launcher == "wairu-next":
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    env, profile, checkout, _, route = capped_context
+    profile.write_text(profile.read_text().replace('max_output_tokens=3600', 'max_output_tokens=8192'))
+    entry = Path(sys.executable).with_name(launcher)
+    launch = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--record-turns",
+              "--session", "output-reserve", "--model", route]
+    ready = b"Enter sends" if launcher == "wairu-next" else b"wairu [output-reserve]>"
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    with Peer(launch, {**env, "TERM": "xterm-256color"}, checkout, 50,
+              tmp_path / "terminal.log", dimensions=(24, 80)) as peer:
+        peer.terminal(ready)
+        peer.send(b"/context Summarize this draft.\r")
+        peer.terminal(b"Required input needs")
+        peer.terminal(b"8,192 tokens")
+        assert not journal.path.exists() or journal.streams(str(checkout), "coding") == []
+        peer.send(b"Summarize this draft.\r")
+        peer.terminal(b"required input", b"context_request_overflow", b"available")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=15) == 0
+    [turn] = journal.streams(str(checkout), "coding")
+    events = journal.events(str(checkout), "coding", turn["id"])
+    assert events[0]["body"]["response_token_reserve"] == events[0]["body"]["max_output_tokens"] == 8192
+    [refusal] = [row["body"] for row in events if row["kind"] == "attempt.not_sent"]
+    assert refusal["available_input_tokens"] == 0 and refusal["required_input_tokens"] > 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses a Linux terminal fixture")
+def test_classic_edit_resumes_in_next_with_the_admitted_response_reserve(tmp_path, monkeypatch):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_process_jobs import until
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    target = checkout / "value.txt"
+    target.write_text("before\n")
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["max_tokens"] == 1200
+            if fixture.native_feedback(body["messages"], "pinned-edit"):
+                assert target.read_text() == "after\n"
+                return "The saved edit was applied."
+            return "pinned-edit", "patch_file", {"path": "value.txt", "old_string": "before", "new_string": "after"}
+
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        profile = Path(flags[1])
+        original = profile.read_text() + "max_output_tokens=1200\n[context_management]\nreserved_response_tokens=1400\n"
+        profile.write_text(original)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        classic = Path(sys.executable).with_name("wairu")
+        command = [*flags[:2], "run", "--engine", "lite"]
+        with Peer([str(classic), *command, "--record-turns", "--session", "reserve-handoff"], env, checkout, 55,
+                  tmp_path / "classic.log", dimensions=(24, 80)) as peer:
+            peer.terminal(b"wairu [reserve-handoff]>")
+            peer.send(b"Replace before with after in value.txt.\r")
+            peer.terminal(b"Approve patch_file?")
+            [turn] = journal.streams(str(checkout), "coding")
+            assert len(script.requests) == 1 and target.read_text() == "before\n"
+            peer.kill()
+        profile.write_text(original.replace("max_output_tokens=1200", "max_output_tokens=800\nreserve_output_context=false")
+                           .replace("reserved_response_tokens=1400", "reserved_response_tokens=2600"))
+        with Peer([str(classic.with_name("wairu-next")), *command, "--resume-turn", turn["id"]], env, checkout, 55,
+                  tmp_path / "next.log", dimensions=(24, 80)) as peer:
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"The saved edit was applied.")
+            until(lambda: any(row["kind"] == "turn.closed" for row in journal.events(str(checkout), "coding", turn["id"])))
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+    events = journal.events(str(checkout), "coding", turn["id"])
+    assert events[0]["body"]["response_token_reserve"] == 1400
+    reply_reserves = [row["body"]["context_observation"]["reserved_response_tokens"]
+                      for row in events if row["kind"] == "attempt.settled"]
+    assert reply_reserves == [1400, 1400]
+    assert sum(row["kind"] == "tool.result" for row in events) == 1
+    assert len(script.requests) == 2 and not script.failures and target.read_text() == "after\n"
+
+
 def test_direct_guarded_preview_uses_the_configured_tariff_window(tmp_path, monkeypatch):
     from benchmarks import replacement as fixture
 

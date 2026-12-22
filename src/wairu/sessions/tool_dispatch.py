@@ -93,6 +93,7 @@ from wairu.sessions.coding_receipts import (
     CodingReceipts,
     RecordedOutputReader,
     RecordedOutputUnavailable,
+    ResponseReserveOverflow,
     SavedAnswerNeedsReview,
     UnsettledTurn,
     editor_handoff_result,
@@ -531,6 +532,26 @@ def _usage_method(client):
         return None
     method = client.chat_with_usage
     return method if callable(method) else None
+
+
+def _supports_chat_field(client, field: str) -> bool:
+    with_usage = _usage_method(client)
+    return _accepts_kwarg(getattr(client, "chat", None), field) and (
+        with_usage is None or _accepts_kwarg(with_usage, field)
+    )
+
+
+def recorded_response_token_reserve(client, output_limit, protocol, *, default_reserve=None):
+    """Choose the context reserve before admitting a capped direct turn."""
+    if output_limit is None:
+        return None
+    enabled = (protocol or {}).get("reserve_output_context", True)
+    if type(enabled) is not bool:
+        raise ValueError("wairu.protocol.reserve_output_context must be a boolean")
+    default = default_reserve if default_reserve is not None else getattr(client, "default_response_token_reserve", None)
+    if enabled and type(default) is int and _supports_chat_field(client, "response_token_reserve"):
+        return max(output_limit, default)
+    return None
 
 
 def native_tool_feedback_supported(client, mode: str = "auto") -> bool:
@@ -3766,7 +3787,7 @@ class ToolDispatcher:
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
         fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None, durable_tasks=True,
         host_validation_policy=HOST_TOOL_VALIDATION_POLICY, offload_file_feedback=False,
-        dialogue_tool=None, pool_input_limit=0, revisioned_line_patches=False,
+        dialogue_tool=None, pool_input_limit=0, revisioned_line_patches=False, response_token_reserve=None,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.pool_input import pool_input_forecast
@@ -3776,6 +3797,8 @@ class ToolDispatcher:
         preview = getattr(self._llmcore, "preview_context_for_chat", None)
         if not _accepts_kwarg(preview, "local_only") or self._context_window is not None:
             raise ValueError("Draft preview requires llmcore local context preparation and native history")
+        if response_token_reserve is not None and not _accepts_kwarg(preview, "response_token_reserve"):
+            raise ValueError("Draft preview requires llmcore support for the recorded response-token reserve")
         entries = await asyncio.to_thread(
             self._aggregate_tools, local_only=bool(planning), preview_omissions=omissions,
         )
@@ -3849,6 +3872,7 @@ class ToolDispatcher:
             "local_only": True, "tools": convert_tools_to_llmcore(definitions),
             "extra_messages": self._build_attachment_messages(attachments),
             "history_handoff": handoff, "request_guidance": guidance,
+            **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
         }
         tool_names = [td.name for td in definitions]
         provider, model = provider or self._provider, model or self._model
@@ -7658,18 +7682,14 @@ class ToolDispatcher:
                         await receipts.add(recovery_kind, str(step), step=step,
                                            preflight_sequence=receipts.last_preflight_sequence)
                         continue
-                detail = (
-                    f"The {reserve}-token response reserve leaves no input space in the {exc.limit}-token context window."
-                    if reserve_fills_window else str(exc)
-                )
-                if not feedback:
-                    state = {
+                if not feedback or projection or reserve_fills_window:
+                    state = "context_feedback_overflow" if feedback else {
                         "request_guidance": "context_instructions_overflow", "inline_images": "context_images_overflow",
                         "chat_request": "context_request_overflow",
                     }.get(source, "context_handoff_overflow")
-                    raise UnsettledTurn(state, detail) from exc
-                if projection or reserve_fills_window:
-                    raise UnsettledTurn("context_feedback_overflow", detail) from exc
+                    if reserve_fills_window:
+                        raise ResponseReserveOverflow(state, reserve, exc.limit) from exc
+                    raise UnsettledTurn(state, str(exc)) from exc
                 refusal = exc
             except Exception as exc:
                 if worker_turn and (refusal := worker_dispatch_refusal(exc)):
@@ -11761,10 +11781,7 @@ class ToolDispatcher:
         return self._supports_chat_field("required_tool_result_ids")
 
     def _supports_chat_field(self, field: str) -> bool:
-        with_usage = _usage_method(self._llmcore)
-        return _accepts_kwarg(self._llmcore.chat, field) and (
-            with_usage is None or _accepts_kwarg(with_usage, field)
-        )
+        return _supports_chat_field(self._llmcore, field)
 
     def supports_required_read_tool(self) -> bool:
         if (self._member_route is None or not self._retains_tool_requests()
@@ -11811,18 +11828,6 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "The client cannot restore the recorded response-token reserve")
             options["response_token_reserve"] = reserve
         return options
-
-    def worker_response_token_reserve(self, output_limit, protocol, *, default_reserve=None):
-        """Choose the request reserve before a new worker turn is recorded."""
-        if output_limit is None:
-            return None
-        enabled = protocol.get("reserve_output_context", True)
-        if type(enabled) is not bool:
-            raise ValueError("wairu.protocol.reserve_output_context must be a boolean")
-        default = default_reserve if default_reserve is not None else getattr(self._llmcore, "default_response_token_reserve", None)
-        if enabled and type(default) is int and self._supports_chat_field("response_token_reserve"):
-            return max(output_limit, default)
-        return None
 
     def _require_pool_input_policy(self, expected=None, *, input_limit=None) -> str:
         from wairu.sessions.pool_input import require_pool_input_policy

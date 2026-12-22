@@ -100,6 +100,7 @@ async def capture_opening_draft(
             host_validation_policy=receipts.opened.get("host_tool_validation"),
             offload_file_feedback=receipts.opened.get("offload_file_feedback", False),
             revisioned_line_patches=receipts.opened.get("revisioned_line_patches") is True,
+            response_token_reserve=receipts.opened.get("response_token_reserve"),
         )
     except Exception as exc:
         logger.debug("Opening draft preparation unavailable (%s)", type(exc).__name__)
@@ -145,6 +146,9 @@ async def show_opening_context(
 
     report = {"schema": "wairu.context.preview.v1", "basis": "local_estimate", "status": "ready",
               "recorded_profile": options["recorded"], "requested_effort": effort, "omissions": omissions}
+    reserve = options.get("response_token_reserve")
+    if reserve is not None:
+        report["response_token_reserve"] = reserve
     if recall is not None:
         report["memory_recall_preview"] = recall
     if options["pin_task"]:
@@ -176,6 +180,7 @@ async def show_opening_context(
             offload_file_feedback=options.get("offload_file_feedback", False),
             revisioned_line_patches=options.get("revisioned_line_patches", False),
             pool_input_limit=pool_input_limit,
+            response_token_reserve=reserve,
         )
     except RequiredContextOverflow as exc:
         report.update(status="context_overflow", required_input_tokens=exc.required_input,

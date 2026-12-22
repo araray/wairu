@@ -68,6 +68,7 @@ tui_backend = "avui"                    # or "textual"
 tool_loop = "coding"                    # "legacy" = single tool round
 # max_tool_rounds = 8                   # new recorded Lite turns default to eight
 # max_output_tokens = 8192              # per call in new unbudgeted recorded Lite turns
+# reserve_output_context = true        # reserve the output cap when fitting input
 # tool_schema_budget = 2304
 # stream_idle_seconds = 90
 # interactive_questions = true
@@ -297,6 +298,15 @@ dispatch. To detect these refusals on a direct route, set
 pools use their admitted pool input limit. An already-open turn retains
 its budget. Inspect usage with `/context --recovery` or
 `wairu turn show TURN_ID`.
+
+With `[wairu.protocol].max_output_tokens` set, a new direct, unbudgeted
+recorded Lite turn reserves the larger of that cap and
+`[context_management].reserved_response_tokens` when fitting input. Use
+`/context` in either terminal or `--record-turn --preview-context` in
+headless mode to check the resulting input allowance. Set
+`[wairu.protocol].reserve_output_context = false` to prepare new turns
+with the llmcore profile's default reserve. An opened turn with an
+admitted reserve keeps that value on resume.
 
 Recorded Lite Swarm workers add nested JSON shapes to schema
 rejection feedback. Set

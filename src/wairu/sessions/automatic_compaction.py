@@ -340,6 +340,7 @@ def _replacement_outcome(measure):
 async def preview_context_pressure(
     client, journal, workspace, parent, source, policy, *, provider, model, tools,
     prompt, guidance, attachments, handoff, pool=None, pool_input_limit=0, exact=False,
+    response_token_reserve=None,
 ):
     """Project a possible foreground cut using the same read-only inputs as launch."""
     from llmcore.exceptions import LLMCoreError
@@ -373,7 +374,7 @@ async def preview_context_pressure(
         measure = await _measure(
             client, session, handoff, provider=provider, model=model, tools=tools, prompt=prompt,
             guidance=guidance, attachments=attachments, byte_watermark=policy.get("opening_threshold_bytes"),
-            pool=pool, pool_input_limit=pool_input_limit,
+            pool=pool, pool_input_limit=pool_input_limit, response_token_reserve=response_token_reserve,
             **route_options,
         )
     except (ValueError, LLMCoreError):

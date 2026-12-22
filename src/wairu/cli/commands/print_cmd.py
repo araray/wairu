@@ -181,6 +181,7 @@ from wairu.sessions.tool_dispatch import (
     direct_output_token_options,
     keep_coding_journal_open_from_config,
     native_tool_feedback_supported,
+    recorded_response_token_reserve,
     stream_text_from_config,
     supports_retry_read_timeout,
     tool_outcome_ok,
@@ -1338,7 +1339,8 @@ def print_command(
                 if resume_turn is not None:
                     local_stall = receipts.opened.get("headless_local_stall")
                     tool_limits = {key: receipts.opened[key]
-                                   for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens", "reasoning_tokens")
+                                   for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens",
+                                               "response_token_reserve", "reasoning_tokens")
                                    if key in receipts.opened}
                     prompt_profile = receipts.opened.get("headless_prompt_version")
                     headless_compaction = receipts.opened.get("headless_compaction")
@@ -1681,9 +1683,11 @@ def print_command(
                     "coordination_settings": wairu_config.get("coordination", {})} if council_preset is not None else {}),
                 **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
                 **({"draft_context": draft_context} if draft_context is not None else {}),
+                **({"output_reserve_config": protocol_section} if output_limit is not None and run_engine == "lite" else {}),
                 **({"opening_preview": {
                     "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
                     "required_check": require_check, "budget_id": budget, "pool_name": pool,
+                    "max_output_tokens": output_limit,
                     "pool_input_limit": configured_pool_input_limit(protocol_section or {}) if pool else 0,
                     "pin_task": pin_task,
                     "offload_shell_feedback": offload_shell_feedback,
@@ -1952,6 +1956,7 @@ async def _run_headless(
     swarm_retry: tuple[str, dict] | None = None,
     worker_capture=None,
     opening_preview: dict | None = None,
+    output_reserve_config: dict | None = None,
     draft_context=None,
     key_from_dotenv: tuple[Path, str] | None = None,
     tool_catalog_permission: Callable[[Any], bool] | None = None,
@@ -2096,6 +2101,14 @@ async def _run_headless(
         opening_to_record = deferred_opening[0] if deferred_opening is not None else None
         draft = direct_opening or deferred_opening
         preview_or_opening = draft[0] if draft else opening_preview
+        if engine == "lite" and preview_or_opening:
+            reserve = recorded_response_token_reserve(llmcore, preview_or_opening.get("max_output_tokens"),
+                                                      output_reserve_config)
+            if reserve is not None:
+                preview_or_opening["response_token_reserve"] = reserve
+                if draft:
+                    draft[1]["response_token_reserve"] = reserve
+                    draft[0]["binding"] = contract_digest(draft[1])
         scope = (preview_or_opening or {}).get("swarm_scope")
         if repair_destination := repair_opening.get("headless_repair_destination"):
             from wairu.sessions.headless_repair import require_repair_destination
