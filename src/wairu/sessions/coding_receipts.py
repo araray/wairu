@@ -1515,6 +1515,11 @@ class CodingReceipts(JournalWriter):
                                      and (not self.parent or self.parent == grant.session_id))
                 if self.stream_category != "coding" or not valid_council:
                     raise ValueError("Invalid recorded private Council scope")
+            if "private_council_deadline" in body:
+                deadline = body["private_council_deadline"]
+                if (version not in _HEADLESS_CODING_VERSIONS or "private_council_scope" not in body
+                        or type(deadline) not in (float, int) or not math.isfinite(deadline) or deadline <= 0):
+                    raise ValueError("Invalid recorded headless Lite Council deadline")
             if "frozen_council_preset" in body and (
                 body["frozen_council_preset"] is not True or version not in _INTERACTIVE_VERSIONS
                 or body.get("binding_policy") not in RECORDED_PROJECT_BINDINGS

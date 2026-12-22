@@ -951,7 +951,9 @@ def print_command(
     if capture_workers and (trace_file is None or (not swarm and resume_turn is None)):
         print("Error: headless worker tracing requires --trace-file and a recorded swarm.", file=sys.stderr)
         return EXIT_FATAL
-    if trace_council and (trace_file is None or (council_preset is None and darwin_recording is None)):
+    if trace_council and (trace_file is None or (council_preset is None and resume_turn is None)
+                          or (darwin_recording is not None
+                              and not darwin_recording.opening.get("private_council_scope"))):
         print("Error: --trace-council requires --trace-file and a recorded private Council grant.", file=sys.stderr)
         return EXIT_FATAL
     try:
@@ -1172,6 +1174,8 @@ def print_command(
                 spec_workflow_scope = receipts.opened.get("spec_workflow_scope")
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                if trace_council and not receipts.opened.get("private_council_scope"):
+                    raise ValueError("--trace-council requires a recorded private Council grant")
                 pinned_tool_scope = receipts.opened.get("headless_tool_scope")
                 if headless_tool_scope is not None and headless_tool_scope != pinned_tool_scope:
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded --tool-scope")
@@ -1678,8 +1682,9 @@ def print_command(
                 **({"swarm_roles": swarm_roles} if swarm_roles else {}),
                 **({"retry_timeout": (retry_provider_at, retry_read_timeout)} if retry_read_timeout is not None else {}),
                 **({"deferred_opening": deferred_opening} if deferred_opening is not None else {}),
+                **({"council_settings": wairu_config.get("council", {})}
+                   if council_preset is not None or (receipts and receipts.opened.get("private_council_deadline")) else {}),
                 **({"council_preset": council_preset, "council_budget": council_budget or budget,
-                    "council_settings": wairu_config.get("council", {}),
                     "coordination_settings": wairu_config.get("coordination", {})} if council_preset is not None else {}),
                 **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
                 **({"draft_context": draft_context} if draft_context is not None else {}),
@@ -2219,7 +2224,18 @@ async def _run_headless(
                 darwin=darwin_recording,
             )
             if opening_to_record is not None:
-                opening_to_record["private_council_scope"] = council_source.recorded_scope()
+                if (council_scope := council_source.recorded_scope()) is None:
+                    raise ValueError("The private Council grant expired before opening the turn")
+                opening_to_record.update(
+                    private_council_scope=council_scope,
+                    private_council_deadline=time.time() + (council_source.admission.expires_at - time.monotonic()),
+                )
+        elif receipts and receipts.opened.get("private_council_deadline"):
+            from wairu.cli.commands.print_council import restore_print_lite_council
+
+            council_source = restore_print_lite_council(
+                llmcore, runtime, receipts, council_settings or {}, capture=council_capture,
+            )
         pending_opening = opening_to_record or (receipts.opened if receipts and not receipts.steps else {})
         saved_reads = (pending_opening or {}).get("headless_repair_saved_reads")
         open_options = {}

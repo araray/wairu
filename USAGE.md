@@ -7789,7 +7789,10 @@ approval rules apply. Use `--budget` to share the parent's budget on a supported
 parent route, or set `--council-budget` to meter the Council separately. The
 opening context preview shows the eligible tool without sending a model request.
 If the child has sealed its memo, `--resume-turn TURN_ID` with the original
-approval settings feeds that memo into the waiting headless turn.
+approval settings feeds that memo into the waiting headless turn. New recorded
+Lite turns can use the consultations left in the original grant before its
+recorded expiry. The preset, budget, and `council_tool_calls` limit stay bound
+to the turn. A consultation that started already uses one slot.
 
 Use `--engine darwin` with the same preset and a dedicated
 `--council-budget` to consult from a recorded Darwin turn. Add `--swarm`
@@ -7808,7 +7811,7 @@ context comparison and HTTP metadata. HTTP body retention applies only to
 the parent when set on this launch. Inspect the indexed child capture with
 `wairu council timeline COUNCIL_ID --recorded-captures`. Use
 `--swarm --trace-workers` on the same launch to capture any Swarm work
-separately. Set the parent Council trace flags on a Darwin resume to
+separately. Set the parent Council trace flags on a Lite or Darwin resume to
 capture a Council subsequently launched by that resumed turn.
 
 For consultations with committed source passages, use the following profile

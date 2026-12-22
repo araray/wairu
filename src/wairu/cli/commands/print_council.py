@@ -93,15 +93,31 @@ def _recorded_print_consult(llmcore, runtime, workspace, journal, session_id, tu
     return consult
 
 
-def restore_print_darwin_council(llmcore, runtime, recording, settings, *, capture=None):
-    writer = recording.writer
-    scope = recording.opening["private_council_scope"]
+def _restore_print_council(llmcore, runtime, writer, opening, started, settings, capture):
+    scope = opening["private_council_scope"]
     launch = scope["launch"]
     preset, seat_seconds, generation = restore_private_launch(launch)
     consult = _recorded_print_consult(
-        llmcore, runtime, writer.workspace, writer.journal, recording.session_id, writer.id,
+        llmcore, runtime, writer.workspace, writer.journal, scope["session_id"], writer.id,
         preset, seat_seconds, generation, launch.get("source_packet"), settings, capture,
     )
+    expires_at = time.monotonic() + (opening["private_council_deadline"] - time.time())
+    return LocalCouncilConsult.resume_recorded(scope, expires_at, started, consult)
+
+
+def restore_print_lite_council(llmcore, runtime, receipts, settings, *, capture=None):
+    """Count all started calls from the validated parent, including unsettled ones."""
+    started = [
+        call["arguments"]
+        for step, recorded in receipts.steps.items()
+        for call in recorded["calls"]
+        if "private_council" in receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof", {})
+    ]
+    return _restore_print_council(llmcore, runtime, receipts, receipts.opened, started, settings, capture)
+
+
+def restore_print_darwin_council(llmcore, runtime, recording, settings, *, capture=None):
+    writer = recording.writer
     with writer.journal.transaction() as db:
         rows = db.execute("""SELECT DISTINCT json_extract(body, '$.darwin_effect') AS effect
             FROM events WHERE stream=? AND kind='darwin.checkpoint'
@@ -114,8 +130,7 @@ def restore_print_darwin_council(llmcore, runtime, recording, settings, *, captu
         if effect["private_council"] != darwin_council_effect(recording, effect["id"], arguments):
             raise ValueError("A saved headless Darwin Council call differs from its grant.")
         started.append(arguments)
-    expires_at = time.monotonic() + (recording.opening["private_council_deadline"] - time.time())
-    return LocalCouncilConsult.resume_recorded(scope, expires_at, started, consult)
+    return _restore_print_council(llmcore, runtime, writer, recording.opening, started, settings, capture)
 
 
 async def resume_unopened_print_council(writer, pending, config, grimoire, trace_file, **trace_options):

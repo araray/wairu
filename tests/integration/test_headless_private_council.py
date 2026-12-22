@@ -69,6 +69,156 @@ main()
 """
 
 
+@pytest.mark.parametrize("continuation", ["remaining", "expired"])
+def test_headless_lite_keeps_the_original_council_allowance_after_restart(tmp_path, continuation):
+    from tests.integration.test_repl_route_picker import Script
+
+    project = tmp_path / "checkout"
+    project.mkdir()
+    cli = Path(sys.executable).with_name("wairu")
+    models = ("reviewer-storage", "reviewer-verification")
+    questions = ("Which layout should hold the journal?", "Which check proves the recovery?")
+    options = ["A", "B"]
+    appeals = []
+    ballots = []
+    first_result = {}
+    provider = Script()
+
+    def response(body):
+        messages = body["messages"]
+        wire = json.dumps(messages)
+        if body["model"] in models:
+            assert not body.get("tools")
+            [question] = [item for item in questions if item in wire]
+            ballots.append((question, body["model"]))
+            return json.dumps({"choice": "A", "rationale": "The recorded result is reproducible.",
+                               "strongest_objection": "Needs a fixture.", "verification": "Replay the receipt."})
+        if feedback := fixture.native_feedback(messages, "original-council"):
+            report = json.loads(feedback[-1][1])
+            assert report["votes"] == {"A": 2, "B": 0}
+            if first_result:
+                assert report == first_result
+            else:
+                first_result.update(report)
+        if not appeals:
+            appeals.append("original")
+            return "original-council", "agent_council", {"question": questions[0], "options": options}
+        assert first_result
+        if continuation == "expired":
+            if not fixture.native_feedback(messages, "expired-council"):
+                return "expired-council", "agent_council", {"question": questions[1], "options": options}
+            assert "No live Council" in fixture.native_feedback(messages, "expired-council")[-1][1]
+            return "Reused the first memo after the consultation expired."
+        if not fixture.native_feedback(messages, "repeated-question"):
+            return "repeated-question", "agent_council", {"question": questions[0], "options": options}
+        assert "already used" in fixture.native_feedback(messages, "repeated-question")[-1][1]
+        if not (followup := fixture.native_feedback(messages, "new-council")):
+            return "new-council", "agent_council", {"question": questions[1], "options": options}
+        second = json.loads(followup[-1][1])
+        assert second["votes"] == {"A": 2, "B": 0} and second["council_id"] != first_result["council_id"]
+        if not fixture.native_feedback(messages, "extra-council"):
+            return "extra-council", "agent_council", {"question": "Should we ask again?", "options": options}
+        assert "No live Council" in fixture.native_feedback(messages, "extra-council")[-1][1]
+        return "Reused the original memo and obtained one new consultation."
+
+    provider.answer = response
+    stop_after_result = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add_call
+
+async def cut(self, kind, step, identifier, **body):
+    await add(self, kind, step, identifier, **body)
+    if kind == 'tool.result' and body['result']['tool_name'] == 'agent_council':
+        assert body['result']['success']
+        os._exit(75)
+
+CodingReceipts.add_call = cut
+main()
+"""
+    with fixture.serve(provider) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            "[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"',
+        ).replace('thinking="disabled"\n', ""))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(project))
+        budget = ledger.create(1_000_000_000, 512)
+        cards = tmp_path / "cards" / "deepseek"
+        cards.mkdir(parents=True)
+        for model in models:
+            (cards / f"{model}.json").write_text(json.dumps({
+                "provider": "deepseek", "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
+        with profile.open("a") as settings:
+            settings.write(f"""
+[model_cards]
+user_cards_path={json.dumps(str(cards.parent))}
+[wairu.coordination]
+council_tool_calls=2
+council_tool_ttl_seconds=120
+[wairu.council]
+max_output_tokens=256
+[wairu.council.presets.release]
+revision=1
+order="fixed"
+seats=["storage=deepseek:{models[0]}","verification=deepseek:{models[1]}"]
+""")
+        common = [*flags[:2], "--engine", "lite", "--output-format", "json"]
+
+        def run(*args, launcher=cli, expected=0):
+            code, timeout, output, error = fixture.invoke(launcher, list(args), env, project, 85)
+            assert (code, timeout) == (expected, False) and not provider.failures, (output, error, provider.failures)
+            return json.loads(output) if not expected else output
+
+        run("-B", "-c", stop_after_result, *common, "-p", "Consult the Council about storage and verification.",
+            "--council-preset", "release", "--council-budget", budget, "--allowed-tools", "agent_council",
+            "--max-tool-rounds", "6", launcher=sys.executable, expected=75)
+        [parent] = journal.streams(str(project), "coding")
+        before = journal.events(str(project), "coding", parent["id"])
+        assert before[-1]["kind"] == "tool.result" and len(ballots) == 2
+        requests_before = ledger.status(budget, attempts=True)["attempts"]
+        assert len(requests_before) == 2
+        profile.write_text(profile.read_text().replace("revision=1", "revision=2").replace(
+            "council_tool_calls=2", "council_tool_calls=1",
+        ).replace(models[1], "unadmitted-route"))
+        args = [*common, "--resume-turn", parent["id"]]
+        if continuation == "expired":
+            after_deadline = """
+import time
+from types import SimpleNamespace
+from wairu.cli.commands import print_council
+from wairu.cli.main import main
+
+print_council.time = SimpleNamespace(time=lambda: time.time() + 300, monotonic=time.monotonic)
+main()
+"""
+            result = run("-B", "-c", after_deadline, *args, launcher=sys.executable)
+            assert result["response"] == "Reused the first memo after the consultation expired."
+        else:
+            trace = tmp_path / "successor.jsonl"
+            result = run(*args, "--trace-file", str(trace), "--trace-council")
+            assert result["response"] == "Reused the original memo and obtained one new consultation."
+            [capture] = list((tmp_path / "successor.jsonl.councils").glob("*.jsonl"))
+            assert json.loads(capture.read_text().splitlines()[0])["council"] != first_result["council_id"]
+
+        events = journal.events(str(project), "coding", parent["id"])
+        assert events[:len(before)] == before
+        attempts = ledger.status(budget, attempts=True)["attempts"]
+        expected_questions = questions if continuation == "remaining" else questions[:1]
+        assert sorted(ballots) == sorted((question, model) for question in expected_questions for model in models)
+        assert len(attempts) == len(ballots) and all(attempt in attempts for attempt in requests_before)
+        assert all(attempt["state"] == "settled" for attempt in attempts)
+        council_effects = [event for event in events if "private_council" in event["body"].get("proof", {})]
+        assert len(council_effects) == len(expected_questions)
+        assert run(*args) == result and journal.events(str(project), "coding", parent["id"]) == events
+
+
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
                                                ("effect.started", "retired-role"),
                                                (None, "sourced"), (None, "ranked"), (None, "owner-memory"),

@@ -8969,8 +8969,8 @@ class ToolDispatcher:
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
-        recovered_council = (type(source) is LocalCouncilConsult and source.recovery_only
-                             and isinstance(receipts, CodingReceipts))
+        recovered_council = (type(source) is LocalCouncilConsult and isinstance(receipts, CodingReceipts)
+                             and (source.recovery_only or not receipts.interactive))
         if recorder:
             binding = {}
             if receipts.step_scoped and step in receipts.step_sequences:
