@@ -990,6 +990,8 @@ class TurnRecovery:
                 lines.append('Use --unknown "REASON" in place of the result file if the exit is uncertain.')
             elif terminal_verifier_pending(turn):
                 lines.append("The final answer is saved. Use /resume-turn to run its required shell check.")
+            elif turn.synthesis_reply_checkpoint() is not None:
+                lines.append("The synthesis reply is saved. Use /resume-turn to continue at its local completion checks.")
             elif budget:
                 attempt = guard
                 if attempt is not None and attempt["reply_saved"]:

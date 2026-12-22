@@ -171,6 +171,11 @@ def run_recorded_darwin(
                 effort = opening.get("effort")
                 saved_mode, saved_tools = opening["policy"]
                 approval = build_approval_callback(saved_mode, saved_tools)
+                if retry_provider_at is None and (extra := recording.synthesis_reply_checkpoint()) is not None:
+                    asyncio.run(recording.checkpoint(session_id=recording.session_id, extra=extra))
+                    if (ready := recording.recover_completion()) is not None:
+                        exit_code = publish(ready)
+                        return exit_code
                 if retry_provider_at is None and local_verifier_pending(recording, allow_paused=True):
                     start_trace()
                     if recorder is not None:

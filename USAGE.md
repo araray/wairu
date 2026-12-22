@@ -6776,9 +6776,12 @@ For final synthesis, use `retry_finalize_history_iterations = 2` in
 text in that replacement. The synthesis settings are independent of
 the decision settings. After a recorded synthesis rejection, resume
 continues the final answer from the settled work. If the replacement
-answer already returned and was saved, recovery reuses it and
-completes any required verification. Both terminals label the
-synthesis attempt in `/context --recovery`.
+answer already returned and was saved, `/resume-turn` in either terminal
+or `wairu --resume-turn TURN_ID` can finish from that reply even when the
+model credential is unavailable. The original local shell check and
+response schema still apply. A schema correction that needs another model
+request uses the recorded route. Both terminals label the synthesis
+attempt in `/context --recovery`.
 
 ### Compare prepared context
 

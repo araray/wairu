@@ -1,4 +1,4 @@
-"""Qualify a shorter Darwin decision on the installed native transport."""
+"""Qualify shorter Darwin decisions and synthesis on the installed native transport."""
 
 import json
 import sys
@@ -297,13 +297,16 @@ retry_excerpt_chars = 1024
 
 @pytest.mark.parametrize("boundary", [
     "budget-edge", "progress-stall", "classic-to-next", "saved-reply", "progress-stall-saved-reply",
+    "classic-to-next-saved-reply", "progress-stall-failed-check-saved-reply", "schema-saved-reply",
 ])
 def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_path, monkeypatch, boundary):
     from llmcore.context.native_input import measure_native_input
 
-    terminal = boundary == "classic-to-next"
+    terminal = boundary.startswith("classic-to-next")
     stall = boundary.startswith("progress-stall")
     saved_reply = boundary.endswith("saved-reply")
+    schema = boundary == "schema-saved-reply"
+    failed_check = "failed-check" in boundary
     if terminal:
         pytest.importorskip("avui")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -323,9 +326,11 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
         "from pathlib import Path\n"
         f"assert Path('second.txt').read_text() == {expected_edit!r}\n"
         f"with Path({str(checks)!r}).open('a') as stream: stream.write('verified\\n')\n"
+        + ("raise SystemExit(7)\n" if failed_check else "")
     )
     prompt = "Use the tool evidence and summarize the verifier verdict."
     final = "The recorded evidence is ready."
+    answer_text = json.dumps({"answer": final}) if schema else final
     reason = "progress_stall_finalized" if stall else "forced_finalize"
     effects = []
     failed_wires = []
@@ -351,7 +356,7 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
             assert body["messages"][:-1] == original["messages"][:-1], "The synthesis system messages changed."
             assert middle not in text and '"older_iterations_omitted":' in text, "Synthesis history stayed full."
             assert all(new < old for new, old in zip(measure_native_input(body), measure_native_input(original), strict=True))
-            return "Final Answer: " + final
+            return answer_text if schema else "Final Answer: " + answer_text
         assert not failed_wires, "Darwin entered an ordinary tool decision during synthesis recovery."
         if stall and not effects:
             effects.append("patch")
@@ -385,6 +390,10 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
         args = ["--engine", "darwin", "--record-turn", "--allowed-tools", allowed, "--output-format", "jsonl", "-p", prompt]
         if stall:
             args += ["--require-check", f"{sys.executable} -B ../verify.py"]
+        if schema:
+            schema_file = tmp_path / "answer.schema.json"
+            schema_file.write_text('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}')
+            args += ["--response-schema", str(schema_file)]
         command = ["--config", str(profile), "run", "--engine", "darwin", "--session", "owner"]
         if terminal:
             with Peer([*launcher, *command, "--no-tui"], env, workspace, 55,
@@ -402,12 +411,36 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
         expected_count = 2 + len(effects) + int(saved_reply)
         assert len(provider.requests) == expected_count and not provider.failures
         assert not checks.exists()
-        profile.write_text(config.replace("retry_finalize_excerpt_chars = 1024", "retry_finalize_excerpt_chars = 8"))
+        changed = config.replace("retry_finalize_excerpt_chars = 1024", "retry_finalize_excerpt_chars = 8")
+        if saved_reply:
+            changed = changed.replace('default_provider="deepseek"', 'default_provider="unavailable-fixture"')
+            changed = changed.replace(f'api_key="{replacement.KEY}"\n', "")
+        if schema:
+            schema_file.unlink()
+        profile.write_text(changed)
+
+        if saved_reply and not terminal:
+            offered = invoke(workspace, env, profile, "turn", "recovery", turn, "--json", cli=[str(entry)])
+            assert offered.returncode == 0 and final not in offered.stdout
+            offer = json.loads(offered.stdout)
+            assert offer["recovery"]["kind"] == "recover_synthesis"
+            if schema:
+                paused = invoke(workspace, env, profile, "turn", "pause", turn, "--at", str(offer["through_seq"]),
+                                cli=[str(entry)])
+                assert paused.returncode == 0 and json.loads(paused.stdout)["state"] == "paused"
+            if stall and not failed_check:
+                changed_scope = invoke(workspace, env, profile, "--resume-turn", turn, "--allowed-tools", "read_file_lines",
+                                       cli=[str(entry)])
+                assert changed_scope.returncode != 0 and "recorded Darwin tool approval policy" in changed_scope.stderr
+                assert not checks.exists()
 
         if terminal:
             with Peer([str(entry.with_name("wairu-next")), *command], env, workspace, 55,
                       tmp_path / "next.log", dimensions=(24, 80)) as peer:
                 peer.terminal(b"Enter sends")
+                if saved_reply:
+                    peer.send(b"/recovery\r")
+                    peer.terminal(b"The synthesis reply is saved")
                 peer.send(b"/context --recovery\r")
                 peer.terminal(b"Shorter synthesis")
                 peer.send(b"/resume-turn\x1bv")
@@ -426,12 +459,21 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
                 assert peer.process.wait(timeout=10) == 0
         else:
             done = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", cli=[str(entry)])
-            assert done.returncode == 0 and final in done.stdout, (done.stdout, done.stderr, provider.failures)
+            from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+            assert done.returncode == (EXIT_REQUIRED_CHECK_FAILED if failed_check else 0), (
+                done.stdout, done.stderr, provider.failures,
+            )
+            assert final in done.stdout
             result = json.loads(done.stdout)
             assert result["termination_reason"] == reason
             assert result["iterations"] == len(effects)
+            if schema:
+                assert result["structured_response"] == {"answer": final}
+                assert result["response_validation"]["repair_attempts"] == 0
             if stall:
-                assert checks.read_text() == "verified\n" and result["required_check"]["status"] == "passed"
+                assert checks.read_text() == "verified\n"
+                assert result["required_check"]["status"] == ("failed" if failed_check else "passed")
                 assert len(result["native_effects"]) == 1 and result["native_effects"][0]["tool"] == "patch_file"
         saved = json.loads(invoke(workspace, env, profile, "turn", "show", turn, cli=[str(entry)]).stdout)
         assert saved["state"] == "completed"

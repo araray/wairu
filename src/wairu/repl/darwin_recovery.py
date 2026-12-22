@@ -760,10 +760,16 @@ async def _resume_darwin_turn(session, latest, retry_provider_at):
         return await _finish_recovered_darwin(session, latest, payload)
     authority_matches = latest.opening["authority"] == _authority(session)
     if retry_provider_at is None and authority_matches:
-        terminal_check = terminal_verifier_pending(latest)
+        if (extra := latest.synthesis_reply_checkpoint()) is not None:
+            await latest.checkpoint(session_id=latest.session_id, extra=extra)
+            if (payload := latest.recover_completion()) is not None:
+                return await _finish_recovered_darwin(session, latest, payload)
+        terminal_check = terminal_verifier_pending(latest, allow_paused=True)
         if terminal_check or latest.response_contract is not None and latest.final_response_snapshot() is not None:
             moderation = session._darwin_recovery_moderation()
             if terminal_check:
+                if latest.paused:
+                    await move_darwin_pause(latest, resume=True)
                 if (interrupted := await _resume_interactive_terminal_check(session, latest, moderation)) is not None:
                     return interrupted
             payload = latest.recover_completion() or await recover_unpublished_darwin_response(latest, moderation=moderation)

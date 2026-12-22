@@ -75,6 +75,9 @@ def _next_boundary(recording, snapshot):
         command = ["wairu", "turn", "resolve-shell", ident, effect, "--at", cursor, "--result", "RESULT.json"]
         return "resolve_shell", "The reviewed shell command has no confirmed exit.", command
 
+    if recording.synthesis_reply_checkpoint() is not None:
+        return "recover_synthesis", "The synthesis reply is saved. Resume at its local completion checks.", resume
+
     if (deadline := recording.opening.get("deadline")) is not None and deadline <= time.time():
         return "inspect", "The recorded cycle deadline has elapsed. Review the saved work.", inspect
 

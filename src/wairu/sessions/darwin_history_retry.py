@@ -14,6 +14,7 @@ from wairu.sessions.darwin_retry import provider_request_digest
 HISTORY_RETRY = "darwin_history_retry"
 HISTORY_RETRY_OF = "darwin_history_retry_of"
 SYNTHESIS_REPLY = "darwin_synthesis_retry_reply"
+SYNTHESIS_ADOPTED = "darwin_synthesis_retry_adopted"
 SYNTHESIS_REASONS = frozenset({"forced_finalize", "synthesis_fallback", "progress_stall_finalized"})
 _PHASES = {"thinking_prompt": "think", "native_thinking_prompt": "think", "finalize_prompt": "finalize"}
 

@@ -38,6 +38,7 @@ from wairu.sessions.darwin_history import (
 from wairu.sessions.darwin_history_retry import (
     HISTORY_RETRY,
     HISTORY_RETRY_OF,
+    SYNTHESIS_ADOPTED,
     SYNTHESIS_REASONS,
     SYNTHESIS_REPLY,
     rejection_receipt,
@@ -1037,6 +1038,10 @@ class DarwinRecording:
                     self._apply_history_retry(body, saved, sequence)
                 if SYNTHESIS_REPLY in body:
                     self._check_synthesis_reply(body[SYNTHESIS_REPLY], saved)
+                if SYNTHESIS_ADOPTED in body:
+                    expected = self.synthesis_reply_checkpoint()
+                    if expected is None or contract_digest(body) != contract_digest(expected):
+                        raise ValueError("The Darwin synthesis checkpoint differs from its saved reply.")
                 if NATIVE_STREAM_TIMING in body:
                     self._save_native_stream_timing(body, saved, sequence)
                 if POOL_INPUT_EXHAUSTED in body:
@@ -2444,6 +2449,27 @@ class DarwinRecording:
             origin = self.history_retry_origins[reply["attempt"]]
             return self.history_retries[origin]["reason"], reply
         return None, None
+
+    def synthesis_reply_checkpoint(self) -> dict | None:
+        """Adopt the settled provider reply at the normal local publication boundary."""
+        from wairu.sessions.darwin_effects import OBSERVATION_KEYS
+
+        reason, reply = self.resume_synthesis()
+        saved = self.extra
+        if (reply is None or not self.pending or self.pending_question or self.opening.get("verify_after_edits")
+                or (saved.get("darwin_effect") or {}).get("state") in {"started", "unknown"}
+                or any(saved.get(key) for key in (
+                    "pending_approval", "pending_native_decision", "pending_verifier", "pending_tool_hook",
+                    VERIFIER_PRE_HOOK, READ_POST_HOOK, *OBSERVATION_KEYS,
+                ))):
+            return None
+        return {
+            SYNTHESIS_ADOPTED: reply["attempt"],
+            "state": {**saved["state"], "final_answer": reply["answer"], "termination_reason": reason,
+                      "is_finished": True},
+            "final_ready": True,
+            **({"answer_truncated": reply["truncated"]} if self.response_contract or self.findings else {}),
+        }
 
     @property
     def history_retry_iterations(self) -> int:
