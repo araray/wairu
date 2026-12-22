@@ -312,6 +312,9 @@ def _worker_action(roster, member, *, findings_required=False):
     elif member.get("dispatch_state") == SAVED_DARWIN_PHASE:
         action = "resume"
         reason = "The Darwin phase is settled with no pending tool calls. Resume from the saved reply."
+    elif member.get("result_settlement_pending") and member.get("dispatch_state") in {SAVED_DARWIN_TURN, SAVED_WORKER_TURN}:
+        action = "resume"
+        reason = "The worker finished and its delivery is pending. Resume from its saved result."
     elif member.get("dispatch_state") == SAVED_DARWIN_TURN:
         action = "resume"
         reason = "The Darwin turn is settled. Resume the worker from its saved result."

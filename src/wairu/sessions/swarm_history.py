@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import inspect
+import sqlite3
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from wairu.sessions.darwin_dialogue import dialogue_metadata, validate_dialogue
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.resilience import ErrorClass, classify
+
+
+class WorkerTranscriptUnavailable(ValueError):
+    """The session store failed before it could confirm a worker transcript."""
+
+
+def _transcript_storage_error(exc, message):
+    cause = exc.__cause__ or exc.__context__
+    if classify(exc) is ErrorClass.TRANSIENT or isinstance(cause, (OSError, sqlite3.OperationalError)):
+        return WorkerTranscriptUnavailable(message)
+    return ValueError(message)
 
 
 def conversation(session: Any) -> list[Any]:
@@ -150,7 +163,7 @@ async def _review_session(client: Any, session_id: str):
     try:
         return await fetch(session_id)
     except LLMCoreError as exc:
-        raise ValueError("Saved worker conversation is unavailable") from exc
+        raise _transcript_storage_error(exc, "Saved worker conversation is unavailable") from exc
 
 
 def _message_input(message, expected):
@@ -178,7 +191,7 @@ async def publish_worker_transcript(client, ident, source, metadata, rows):
                 pass
             session = await client.get_session(ident)
     except LLMCoreError as exc:
-        raise ValueError("The recorded worker transcript is unavailable") from exc
+        raise _transcript_storage_error(exc, "The recorded worker transcript is unavailable") from exc
     if (session.metadata != metadata or session.context_items or len(session.messages) != len(rows)
             or any(_message_input(saved, expected) != expected
                    for saved, expected in zip(session.messages, rows, strict=True))):

@@ -2708,7 +2708,7 @@ main()
     "restart", "steered", "exhausted", "disabled", "failed-check", "tool-offer", "follow-cutoff",
     "guarded-restart", "guarded-tool-restart", "guarded-tool-drift", "guarded-tool-exhausted",
     "host-restart", "host-close", "host-no-retry-restart", "guarded-tool-host-restart", "guarded-tool-host-drift", "host-steered",
-    "host-failed-check", "host-missing-file",
+    "host-failed-check", "host-missing-file", "host-publish-before", "guarded-tool-host-publish-after",
 ])
 def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
@@ -2716,7 +2716,10 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
     guarded = case.startswith("guarded-")
     clipped_tool = case.startswith("guarded-tool-")
     host_policy = "host-" in case
-    host_completed = case in {"host-restart", "host-close", "host-no-retry-restart", "guarded-tool-host-restart"}
+    archive_failure = case.rsplit("-", 1)[-1] if "-publish-" in case else None
+    host_completed = bool(archive_failure) or case in {
+        "host-restart", "host-close", "host-no-retry-restart", "guarded-tool-host-restart",
+    }
     steered = case in {"steered", "host-steered"}
     drifted = case.endswith("drift")
     missing_file = case == "host-missing-file"
@@ -2732,7 +2735,29 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
     host = tmp_path / "host"
-    host.write_text(f"#!{sys.executable}\n" + HOST)
+    archive_fault = """
+from llmcore import LLMCore
+from llmcore.exceptions import StorageUnavailableError
+
+original_import = LLMCore.import_session
+
+async def import_session(self, *args, **kwargs):
+    metadata = kwargs.get("destination_metadata") or {}
+    if metadata.get("schema") != "wairu.swarm.verified-lite-cutoff-transcript.v1":
+        return await original_import(self, *args, **kwargs)
+    stage = os.environ.get("FIXTURE_TRANSCRIPT_UNAVAILABLE")
+    if stage == "reopen":
+        raise AssertionError("Recovery tried to import an already committed transcript")
+    if stage == "before":
+        raise StorageUnavailableError("fixture")
+    ident = await original_import(self, *args, **kwargs)
+    if stage == "after":
+        raise StorageUnavailableError("fixture")
+    return ident
+
+LLMCore.import_session = import_session
+"""
+    host.write_text(f"#!{sys.executable}\n" + (HOST.replace("\nmain()", archive_fault + "\nmain()") if archive_failure else HOST))
     host.chmod(0o700)
 
     truncated = "An incomplete reply. GOAL_COMPLETE"
@@ -2816,8 +2841,10 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         checks.write_text('version=1\n[[checks]]\nname="sdk-values"\ntimeout_seconds=25\n'
                           f'argv={json.dumps([sys.executable, "-B", "-c", code])}\n')
 
-        def command(*args, expected=0):
-            code, expired, out, err = fixture.invoke(host, ["--config", str(config), *args], env, origin, command_timeout)
+        def command(*args, expected=0, extra_env=None):
+            code, expired, out, err = fixture.invoke(
+                host, ["--config", str(config), *args], {**env, **(extra_env or {})}, origin, command_timeout,
+            )
             assert not expired and code == expected, (out + err).decode(errors="replace")
             return json.loads(out)
 
@@ -2862,6 +2889,51 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
                 (checkout / "assigned.txt").write_text("owner edit\n")
             report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1",
                              expected=1 if drifted else 0)
+        elif archive_failure:
+            unavailable = command(*launch, extra_env={"FIXTURE_TRANSCRIPT_UNAVAILABLE": archive_failure})
+            [waiting] = unavailable["members"]
+            assert unavailable["state"] == "partial" and waiting["state"] == "started"
+            assert waiting["result_settlement_pending"] is True and "result" not in waiting
+            assert len(script.requests) == 2 and check_log.read_text().splitlines() == ["checked"]
+            batch = unavailable["batch_id"]
+            [recovery] = command("swarm", "recovery", batch)["workers"]
+            assert recovery["action"] == "resume" and not recovery["retry_unknown"] and "saved result" in recovery["reason"]
+            if archive_failure == "before":
+                from importlib.util import find_spec
+
+                from tests.unit.test_avui_app import run_terminal_case
+
+                profile = config.read_bytes()
+                lookup = f"/swarm recovery {batch}"
+                reason = "The worker finished and its delivery is pending."
+                classic = subprocess.run(
+                    [str(Path(sys.executable).with_name("wairu")), "--config", str(config)],
+                    cwd=origin, env={**env, "COLUMNS": "80"}, input=f"{lookup}\n/quit\n",
+                    text=True, capture_output=True, timeout=25,
+                )
+                assert classic.returncode == 0 and reason in " ".join(classic.stdout.split()), classic.stderr
+                if find_spec("avui") is not None:
+                    terminal_env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+                    terminal_env.pop("NO_COLOR", None)
+                    draft = b"Review the sealed check"
+                    run_terminal_case(
+                        [str(Path(sys.executable).with_name("wairu-next")), "--config", str(config)],
+                        terminal_env,
+                        [("Enter sends", f"{lookup}\r".encode()),
+                         (reason, draft + b"\x1bv"),
+                         (("FAROL", draft.decode()), b"\x7f" * len(draft) + b"/quit\r")],
+                        cwd=origin, dimensions=(24, 80), visible=True, line_input=False,
+                    )
+                assert config.read_bytes() == profile and len(script.requests) == 2
+            if guarded:
+                saved_charges = command("budget", "show", budget, "--attempts")["attempts"]
+            report = command(
+                "swarm", "resume", batch, "--generation", "1", "--member", "1",
+                extra_env={"FIXTURE_TRANSCRIPT_UNAVAILABLE": "reopen"} if archive_failure == "after" else None,
+            )
+            [delivered] = report["members"]
+            assert delivered["stream_origin"] == waiting["stream_origin"]
+            assert "result_settlement_pending" not in delivered
         elif case == "follow-cutoff":
             seed = command("swarm", "run", "--task", "Inspect the assignment.", "--model", f"deepseek:{fixture.MODEL}",
                            "--worktree", f"1={assignment}")
@@ -2895,7 +2967,7 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         if guarded:
             charges = command("budget", "show", budget, "--attempts")["attempts"]
             assert len(charges) == 2 + int(retried) and all(row["state"] == "settled" for row in charges)
-            if case.endswith("restart"):
+            if case.endswith("restart") or archive_failure:
                 by_id = {row["id"]: row for row in charges}
                 assert all(by_id[row["id"]] == row for row in saved_charges)
             assert clip_id not in json.dumps(timeline)

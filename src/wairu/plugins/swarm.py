@@ -41,7 +41,7 @@ from wairu.sessions.swarm_control import (
     StopBeforeDispatch,
     member_stops, read_dispatch_control, read_dispatch_hold, request_member_stop, request_members_stop, set_dispatch_hold,
 )
-from wairu.sessions.swarm_history import ParentHistory
+from wairu.sessions.swarm_history import ParentHistory, WorkerTranscriptUnavailable
 from wairu.sessions.recorded_provider import DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE, batch_provider_checkpoints
 from wairu.sessions.swarm_index import (
     INDEX_READER,
@@ -4156,6 +4156,13 @@ class LocalSwarm:
                     )
                     result.session_id = session_id
                 except (ValueError, OSError, sqlite3.Error) as exc:
+                    if (result.ok and worker is not None and (draft_check or require_edit or darwin_archive)
+                            and isinstance(exc, (WorkerTranscriptUnavailable, OSError, sqlite3.OperationalError))):
+                        pending_results.add(ordinal)
+                        return SubagentResult(
+                            error="The worker finished, but its transcript store is unavailable. Resume from the saved result.",
+                            recovery_state="result_settlement_pending",
+                        )
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__
                     )
