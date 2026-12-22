@@ -20,7 +20,9 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from avui import Application, LifecycleError
+from avui.commands import KeyBinding, KeymapLayer
 from avui.core import Visibility
+from avui.input import make_chord
 from avui.layout import Length
 from avui.text import graphemes
 from avui.widget import WidgetConfig
@@ -122,6 +124,8 @@ class _WorkspaceSurface(Stack):
     def __init__(self, root, notices, recipe_review, shortcut):
         super().__init__(root, notices, recipe_review, id="wairu-workspace")
         self._shortcut = shortcut
+        self._recipe_review = recipe_review
+        self._recipe_bindings = []
         self._router = None
         self._handlers = ()
 
@@ -129,10 +133,27 @@ class _WorkspaceSurface(Stack):
         super().on_mount()
         if self.tree is not None and self.tree.router is not None:
             self._router = self.tree.router
+            # Modal focus suppresses application and framework shortcuts.
+            # Register on mount so the first key works even before the
+            # overlay's deferred panel handlers attach.
+            for chord, command in (
+                (make_chord("C", ("ctrl",)), "dialog.cancel"),
+                (make_chord("Tab"), "focus.next"),
+                (make_chord("Tab", ("shift",)), "focus.previous"),
+            ):
+                binding = self._router.keymap.add_binding_tracked(KeyBinding(
+                    KeymapLayer.MODAL_SCOPE, chord, scope=self._recipe_review.overlay_root_id,
+                    command=command, provenance="wairu:recipe-review",
+                ))
+                if binding is not None:
+                    self._recipe_bindings.append(binding)
             self._handlers = tuple(self._router.add_handler(self, event, self._shortcut, capture=True)
                                    for event in ("input.key.pressed", "input.paste"))
 
     def on_unmount(self):
+        for binding in self._recipe_bindings:
+            self._router.keymap.remove_binding(binding)
+        self._recipe_bindings.clear()
         for handler in self._handlers:
             self._router.remove_handler(handler)
         self._handlers = ()

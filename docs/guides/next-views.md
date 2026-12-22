@@ -115,6 +115,18 @@ If you started with `/sw`, the search opens on `sw`. Enter replaces the slash pr
 
 When the terminal reserves Alt+K, submit `/help --browse`. Plain `/help` lists commands in the transcript. `/help swarm` prints one entry. Browsing uses the registry's published text, so a context-dependent completion may still require Tab in the composer.
 
+## Review a Grimoire recipe
+
+Use `/skills` to find an installed recipe, then enter `/skills run RECIPE_ID`
+with its actual identifier. Read the plan before choosing an action. Focus starts
+in the plan. **Tab** moves to **Cancel**, then **Render**. **Shift+Tab**
+moves back. Press **Enter** on **Render** to evaluate the recipe.
+
+**Ctrl+C** closes the review without rendering and returns focus to the
+composer. While the review is open, cancellation stays inside the dialog.
+If rendering has already started, use `/cancel` to stop waiting for the
+result.
+
 ## Read a run snapshot
 
 Open **Alt+U** while the assistant is working, or submit `/usage view`. The dashboard takes a local snapshot. Read the full selected value below the rule, including any qualification cut off in the table. Use ↑↓ to move, Tab to switch between rows and details, **R** to take another reading and Esc to return. Alt+V keeps the current page, selection and draft. If the heading reports a pending approval, return to chat and inspect the request with Alt+R.
