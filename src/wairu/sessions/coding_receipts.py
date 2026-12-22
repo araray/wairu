@@ -37,6 +37,7 @@ from wairu.sessions.deferred_tools import (
 )
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
+from wairu.sessions.conversation_index import pending_interactive_in as pending_interactive_in
 from wairu.sessions.provider_failure import unconfirmed_buffered_failure
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
@@ -523,18 +524,6 @@ def valid_llmcore_bootstrap(value) -> bool:
                          and "://" not in item)
         for item in value.values()
     )
-
-
-def pending_interactive_in(db, workspace, parent):
-    row = db.execute(
-        """SELECT id FROM streams WHERE workspace=? AND parent=? AND category='coding'
-           AND EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND kind='turn.opened')
-           AND NOT EXISTS(SELECT 1 FROM events WHERE stream=streams.id
-                          AND kind IN ('turn.closed', 'turn.archived'))
-           LIMIT 1""",
-        (workspace, parent),
-    ).fetchone()
-    return row["id"] if row else None
 
 
 def pending_interactive(journal, workspace, parent, *, include_darwin=False):

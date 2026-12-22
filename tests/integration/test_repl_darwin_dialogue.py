@@ -79,6 +79,14 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
             flags += ["--no-tui", "--record-turns"]
         ready = b"wairu [auto-fixture]>" if classic else b"Enter sends"
 
+        def inspect(peer, command, marker):
+            peer.send(f"{command}\r".encode())
+            if classic:
+                peer.terminal(marker)
+            elif peer.terminal(marker, "Command kept · Enter runs it".encode()) != marker:
+                peer.send(b"\r")
+                peer.terminal(marker)
+
         def settled(peer, response, engine):
             while time.monotonic() < peer.deadline and peer.process.poll() is None:
                 rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
@@ -133,6 +141,12 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
         with Peer([*flags, "--engine", "auto"], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
                   tmp_path / "resume.log", dimensions=(24, 80)) as peer:
             peer.terminal(ready)
+            inspect(peer, "/usage last", "Darwin · recorded turn".encode())
+            peer.terminal(pending["id"].encode())
+            inspect(peer, "/status", b"awaiting a verified result")
+            peer.terminal(b"Inspected turn")
+            peer.terminal("Darwin · pending".encode())
+            assert len(provider.requests) == 2
             peer.send(b"/resume-turn\r")
             peer.terminal(b"Darwin model attempt 1 is unconfirmed")
             assert len(provider.requests) == 2
@@ -140,15 +154,11 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
             peer.terminal(review.encode())
             settled(peer, review, "darwin")
             prior_calls = len(provider.requests)
-            peer.send(b"/context\r")
-            retry = "Command kept · Enter runs it".encode()
-            if not classic and peer.terminal(b"Context recovery", retry) == retry:
-                peer.send(b"\r")
-                peer.terminal(b"Context recovery")
-            elif classic:
-                peer.terminal(b"Context recovery")
+            inspect(peer, "/context", b"Context recovery")
             peer.terminal(f"Turn {pending['id']}".encode())
             peer.terminal(b"Measured input")
+            inspect(peer, "/usage last --attempts --limit 1", b"Older attempts")
+            peer.terminal(b"/usage turn ")
             assert len(provider.requests) == prior_calls
             phase = "queue"
             peer.send(f"/queue add {queued_prompt}\r".encode())
@@ -157,14 +167,9 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
             peer.terminal(queued_answer.encode())
             settled(peer, queued_answer, "lite")
             prior_calls = len(provider.requests)
-            peer.send(b"/context\r")
-            lite_context = "Last context · Lite".encode()
-            if not classic and peer.terminal(lite_context, retry) == retry:
-                peer.send(b"\r")
-                peer.terminal(lite_context)
-            elif classic:
-                peer.terminal(lite_context)
+            inspect(peer, "/context", "Last context · Lite".encode())
             peer.terminal(b"Saved context")
+            inspect(peer, "/usage last", b"Last recorded turn")
             assert len(provider.requests) == prior_calls
 
         assert not provider.failures

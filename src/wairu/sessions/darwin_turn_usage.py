@@ -22,14 +22,14 @@ from wairu.sessions.usage import TokenDetails
 
 
 def read_darwin_turn_usage(
-    journal, workspace, turn_id, *, parent=None, attempts=False, limit=12, before=None,
+    journal, workspace, turn_id, *, parent=None, attempts=False, limit=12, before=None, include_headless=True,
 ):
     """Read a workspace turn, optionally scoped to a conversation and headless turns."""
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             timing = None if attempts else DarwinTurnTiming(include_transitions=True)
-            recording = load_darwin_turn_in(db, journal, workspace, turn_id, parent=parent, include_headless=True,
+            recording = load_darwin_turn_in(db, journal, workspace, turn_id, parent=parent, include_headless=include_headless,
                                             on_receipt=timing.observe if timing else None)
             if recording is None:
                 return None

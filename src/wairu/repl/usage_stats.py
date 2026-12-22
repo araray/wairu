@@ -39,6 +39,22 @@ class TerminalActivity:
     read_from_end: bool = False
 
 
+@dataclass(frozen=True)
+class _RecordedStatus:
+    turn_id: str
+    engine: str
+    state: str
+    route: str
+    context: str
+    wire: str | None = None
+    attempt: tuple[str, str] | None = None
+    unconfirmed: int | None = None
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        return "Inspected turn", f"{self.engine} · {self.state} · {self.turn_id}"
+
+
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Load independent saved-history and live dispatch counters."""
     from wairu.sessions.speech_usage import dictation_usage_rows
@@ -126,6 +142,10 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         if len(fields) == 2:
             return await _last_turn_usage_rows(session, turn_id=turn_id, explicit=True)
     if len(fields) >= 2 and fields[0].lower() == "last" and fields[1] == "--attempts":
+        if focus := await _recorded_usage_focus(session, activity):
+            return await _turn_attempt_usage_rows(session, focus["id"], fields[2:], pin_page=True)
+        if activity and activity.recorded_turn_id:
+            return await _turn_attempt_usage_rows(session, activity.recorded_turn_id, fields[2:], pin_page=True)
         if (not activity or activity.current_turn_meter is not False) and _latest_darwin_tally(session) is not None:
             return _darwin_attempt_usage_rows(session, fields[2:])
         if (getattr(session, "active_engine", None) == "darwin" and usage_turn_number(session) == 0
@@ -133,7 +153,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
             return await _saved_darwin_attempt_rows(session, fields[2:])
         if activity and activity.current_turn_meter is not None and not activity.recorded_turn_id:
             return [("Model requests", "No journaled request is available for the active turn")]
-        return await _turn_attempt_usage_rows(session, activity.recorded_turn_id if activity else None, fields[2:])
+        return await _turn_attempt_usage_rows(session, None, fields[2:])
     if fields and fields[0].casefold() == "darwin":
         return await _saved_darwin_attempt_rows(session, fields[1:])
     scope = args.strip().lower()
@@ -157,15 +177,17 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     current_turn_meter = activity.current_turn_meter if activity else None
     recorded_turn_id = activity.recorded_turn_id if activity else None
     rows: Rows = [("Activity", activity.label)] if activity and current_turn_meter is not None else []
+    if scope == "last":
+        focus = await _recorded_usage_focus(session, activity)
+        if focus or recorded_turn_id:
+            return rows + await _last_turn_usage_rows(
+                session, turn_id=focus["id"] if focus else recorded_turn_id, current=bool(recorded_turn_id),
+            )
     if scope == "last" and getattr(session, "active_engine", None) == "darwin" and usage_turn_number(session) == 0 \
             and (not activity or activity.current_turn_meter is None):
         # A cold, idle Darwin session has no live meter yet; summarize the
         # latest saved turn durably, mirroring /usage last --attempts above.
         return await _saved_darwin_last_rows(session)
-    if scope == "last" and getattr(session, "_record_coding_turns", False) is True:
-        if recorded_turn_id or current_turn_meter is None:
-            if saved_turn := await _last_turn_usage_rows(session, turn_id=recorded_turn_id):
-                return rows + saved_turn
     live = _live_usage_rows(session, scope, current_turn_meter) if scope in {"", "run", "last"} else []
     budget = _text(getattr(session, "_recorded_budget", None)) if scope in {"", "run"} else None
     if scope in {"", "session"}:
@@ -193,7 +215,11 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     if scope in {"", "run"}:
         rows.extend(await _background_swarm_budget_rows(session, budget))
     if scope in {"", "session"}:
-        rows.append(("Last context", await _last_context(client, saved_id, workspace, _text(parent))))
+        focus = await _recorded_status(session, workspace, parent, activity)
+        if focus is not None:
+            rows.extend((focus.identity, ("Last context", focus.context)))
+        else:
+            rows.append(("Last context", await _status_context(session, client, saved_id, workspace, parent, activity)))
         rows.append(("Provider quota", "Unavailable in local usage"))
         rows.append(("Provider balance lookup", "/usage account [INSTANCE]"))
     return rows
@@ -265,13 +291,14 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     client = getattr(session, "_llmcore", None)
     dispatcher = getattr(session, "_tool_dispatcher", None)
     pool = info.get("provider") == "pool"
+    focus = await _recorded_status(session, workspace, parent, activity)
     rows = [
         ("Wairu", __version__),
         ("Workspace", _display(str(Path.cwd()))),
         ("Session ID", _display(info.get("session_id"))),
         ("Engine", _display(info.get("engine"))),
         ("Model route", _route(info.get("provider"), info.get("model"), pool=pool)),
-        ("Recorded turns", "On" if recorded else "Off"),
+        ("Recorded turns", "On" if _recorded_terminal(session) else "Off"),
         ("Tool permission", _text(getattr(session, "tool_permission", None)) or "ask"),
         ("Turn count", _tokens(info.get("turn_count"))),
     ]
@@ -329,27 +356,13 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         rows.append(("Attached conversation", _display(saved_id)))
     if effort := _text(info.get("effort")) or _text(getattr(session, "reasoning_effort", None)):
         rows.append(("Reasoning effort", _display(effort)))
-    saved = await _read_session(client, saved_id)
-    last_service = next(
-        (meta for message in reversed(_assistant_messages(saved))
-         if (meta := _metadata(message)).get("provider") and meta.get("model")),
-        {},
-    )
-    last_route_title = "Last saved chat route"
-    if not last_service:
-        service = getattr(dispatcher, "last_service", None)
-        last_service = service if isinstance(service, Mapping) else {}
-        last_route_title = "Last chat route in this process"
-    if last_service.get("provider") and last_service.get("model"):
-        served = _route(last_service.get("configured_instance") or last_service["provider"], last_service["model"])
-        reported = _text(last_service.get("reported_model"))
-        if reported and reported != last_service["model"]:
-            served += f" · reported as {_display(reported)}"
-        rows.append((last_route_title, served))
-    elif journaled := await _last_journaled_chat_route(workspace, parent, saved_id):
-        rows.append(("Last journaled chat route", journaled))
-    if last_attempt := last_attempt_row(session):
-        rows.append(last_attempt)
+    last_attempt = None
+    if focus is not None:
+        rows.extend((focus.identity, ("Recorded turn route", focus.route)))
+    else:
+        rows.extend(await _previous_chat_route(dispatcher, client, saved_id, workspace, parent))
+        if last_attempt := last_attempt_row(session):
+            rows.append(last_attempt)
     if started := _timestamp(getattr(session, "_started_at", None)):
         rows.append(("Session age", _duration((datetime.now(timezone.utc) - started).total_seconds())))
     if dispatcher is not None:
@@ -378,6 +391,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         plan, pending = await asyncio.gather(
             _read(session, "_session_plan"), _read(session, "_pending_recorded_turn"),
         )
+        if focus is not None:
+            pending = focus.turn_id if focus.state == "pending" and focus.engine == "Lite" else None
         if isinstance(plan, Mapping) and _text(plan.get("state")):
             rows.append(("Plan", _display(plan["state"])))
         if _text(pending):
@@ -389,6 +404,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
                         asyncio.to_thread(_turn_swarm_rows, workspace, parent, pending, details=False),
                     )
                     capacity, recovery, turn_phase, observed_route, turn_rows = provider
+                    if focus is not None:
+                        turn_rows = [row for row in turn_rows if row[0] not in {"Recorded route", "Recorded pool"}]
                     rows.extend(turn_rows + swarm_rows)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     logger.debug("Recorded provider state unavailable (%s)", type(exc).__name__)
@@ -401,7 +418,12 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         provider_rows.append(("Turn recovery", turn_phase))
     if observed_route and (last_attempt is None or observed_route != last_attempt[1]):
         provider_rows.append(("Recorded provider outcome", observed_route))
-    if (recorded or info.get("engine") == "darwin") and parent and last_attempt is None and not observed_route:
+    if focus is not None:
+        if focus.attempt and not observed_route:
+            provider_rows.append(focus.attempt)
+        if focus.unconfirmed:
+            provider_rows.append(("Unconfirmed request", f"#{focus.unconfirmed:,} · awaiting a verified result"))
+    elif (recorded or info.get("engine") == "darwin") and parent and last_attempt is None and not observed_route:
         if saved_attempt := await _last_recorded_provider(workspace, parent, darwin=info.get("engine") == "darwin"):
             provider_rows.append(saved_attempt)
     recovery_action = None
@@ -437,10 +459,15 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     else:
         position = 1 if activity else 0
     rows[position:position] = provider_rows
-    context = await _last_context(client, saved_id, workspace, parent)
-    rows.append(("Last context", context))
-    if native := await read_prepared_native_context(workspace, parent, saved_id):
-        rows.append(("Prepared wire input", native))
+    if focus is not None:
+        rows.append(("Last context", focus.context))
+        if focus.wire:
+            rows.append(("Prepared wire input", focus.wire))
+    else:
+        rows.append(("Last context", await _status_context(session, client, saved_id, workspace, parent, activity)))
+        if not _awaiting_recorded_opening(session, activity):
+            if native := await read_prepared_native_context(workspace, parent, saved_id):
+                rows.append(("Prepared wire input", native))
     rows.extend(usage)
     if recovery_action:
         rows.append(recovery_action)
@@ -527,10 +554,18 @@ async def _provider_attempt_history(session, args: str, *, summarize=False) -> R
     if terms[:1] == ["--turn"]:
         if summarize:
             raise ValueError(usage)
+        from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
+
         options = parse_turn_attempt_options(terms)
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
         try:
+            darwin = await asyncio.to_thread(
+                read_darwin_turn_usage, journal, workspace, parent=parent or "", attempts=True, **options,
+            )
+            if darwin is not None:
+                return darwin_turn_usage_rows(darwin)
             report = await asyncio.to_thread(
-                read_turn_attempts, default_journal(), str(Path.cwd().resolve()), parent=parent,
+                read_turn_attempts, journal, workspace, parent=parent,
                 include_headless=True, **options,
             )
         except (OSError, sqlite3.Error) as exc:
@@ -1380,20 +1415,53 @@ def turn_id_completions(session, fragment: str, *, include_darwin=False, include
     return rows
 
 
-async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit: bool = False) -> Rows:
+def _recorded_terminal(session):
+    return (getattr(session, "_record_coding_turns", False) is True
+            or (getattr(session, "active_engine", None) == "darwin"
+                and getattr(session, "darwin_recording_enabled", False) is True))
+
+
+def _read_usage_focus(journal, workspace, parent, turn_id):
+    from wairu.sessions.conversation_index import conversation_turn
+    from wairu.sessions.journal import UninitializedJournal
+
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            return conversation_turn(db, workspace, parent, turn_id, include_darwin=True, prefer_pending=True)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+
+
+async def _recorded_usage_focus(session, activity):
+    from wairu.sessions.journal import default_journal
+
+    turn_id = activity.recorded_turn_id if activity else None
+    if not turn_id and (not _recorded_terminal(session) or _awaiting_recorded_opening(session, activity)):
+        return None
+    if parent := _text(session.get_session_info().get("session_id")):
+        try:
+            return await asyncio.to_thread(_read_usage_focus, default_journal(), str(Path.cwd().resolve()), parent, turn_id)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise ValueError("Could not verify the selected recorded turn") from exc
+    return None
+
+
+async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit: bool = False, current: bool = False) -> Rows:
     from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
     from wairu.sessions.journal import default_journal
     from wairu.sessions.turn_usage import read_last_turn_usage
 
-    title = "Recorded turn" if explicit else ("Current recorded turn" if turn_id else "Last recorded turn")
+    title = "Recorded turn" if explicit else ("Current recorded turn" if current else "Last recorded turn")
     parent = _text(session.get_session_info().get("session_id"))
     if parent is None and not explicit:
         return []
     workspace = str(Path.cwd().resolve())
     journal = default_journal()
     try:
-        if explicit and turn_id:
-            darwin = await asyncio.to_thread(read_darwin_turn_usage, journal, workspace, turn_id, parent=parent or "")
+        if turn_id:
+            darwin = await asyncio.to_thread(read_darwin_turn_usage, journal, workspace, turn_id, parent=parent or "",
+                                             include_headless=explicit)
             if darwin is not None:
                 return darwin_turn_usage_rows(darwin)
         report = await asyncio.to_thread(
@@ -1413,7 +1481,7 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit
     )
 
 
-async def _turn_attempt_usage_rows(session, turn_id, terms, *, include_headless=False) -> Rows:
+async def _turn_attempt_usage_rows(session, turn_id, terms, *, include_headless=False, pin_page=False) -> Rows:
     from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
     from wairu.sessions.journal import default_journal
     from wairu.sessions.recorded_provider import parse_turn_attempt_options, read_turn_attempts, turn_attempt_rows
@@ -1424,12 +1492,13 @@ async def _turn_attempt_usage_rows(session, turn_id, terms, *, include_headless=
         raise ValueError("No recorded conversation is selected")
     workspace, journal = str(Path.cwd().resolve()), default_journal()
     try:
-        if include_headless and turn_id:
+        if turn_id:
             darwin = await asyncio.to_thread(
-                read_darwin_turn_usage, journal, workspace, parent=parent or "", attempts=True, **options,
+                read_darwin_turn_usage, journal, workspace, parent=parent or "", attempts=True,
+                include_headless=include_headless, **options,
             )
             if darwin is not None:
-                return darwin_turn_usage_rows(darwin)
+                return _attempt_page_rows(darwin, darwin_turn_usage_rows(darwin), pin_page=pin_page)
         report = await asyncio.to_thread(
             read_turn_attempts, journal, workspace, parent=parent, include_usage=True,
             include_headless=include_headless, **options,
@@ -1437,7 +1506,14 @@ async def _turn_attempt_usage_rows(session, turn_id, terms, *, include_headless=
     except (OSError, sqlite3.Error) as exc:
         logger.debug("Recorded request usage unavailable (%s)", type(exc).__name__)
         raise ValueError("Could not read recorded request usage for this turn") from None
-    return turn_attempt_rows(report)
+    return _attempt_page_rows(report, turn_attempt_rows(report), pin_page=pin_page)
+
+
+def _attempt_page_rows(report, rows, *, pin_page):
+    if pin_page and (before := report["next_before"]) is not None:
+        label, _ = rows[-1]
+        rows[-1] = (label, f"/usage turn {report['turn_id']} --attempts --before {before}")
+    return rows
 
 
 def _darwin_attempt_usage_rows(session, terms) -> Rows:
@@ -1564,6 +1640,23 @@ async def _last_journaled_chat_route(workspace: str, parent: str | None, session
     if effort := _text(route.get("requested_effort")):
         served += f" · effort {_display(effort)}"
     return served
+
+
+async def _previous_chat_route(dispatcher, client, saved_id, workspace, parent) -> Rows:
+    saved = await _read_session(client, saved_id)
+    service = next((meta for message in reversed(_assistant_messages(saved))
+                    if (meta := _metadata(message)).get("provider") and meta.get("model")), None)
+    title = "Last saved chat route"
+    if service is None:
+        service = getattr(dispatcher, "last_service", None)
+        title = "Last chat route in this process"
+    if isinstance(service, Mapping) and service.get("provider") and service.get("model"):
+        served = _route(service.get("configured_instance") or service["provider"], service["model"])
+        if (reported := _text(service.get("reported_model"))) and reported != service["model"]:
+            served += f" · reported as {_display(reported)}"
+        return [(title, served)]
+    journaled = await _last_journaled_chat_route(workspace, parent, saved_id)
+    return [("Last journaled chat route", journaled)] if journaled else []
 
 
 def _format_darwin_attempt_rows(records) -> Rows:
@@ -2715,9 +2808,103 @@ async def _last_context(client, saved_id: str | None, workspace: str, parent: st
         route = _route(provider, getattr(details, "model", None))
         return f"{used:,}/{window:,} tokens ({used / window:.0%}) · local estimate · {route}"
     if saved := await read_saved_context(workspace, parent, saved_id):
-        values, _ = saved
-        window = values["max_context_length"]
-        used = values["final_token_count"] + values["tool_schema_tokens"]
-        route = _route(values.get("configured_instance") or values["provider"], values["model"])
-        return f"{used:,}/{window:,} tokens ({used / window:.0%}) · recorded estimate · {route}"
+        return _saved_context_summary(saved[0])
     return "Unavailable in this process"
+
+
+def _saved_context_summary(values):
+    window = values["max_context_length"]
+    used = values["final_token_count"] + values["tool_schema_tokens"]
+    route = _route(values.get("configured_instance") or values["provider"], values["model"])
+    return f"{used:,}/{window:,} tokens ({used / window:.0%}) · recorded estimate · {route}"
+
+
+def _awaiting_recorded_opening(session, activity):
+    return (_recorded_terminal(session) and activity is not None and activity.current_turn_meter is not None
+            and not activity.recorded_turn_id)
+
+
+async def _status_context(session, client, saved_id, workspace, parent, activity):
+    if _awaiting_recorded_opening(session, activity):
+        return "Waiting for this turn's first recorded request"
+    return await _last_context(client, saved_id, workspace, parent)
+
+
+async def _recorded_status(session, workspace, parent, activity):
+    from wairu.sessions.journal import default_journal
+
+    turn_id = activity.recorded_turn_id if activity else None
+    if not parent or (not turn_id and not _recorded_terminal(session)) or _awaiting_recorded_opening(session, activity):
+        return None
+    try:
+        return await asyncio.to_thread(_read_recorded_status, default_journal(), workspace, parent, turn_id)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        raise ValueError("Could not verify the recorded status of this turn") from exc
+
+
+def _read_recorded_status(journal, workspace, parent, turn_id):
+    from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, conversation_turn
+    from wairu.sessions.journal import UninitializedJournal
+
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            row = conversation_turn(db, workspace, parent, turn_id, include_darwin=True, prefer_pending=True)
+            if row is not None:
+                if row["category"] == INTERACTIVE_DARWIN_RECORDING:
+                    return _darwin_recorded_status(db, journal, workspace, parent, row["id"])
+                return _lite_recorded_status(db, journal, workspace, parent, row["id"])
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    return None
+
+
+def _darwin_recorded_status(db, journal, workspace, parent, turn_id):
+    from wairu.sessions.darwin_recording import load_darwin_turn_in
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.recorded_provider import format_native_input
+
+    turn = load_darwin_turn_in(db, journal, workspace, turn_id, parent=parent)
+    route = FlyDarwinRoute.from_extra(turn.opening)
+    state = "pending" if turn.pending else ("archived" if turn.abandoned else "settled")
+    attempts = turn.attempts
+    attempt = ("Last recorded Darwin attempt", _format_darwin_observation(attempts[next(reversed(attempts))])) if attempts else None
+    wire = None
+    context = "No prepared context measurement was saved for this turn"
+    if sample := turn.last_native_input():
+        totals = turn.native_input_summary()
+        measured, recorded = totals["measured_attempts"], totals["recorded_attempts"]
+        context = f"Darwin · {measured:,}/{recorded:,} attempts measured"
+        serving = _route(sample.get("configured_instance") or sample.get("provider"), sample.get("model"))
+        wire = f"{serving} · request #{sample['attempt']} · {format_native_input(sample['estimate'])}"
+    return _RecordedStatus(turn_id, "Darwin", state, _route(route.provider, route.model), context,
+                           wire, attempt, turn.unconfirmed_provider_attempt)
+
+
+def _lite_recorded_status(db, journal, workspace, parent, turn_id):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.context_observation import read_saved_context_in
+    from wairu.sessions.recorded_provider import (
+        format_native_input,
+        format_route_outcome,
+        provider_outcomes_for_turn_in,
+    )
+    from wairu.sessions.turn_recovery import recorded_route_row, recorded_turn_route
+
+    turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+    turn.load_in(db)
+    state = "archived" if turn.archived else ("settled" if turn.closed else "pending")
+    admitted = recorded_turn_route(turn)
+    route = recorded_route_row(admitted)[1] if "provider" in admitted or "pool" in admitted else "Unavailable"
+    saved = read_saved_context_in(db, workspace, parent, turn.opened["llmcore_session_id"], turn_id=turn_id)
+    context = _saved_context_summary(saved[0]) if saved else "No prepared context measurement was saved for this turn"
+    outcomes = provider_outcomes_for_turn_in(db, turn_id)
+    observed = [(number, observation) for number in sorted(outcomes, reverse=True)
+                for observation in reversed(outcomes[number]["routes"])]
+    attempt = ("Last recorded provider attempt", format_route_outcome(observed[0][1])) if observed else None
+    measured = next(((request, row) for request, row in observed if row.get("native_input")), None)
+    wire = None
+    if measured is not None:
+        request, row = measured
+        wire = f"{_route(row['instance'], row['model'])} · request #{request} · {format_native_input(row['native_input'])}"
+    return _RecordedStatus(turn_id, "Lite", state, route, context, wire, attempt)

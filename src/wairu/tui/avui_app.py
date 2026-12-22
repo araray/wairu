@@ -195,6 +195,12 @@ def _statistics_transcript_rows(rows: Rows, token: str, activity: TerminalActivi
             "Model requests", "Saved model steps", "Recorded input / output", "Model-card estimate",
             "Provider-reported fees", "Saved reply awaiting recovery", "Turn spending · USD", "First streamed text",
         })
+    if "Darwin · recorded turn" in labels:
+        summary_labels.update({"Darwin · recorded turn", "Model requests", "Darwin · input", "Darwin · output",
+                               "Darwin · total", "Unconfirmed request", "Older attempts"})
+    if "Inspected turn" in labels:
+        summary_labels.update({"Inspected turn", "Recorded turn route", "Last context", "Prepared wire input",
+                               "Unconfirmed request"})
 
     def priority(row: tuple[str, str]) -> int:
         return 2 if row in activity_rows else int(row[0] in summary_labels)
@@ -4602,7 +4608,12 @@ class WairuAvui:
     def _terminal_activity(self, *, compact=False) -> TerminalActivity:
         chat = self._foreground_chat
         target = self._recorded_turn
-        recorded_turn_id = target.receipts.id if target and target.owner is self.turn and target.started.done() else None
+        lite_turn_id = target.receipts.id if target and target.owner is self.turn and target.started.done() else None
+        recorded_turn_id = lite_turn_id
+        if self._darwin_turn is not None:
+            owner, recording = self._darwin_turn
+            if owner is self.turn and recording.writer.tail:
+                recorded_turn_id = recording.writer.id
         tools = [label for task, (_, label) in self._running_tools.items() if not task.done()]
         request = self._model_request
         request_rows = ()
@@ -4614,7 +4625,7 @@ class WairuAvui:
             label = f"Waiting for shell job {self.foreground_job_id}"
         elif self._shell_capture is not None and not self._shell_capture.finished:
             label = "Running shell command · /tools live"
-        elif request is not None and not request.finished and recorded_turn_id:
+        elif request is not None and not request.finished and lite_turn_id:
             label = request.label()
             if not compact:
                 request_rows = request.rows()

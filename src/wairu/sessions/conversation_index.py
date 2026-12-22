@@ -12,6 +12,18 @@ MIXED_INTERACTIVE_TURN = f"""(({INTERACTIVE_TURN}) OR (
 ))"""
 
 
+def pending_interactive_in(db, workspace, parent):
+    row = db.execute(
+        """SELECT id FROM streams WHERE workspace=? AND parent=? AND category='coding'
+           AND EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND kind='turn.opened')
+           AND NOT EXISTS(SELECT 1 FROM events WHERE stream=streams.id
+                          AND kind IN ('turn.closed', 'turn.archived'))
+           LIMIT 1""",
+        (workspace, parent),
+    ).fetchone()
+    return row["id"] if row else None
+
+
 def pending_interactive_darwin_in(db, workspace, parent):
     row = db.execute(
         """SELECT id FROM streams WHERE workspace=? AND parent=? AND category=?
@@ -84,11 +96,15 @@ def conversation_parent(db, workspace, anchor, *, include_darwin=False):
     return row["parent"] if row else None
 
 
-def conversation_turn(db, workspace, parent, turn_id=None, *, include_darwin=False):
+def conversation_turn(db, workspace, parent, turn_id=None, *, include_darwin=False, prefer_pending=False):
     """Find an interactive turn by ID or by most recent admission."""
+    if turn_id is None and prefer_pending:
+        turn_id = pending_interactive_in(db, workspace, parent) or (
+            pending_interactive_darwin_in(db, workspace, parent) if include_darwin else None
+        )
     predicate = MIXED_INTERACTIVE_TURN if include_darwin else INTERACTIVE_TURN
     return db.execute(f"""
-        SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        SELECT s.id, s.parent, s.category FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
         WHERE s.workspace=? AND s.parent=? AND {predicate}
             AND (? IS NULL OR s.id=?)
         ORDER BY opening.rowid DESC LIMIT 1

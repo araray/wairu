@@ -57,6 +57,7 @@ help refer to project milestones. They do not assign keys to these commands.
 | Check evidence for a review | `/findings run MANIFEST -- PROMPT` and `/findings show [TURN_ID]` |
 | Shorten a long conversation | `/compact --preview --keep-recent 6` → review → `/compact --commit PROPOSAL --keep-recent 6` |
 | Find a pending decision | `/recovery` → inspect the request → `/resume-turn` when appropriate |
+| See which turn ran and what it used | `/status` for the recorded engine, route and context. `/usage last` for its usage and `/usage last --attempts` for its calls |
 
 Classic `wairu run --record-turns` and AVUI `wairu-next` support the
 same coordination commands in recorded `/engine auto` mode. Use

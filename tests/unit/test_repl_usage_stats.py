@@ -1266,6 +1266,83 @@ async def test_mixed_usage_compares_closed_turns_with_matching_measurements(tmp_
     assert usage["total_coverage"] == usage["provider_reported_total_coverage"] == 1
 
 
+async def test_recorded_statistics_keep_one_turn_across_engine_switches(tmp_path, monkeypatch):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    stale = SimpleNamespace(provider="old", model="chat", max_context_length=200, final_token_count=80,
+                            tool_schema_tokens=5)
+    client = StoredUsage(chat=SimpleNamespace(messages=[assistant(provider="old", model="chat")]), context=stale)
+    owner = session(client, intent={"engine": "auto"}, _record_coding_turns=True)
+
+    first_lite = CodingReceipts(journal, workspace, parent="owner")
+    await first_lite.open_interactive(llmcore_session_id="attached", provider="deepseek", model="fixture-lite")
+    await first_lite.add("attempt.started", "0", step=0)
+    await first_lite.add("attempt.settled", "0", step=0, text="Confirmed", calls=[], context_observation={
+        "provider": "deepseek", "model": "fixture-lite", "max_context_length": 1000, "final_token_count": 20,
+        "tool_schema_tokens": 5, "reserved_response_tokens": 40, "safety_margin_tokens": 0,
+        "context_truncation_applied": False,
+    })
+    await first_lite.add("turn.closed", "", response="Confirmed")
+    status = dict(await status_rows(owner))
+    assert status["Inspected turn"] == f"Lite · settled · {first_lite.id}"
+    assert status["Last context"] == "25/1,000 tokens (2%) · recorded estimate · deepseek:fixture-lite"
+
+    writer = JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING)
+    darwin = DarwinRecording(writer)
+    route = FlyDarwinRoute("review", "fixture-darwin", "0" * 64)
+    await darwin.open({"prompt": "Private task"}, route, None)
+    preparing = TerminalActivity("Preparing", False)
+    assert dict(await status_rows(owner, activity=preparing))["Last context"] == "Waiting for this turn's first recorded request"
+    attempts = darwin.model_attempts()
+    first = await attempts.begin("deepseek", route.model, instance=route.provider, phase="plan")
+    await attempts.finish(first, {"outcome": "completed", "prompt_tokens": 20, "completion_tokens": 0,
+                                  "native_input": {"version": 1, "exchange": 1, "input_tokens": 23, "input_bytes": 92}})
+    second = await attempts.begin("deepseek", route.model, instance=route.provider, phase="think")
+
+    live = TerminalActivity("Waiting for model", False, writer.id)
+    status = dict(await status_rows(owner, activity=live))
+    assert status["Inspected turn"] == f"Darwin · pending · {writer.id}"
+    assert status["Recorded turn route"] == "review:fixture-darwin"
+    assert status["Last context"] == "Darwin · 1/2 attempts measured"
+    assert status["Prepared wire input"].startswith("review:fixture-darwin · request #1 · 92 B · 23 tokens")
+    assert status["Unconfirmed request"].startswith("#2")
+    assert "fixture-lite" not in str(status) and "Private task" not in str(status)
+
+    for activity in (None, live):
+        last = dict(await usage_rows(owner, "last", activity=activity))
+        assert last["Darwin · recorded turn"].startswith(writer.id)
+        assert last["Darwin · output"] == "0 tokens · 1/2 attempts observed"
+        page = dict(await usage_rows(owner, "last --attempts --limit 1", activity=activity))
+        assert page["Darwin · recorded turn"].startswith(writer.id) and "#2" in page
+        assert page["Older attempts"] == f"/usage turn {writer.id} --attempts --before 2"
+
+    await attempts.finish(second, {"outcome": "completed", "prompt_tokens": 25, "completion_tokens": 4})
+    await darwin.complete({"response": "Done"})
+    latest = CodingReceipts(journal, workspace, parent="owner")
+    await latest.open_interactive(llmcore_session_id="attached", provider="deepseek", model="fixture-lite")
+    await latest.add("attempt.started", "0", step=0)
+    await latest.add("attempt.settled", "0", step=0, text="Final", calls=[])
+    await latest.add("turn.closed", "", response="Final")
+
+    views = [dict(await status_rows(owner)), dict(await usage_rows(owner, "session"))]
+    for view in views:
+        assert view["Inspected turn"] == f"Lite · settled · {latest.id}"
+        assert view["Last context"] == "No prepared context measurement was saved for this turn"
+        assert "Prepared wire input" not in view
+    assert dict(await usage_rows(owner, "last"))["Last recorded turn"].startswith(latest.id)
+    assert dict(await usage_rows(owner, "last --attempts"))["Recorded turn"].startswith(latest.id)
+    older = dict(await usage_rows(owner, f"turn {writer.id} --attempts --before 2"))
+    assert "#1" in older and "#2" not in older
+    assert dict(await status_rows(owner, f"attempts --turn {writer.id} --before 2")) == older
+
+
 async def test_reopened_darwin_usage_keeps_each_token_field_and_fee_coverage(tmp_path):
     from wairu.repl.usage_stats import format_reopened_darwin_usage
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
