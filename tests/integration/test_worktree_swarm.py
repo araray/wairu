@@ -6334,6 +6334,176 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             assert invocations.read_text().splitlines() == ["checked", "checked"]
 
 
+@pytest.mark.parametrize("boundary", ["process-cut", "store-outage"])
+def test_foreground_swarm_publishes_a_checked_cutoff_without_starting_the_provider(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+    from wairu.sessions.journal import SessionJournal
+
+    origin, writer = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "answer.txt").write_text("old\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    runs = tmp_path / "checks.log"
+    check = tmp_path / "checks.toml"
+    verify = (f"from pathlib import Path; Path({str(runs)!r}).open('a').write('checked\\n'); "
+              "assert Path('answer.txt').read_bytes() == b'new\\n'")
+    check.write_text(f'version=1\n[[checks]]\nname="answer"\nargv={json.dumps([sys.executable, "-B", "-c", verify])}\n'
+                     "timeout_seconds=15\n")
+    prompt = "Have the assigned Swarm worker fix answer.txt."
+    clipped = "The check passed, and the re"
+    original_completion = fixture.completion
+
+    def completion(body, answer):
+        mime, response = original_completion(body, answer)
+        return mime, response.replace('"finish_reason": "stop"', '"finish_reason": "length"') if answer == clipped else response
+
+    monkeypatch.setattr(fixture, "completion", completion)
+    host = tmp_path / "host"
+    archive_fault = """
+from llmcore import LLMCore
+from llmcore.exceptions import StorageUnavailableError
+
+original_import = LLMCore.import_session
+original_create = LLMCore.create
+
+async def import_session(self, *args, **kwargs):
+    metadata = kwargs.get("destination_metadata") or {}
+    if os.getenv("FIXTURE_STORAGE_OUTAGE") and metadata.get("schema") == "wairu.swarm.verified-lite-cutoff-transcript.v1":
+        raise StorageUnavailableError("fixture")
+    return await original_import(self, *args, **kwargs)
+
+async def create(cls, *args, **kwargs):
+    if os.getenv("FIXTURE_SESSIONS_ONLY"):
+        assert kwargs.get("startup_providers") == ()
+        assert kwargs.get("require_default_provider") is False
+    return await original_create(*args, **kwargs)
+
+LLMCore.import_session = import_session
+LLMCore.create = classmethod(create)
+"""
+    host.write_text(f"#!{sys.executable}\n" + HOST.replace("\nmain()", archive_fault + "\nmain()"))
+    host.chmod(0o700)
+
+    class Script:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+            self.assignment = None
+            self.delivered = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if any(fixture.TITLE in (row["content"] or "") for row in messages if row["role"] == "user"):
+                return "Recover the checked answer"
+            if pair := fixture.native_feedback(messages, "delegate"):
+                result = json.loads(pair[-1][1])
+                assert result["ok"] and result["generation"] == 1
+                observer, member = result["members"]
+                assert observer["summary"] == "Inspected the assignment."
+                assert member["lite_verified_draft_cutoff"] and member["verified_draft"]["check"] == "answer"
+                self.delivered.append(result["batch_id"])
+                return "SAVED_SWARM_DELIVERED"
+            if any(row["role"] == "user" and row["content"] == prompt for row in messages):
+                return "delegate", "agent_swarm", {
+                    "description": "Fix the owned answer", "prompt_template": "{{item}}",
+                    "items": ["Inspect the assignment.", "Change answer.txt to new."],
+                    "member_worktrees": [None, self.assignment],
+                }
+            if "Inspect the assignment." in messages[-1]["content"]:
+                return "Inspected the assignment. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, "edit"):
+                assert json.loads(pair[-1][1])["draft_check"]["state"] == "passed"
+                return clipped
+            return "edit", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "new"}
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write("finish_after_verified_lite_cutoff=true\n"
+                          f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                          "\n[wairu.subagents]\nmax_parallel=1\nmax_tool_rounds_per_iteration=1\n")
+
+        def cli(*args, session_only=False):
+            extra_env = {"FIXTURE_SESSIONS_ONLY": "1"} if session_only else {}
+            code, expired, out, err = fixture.invoke(host, [*flags[:2], *args], {**env, **extra_env}, origin, 60)
+            assert not expired and code == 0, (out + err).decode(errors="replace")
+            return json.loads(out)
+
+        script.assignment = cli("worktree", "create", str(writer), "--target", "main", "--owns", "answer.txt",
+                                "--require-verification", "--verifier-profile", str(check))["assignment"]
+        assignment = script.assignment
+        grant = f"/swarm on --worktree {assignment} --require-edit-path {assignment}=answer.txt --draft-check {assignment}=answer"
+        budget = None
+        if boundary == "store-outage":
+            budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
+            grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
+        launch = [*flags[:2], "run", "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL]
+        fault = {"CUT_VERIFIED_LITE_CLOSE": "1"} if boundary == "process-cut" else {"FIXTURE_STORAGE_OUTAGE": "1"}
+        with Peer([str(host), *launch, "--tui-backend", "avui", "--record-turns", "--session", "owner"],
+                  {**env, **fault}, origin, 65, tmp_path / "open.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(grant.encode() + b"\r")
+            peer.terminal(b"Local swarm on.")
+            peer.send(prompt.encode() + b"\r")
+            peer.terminal(b"/deny 1")
+            peer.send(b"/allow 1\r")
+            if boundary == "process-cut":
+                assert peer.process.wait(timeout=45) == -signal.SIGKILL
+            else:
+                peer.terminal(b"swarm_pending")
+
+        [turn] = cli("turn", "list")
+        [listed] = cli("swarm", "list")
+        batch = listed["id"]
+        original = cli("swarm", "status", batch)
+        settled_observer, waiting = original["members"]
+        assert settled_observer["state"] == "completed"
+        assert original["state"] == "open" and waiting["saved_lite_cutoff"] and waiting["state"] == "started"
+        recovery = cli("swarm", "recovery", batch)
+        [choice] = [choice for choice in recovery["choices"] if choice["action"] == "settle_parent"]
+        assert choice["members"] == [2] and not choice["retry_unknown"]
+        requests = len(script.requests)
+        charges = cli("budget", "show", budget, "--attempts")["attempts"] if budget else []
+        if budget:
+            assert len(charges) == 3 and all(row["state"] == "settled" for row in charges)
+        assert not script.delivered and not script.failures
+
+        saved_profile = config.read_text()
+        config.write_text(saved_profile.replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
+        settle = ("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(original["through_seq"]))
+        offline = cli(*settle, session_only=True)
+        assert offline["state"] == "open" and offline["generation"] == 1
+        assert offline["members"][0] == settled_observer and offline["members"][1]["state"] == "completed"
+        assert not cli("turn", "show", turn["id"])["closed"]
+        assert cli(*settle, session_only=True) == offline
+        assert len(script.requests) == requests and runs.read_text().splitlines() == ["checked"]
+
+        config.write_text(saved_profile)
+        launcher = Path(sys.executable).with_name("wairu-next" if boundary == "process-cut" else "wairu")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        with Peer([str(launcher), *launch, "--resume-turn", turn["id"]], env, origin, 45,
+                  tmp_path / "resumed.log", dimensions=(24, 80)) as peer:
+            peer.terminal(b"SAVED_SWARM_DELIVERED")
+            deadline = time.monotonic() + 10
+            while not any(row["kind"] == "turn.closed" for row in journal.events(str(origin), "coding", turn["id"])):
+                assert peer.process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+        assert len(script.requests) == requests + 1 and script.delivered == [batch] and not script.failures
+        result = cli("turn", "show", turn["id"])
+        assert result["closed"] and result["calls"][0]["swarm_batch"] == batch
+        assert cli("swarm", "status", batch)["generation"] == 1
+        if budget:
+            assert cli("budget", "show", budget, "--attempts")["attempts"] == charges
+        assert runs.read_text().splitlines() == ["checked"] and (writer / "answer.txt").read_text() == "new\n"
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered-dirty", "guarded-committed"])
 def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")

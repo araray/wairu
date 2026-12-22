@@ -30,7 +30,7 @@ from wairu.sessions.spending import (
 )
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
 from wairu.sessions.swarm_broadcast import broadcast_message
-from wairu.sessions.swarm_completed_members import keeps_member_completions
+from wairu.sessions.swarm_completed_members import is_foreground_swarm_effect, keeps_member_completions
 from wairu.sessions.swarm_continuations import (
     continuation_records,
     continued_source_pins,
@@ -3096,7 +3096,7 @@ class LocalSwarm:
                     task_board=task_board,
                     workflow_review=workflow_review,
                     guarded_wake=bool(guarded and _wake_request),
-                    recorded_parent=_parent_effect is not None,
+                    parent_effect=_parent_effect,
                     retain_completions=keeps_member_completions(submission),
                     checkouts=checkout_mounts,
                     worktree_scope=worktree_scope,
@@ -3687,7 +3687,7 @@ class LocalSwarm:
                     guarded_peers=guarded_peers,
                     task_board=task_board,
                     guarded_wake=guarded_wake,
-                    recorded_parent=parent_effect is not None,
+                    parent_effect=parent_effect,
                     retain_completions=(keeps_member_completions(manifest)
                                         and (parent_effect is not None or not manifest.get("parent_effect"))),
                     workflow_review=workflow_review,
@@ -4025,7 +4025,7 @@ class LocalSwarm:
         guarded_peers: bool = False,
         task_board: dict | None = None,
         guarded_wake: bool = False,
-        recorded_parent: bool = False,
+        parent_effect: dict | None = None,
         retain_completions: bool = False,
         checkouts: dict[int, WorkerCheckout] | None = None,
         worktree_scope: tuple[list, list[dict]] | None = None,
@@ -4061,6 +4061,7 @@ class LocalSwarm:
         parent_result = None
         pending_results = set()
         pending_cutoff_publication = False
+        recorded_parent = parent_effect is not None
         scheduler = None
         route_scope = ExitStack()
         member_deadlines = {}
@@ -4161,7 +4162,8 @@ class LocalSwarm:
                     if (result.ok and worker is not None and (draft_check or require_edit or darwin_archive)
                             and isinstance(exc, (WorkerTranscriptUnavailable, OSError, sqlite3.OperationalError))):
                         pending_results.add(ordinal)
-                        if result.lite_verified_draft_cutoff and retain_completions and not (recorded_parent or tower_plan):
+                        if (result.lite_verified_draft_cutoff and retain_completions and not tower_plan
+                                and (not recorded_parent or is_foreground_swarm_effect(parent_effect))):
                             pending_cutoff_publication = True
                         return SubagentResult(
                             error="The worker finished, but its transcript store is unavailable. Resume from the saved result.",

@@ -592,10 +592,10 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
 
         offline = operator_settlement_offer(roster)
         cutoff_members = {member["ordinal"] for member in positions
-                          if submission == "operator" and roster["state"] == "open"
+                          if (submission == "operator" or parent_turn) and roster["state"] == "open"
                           and member["state"] == "started" and member.get("generation", 1) == generation
-                          and member.get("saved_lite_cutoff")}
-        if not selected and (offline or cutoff_members):
+                          and "stop_requested_at" not in member and member.get("saved_lite_cutoff")}
+        if not selected and (offline or (submission == "operator" and cutoff_members)):
             recover_members = sorted(set((offline or {}).get("recover_members", ())) | cutoff_members)
             for worker in workers:
                 if worker["ordinal"] in recover_members:
@@ -620,11 +620,17 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 and not member.get("engine")
                 and (not member.get("worktree") or member.get("draft_check"))
             ]
-            saved = [member["ordinal"] for member in positions if parent_turn and member.get("retained_completion")]
+            saved = {member["ordinal"] for member in positions if parent_turn and member.get("retained_completion")}
+            if parent_turn:
+                saved |= cutoff_members
+                for worker in workers:
+                    if worker["ordinal"] in cutoff_members:
+                        worker.update(action="settle", retry_unknown=False,
+                                      reason="The checked draft is saved. Publish it offline before resuming the parent.")
             if saved_replies or saved:
                 choices.insert(0, {
                     "action": "check_saved_reply" if saved_replies else "settle_parent",
-                    "members": sorted(set(saved_replies + saved)), "retry_unknown": False,
+                    "members": sorted(set(saved_replies) | saved), "retry_unknown": False,
                     "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
                 })
 

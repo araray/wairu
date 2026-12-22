@@ -24,6 +24,7 @@ from wairu.sessions.reactive_compaction import recovered_handoff_event
 from wairu.sessions.recorded_answer import recorded_answer_attempt, saved_terminal_answer
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_completed_members import (
+    is_foreground_swarm_effect,
     retain_completed_member_in,
     validate_member_result_in,
 )
@@ -108,6 +109,7 @@ def saved_worker_candidates(receipt, roster, parent_effect):
                and "stop_requested_at" not in member and not member.get("retained_completion")}
     if not pending:
         return None, []
+    checked_cutoffs = parent_effect is None or is_foreground_swarm_effect(parent_effect)
     grouped = defaultdict(list)
     with receipt.journal.transaction() as db:
         db.execute("BEGIN")
@@ -121,16 +123,18 @@ def saved_worker_candidates(receipt, roster, parent_effect):
             receipt.journal, db, receipt, manifest, starts, None, {},
         ):
             if pending.get(ordinal) == origin and worker.engine is None and (
-                worker.guarded or (parent_effect is None and admitted_draft_check(manifest, ordinal))
+                worker.guarded or (checked_cutoffs and admitted_draft_check(manifest, ordinal))
             ):
                 turn = replay_worker_turn(worker, iteration, manifest, receipt.generation)
                 turn.load_in(db)
                 require_worker_result_admission(db, turn, starts, turn.tail)
                 grouped[ordinal].append(turn)
+        if is_foreground_swarm_effect(parent_effect) and any(_closed_lite_cutoff(turns[-1]) for turns in grouped.values()):
+            require_parent_effect(db, receipt, parent_effect, opened=manifest)
     candidates = [
         turns for turns in grouped.values()
         if all(turn.iteration == i for i, turn in enumerate(turns)) and all(turn.closed for turn in turns[:-1])
-        and (_eligible_attempt(turns[-1], parent_effect) or (parent_effect is None and _closed_lite_cutoff(turns[-1])))
+        and (_eligible_attempt(turns[-1], parent_effect) or (checked_cutoffs and _closed_lite_cutoff(turns[-1])))
     ]
     return manifest, candidates
 
@@ -152,7 +156,8 @@ def _saved_result_transaction(receipt, manifest, turns, checkout, parent_effect)
         if batch is None or batch["tail"] != receipt.tail:
             raise JournalConflict("The reviewed roster has changed")
         if parent_effect is not None:
-            opening = manifest if {"workflow", "goal", "root_batch"}.intersection(parent_effect) else None
+            bind_grant = {"workflow", "goal", "root_batch"}.intersection(parent_effect) or _closed_lite_cutoff(turns[-1])
+            opening = manifest if bind_grant else None
             require_parent_effect(db, receipt, parent_effect, opened=opening)
         ensure_dispatch_control(db)
         if dispatch_hold_in(db, receipt.id) is not None:
@@ -254,8 +259,8 @@ def _retain_result(db, receipt, manifest, turns, result):
     retain_completed_member_in(db, receipt, body)
 
 
-def _retain_cutoff(receipt, manifest, turns, result, checkout):
-    with _saved_result_transaction(receipt, manifest, turns, checkout, None) as db:
+def _retain_cutoff(receipt, manifest, turns, result, checkout, parent_effect):
+    with _saved_result_transaction(receipt, manifest, turns, checkout, parent_effect) as db:
         turn = turns[-1]
         worker = turn.worker
         turn._check_verified_draft_completion(db, turn.closed)
@@ -274,7 +279,7 @@ def _retain_cutoff(receipt, manifest, turns, result, checkout):
         _retain_result(db, receipt, manifest, turns, result)
 
 
-async def _retain_cutoff_candidate(client, receipt, manifest, turns, store, service):
+async def _retain_cutoff_candidate(client, receipt, manifest, turns, parent_effect, store, service):
     from wairu.subagents import SubagentResult
 
     turn = turns[-1]
@@ -290,7 +295,7 @@ async def _retain_cutoff_candidate(client, receipt, manifest, turns, store, serv
     )
     result.session_id = await publish_lite_cutoff_transcript(client, worker, result)
     result.transcript = await review_transcript(client, result.to_dict())
-    await receipt.journal.run_write(_retain_cutoff, receipt, manifest, turns, result, checkout)
+    await receipt.journal.run_write(_retain_cutoff, receipt, manifest, turns, result, checkout, parent_effect)
     return True
 
 
@@ -421,8 +426,9 @@ async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_
             for turns in candidates:
                 try:
                     with turns[-1].claim():
-                        if parent_effect is None and (cutoff := _closed_lite_cutoff(turns[-1])):
-                            retained |= await _retain_cutoff_candidate(sessions, receipt, manifest, turns, *cutoff)
+                        if ((parent_effect is None or is_foreground_swarm_effect(parent_effect))
+                                and (cutoff := _closed_lite_cutoff(turns[-1]))):
+                            retained |= await _retain_cutoff_candidate(sessions, receipt, manifest, turns, parent_effect, *cutoff)
                         else:
                             retained |= await _retain_candidate(sessions, receipt, manifest, turns, parent_effect)
                 except (CandidateChanged, GoalDeadlineReached, GoalRevisionChanged):

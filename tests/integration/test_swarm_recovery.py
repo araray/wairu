@@ -2076,7 +2076,7 @@ async def test_deadline_while_dispatch_is_paused_keeps_the_parent_result_open(tm
         monkeypatch.setattr(swarm.plugin, "review_items", pause_before_deadline)
         result = await swarm._launch(
             receipt, "Review", ["parser"], ["Review parser"], [], [1],
-            deadline=time.time() + 30, controls=False, schedule=True, recorded_parent=True,
+            deadline=time.time() + 30, controls=False, schedule=True, parent_effect={"turn": "parent-turn"},
         )
 
     assert "deadline while dispatch was paused" in result["error"]
