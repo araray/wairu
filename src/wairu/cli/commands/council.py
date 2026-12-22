@@ -1865,12 +1865,13 @@ async def _drive(
 
     previous = round_options.get("previous")
     continuing = previous is not None
-    conversation = getattr(session, "session_id", None)
+    retry = previous.opened.get("ballot_retry") if previous else round_options.get("ballot_retry")
+    conversation = (retry.get("conversation", {}).get("id") if retry else getattr(session, "session_id", None))
     if writer and not continuing and isinstance(conversation, str) and conversation:
         round_options["conversation_id"] = conversation
     refresh = round_options.get("source_refresh")
     active = refresh["review_seats"] if refresh else [s.name for s in seats]
-    if retry := (previous.opened.get("ballot_retry") if previous else round_options.get("ballot_retry")):
+    if retry:
         active = retry["replacements"]
     facilitator = round_options.get("facilitator")
     settled, facilitator_settled = previous.settled_routes() if continuing else (set(), False)
@@ -2237,7 +2238,8 @@ async def _continue_council(
         # Earlier standalone citation councils used the generic operator journal parent.
         parent = "operator"
         writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
-    elif (initial.profiled_worktree or initial.finding_owned) and writer.parent != "local-cli":
+    elif (initial.profiled_worktree or initial.finding_owned
+          or ("ballot_retry" in initial.opened and "conversation_id" not in initial.opened)) and writer.parent != "local-cli":
         parent = "local-cli"
         writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
     initial.require_owner(parent)
@@ -2547,79 +2549,94 @@ def retry_ballots(
     seat_timeout: int | None = typer.Option(None, "--seat-timeout", min=1),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     preview: bool = typer.Option(False, "--preview", help="Show the frozen retry plan without contacting providers."),
+    expect_retry: str | None = typer.Option(None, "--expect-retry", help="Require the child ID from a retry preview."),
     require_recommendation: RecommendationRequirement = None,
 ) -> None:
     """Replace failed seats in a closed unresolved first round and keep its other ballots."""
-    from wairu.sessions.council import council_generation_policy
-    from wairu.sessions.council_ballot_retry import ballot_retry_id, prepare_ballot_retry
-
-    async def run_retry():
-        parent_id = uuid.UUID(council_id).hex
-        journal, workspace = default_journal(), str(Path.cwd().resolve())
-        parent = JournalWriter(journal, workspace, "local-cli", "council", parent_id)
-        original = await asyncio.to_thread(CouncilReview.read, parent)
-        opened = original.opened
-        generation = dict(opened.get("generation_policy") or {})
-        generation.pop("stop_after_stable_rounds", None)
-        if isinstance(generation.get("structured_ballots"), list):
-            generation["structured_ballots"] = "auto"
-        generation.update({key: value for key, value in {
-            "max_output_tokens": max_output_tokens, "reasoning_tokens": reasoning_tokens,
-            "count_reasoning_tokens": count_reasoning_tokens,
-            "output_budget_fit": output_budget_fit,
-            "include_prior_output_feedback": prior_output_feedback,
-            "include_prior_citation_feedback": prior_citation_feedback,
-        }.items() if value is not None})
-        if prior_output_feedback is False:
-            generation.pop("output_feedback_version", None)
-        elif prior_output_feedback and (generation.get("ballot_field_chars") or generation.get("ballot_max_citations")):
-            generation.setdefault("output_feedback_version", 2)
-        if prior_citation_feedback is False:
-            generation.pop("citation_feedback_version", None)
-        elif prior_citation_feedback:
-            generation.setdefault("citation_feedback_version", 2)
-        generation.setdefault("enforce_output_budget", True)
-        generation = council_generation_policy(**generation)
-        seat_seconds = seat_timeout or opened["seat_seconds"]
-        new_seats = [Seat.from_spec(spec) for spec in replacements]
-        plan = prepare_ballot_retry(parent_id, original.events, new_seats, generation, seat_seconds)
-        writer = JournalWriter(journal, workspace, "local-cli", "council", ballot_retry_id(plan))
-        if "feedback" in plan and prior_output_feedback is None and prior_citation_feedback is None:
-            # An unchanged command must reopen the child it could have sent before the upgrade.
-            legacy = prepare_ballot_retry(
-                parent_id, original.events, new_seats, generation, seat_seconds, with_feedback=False,
-            )
-            legacy_writer = JournalWriter(journal, workspace, "local-cli", "council", ballot_retry_id(legacy))
-            if await asyncio.to_thread(_has_council, legacy_writer):
-                plan, writer = legacy, legacy_writer
-        if preview:
-            return {"council_id": writer.id, "question": opened["question"], "ballot_retry": plan}
-        routed = {seat.name: seat for seat in new_seats}
-        seats = [routed.get(row["name"]) or Seat.from_record(row) for row in opened["pinned_seats"]]
-        config = (ctx.obj or {}).get("config_path")
-        with writer.claim():
-            if not await asyncio.to_thread(_has_council, writer):
-                return await _drive(
-                    None, config, None, seats, writer, trace_file, question=opened["question"],
-                    options=opened["options"], seat_seconds=seat_seconds, rounds=1,
-                    evidence=opened.get("review_evidence"), source_packet=opened.get("source_packet"),
-                    require_citations=original.require_citations, quorum=opened.get("quorum"),
-                    max_parallel=opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL), ballot_retry=plan,
-                    require_recommendation=required,
-                    **{"fit_model_output": False, **generation},
-                )
-        return await _continue_council(
-            writer.id, None, None, trace_file, None, config, pinned_writer=writer, require_recommendation=required,
-        )
-
     try:
         required = _recommendation_requirement(ctx, require_recommendation)
-        report = asyncio.run(run_retry())
+        report = asyncio.run(retry_ballot_options(
+            council_id=council_id, replacements=replacements, max_output_tokens=max_output_tokens,
+            reasoning_tokens=reasoning_tokens, output_budget_fit=output_budget_fit,
+            count_reasoning_tokens=count_reasoning_tokens, prior_output_feedback=prior_output_feedback,
+            prior_citation_feedback=prior_citation_feedback, seat_timeout=seat_timeout, trace_file=trace_file,
+            preview=preview, expect_retry=expect_retry, require_recommendation=required,
+            config=(ctx.obj or {}).get("config_path"),
+        ))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
     if not preview:
         raise typer.Exit(council_exit_code(report, require_recommendation=required))
+
+
+async def retry_ballot_options(
+    *, council_id, replacements, max_output_tokens=None, reasoning_tokens=None, output_budget_fit=None,
+    count_reasoning_tokens=None, prior_output_feedback=None, prior_citation_feedback=None, seat_timeout=None,
+    trace_file=None, preview=False, expect_retry=None, require_recommendation=False, config=None, session=None,
+):
+    from wairu.sessions.council import council_generation_policy
+    from wairu.sessions.council_ballot_retry import ballot_retry_id, prepare_ballot_retry
+
+    parent_id = uuid.UUID(council_id).hex
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    parent = JournalWriter(journal, workspace, "local-cli", "council", parent_id)
+    original = await asyncio.to_thread(CouncilReview.read, parent)
+    opened = original.opened
+    if opened.get("conversation_id") and session is None:
+        raise ValueError("Reopen the original Wairu conversation and run /council retry-ballots there")
+    owner = _recorded_conversation_owner(opened, session) or "local-cli"
+    generation = dict(opened.get("generation_policy") or {})
+    generation.pop("stop_after_stable_rounds", None)
+    if isinstance(generation.get("structured_ballots"), list):
+        generation["structured_ballots"] = "auto"
+    generation.update({key: value for key, value in {
+        "max_output_tokens": max_output_tokens, "reasoning_tokens": reasoning_tokens,
+        "count_reasoning_tokens": count_reasoning_tokens, "output_budget_fit": output_budget_fit,
+        "include_prior_output_feedback": prior_output_feedback,
+        "include_prior_citation_feedback": prior_citation_feedback,
+    }.items() if value is not None})
+    if prior_output_feedback is False:
+        generation.pop("output_feedback_version", None)
+    elif prior_output_feedback and (generation.get("ballot_field_chars") or generation.get("ballot_max_citations")):
+        generation.setdefault("output_feedback_version", 2)
+    if prior_citation_feedback is False:
+        generation.pop("citation_feedback_version", None)
+    elif prior_citation_feedback:
+        generation.setdefault("citation_feedback_version", 2)
+    generation.setdefault("enforce_output_budget", True)
+    generation = council_generation_policy(**generation)
+    seat_seconds = seat_timeout or opened["seat_seconds"]
+    new_seats = [Seat.from_spec(spec) for spec in replacements]
+    plan = prepare_ballot_retry(parent_id, original.events, new_seats, generation, seat_seconds)
+    writer = JournalWriter(journal, workspace, owner, "council", ballot_retry_id(plan))
+    if ("feedback" in plan and "conversation" not in plan
+            and prior_output_feedback is None and prior_citation_feedback is None):
+        # An unchanged command must reopen the child it could have sent before the upgrade.
+        legacy = prepare_ballot_retry(parent_id, original.events, new_seats, generation, seat_seconds, with_feedback=False)
+        legacy_writer = JournalWriter(journal, workspace, owner, "council", ballot_retry_id(legacy))
+        if await asyncio.to_thread(_has_council, legacy_writer):
+            plan, writer = legacy, legacy_writer
+    if expect_retry is not None and uuid.UUID(expect_retry).hex != writer.id:
+        raise ValueError("The replacement plan differs from the preview. Run --preview again.")
+    if preview:
+        return {"council_id": writer.id, "question": opened["question"], "ballot_retry": plan}
+    routed = {seat.name: seat for seat in new_seats}
+    seats = [routed.get(row["name"]) or Seat.from_record(row) for row in opened["pinned_seats"]]
+    with writer.claim():
+        if not await asyncio.to_thread(_has_council, writer):
+            return await _drive(
+                session, config, None, seats, writer, trace_file, question=opened["question"],
+                options=opened["options"], seat_seconds=seat_seconds, rounds=1,
+                evidence=opened.get("review_evidence"), source_packet=opened.get("source_packet"),
+                require_citations=original.require_citations, quorum=opened.get("quorum"),
+                max_parallel=opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL), ballot_retry=plan,
+                require_recommendation=require_recommendation, **{"fit_model_output": False, **generation},
+            )
+    return await _continue_council(
+        writer.id, None, None, trace_file, session, config, pinned_writer=writer,
+        require_recommendation=require_recommendation,
+    )
 
 
 @app.command("review")
@@ -3096,6 +3113,23 @@ def _format_voting_order(plan: dict) -> str:
     return f"  Voting sequence · {', '.join(plan['seats'])} · {plan['source']} · {reason}"
 
 
+def _format_ballot_retry_preview(report: dict) -> str:
+    plan = report["ballot_retry"]
+    lines = [f"Council retry preview · original seal #{plan['seal_seq']}", report["question"]]
+    if carried := plan["carried"]:
+        lines.append("Keep · " + ", ".join(carried))
+    for name, route in plan["replacements"].items():
+        lines.append(f"Replace · {name} → {route}")
+        for hint in plan.get("feedback", {}).get(name, {}).values():
+            lines.append(f"  {hint['instruction']}")
+    if limit := plan["generation"].get("max_output_tokens"):
+        lines.append(f"Seat output limit · {limit:,} tokens")
+    lines.extend((f"Seat timeout · {plan['seat_seconds']}s", f"Original Council · {plan['parent']}",
+                  f"Child preview · {report['council_id']}",
+                  "Remove --preview and add --expect-retry CHILD_ID to run this plan."))
+    return plain_output("\n".join(lines))
+
+
 def _format_poll_preview(report: dict) -> str:
     plan = report["poll"]
     lines = [
@@ -3545,7 +3579,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, audit, audits, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, preview-memory, list, show, diff, compare, rank, timeline, usage or watch")
+        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, audit, audits, discuss, requests, workgroup, workgroups, pause, review, resume, retry-ballots, sources, inspect, reads, index-search, index-search-revoke, roles, presets, preview-memory, list, show, diff, compare, rank, timeline, usage or watch")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -3684,6 +3718,7 @@ async def council_command(
             "Use /council usage ID to inspect spend and token usage for one council. "
             "Use /council memo ID [--shareable] [--retain-artifacts] to export a closed decision. "
             "Use /council ballots ID [SEAT] [--round N] to inspect a sealed round. "
+            "Use /council retry-ballots ID --replace SEAT=INSTANCE:MODEL --preview to keep valid votes and replace failed seats. "
             "Use /council audit ID SEAT --reviewer INSTANCE:MODEL to review one vote against its cited passages. "
             "Use /council audits ID [--round N] [--seat NAME] to find the saved reviews. "
             "Use --cite-receipt SEAT=PATH#RANK on a council run or poll to grant a verified code search hit. "
@@ -3894,6 +3929,9 @@ async def council_command(
             return format_memo(report)
         if verb == "review":
             return format_memo(await review_options(session=session, **context.params))
+        if verb == "retry-ballots":
+            report = await retry_ballot_options(session=session, config=session.config_path, **context.params)
+            return _format_ballot_retry_preview(report) if context.params["preview"] else format_memo(report)
         section, effective = {}, None
         if verb in {"presets", "run"}:
             from wairu.config.resolver import resolve_config

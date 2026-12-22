@@ -174,6 +174,9 @@ provider request, inspect `council show` first. A retry pinned to the
 current cursor and started request can still duplicate an earlier charge.
 See [recovery and audit procedures](../../USAGE.md#resume-a-recorded-council).
 
+If an independent Lite Council closes unresolved, use `/council retry-ballots ID --replace SEAT=INSTANCE:MODEL --preview` to inspect a selective retry.
+The preview lists the retained votes, replacement routes and available corrections. Replace `--preview` with `--expect-retry CHILD_ID` to submit the same plan. Run it in the original conversation for a conversation-owned Council. Both Classic and NEXT can reopen the child with `/council resume CHILD_ID`.
+
 ## 6. Challenge or extend the decision
 
 | Goal | First step |

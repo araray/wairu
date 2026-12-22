@@ -2343,7 +2343,7 @@ class REPLCommandHandler:
         "council",
         options=("ask", "audit", "audits", "ballots", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
                  "list", "memo", "pause", "plan", "poll", "polls", "presets", "preview-memory", "rank",
-                 "reads", "requests", "resume", "review", "roles", "roles --personas", "run", "show", "sources", "timeline",
+                 "reads", "requests", "resume", "retry-ballots", "review", "roles", "roles --personas", "run", "show", "sources", "timeline",
                  "tool", "tool off", "tool on", "tool status", "usage", "watch",
                  "workgroup", "workgroups"),
         help=("Consult selected models and inspect recorded decisions. Use /council for options.\n"
@@ -2359,6 +2359,7 @@ class REPLCommandHandler:
               "Use --question-file PATH to read a written brief.\n"
               "/council history [--workspace]    Browse sealed decisions\n"
               "/council ballots ID [SEAT] [--round N]    Inspect a sealed round's ballots\n"
+              "/council retry-ballots ID --replace SEAT=INSTANCE:MODEL --preview    Review a selective ballot retry\n"
               "/council audit ID SEAT --reviewer INSTANCE:MODEL    Review one ballot against cited sources\n"
               "/council audits ID [--round N] [--seat NAME]    Find saved ballot audits\n"
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"

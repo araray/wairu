@@ -26,6 +26,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 | Council memo | Polls · workgroups · evidence requests | Browse the parent and child records. Direct entry uses `/council polls PARENT`, `/council workgroups PARENT` or `/council requests PARENT`. |
 | Council polls | B or Enter | B shows the selected child’s counted votes and sealed report. Enter opens its memo or receipts. Use tab 4 for the parent. |
 | Council browser | 1–4, R, N | Switch tabs, refresh, prepare a vote. In the form F2 toggles evidence reuse. Enter previews. S in the preview stages for review in chat. |
+| Classic or NEXT prompt | `/council retry-ballots ID --replace SEAT=INSTANCE:MODEL --preview` | Inspect a closed Council's replacement plan. Use `--expect-retry CHILD_ID` to run the reviewed plan. |
 
 ## Function keys in the wairu-next composer
 

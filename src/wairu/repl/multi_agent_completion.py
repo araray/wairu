@@ -14,16 +14,16 @@ _SWARM_BATCH_ACTIONS = {"assignment", "brief", "compare", "diff", "result", "sta
 _INDEX_PREFIX = re.compile(r"(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}(?:@[a-fA-F0-9]{0,32})?)?")
 
 
-@lru_cache(maxsize=1)
-def _council_run_options():
+@lru_cache(maxsize=2)
+def _council_options(action):
     from typer.main import get_command
 
     from wairu.cli.commands.council import app
 
     return {
         flag: (0 if parameter.is_flag else parameter.nargs, parameter.multiple, parameter.help or "")
-        for parameter in get_command(app).commands["run"].params
-        for flag in getattr(parameter, "opts", ())
+        for parameter in get_command(app).commands[action].params
+        for flag in (*parameter.opts, *parameter.secondary_opts)
         if flag.startswith("--") and not parameter.hidden
     }
 
@@ -132,17 +132,18 @@ def _value_options(session, command, flag, fragment):
         return [(order, "Order of council ballots") for order in ("concurrent", "fixed", "facilitator")]
     if flag == "--knowledge":
         return [(value, "Ballots visible to the seat") for value in ("previous-round", "latest")]
-    if flag not in {"--route", "--model", "--facilitator", "--seat"}:
+    if flag not in {"--route", "--model", "--facilitator", "--seat", "--replace"}:
         return []
     from wairu.repl.route_completion import worker_route_completions
 
     label = ""
-    if flag == "--seat":
+    if flag in {"--seat", "--replace"}:
         name, sep, fragment = fragment.partition("=")
         if not sep or not re.fullmatch(r"[\w.-]+", name):
             return []
         label = name + sep
-    return [(label + value, hint) for value, hint in worker_route_completions(session, fragment)]
+    return [(label + value, hint) for value, hint in worker_route_completions(session, fragment)
+            if flag != "--replace" or not value.startswith("pool:")]
 
 
 def _saved_swarm_options(action, completed, fragment):
@@ -244,7 +245,7 @@ def multi_agent_completions(session, command, suffix):
             options = [("--require-edit-path", "Require a verified edit as ASSIGNMENT=PATH"),
                        ("--require-reads", "Require numbered source evidence for every fresh reviewer"),
                        ("--route", "Grant a configured worker route")]
-    elif (command, action) in {("swarm", "launch"), ("council", "run"), ("council", "ask")}:
+    elif (command, action) in {("swarm", "launch"), ("council", "run"), ("council", "ask"), ("council", "retry-ballots")}:
         if command == "swarm":
             from wairu.repl.swarm_launch import LAUNCH_OPTIONS
 
@@ -254,7 +255,11 @@ def multi_agent_completions(session, command, suffix):
 
             fields = DRAFT_OPTIONS
         else:
-            fields = _council_run_options()
+            fields = _council_options(action)
+        if action == "retry-ballots":
+            if not completed or completed[0].startswith("--"):
+                return []
+            completed = completed[1:]
         parsed = _scan_options(completed, fields)
         if parsed is None:
             return []

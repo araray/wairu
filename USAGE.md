@@ -7452,17 +7452,31 @@ Use `--seal-read-timeouts` to disable it for a new run.
 For a closed unresolved first round, retry failed seats in a linked Council.
 The original question, roles, options, evidence grants and quorum carry
 forward. Completed votes stay on their original receipts. This command
-applies to standalone concurrent Lite Councils without a shared budget.
+applies to concurrent Lite Councils without a shared budget. For a Council
+started in a recorded conversation, use `/council retry-ballots` in that
+conversation. Classic and NEXT also accept the slash command for standalone
+Councils in the current workspace.
 
 ```sh
 wairu council retry-ballots ID --replace 'reviewer=openrouter:ORG/MODEL?effort=none' --preview
 wairu council retry-ballots ID --replace 'reviewer=openrouter:ORG/MODEL?effort=none' --separate-reasoning-tokens
 ```
 
+In either terminal, start with the preview. Substitute the reported child
+ID for `CHILD_ID` before sending the second command.
+
+```text
+/council retry-ballots ID --replace 'reviewer=openrouter:ORG/MODEL?effort=none' --preview
+/council retry-ballots ID --replace 'reviewer=openrouter:ORG/MODEL?effort=none' --expect-retry CHILD_ID
+```
+
 Repeat `--replace` to select multiple failed, timed-out or invalid seats.
 `--seat-timeout`, `--max-output-tokens`, `--reasoning-tokens` and the
 reasoning-count switch apply to the new requests. Preview makes no model
-calls. Repeating the same accepted command reopens its saved result.
+calls. `--expect-retry` refuses a different child plan before dispatch.
+Repeating the same accepted command reopens its saved result. For an
+interrupted retry, `/council resume CHILD_ID` reads the recorded state.
+An unconfirmed model request still requires explicit resend approval.
 
 The retry inherits the original Council's feedback settings. A replacement
 can receive a correction for an output cutoff, budget overrun, ballot size

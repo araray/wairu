@@ -580,6 +580,13 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete(council + " --seat reviewer=pool:r")] == [
         council + " --seat reviewer=pool:review",
     ]
+    retry = "/council retry-ballots " + "a" * 32
+    assert [text for text, _ in complete(retry + " --replace reviewer=openrouter:think")] == [
+        f"{retry} --replace reviewer=openrouter:{route}",
+    ]
+    assert not complete(retry + " --replace reviewer=pool:r")
+    assert [text for text, _ in complete(retry + " --exp")] == [retry + " --expect-retry"]
+    assert [text for text, _ in complete(retry + " --no-prior-o")] == [retry + " --no-prior-output-feedback"]
     assert not complete(swarm + " --model pool:review?effort=h")
 
     client.config["providers"]["openrouter"]["base_url"] = "https://different.example/v1"
