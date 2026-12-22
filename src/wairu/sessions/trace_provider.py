@@ -39,7 +39,7 @@ from wairu.sessions.trace_council_wire import (
     validate_prepared_passages,
 )
 from wairu.sessions.trace_feedback import validate_feedback_matches
-from wairu.sessions.trace_worker_inputs import validate_worker_input_matches
+from wairu.sessions.trace_worker_inputs import WORKER_PREPARED_MEMORY, validate_worker_input_matches
 
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _DESTINATION = "destination_revision"
@@ -386,6 +386,11 @@ class ProviderProjection:
             item["worker_input_matches"] = validate_worker_input_matches(
                 matches, event.get("messages"), handoff_position=handoff["position"] if handoff else None,
             )
+        if WORKER_PREPARED_MEMORY in row:
+            if (participant is not None or phase != "adapter_entered" or "worker_input_matches" not in row
+                    or item["worker_input_matches"]["query"]["status"] not in ("matched", "changed")):
+                raise ValueError("Prepared worker lessons require a checked adapter query")
+            item[WORKER_PREPARED_MEMORY] = validate_prepared_memory(row[WORKER_PREPARED_MEMORY])
         if "feedback_matches" in row:
             if phase != "adapter_entered":
                 raise ValueError("Invalid prepared feedback observation boundary")

@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import hmac
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
+from wairu.sessions.evidence_probe import evidence_probe, unique_json_object
 from wairu.sessions.saved_text_reads import exact_saved_numbered_feedback
-from wairu.sessions.worktree_read_context import exact_native_numbered_feedback, native_numbered_pages
+from wairu.sessions.trace_private_memory import (
+    MAX_MEMORY_ROWS,
+    format_adapter_lessons,
+    private_memory_report,
+)
+from wairu.sessions.worktree_read_context import (
+    exact_native_numbered_feedback,
+    native_numbered_pages,
+)
 
 MAX_FEEDBACK = 16
 MAX_HISTORY = 32
+WORKER_PREPARED_MEMORY = "worker_prepared_memory"
 _STATUSES = frozenset({"matched", "changed", "absent", "unavailable"})
 
 
@@ -24,6 +36,7 @@ class WorkerInputProbe:
     system: str = field(repr=False)
     query: str | None = field(repr=False)
     feedback: tuple = field(repr=False)
+    memory_span: tuple[int, int] | None = field(default=None, repr=False)
 
 
 def worker_input_probe(receipts, step, system, query, options, *, private_memory_count=None, private_guidance=None):
@@ -62,13 +75,71 @@ def worker_input_probe(receipts, step, system, query, options, *, private_memory
         "projection_sequence": receipts.compact_sequences.get(step),
         **({"source_read_sequences": source_reads} if source_reads else {}),
     }
+    memory_span = None
     if private_memory_count is not None:
         basis["private_memory_count"] = private_memory_count
-        if private_memory_count and (
-            not private_guidance or f"\n\n{private_guidance}\n\n" not in f"\n\n{guidance}\n\n"
-        ):
-            query = None
-    return WorkerInputProbe(basis, system, query, tuple(probes))
+        if private_memory_count:
+            padded, envelope = f"\n\n{guidance}\n\n", f"\n\n{private_guidance}\n\n"
+            first = padded.find(envelope) if private_guidance else -1
+            if first < 0 or padded.find(envelope, first + 1) != -1:
+                query = None
+            else:
+                memory_span = (first, first + len(private_guidance))
+    return WorkerInputProbe(basis, system, query, tuple(probes), memory_span)
+
+
+def make_worker_memory_probe(key, worker_input):
+    """Observe the admitted guidance segment, independently of lookalikes in the task."""
+    from wairu.sessions.swarm_memory import WORKER_MEMORY_GUIDANCE_HEADER
+
+    start, end = worker_input.memory_span
+    query = worker_input.query
+    before, after = query[:start], query[end:]
+    header = WORKER_MEMORY_GUIDANCE_HEADER
+
+    def lessons(section):
+        if not section.startswith(header):
+            raise ValueError("Missing worker lesson guidance")
+        content = json.loads(section[len(header):], object_pairs_hook=unique_json_object)
+        if not isinstance(content, dict) or content.keys() != {"private_owner_taught_lessons"}:
+            raise ValueError("Invalid worker lesson guidance")
+        return content["private_owner_taught_lessons"]
+
+    def identity(row):
+        if not isinstance(row, dict) or not isinstance(value := row.get("id"), str) or not value:
+            raise ValueError("Missing worker lesson identity")
+        return value
+
+    def digest(value):
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        return hmac.digest(key, encoded, "sha256")
+
+    admitted = lessons(query[start:end])
+    count = worker_input.basis["private_memory_count"]
+    if not isinstance(admitted, list) or len(admitted) != count:
+        raise ValueError("Worker lesson guidance differs from its selection")
+    compare = evidence_probe(digest, admitted, identity, MAX_MEMORY_ROWS)
+    prefix, suffix = digest(before), digest(after)
+    prefix_length, suffix_length = len(before), len(after)
+    without = digest(before[:-2] + after if before else after[2:])
+
+    def observe(text):
+        try:
+            if hmac.compare_digest(digest(text), without):
+                current = []
+            elif (len(text) >= prefix_length + suffix_length
+                  and hmac.compare_digest(digest(text[:prefix_length]), prefix)
+                  and hmac.compare_digest(digest(text[-suffix_length:]), suffix)):
+                middle = text[prefix_length:len(text) - suffix_length]
+                current = lessons(middle) if middle else []
+            else:
+                return {"state": "unrecognized_query"}
+            rows, coverage = compare(current)
+        except (TypeError, ValueError, RecursionError):
+            return {"state": "unrecognized_query"}
+        return {"state": "observed", "lessons": rows, "prepared_count": coverage.pop("count"), **coverage}
+
+    return observe
 
 
 def validate_worker_input_basis(basis):
@@ -293,10 +364,12 @@ def worker_route_inputs(route, basis, *, source_ranges=None):
     private = {}
     if "private_memory_count" in basis:
         count = basis["private_memory_count"]
-        status = "no_lessons_selected" if count == 0 else (
-            "confirmed" if matches and matches["query"]["status"] == "matched" else "unconfirmed"
+        private["private_memory"] = private_memory_report(
+            count, route.get(WORKER_PREPARED_MEMORY), matches["query"]["status"] if matches else None,
+            empty="no_lessons_selected",
         )
-        private["private_memory"] = {"selected_count": count, "at_adapter": status}
+    elif WORKER_PREPARED_MEMORY in route:
+        raise ValueError("Prepared lessons require a recorded private worker selection")
     if matches is None:
         status = ("refused_before_adapter" if "required_input_tokens" in route
                   else "producer_evidence_unavailable" if "adapter_entered" in route["phases"]
@@ -392,9 +465,10 @@ def format_worker_route_inputs(inputs):
     lines = []
     if memory := inputs.get("private_memory"):
         count = memory["selected_count"]
-        status = memory["at_adapter"]
-        detail = status.replace("_", " ") if not count else f"{count} selected · {status} at adapter input"
+        status = memory["at_adapter"].replace("_", " ")
+        detail = status if not count else f"{count} selected · {status} at adapter input"
         lines.append(f"      Private memory · {detail}")
+        lines.extend(f"      {line}" for line in format_adapter_lessons(memory))
     if inputs["status"] != "observed":
         return [*lines, f"      Prepared inputs · {inputs['status'].replace('_', ' ')}"]
     for slot in ("system", "query"):

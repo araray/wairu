@@ -104,7 +104,12 @@ from wairu.sessions.trace_darwin import (
     DARWIN_STOP, DARWIN_UPDATE, HOST_STOP_MESSAGES, DarwinTimeline, format_darwin_timeline, update_fields,
 )
 from wairu.sessions.headless_prompt import validate_prepared_system
-from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
+from wairu.sessions.trace_worker_inputs import (
+    WORKER_PREPARED_MEMORY,
+    make_worker_memory_probe,
+    validate_worker_input_basis,
+    worker_input_matches,
+)
 
 logger = logging.getLogger(__name__)
 _SCHEMA = "wairu.trace.v1"
@@ -643,7 +648,7 @@ class TraceRecorder:
 
         def observe_query(attempt_id, text):
             if memory_probe is not None:
-                prepared[attempt_id] = {PREPARED_MEMORY: memory_probe(text)}
+                prepared[attempt_id] = {memory_field: memory_probe(text)}
                 return
             evidence = brief_probe(text)
             fields = {PREPARED_PASSAGES: prepared_passages(evidence)}
@@ -692,6 +697,7 @@ class TraceRecorder:
             return self._event(HTTP_KIND, **context, **fields)
 
         policy = probe = memory_probe = None
+        memory_field = PREPARED_MEMORY
         worker_input = self._worker_input_probe if council_memory is None else None
         feedback_count = len(worker_input.feedback) if worker_input is not None else None
         foreground = self._feedback_probe if not private_input else None
@@ -759,14 +765,18 @@ class TraceRecorder:
                             query=prepared_text_identity(self._context_key, brief) if brief is not None else None,
                         )
                         options["text_probe"] = probe
-                        if "prepared_query_observer" in supported:
-                            if council_memory is not None and probe.query is not None:
-                                try:
+                        if probe.query is not None and "prepared_query_observer" in supported:
+                            try:
+                                if council_memory is not None:
                                     memory_probe = make_prepared_memory_probe(
                                         self._context_key, brief, council_memory["selected_count"],
                                     )
-                                except (KeyError, TypeError, ValueError, RecursionError):
-                                    pass  # Preserve legacy whole-query confirmation.
+                                elif (self._private_worker and worker_input is not None
+                                      and worker_input.memory_span is not None):
+                                    memory_field = WORKER_PREPARED_MEMORY
+                                    memory_probe = make_worker_memory_probe(self._context_key, worker_input)
+                            except (KeyError, TypeError, ValueError, RecursionError):
+                                pass  # Preserve legacy whole-query confirmation.
                             if brief_probe is not None or memory_probe is not None:
                                 options["prepared_query_observer"] = observe_query
                 if feedback and "feedback_probes" in supported:
@@ -834,6 +844,7 @@ class TraceRecorder:
                         if "history" in matches:
                             fields["worker_history_matches"] = matches.pop("history")
                         fields["worker_input_matches"] = matches
+                        fields.update(prepared.pop(fields["provider_attempt"], {}))
                     except (AttributeError, TypeError, ValueError):
                         pass
                 elif basis is not None and probe is not None and fields["phase"] == "adapter_entered":
@@ -1230,10 +1241,12 @@ class TraceProjection:
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):
                 raise ValueError("Council inputs require an opted-in council trace")
-            if ({"worker_input_matches", "worker_history_matches"} & row.keys()) and (
+            if ({"worker_input_matches", "worker_history_matches", WORKER_PREPARED_MEMORY} & row.keys()) and (
                 self.worker is None or not self.context_comparison or kind != "provider.observation"
             ):
                 raise ValueError("Worker inputs require an opted-in worker trace")
+            if WORKER_PREPARED_MEMORY in row and self.schema == _HTTP_SCHEMA:
+                raise ValueError("Prepared private worker lessons require a protected capture")
             self.provider_projection.accept(row)
         elif kind == HTTP_KIND:
             if ("participant" in row) != bool(self.council_id):

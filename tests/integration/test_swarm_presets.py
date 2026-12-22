@@ -1,6 +1,7 @@
 """Recover named worker profiles with their original roles and routes."""
 
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -315,6 +316,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 assert set(member["role"]["reader_tools"]) == {"glob", "grep", "read_file_lines"}
         if private:
             from wairu.sessions.swarm_view import decode_worker_result_page, read_worker_comparison
+            from wairu.sessions.trace_worker_inputs import WORKER_PREPARED_MEMORY
 
             [opened] = journal.events(str(workspace), "swarm", roster["batch_id"], limit=1)
             policy = opened["body"]["policy"]
@@ -353,7 +355,11 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 if event["member"] == 1:
                     assert "private_memory" not in prepared
                 else:
-                    assert prepared["private_memory"] == {"selected_count": 1, "at_adapter": "confirmed"}
+                    assert prepared["private_memory"] == {
+                        "selected_count": 1, "at_adapter": "confirmed",
+                        "adapter_lessons": {"state": "observed", "prepared_count": 1, "unadmitted_count": 0,
+                                            "positions": [], "lessons": [{"status": "matched", "position": 1}]},
+                    }
                 starts.append(event["member"])
             assert sorted(starts) == [1, 1, 2, 2, 3, 3]
             for ordinal in (2, 3):
@@ -366,8 +372,30 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 rows = [json.loads(line) for line in text.splitlines()]
                 assert not any(row["kind"] == "provider.transport" for row in rows)
                 assert sum("worker_memory_count" in row for row in rows) == 2
+                assert sum(WORKER_PREPARED_MEMORY in row for row in rows) == 2
                 export = tmp_path / f"worker-{ordinal}.shareable.jsonl"
                 cli("trace", "export", str(capture), "--output", str(export))
-                assert "worker_memory_count" not in export.read_text()
+                assert all(field not in export.read_text() for field in ("worker_memory_count", WORKER_PREPARED_MEMORY))
+            if notice:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                inspect = f"/swarm timeline {batch['id']} --member 2"
+                classic = Path(sys.executable).with_name("wairu")
+                profile_flags = ("--config", str(path))
+                transcript = subprocess.run([str(classic), *profile_flags], cwd=workspace, env=env, text=True,
+                                            input=f"{inspect}\n/quit\n", capture_output=True, timeout=30)
+                assert transcript.returncode == 0 and "Lesson 1 · matched · prepared position 1" in transcript.stdout
+                local = cli("swarm", "timeline", batch["id"], "--member", "2")
+                first_request = next(index for index, event in enumerate(local["worker_events"])
+                                     if event["kind"] == "attempt.started")
+                index = len(local["captures"]) + len(local["batch_events"]) + len(local.get("tower_events", ())) + first_request
+                run_terminal_case(
+                    [str(classic.with_name("wairu-next")), *profile_flags], {**env, "COLORTERM": "truecolor"},
+                    [("Enter sends", f"{inspect}\r".encode()), ("Swarm timeline", b"\x1b[B" * index + b"\r"),
+                     ("Turn opening #1", b"\t\x1b[F"),
+                     ("Lesson 1 · matched", b"\x1b"), ("Enter sends", b"/quit\r")],
+                    cwd=workspace, dimensions=(24, 80), visible=True, line_input=False, shutdown_timeout=15,
+                )
+                assert len(script.requests) == 9
         with tty("attached", "swarm", "attach", batch["id"]) as peer:
             peer.terminal(b"Worker preset audit")

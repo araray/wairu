@@ -8871,9 +8871,9 @@ To verify what the trained seat's Lite adapter received, capture the
 Council with context tracing. For a headless consultation, use
 `--trace-file FILE --trace-council --trace-context`. Run
 `wairu trace inputs CHILD_CAPTURE ATTEMPT --sources --tree` in the
-original workspace. The report shows the selected lesson count and
-whether the exact prepared query matched. The trained-seat capture
-omits lesson text, lesson IDs, and HTTP bodies.
+original workspace. The report shows the selected count and disposition
+of each sampled lesson at adapter entry. `--sources` resolves the
+original lesson revisions from the recorded seat admission.
 
 #### Recall lessons in a Swarm worker
 
@@ -8922,12 +8922,14 @@ new batches. Recovery keeps the admitted setting.
 
 To verify delivery, start the recorded session with `--trace-workers
 --trace-context --trace-dir DIRECTORY`, placing the directory outside the
-workspace. Run `wairu swarm timeline BATCH --member N --tree` in the
-workspace or open that member's timeline in AVUI. Each observed request
-shows the selected lesson count and whether its prepared input matched.
-Trained workers publish only bounded input and provider metadata to their
-captures. HTTP events and bodies stay disabled for those workers even
-when enabled for the other members.
+workspace. Open `wairu swarm timeline BATCH --member N --tree` in that
+workspace or use `/swarm timeline BATCH --member N` in either REPL.
+Select a model request to see the lesson count and each sampled lesson's
+delivery at adapter entry. Lesson numbers follow the order in the
+worker's original selection. A changed query can still show matched,
+changed, missing, or repeated lessons when the request guidance remains
+recognizable. The protected capture stores these outcomes and positions
+as metadata.
 
 ## Council recovery and source audits
 

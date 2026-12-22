@@ -6,11 +6,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from wairu.sessions.trace_ancestry import projection_digest
 from wairu.sessions.saved_text_reads import _saved_feedback
-from wairu.sessions.trace_worker_handoff import prepared_handoff_sources, saved_numbered_quote_sources
+from wairu.sessions.trace_ancestry import projection_digest
+from wairu.sessions.trace_worker_handoff import (
+    prepared_handoff_sources,
+    saved_numbered_quote_sources,
+)
 from wairu.sessions.trace_worker_inputs import (
+    WORKER_PREPARED_MEMORY,
     format_worker_route_inputs,
+    make_worker_memory_probe,
     validate_worker_input_basis,
     validate_worker_input_matches,
     verify_worker_input_basis,
@@ -56,6 +61,75 @@ def test_trained_worker_proof_requires_the_selected_guidance(count, delivered, e
     assert worker_route_inputs(route, basis)["private_memory"] == {"selected_count": count, "at_adapter": expected}
     with pytest.raises(ValueError, match="recorded worker selection"):
         verify_worker_input_basis(probe.basis, entry, {}, {}, {"private_memory_count": count + 1}, 0)
+
+
+def test_worker_lesson_probe_keeps_the_admitted_task_outside_the_memory_section(tmp_path):
+    from llmcore.models import ContextPreparationDetails, ContextPreparationEvidence, Message
+    from llmcore.routing.observations import ObservationRequest
+
+    from wairu.sessions.swarm_memory import WORKER_MEMORY_GUIDANCE_HEADER
+    from wairu.sessions.trace import TraceRecorder, inspect_trace
+
+    magic = [{"id": f"worker-private-{index}", "revision": 1, "text": f"owner-only lesson {index}"} for index in range(4)]
+
+    def guidance(rows):
+        return WORKER_MEMORY_GUIDANCE_HEADER + json.dumps({"private_owner_taught_lessons": rows})
+
+    section = guidance(magic)
+    task = f"Assess an unrelated example.\n\n{section}"
+    earlier, later = "Authorized scope", "Keep the receipt"
+
+    def build(memory):
+        return f"{earlier}\n\n{memory}\n\n{later}\n\n{task}"
+
+    receipts = SimpleNamespace(steps={}, compact_sequences={})
+    probe = worker_input_probe(receipts, 0, "system", task, {"request_guidance": f"{earlier}\n\n{section}\n\n{later}"},
+                               private_memory_count=4, private_guidance=section)
+    compare = make_worker_memory_probe(b"test-key", probe)
+    assert compare(f"{earlier}\n\n{later}\n\n{task}")["lessons"] == [{"status": "absent"}] * 4
+    assert compare(build(section).replace("Assess an unrelated example", "A different task")) == {
+        "state": "unrecognized_query",
+    }
+    assert compare(build("Other material")) == {"state": "unrecognized_query"}
+
+    def chat(*, attempt_observer, attempt_context):
+        raise AssertionError("No provider dispatch in this fixture")
+
+    replaced = [magic[0], {**magic[1], "revision": 2}, magic[3], magic[3],
+                {"id": "outside-private", "revision": 1, "text": "private outsider"}]
+    messages = [Message(role="system", content="system"), Message(role="user", content=build(guidance(replaced)))]
+    details = ContextPreparationDetails(prepared_messages=messages)
+    evidence = ContextPreparationEvidence(sources=("system", "query"), changes=())
+    evidence._message_objects = tuple(details.prepared_messages)
+    details.preparation_evidence = evidence
+    path = tmp_path / "worker.jsonl"
+    recorder = TraceRecorder(path, turn_id="a" * 32, provider_attempts=True, trace_context=True,
+                             worker={"batch": "b" * 32, "member": 1, "origin": 1, "iteration": 0,
+                                     "generation": 1, "after": 1}, private_worker=True)
+    try:
+        with recorder.bind_context_sequences(None, None, model_start=(0, 2), worker_input=probe):
+            with recorder.attempt(0, 0, 0):
+                options = recorder.provider_options(chat)
+                policy = options["attempt_context"]
+                assert policy.http_observer is None and policy.http_body_observer is None and not policy.capture_native_input
+                call = ObservationRequest(options["attempt_observer"], None, policy)
+                first = call.begin("provider", "worker-primary", "model", streaming=False)
+                first.enter_adapter(details.prepared_messages, None, details)
+                first.emit("finished", outcome="failed")
+                fallback = call.begin("provider", "worker-fallback", "model", streaming=False)
+                fallback.emit("finished", outcome="failed")
+    finally:
+        recorder.close(0)
+    first, fallback = inspect_trace(path, include_context=True)["provider_attempts"]
+    assert WORKER_PREPARED_MEMORY not in fallback
+    result = worker_route_inputs(first, probe.basis)["private_memory"]
+    assert result == {"selected_count": 4, "at_adapter": "partially_confirmed", "adapter_lessons": {
+        "state": "observed", "prepared_count": 5, "unadmitted_count": 1, "positions": [5],
+        "lessons": [{"status": "matched", "position": 1}, {"status": "changed", "position": 2},
+                    {"status": "absent"}, {"status": "ambiguous"}],
+    }}
+    assert "context_manifest" not in first and "http" not in first
+    assert all(secret not in path.read_text() for secret in ("worker-private", "owner-only lesson", "outside-private"))
 
 
 def test_feedback_receipts_follow_the_previous_proposal_order_after_compaction():

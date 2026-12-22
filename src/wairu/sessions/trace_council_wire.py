@@ -8,6 +8,7 @@ from functools import partial
 
 from wairu.sessions.evidence_probe import evidence_probe, unique_json_object
 from wairu.sessions.trace_council_inputs import MAX_BALLOTS, MAX_FINDINGS, MAX_PASSAGES
+from wairu.sessions.trace_private_memory import MAX_MEMORY_ROWS
 
 WIRE_PASSAGES = "council_wire_passages"
 WIRE_GRANT_SCOPE = "council_wire_grant_scope"
@@ -19,7 +20,6 @@ PREPARED_FINDINGS = "council_prepared_findings"
 PREPARED_BALLOTS = "council_prepared_ballots"
 PREPARED_VOTER_BALLOTS = "council_prepared_voter_ballots"
 PREPARED_MEMORY = "council_prepared_memory"
-MAX_MEMORY_ROWS = 24
 WIRE_FIELDS = frozenset({WIRE_PASSAGES, WIRE_GRANT_SCOPE, WIRE_FINDINGS, WIRE_BALLOTS, WIRE_VOTER_BALLOTS})
 MAX_WIRE_REQUEST = 1024 * 1024
 _UNAVAILABLE = ("unsupported_request", "unrecognized_brief", "incomplete_body")
@@ -222,6 +222,8 @@ def validate_prepared_findings(value):
 
 
 def validate_prepared_memory(value):
+    if value == {"state": "unrecognized_query"}:
+        return value
     return _validate_prepared_scope(value, "lessons", MAX_MEMORY_ROWS, allow_empty=True)
 
 
