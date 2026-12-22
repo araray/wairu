@@ -10,10 +10,9 @@ Bridges llmcore's optional media surfaces into Wairu's tool bus:
   text description.  Gated on the active model card's ``vision`` capability —
   a model that cannot see images reports a typed ``"unsupported"`` result
   instead of crashing.
-* **Document / audio intelligence** (read-only): ``ocr`` and ``transcribe``
-  wrap the active provider's ``ocr`` / ``transcribe_audio`` methods when the
-  provider overrides them; otherwise they return a clean
-  ``"not supported by <provider>"`` result.
+* **Document / audio intelligence** (read-only): ``ocr`` uses the
+  provider's document API. ``transcribe`` uses the selected speech route
+  through the provider's legacy method or llmcore's media router.
 * **Generation** (write, approval-gated): ``generate_image`` /
   ``generate_speech`` wrap the provider's ``generate_image`` /
   ``generate_speech`` and WRITE the result to ``out_path``.  Both
@@ -56,6 +55,7 @@ from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
 from wairu.sessions.tool_routes import (
     ToolRoute,
     active_tool_provider,
+    current_tool_route,
     provider_tool_chat,
     provider_tool_problem,
     record_media_provider_call,
@@ -430,7 +430,30 @@ class MediaPlugin(WairuPlugin):
         """Transcribe a local audio file via the provider STT API."""
         return await self._transcribe(path)
 
+    def _native_transcription_route(self, provider: Any, configured_route: ToolRoute | None):
+        from llmcore.exceptions import ConfigError, MediaCapabilityError
+        from llmcore.media import MediaCapability, MediaManager
+
+        try:
+            media = getattr(self._llmcore, "media", None)
+        except ConfigError:
+            return None
+        if not isinstance(media, MediaManager):
+            return None
+        route = configured_route or current_tool_route()
+        candidates = (route.instance,) if route else media.who_can(MediaCapability.ASR)
+        for instance in candidates:
+            try:
+                if media.resolve(MediaCapability.ASR, provider=instance) is provider:
+                    return media, instance
+            except MediaCapabilityError:
+                continue
+        return None
+
     async def _transcribe(self, path: str, dictation: JournalWriter | None = None) -> dict[str, Any]:
+        from llmcore.media import MediaJob, MediaRef, MediaResult
+        from llmcore.models_multimodal import TranscriptionResult
+
         from wairu.sessions.speech_usage import begin_dictation, finish_dictation
 
         configured_route = None
@@ -445,7 +468,9 @@ class MediaPlugin(WairuPlugin):
                 return {"status": "error", "error": "The configured transcription provider is unavailable"}
             return self._missing_provider()
         pname = self._provider_name(provider)
-        if not _provider_implements(provider, "transcribe_audio"):
+        legacy = _provider_implements(provider, "transcribe_audio")
+        native_route = None if legacy else self._native_transcription_route(provider, configured_route)
+        if native_route is None and not legacy:
             return {
                 "status": "unsupported",
                 "reason": f"transcription not supported by '{pname}'",
@@ -464,9 +489,21 @@ class MediaPlugin(WairuPlugin):
                 dictation = None
 
         try:
-            result = await provider.transcribe_audio(
-                audio_path, **({"model": model} if configured_route is not None else {}),
-            )
+            if native_route is None:
+                result = await provider.transcribe_audio(
+                    audio_path, **({"model": model} if configured_route is not None else {}),
+                )
+            else:
+                media, instance = native_route
+                mime = {".wav": "audio/wav", ".wave": "audio/wav", ".m4a": "audio/m4a"}.get(
+                    Path(audio_path).suffix.lower()
+                )
+                result = await media.audio.transcribe(
+                    audio=MediaRef.from_path(audio_path, mime_type=mime),
+                    provider=instance, model=model if configured_route is not None else None,
+                )
+                if isinstance(result, MediaJob):
+                    result = await media.wait(result)
         except NotImplementedError:
             return {
                 "status": "unsupported",
@@ -481,6 +518,10 @@ class MediaPlugin(WairuPlugin):
             except (OSError, sqlite3.Error):
                 logger.warning("Could not record the dictation completion")
         record_media_provider_call("transcribe", pname, result, configured_route=configured_route)
+        if isinstance(result, MediaResult):
+            if not result.artifacts:
+                return {"status": "error", "error": "provider returned no transcript"}
+            result = TranscriptionResult.from_artifact(result.artifact, model=result.model)
         report = {
             "status": "success",
             "path": str(path),
@@ -494,8 +535,6 @@ class MediaPlugin(WairuPlugin):
             report["model"] = model_used
         if (duration := getattr(result, "duration_seconds", None)) is not None:
             report["duration_seconds"] = duration
-        from llmcore.models_multimodal import TranscriptionResult
-
         if isinstance(result, TranscriptionResult) and result.segments:
             report["segments"] = [segment.model_dump(mode="json", exclude_none=True) for segment in result.segments]
         return report

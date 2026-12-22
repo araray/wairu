@@ -13884,10 +13884,13 @@ transcription_route = "speech:whisper-large-v3-turbo"
 
 Ask the agent to transcribe a local audio file with `transcribe`. The tool
 uses the configured speech route, or the active provider's speech default
-when the setting is absent. Its result includes the recognized text and any
-timings, speaker labels, and word confidence supplied by the speech provider.
-Recorded usage attributes the call to that speech instance. Budgeted turns
-require separate admission for media calls.
+when the setting is absent. Routes can use a provider's transcription method
+or llmcore's media router. For a Gemini Developer API instance named
+`speech`, use `transcription_route = "speech:gemini-3.5-transcribe"`.
+Results include recognized text and any timing, speaker and confidence data
+the provider returns. Recorded usage attributes the call and the available
+token counts to the speech instance. Budgeted turns require separate
+admission for media calls.
 
 ### Turn a recording into an AVUI draft
 

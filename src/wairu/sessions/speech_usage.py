@@ -35,6 +35,8 @@ async def begin_dictation(writer: JournalWriter, route: ToolRoute) -> None:
 
 async def finish_dictation(writer: JournalWriter, usage) -> None:
     basis = getattr(usage, "basis", None)
+    if basis == "per_token":
+        basis = "tokens"
     candidates = _BILLING_FIELDS.get(basis, ()) if isinstance(basis, str) else ()
     fields = {name: value for name in candidates
               if _valid_measurement(name, value := getattr(usage, name, None))}

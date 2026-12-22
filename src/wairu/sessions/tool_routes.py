@@ -177,6 +177,9 @@ def record_media_provider_call(tool: str, provider: str, result, *, configured_r
     selection = _active.get()
     if selection is not None and selection.observe_usage is not None and selection.route is not None:
         route = configured_route or selection.route
+        usage = getattr(result, "usage", None)
         selection.observe_usage(tool, SimpleNamespace(
             provider=provider, configured_instance=route.instance, model=getattr(result, "model", None),
+            provider_usage={"version": 1, "prompt_tokens": getattr(usage, "input_tokens", None),
+                            "completion_tokens": getattr(usage, "output_tokens", None)},
         ))
