@@ -1445,13 +1445,16 @@ main()
     (scenario, engine)
     for scenario in ("resume", "stale-draft", "blocker", "missing-path", "failed-check")
     for engine in ("darwin", "lite", "darwin-host-finish", "darwin-host-cutoff")
-] + [("closed-cutoff", "darwin-host-cutoff")])
+] + [("closed-cutoff", "darwin-host-cutoff"), ("offline-closed-cutoff", "darwin-host-cutoff"),
+     ("offline-before-report", "darwin-host-finish"), ("offline-archive-outage", "darwin-host-cutoff")])
 def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path, monkeypatch, engine, scenario):
     from wairu.sessions.journal import SessionJournal
 
     host_finish = engine == "darwin-host-finish"
     host_cutoff = engine == "darwin-host-cutoff"
-    clipped_tool = host_cutoff and scenario == "resume"
+    offline = scenario.startswith("offline-")
+    archive_outage = scenario == "offline-archive-outage"
+    clipped_tool = host_cutoff and scenario in {"resume", "offline-closed-cutoff"}
     if host_finish or host_cutoff:
         engine = "darwin"
     if clipped_tool:
@@ -1476,7 +1479,8 @@ def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path,
               f"assert Path('assigned.txt').read_text() == {expected!r}\n")
     check.write_text(f'version=1\n[[checks]]\nname="state-check"\ntimeout_seconds={25 if host_cutoff else 10}\nargv='
                      + json.dumps([sys.executable, "-B", "-c", script]) + "\n")
-    cut_after_close = (not host_cutoff and scenario in {"resume", "stale-draft"}) or scenario == "closed-cutoff"
+    cut_after_close = ((not host_cutoff and scenario in {"resume", "stale-draft"})
+                       or scenario == "closed-cutoff" or (offline and not archive_outage))
     cut_after_check = host_finish and scenario in {"resume", "blocker"}
     cut_after_cutoff = host_cutoff and scenario in {"resume", "stale-draft"}
     report = "I updated the assigned file."
@@ -1536,11 +1540,41 @@ async def cut(self, kind, key, **extra):
     result = await save(self, kind, key, **extra)
     if os.environ.get('CUT_AFTER_OUTPUT_LIMIT') and kind == 'attempt.settled' and extra.get('stream_finish_reason') == 'length':
         os._exit(76)
-    if kind == 'turn.closed' and extra.get('verified_draft_completion'):
+    if (kind == 'turn.closed' and extra.get('verified_draft_completion')
+            and not os.environ.get('FIXTURE_DARWIN_ARCHIVE_OUTAGE')):
         os._exit(76)
     return result
 
 RecordedWorkerTurn.add = cut
+if os.environ.get('FIXTURE_DARWIN_ARCHIVE_OUTAGE') or os.environ.get('FIXTURE_DARWIN_ARCHIVE_REOPEN'):
+    from llmcore import LLMCore
+    from llmcore.exceptions import StorageUnavailableError
+
+    original_import = LLMCore.import_session
+
+    async def interrupted_import(self, *args, **kwargs):
+        metadata = kwargs.get('destination_metadata') or {}
+        if metadata.get('schema') == 'wairu.swarm.darwin-transcript.v1':
+            if os.environ.get('FIXTURE_DARWIN_ARCHIVE_REOPEN'):
+                raise AssertionError('Recovery imported the same Darwin archive again')
+            await original_import(self, *args, **kwargs)
+            raise StorageUnavailableError('fixture')
+        return await original_import(self, *args, **kwargs)
+
+    LLMCore.import_session = interrupted_import
+
+if os.environ.get('FIXTURE_SESSIONS_ONLY'):
+    from llmcore import LLMCore
+
+    original = LLMCore.create
+
+    async def sessions_only(cls, *args, **kwargs):
+        assert kwargs.get('startup_providers') == ()
+        assert kwargs.get('require_default_provider') is False
+        return await original(*args, **kwargs)
+
+    LLMCore.create = classmethod(sessions_only)
+
 if os.environ.get('CUT_AFTER_DRAFT_CHECK'):
     check = swarm_draft_checks._check_round
     def cut_after_check(*args, **kwargs):
@@ -1564,7 +1598,7 @@ main()
             config = config.replace('tool_loop="coding"', 'tool_loop="coding"\ncomplete_verified_lite_draft=true')
         if host_finish:
             config += "finish_after_verified_draft=true\n"
-            if scenario == "resume":
+            if scenario in {"resume", "offline-before-report"}:
                 config += "max_model_attempts=2\n"
         if host_cutoff:
             config += "finish_after_verified_cutoff=true\n"
@@ -1577,8 +1611,11 @@ main()
             config += "max_iterations_per_child=1\n"
         config_file.write_text(config)
 
-        def command(*args, expected=0):
-            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, command_timeout)
+        def command(*args, expected=0, sessions_only=False, frontend=entry):
+            launch = launcher if sessions_only else [frontend]
+            command_env = {**env, "FIXTURE_SESSIONS_ONLY": "1"} if sessions_only else env
+            code, expired, out, err = fixture.invoke(launch[0], [*launch[1:], *flags[:2], *args], command_env,
+                                                     origin, command_timeout)
             assert not expired and code == expected, (model.failures, out, err)
             return json.loads(out)
 
@@ -1592,13 +1629,20 @@ main()
         if host_cutoff:
             budget = command("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
             launch.extend(["--budget", budget])
-        if cut_after_close or cut_after_check or cut_after_cutoff:
+        if cut_after_close or cut_after_check or cut_after_cutoff or archive_outage:
             if cut_after_check:
                 env["CUT_AFTER_DRAFT_CHECK"] = "1"
             if cut_after_cutoff:
                 env["CUT_AFTER_OUTPUT_LIMIT"] = "1"
+            if archive_outage:
+                env["FIXTURE_DARWIN_ARCHIVE_OUTAGE"] = "1"
             code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *flags[:2], *launch], env, origin, command_timeout)
-            assert not expired and code == 76, (model.failures, out, err)
+            assert not expired and code == (0 if archive_outage else 76), (model.failures, out, err)
+            if archive_outage:
+                waiting = json.loads(out)
+                assert waiting["state"] == "open" and waiting["members"][0]["saved_checked_draft"]
+                env.pop("FIXTURE_DARWIN_ARCHIVE_OUTAGE")
+                env["FIXTURE_DARWIN_ARCHIVE_REOPEN"] = "1"
             env.pop("CUT_AFTER_DRAFT_CHECK", None)
             env.pop("CUT_AFTER_OUTPUT_LIMIT", None)
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -1621,15 +1665,70 @@ main()
 
                 active = read_swarm(journal, str(origin), saved["id"])
                 submit_message(journal, str(origin), active["session_id"], saved["id"], 1, 1, "owner-steer", owner_instruction)
-            result = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1",
-                             expected=1 if scenario in {"stale-draft", "blocker"} else 0)
+            if offline:
+                config_file.write_text(config_file.read_text().replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
+                recovery = command("swarm", "recovery", saved["id"], frontend=entry.with_name("wairu-next"))
+                [worker] = recovery["workers"]
+                assert worker["action"] == "settle" and not worker["retry_unknown"]
+                assert "offline" in worker["reason"]
+                resume = ("swarm", "resume", saved["id"], "--generation", "1")
+                settle = (*resume, "--settle", "--at", str(recovery["through_seq"]))
+                if archive_outage:
+                    from importlib.util import find_spec
+
+                    from tests.unit.test_avui_app import run_terminal_case
+
+                    inspect = f"/swarm recovery {saved['id']}"
+                    reason = "The worker finished and its delivery is pending."
+                    classic = subprocess.run(
+                        [str(entry), *flags[:2]], cwd=origin, env={**env, "COLUMNS": "80"},
+                        input=f"{inspect}\n/quit\n", text=True, capture_output=True, timeout=25,
+                    )
+                    assert classic.returncode == 0 and reason in " ".join(classic.stdout.split()), classic.stderr
+                    if find_spec("avui") is not None:
+                        terminal_env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+                        terminal_env.pop("NO_COLOR", None)
+                        run_terminal_case(
+                            [str(entry.with_name("wairu-next")), *flags[:2]], terminal_env,
+                            [("Enter sends", f"{inspect}\r".encode()), (reason, b"/quit\r")],
+                            cwd=origin, dimensions=(24, 80), visible=True, line_input=False,
+                        )
+                    archives = []
+                    for path in (tmp_path / "sessions").glob("*.json"):
+                        data = json.loads(path.read_text())
+                        if (data.get("metadata") or {}).get("schema") == "wairu.swarm.darwin-transcript.v1":
+                            archives.append((path, data))
+                    [(archive, data)] = archives
+                    original = archive.read_bytes()
+                    data["messages"][-1]["content"] = "A different report."
+                    archive.write_text(json.dumps(data))
+                    code, expired, out, err = fixture.invoke(
+                        launcher[0], [*launcher[1:], *flags[:2], *settle],
+                        {**env, "FIXTURE_SESSIONS_ONLY": "1"}, origin, command_timeout,
+                    )
+                    assert not expired and code == 2, (out + err).decode(errors="replace")
+                    assert command("swarm", "status", saved["id"])["through_seq"] == recovery["through_seq"]
+                    archive.write_bytes(original)
+                result = command(*(resume if host_cutoff else settle), sessions_only=True)
+                assert result["generation"] == 1 and command(*settle, sessions_only=True) == result
+                delivery = result["members"][0]["result"]
+                assert delivery["darwin_verified_draft_stop"] is True
+                session = tmp_path / "sessions" / f"{delivery['session_id']}.json"
+                messages = json.loads(session.read_text())["messages"]
+                assert [message["role"] for message in messages] == ["system", "user", "assistant", "tool", "assistant", "tool", "assistant"]
+                assert json.loads(messages[3]["content"])["lines"] == ["1|state=pending"]
+                assert json.loads(messages[5]["content"])["draft_check"]["state"] == "passed"
+                assert messages[-1]["content"] == delivery["summary"]
+            else:
+                result = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1",
+                                 expected=1 if scenario in {"stale-draft", "blocker"} else 0)
             if host_cutoff:
                 assert ledger.status(budget, attempts=True)["attempts"] == attempts
         else:
             result = command(*launch)
         timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
-    early_completion = host_finish and scenario in {"resume", "stale-draft"}
-    complete = scenario in {"resume", "closed-cutoff"}
+    early_completion = host_finish and scenario in {"resume", "stale-draft", "offline-before-report"}
+    complete = scenario in {"resume", "closed-cutoff"} or offline
     local_completion = early_completion or (host_cutoff and complete)
     assert not model.failures and len(model.requests) == (2 if early_completion else 3)
     assert ran.read_text() == "ran\n"

@@ -591,18 +591,18 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     worker["reason"] = "The checkout changed after restart admission. No worker turn has opened in that origin."
 
         offline = operator_settlement_offer(roster)
-        cutoff_members = {member["ordinal"] for member in positions
-                          if (submission == "operator" or parent_turn) and roster["state"] == "open"
-                          and member["state"] == "started" and member.get("generation", 1) == generation
-                          and "stop_requested_at" not in member and member.get("saved_lite_cutoff")}
-        if not selected and (offline or (submission == "operator" and cutoff_members)):
-            recover_members = sorted(set((offline or {}).get("recover_members", ())) | cutoff_members)
+        checked_members = {member["ordinal"] for member in positions
+                           if (submission == "operator" or parent_turn) and roster["state"] == "open"
+                           and member["state"] == "started" and member.get("generation", 1) == generation
+                           and "stop_requested_at" not in member and member.get("saved_checked_draft")}
+        if not selected and (offline or (submission == "operator" and checked_members)):
+            recover_members = sorted(set((offline or {}).get("recover_members", ())) | checked_members)
             for worker in workers:
                 if worker["ordinal"] in recover_members:
                     member = roster["members"][worker["ordinal"] - 1]
                     if member.get("retained_completion"):
                         reason = "The finished worker's exact result is saved. Publish it offline."
-                    elif worker["ordinal"] in cutoff_members:
+                    elif worker["ordinal"] in checked_members:
                         reason = "The worker finished and its delivery is pending. Publish the saved draft offline."
                     else:
                         reason = f"{format_context_retry_stop(worker['context_stop'])}. Settle offline from the saved stop."
@@ -622,9 +622,9 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             ]
             saved = {member["ordinal"] for member in positions if parent_turn and member.get("retained_completion")}
             if parent_turn:
-                saved |= cutoff_members
+                saved |= checked_members
                 for worker in workers:
-                    if worker["ordinal"] in cutoff_members:
+                    if worker["ordinal"] in checked_members:
                         worker.update(action="settle", retry_unknown=False,
                                       reason="The checked draft is saved. Publish it offline before resuming the parent.")
             if saved_replies or saved:

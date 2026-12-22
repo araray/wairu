@@ -4060,7 +4060,7 @@ class LocalSwarm:
         state = "failed"
         parent_result = None
         pending_results = set()
-        pending_cutoff_publication = False
+        pending_checked_draft_publication = False
         recorded_parent = parent_effect is not None
         scheduler = None
         route_scope = ExitStack()
@@ -4085,7 +4085,7 @@ class LocalSwarm:
             self.start_peer_wakes()
 
         async def member_event(position, result):
-            nonlocal pending_cutoff_publication
+            nonlocal pending_checked_draft_publication
             from wairu.sessions.signals import WORKER_ESCALATED
             from wairu.sessions.swarm_required_paths import (
                 MISSING_REQUIRED_PATH_EDITS, checked_worker_path_edits, missing_partial_paths,
@@ -4162,9 +4162,10 @@ class LocalSwarm:
                     if (result.ok and worker is not None and (draft_check or require_edit or darwin_archive)
                             and isinstance(exc, (WorkerTranscriptUnavailable, OSError, sqlite3.OperationalError))):
                         pending_results.add(ordinal)
-                        if (result.lite_verified_draft_cutoff and retain_completions and not tower_plan
+                        if ((result.lite_verified_draft_cutoff or result.darwin_verified_draft_stop)
+                                and retain_completions and not tower_plan
                                 and (not recorded_parent or is_foreground_swarm_effect(parent_effect))):
-                            pending_cutoff_publication = True
+                            pending_checked_draft_publication = True
                         return SubagentResult(
                             error="The worker finished, but its transcript store is unavailable. Resume from the saved result.",
                             recovery_state="result_settlement_pending",
@@ -4574,7 +4575,7 @@ class LocalSwarm:
                 if parent_result is not None and memory_manifest:
                     parent_result = owner_swarm_feedback(parent_result)
                 try:
-                    if not pending_cutoff_publication or state == "cancelled":
+                    if not pending_checked_draft_publication or state == "cancelled":
                         await receipt.record("close", "batch.closed", {
                             "state": state,
                             **({"coding_result": parent_result} if parent_result is not None else {}),

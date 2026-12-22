@@ -1,4 +1,4 @@
-"""Settle stored replies and checked Lite worker results without providers."""
+"""Settle stored replies and checked worker results without providers."""
 
 import asyncio
 import logging
@@ -28,6 +28,7 @@ from wairu.sessions.swarm_completed_members import (
     retain_completed_member_in,
     validate_member_result_in,
 )
+from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_control import (
     StopBeforeDispatch,
     dispatch_hold_in,
@@ -89,8 +90,8 @@ def _goal_checkpoint(attempt, parent_effect):
     return attempt.get("goal_candidate_checkpoint") if parent_effect and "goal" in parent_effect else None
 
 
-def _closed_lite_cutoff(turn):
-    if (turn.closed or {}).get("lite_verified_draft_cutoff") is not True or turn.worker.owner_memory:
+def _closed_checked_draft(turn):
+    if not turn.closed_with_checked_host_report or turn.worker.owner_memory:
         return None
     step = turn.steps[max(turn.steps)]
     usage = step.get("worker_usage") or step.get("model_usage", {}).get("fields", {})
@@ -109,7 +110,7 @@ def saved_worker_candidates(receipt, roster, parent_effect):
                and "stop_requested_at" not in member and not member.get("retained_completion")}
     if not pending:
         return None, []
-    checked_cutoffs = parent_effect is None or is_foreground_swarm_effect(parent_effect)
+    checked_drafts = parent_effect is None or is_foreground_swarm_effect(parent_effect)
     grouped = defaultdict(list)
     with receipt.journal.transaction() as db:
         db.execute("BEGIN")
@@ -122,19 +123,19 @@ def saved_worker_candidates(receipt, roster, parent_effect):
         for ordinal, origin, iteration, _, _, worker in swarm_worker_turns(
             receipt.journal, db, receipt, manifest, starts, None, {},
         ):
-            if pending.get(ordinal) == origin and worker.engine is None and (
-                worker.guarded or (checked_cutoffs and admitted_draft_check(manifest, ordinal))
+            if pending.get(ordinal) == origin and (
+                (worker.engine is None and worker.guarded) or (checked_drafts and admitted_draft_check(manifest, ordinal))
             ):
                 turn = replay_worker_turn(worker, iteration, manifest, receipt.generation)
                 turn.load_in(db)
                 require_worker_result_admission(db, turn, starts, turn.tail)
                 grouped[ordinal].append(turn)
-        if is_foreground_swarm_effect(parent_effect) and any(_closed_lite_cutoff(turns[-1]) for turns in grouped.values()):
+        if is_foreground_swarm_effect(parent_effect) and any(_closed_checked_draft(turns[-1]) for turns in grouped.values()):
             require_parent_effect(db, receipt, parent_effect, opened=manifest)
     candidates = [
         turns for turns in grouped.values()
         if all(turn.iteration == i for i, turn in enumerate(turns)) and all(turn.closed for turn in turns[:-1])
-        and (_eligible_attempt(turns[-1], parent_effect) or (checked_cutoffs and _closed_lite_cutoff(turns[-1])))
+        and (_eligible_attempt(turns[-1], parent_effect) or (checked_drafts and _closed_checked_draft(turns[-1])))
     ]
     return manifest, candidates
 
@@ -156,7 +157,7 @@ def _saved_result_transaction(receipt, manifest, turns, checkout, parent_effect)
         if batch is None or batch["tail"] != receipt.tail:
             raise JournalConflict("The reviewed roster has changed")
         if parent_effect is not None:
-            bind_grant = {"workflow", "goal", "root_batch"}.intersection(parent_effect) or _closed_lite_cutoff(turns[-1])
+            bind_grant = {"workflow", "goal", "root_batch"}.intersection(parent_effect) or turns[-1].closed_with_checked_host_report
             opening = manifest if bind_grant else None
             require_parent_effect(db, receipt, parent_effect, opened=opening)
         ensure_dispatch_control(db)
@@ -259,7 +260,7 @@ def _retain_result(db, receipt, manifest, turns, result):
     retain_completed_member_in(db, receipt, body)
 
 
-def _retain_cutoff(receipt, manifest, turns, result, checkout, parent_effect):
+def _retain_checked_draft(receipt, manifest, turns, result, checkout, parent_effect):
     with _saved_result_transaction(receipt, manifest, turns, checkout, parent_effect) as db:
         turn = turns[-1]
         worker = turn.worker
@@ -279,7 +280,7 @@ def _retain_cutoff(receipt, manifest, turns, result, checkout, parent_effect):
         _retain_result(db, receipt, manifest, turns, result)
 
 
-async def _retain_cutoff_candidate(client, receipt, manifest, turns, parent_effect, store, service):
+async def _retain_checked_candidate(client, receipt, manifest, turns, parent_effect, store, service):
     from wairu.subagents import SubagentResult
 
     turn = turns[-1]
@@ -290,12 +291,23 @@ async def _retain_cutoff_candidate(client, receipt, manifest, turns, parent_effe
     checkout = WorkerCheckout(worktrees, worker.checkout.binding)
     await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
     result = SubagentResult(
-        ok=True, summary=turn.closed["response"], iterations=len(turns), lite_verified_draft_cutoff=True,
-        last_service=service,
+        ok=True, summary=turn.closed["response"], iterations=len(turns), last_service=service,
+        lite_verified_draft_cutoff=bool(turn.closed.get("lite_verified_draft_cutoff")),
+        darwin_verified_draft_stop=bool(turn.closed.get("darwin_verified_draft_stop")),
     )
-    result.session_id = await publish_lite_cutoff_transcript(client, worker, result)
-    result.transcript = await review_transcript(client, result.to_dict())
-    await receipt.journal.run_write(_retain_cutoff, receipt, manifest, turns, result, checkout, parent_effect)
+    if worker.engine is None:
+        result.session_id = await publish_lite_cutoff_transcript(client, worker, result)
+        output_pin = None
+    else:
+        from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
+
+        sources = continuation_records(manifest)
+        source = sources[worker.member - 1]["history"] if worker.member <= len(sources) else None
+        result.session_id, output_pin = await publish_darwin_transcript(
+            client, worker, result, source=source, include_output_pin=True,
+        )
+    result.transcript = await review_transcript(client, result.to_dict(), output_pin=output_pin)
+    await receipt.journal.run_write(_retain_checked_draft, receipt, manifest, turns, result, checkout, parent_effect)
     return True
 
 
@@ -427,8 +439,8 @@ async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_
                 try:
                     with turns[-1].claim():
                         if ((parent_effect is None or is_foreground_swarm_effect(parent_effect))
-                                and (cutoff := _closed_lite_cutoff(turns[-1]))):
-                            retained |= await _retain_cutoff_candidate(sessions, receipt, manifest, turns, parent_effect, *cutoff)
+                                and (checked := _closed_checked_draft(turns[-1]))):
+                            retained |= await _retain_checked_candidate(sessions, receipt, manifest, turns, parent_effect, *checked)
                         else:
                             retained |= await _retain_candidate(sessions, receipt, manifest, turns, parent_effect)
                 except (CandidateChanged, GoalDeadlineReached, GoalRevisionChanged):

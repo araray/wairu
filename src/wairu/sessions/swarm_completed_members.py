@@ -180,10 +180,10 @@ def validate_member_result_in(db, receipt, manifest, body):
         from wairu.sessions.swarm_rejected_proposal import verify_rejected_member
 
         verify_rejected_member(db, receipt, body)
-    if "lite_verified_draft_cutoff" in result:
-        from wairu.sessions.swarm_rejected_proposal import verify_lite_cutoff_member
+    if {"lite_verified_draft_cutoff", "darwin_verified_draft_stop"} & result.keys():
+        from wairu.sessions.swarm_rejected_proposal import verify_checked_host_member
 
-        verify_lite_cutoff_member(db, receipt, body)
+        verify_checked_host_member(db, receipt, body)
     checked = "verified_draft" in result or "incomplete_draft" in result
     if checked or result.get("failed_draft"):
         from wairu.sessions.swarm_draft_checks import (

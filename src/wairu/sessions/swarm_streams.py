@@ -1272,6 +1272,13 @@ class RecordedWorkerTurn(CodingReceipts):
     def finish_after_verified_cutoff(self) -> bool:
         return coding_wire_profile_version(self.opened) == VERIFIED_LITE_CUTOFF_TURN_VERSION
 
+    @property
+    def closed_with_checked_host_report(self) -> bool:
+        closed = self.closed or {}
+        return bool(closed.get("verified_draft_completion") and (
+            closed.get("lite_verified_draft_cutoff") is True or closed.get("darwin_verified_draft_stop") is True
+        ))
+
     def recovered_tool_cutoff(self, step, reply) -> bool:
         if self.checked_summary is not None and self.checked_summary[0] == step + 1:
             summary = self.steps.get(step + 1, {})

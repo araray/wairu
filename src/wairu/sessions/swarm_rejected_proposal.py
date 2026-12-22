@@ -153,13 +153,23 @@ def verify_rejected_member(db, receipt, body):
         raise ValueError("The rejected worker transcript differs from its settled turn")
 
 
-def verify_lite_cutoff_member(db, receipt, body):
+def verify_checked_host_member(db, receipt, body):
     result = body["result"]
+    markers = {"lite_verified_draft_cutoff", "darwin_verified_draft_stop"} & result.keys()
+    if len(markers) != 1:
+        raise ValueError("A host report requires its exact completion marker")
+    [marker] = markers
     turn_id, closed = _settled_member_turn(db, receipt, body)
-    archive = _cutoff_transcript_id(closed["output_pin"]["session_id"], turn_id)
+    session = closed["output_pin"]["session_id"]
+    if marker == "darwin_verified_draft_stop":
+        from wairu.sessions.swarm_darwin_archive import darwin_transcript_id
+
+        archive = darwin_transcript_id(session, turn_id if result["iterations"] > 1 else None)
+    else:
+        archive = _cutoff_transcript_id(session, turn_id)
     proof = closed.get("verified_draft_completion") or {}
-    if (result["lite_verified_draft_cutoff"] is not True or closed.get("lite_verified_draft_cutoff") is not True
+    if (result[marker] is not True or closed.get(marker) is not True
             or not proof or result.get("output_truncated") or closed.get("response") != result["summary"]
             or result.get("session_id") != archive or (result.get("transcript") or {}).get("session_id") != archive
             or (result["ok"] and (result.get("verified_draft") or {}).get("run") != proof["run"])):
-        raise ValueError("The cutoff worker transcript differs from its verified draft result")
+        raise ValueError("The host worker transcript differs from its verified draft result")

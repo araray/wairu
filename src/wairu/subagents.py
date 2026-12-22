@@ -205,6 +205,7 @@ class SubagentResult:
     finding_evidence: dict[str, Any] | None = None
     output_truncated: bool = False
     lite_verified_draft_cutoff: bool = False
+    darwin_verified_draft_stop: bool = False
     terminal_output_pin: dict | None = field(default=None, repr=False, compare=False)
     priced_calls: int = 0
     reported_fees_usd: float = 0.0
@@ -224,6 +225,8 @@ class SubagentResult:
             payload["transcript"] = self.transcript
             if self.lite_verified_draft_cutoff:
                 payload["lite_verified_draft_cutoff"] = True
+            if self.darwin_verified_draft_stop:
+                payload["darwin_verified_draft_stop"] = True
         if self.read_evidence is not None:
             payload["read_evidence"] = self.read_evidence
         if self.finding_evidence is not None:
@@ -1230,6 +1233,7 @@ class SubagentRunner:
                     result.error = None
                     result.finding_evidence = turn.finding_evidence
                     result.lite_verified_draft_cutoff = turn.lite_verified_draft_cutoff
+                    result.darwin_verified_draft_stop = turn.darwin_verified_draft_stop
                 break
             if escalate:
                 result.ok = False

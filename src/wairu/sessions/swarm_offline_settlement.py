@@ -93,8 +93,8 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
 def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=None, tower_plan=None):
     """Publish proved results and optionally close the original generation in one transaction."""
     journal, batch, generation = receipt.journal, receipt.id, receipt.generation
-    check_cutoff = any(member.get("saved_lite_cutoff") for member in members)
-    worktrees = Worktrees(journal, Path(receipt.workspace)) if check_cutoff else None
+    check_draft = any(member.get("saved_checked_draft") for member in members)
+    worktrees = Worktrees(journal, Path(receipt.workspace)) if check_draft else None
     lease = worktrees.coordinator.claim(wait_seconds=10) if worktrees else nullcontext()
     with lease, journal.write_receipts() as db:
         _, manifest, roster, starts = swarm_batch_events(db, receipt, None)
@@ -130,7 +130,7 @@ def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=No
             if member.get("retained_completion"):
                 body, start = retained_member_body_in(db, receipt, starts, ordinal)
                 body["retained_completion"] = {"start_sequence": start, "settled_from": receipt.tail}
-                if body["result"].get("lite_verified_draft_cutoff"):
+                if body["result"].get("lite_verified_draft_cutoff") or body["result"].get("darwin_verified_draft_stop"):
                     if worktrees is None or not (check := admitted_draft_check(manifest, ordinal)):
                         raise JournalConflict("The checked writer's admission changed before delivery")
                     checkout = WorkerCheckout(worktrees, member_worktrees(manifest)[ordinal - 1])
