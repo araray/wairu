@@ -172,6 +172,148 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
         assert history[-1]["content"] == "CURRENT-COMPACT-REPLY"
 
 
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
+def test_recorded_auto_compacts_lite_history_across_both_terminals(tmp_path, monkeypatch, launcher):
+    pytest.importorskip("avui")
+    from tests.integration.test_repl_route_picker import Script
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = conversation()
+    prompt = "Analyze the workspace and create a comprehensive report with recommendations."
+    prior = "The Darwin review kept the warehouse constraint."
+    later = "The second Darwin review confirmed the access boundary."
+    answer = "COMPACTED-AUTO-REPLY"
+    entered, release = Event(), Event()
+    queued, finish_queue = Event(), Event()
+    phase, covering = "darwin", None
+    provider = Script()
+
+    def hold(started, settled):
+        def reply():
+            started.set()
+            assert settled.wait(30)
+            return "1. Report the saved constraints."
+
+        return reply
+
+    def respond(body):
+        messages = body["messages"]
+        text = json.dumps(messages)
+        if phase == "lite":
+            assert covering and covering in [row.get("content") for row in messages]
+            assert prior in text and "larger log payload\\n" * 60 not in text
+            assert not any(row.get("tool_call_id") == "reusable" or row.get("tool_calls") for row in messages)
+            return answer
+        if "strategic planning agent" in text:
+            if phase == "darwin" and not entered.is_set():
+                return hold(entered, release)
+            if phase == "queued" and not queued.is_set():
+                return hold(queued, finish_queue)
+            return "1. Report the saved constraints."
+        return f"Final Answer: {prior if phase == 'darwin' else later}"
+
+    provider.answer = respond
+    with fixture.serve(provider) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as profile:
+            profile.write("\n[wairu.interactive]\nnext_motion=false\n")
+        store = tmp_path / "sessions"
+        store.mkdir()
+        saved = store / "owner.json"
+        saved.write_text(source.model_dump_json())
+        original = saved.read_bytes()
+        journal = default_journal()
+        lite_source = _closed_turn(workspace, source.messages, provider="deepseek", model=fixture.MODEL)
+        scope = str(workspace), CATEGORY
+        flags = ["--config", str(config), "run", "--engine", "auto", "--record-turns", "--session", "owner",
+                 "--provider", "deepseek", "--model", fixture.MODEL]
+        other = "wairu-next" if launcher == "wairu" else "wairu"
+        ready = {"wairu": b"wairu [owner]>", "wairu-next": b"Enter sends"}
+
+        def terminal(name, log):
+            command = [str(Path(sys.executable).with_name(name)), *flags]
+            if name == "wairu":
+                command.append("--no-tui")
+            return Peer(command, env, workspace, 70, tmp_path / f"{log}.log", dimensions=(24, 80))
+
+        try:
+            with terminal(launcher, "interrupted") as peer:
+                peer.terminal(ready[launcher])
+                peer.send(f"{prompt}\r".encode())
+                assert entered.wait(25)
+                peer.kill()
+        finally:
+            release.set()
+
+        with terminal(other, "compact") as peer:
+            peer.terminal(ready[other])
+            peer.send(b"/compact --keep-recent 3\r")
+            peer.terminal(b"Settle or archive the pending turn")
+            assert len(provider.requests) == 1 and not journal.streams(*scope)
+            peer.send(b"/resume-turn --retry-provider-at 1\r")
+            peer.terminal(prior.encode())
+            if other == "wairu-next":
+                phase = "queued"
+                peer.send(b"Analyze the new requirements and create a comprehensive report with recommendations.\r")
+                try:
+                    assert queued.wait(25)
+                    peer.send(b"/compact --preview --keep-recent 3")
+                    peer.send(b"\x1bv")
+                    peer.terminal(b"FAROL")
+                    peer.send(b"\r")
+                    peer.terminal(b"Compaction queued for the end of this turn.")
+                    assert not journal.streams(*scope)
+                finally:
+                    finish_queue.set()
+                peer.terminal(later.encode())
+            else:
+                peer.send(b"/compact --preview --keep-recent 3\r")
+            pattern = re.compile(rb"([0-9a-f]{64})\s+--keep-recent\s+3")
+            while (proposal := pattern.search(_CONTROL.sub(b"", peer.buffer))) is None:
+                peer.read("the exact Lite handoff command")
+            calls = len(provider.requests)
+            assert not journal.streams(*scope) and saved.read_bytes() == original
+            peer.send(b"/compact --commit " + proposal.group(1) + b" --keep-recent 3\r")
+            peer.terminal(b"Compacted 3 older messages")
+            peer.send(b"/compact --keep-recent 1\r")
+            peer.terminal(b"Compacted 5 older messages")
+            peer.send(b"/compact restore 1\r")
+            peer.terminal(b"Restored handoff #1 as #3")
+            assert len(provider.requests) == calls and saved.read_bytes() == original
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        [stream] = journal.streams(*scope)
+        first, extended, restored = [row["body"] for row in journal.events(*scope, stream["id"])]
+        covering = restored["text"]
+        assert first["source_turn"] == lite_source.id and covering == first["text"] and prior not in covering
+        assert restored["restored_from"] == {"sequence": 1, "proposal": contract_digest(first)}
+        assert restored["superseded"] == {"sequence": 2, "proposal": contract_digest(extended)}
+
+        with terminal(launcher, "reopened") as peer:
+            peer.terminal(ready[launcher])
+            peer.send(b"/compact audit 3 --against 2 --limit 2\r")
+            peer.terminal(b"Compaction source audit")
+            peer.terminal(b"2 released")
+            phase = "lite"
+            peer.send(b"Check the compacted conversation.\r")
+            peer.terminal(answer.encode())
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert not provider.failures and len(provider.requests) == calls + 1
+        history = json.loads(saved.read_text())["messages"]
+        assert [row["id"] for row in history[:len(source.messages)]] == [row.id for row in source.messages]
+
+
 @pytest.mark.parametrize(("recorded", "automatic", "focused"), [
     (False, False, False), (True, False, False), (True, True, False),
     (True, False, True), (True, True, True),
@@ -324,7 +466,8 @@ async def test_local_proposal_cannot_commit_after_history_or_pending_work_change
     assert not journal.streams(str(tmp_path), CATEGORY)
 
 
-async def test_restore_requires_the_original_source_and_an_idle_conversation(tmp_path):
+@pytest.mark.parametrize("engine", ["lite", "darwin"])
+async def test_restore_requires_the_original_source_and_an_idle_conversation(tmp_path, engine):
     from llmcore.api import LLMCore
 
     from wairu.sessions.coding_handoff import handoff_stream
@@ -364,9 +507,32 @@ async def test_restore_requires_the_original_source_and_an_idle_conversation(tmp
     assert "/compact audit 1 --from 3 --limit 1 --text" in first
     with pytest.raises(ValueError, match="No committed handoff"):
         await restore_compaction(*scope[:3], "other", "owner", 1)
-    pending = CodingReceipts(journal, str(tmp_path), parent="owner")
-    await pending.open_interactive(llmcore_session_id="owner")
+
+    async def load_while_turn_opens(_session_id):
+        if engine == "darwin":
+            from wairu.sessions.darwin_recording import (
+                INTERACTIVE_DARWIN_RECORDING,
+                DarwinRecording,
+            )
+            from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+            from wairu.sessions.journal import JournalWriter
+
+            writer = JournalWriter(journal, str(tmp_path), "owner", INTERACTIVE_DARWIN_RECORDING)
+            await DarwinRecording(writer).open({"prompt": "Inspect the current project."},
+                                               FlyDarwinRoute("fixture", "model", "0" * 64), None)
+        else:
+            pending = CodingReceipts(journal, str(tmp_path), parent="owner")
+            await pending.open_interactive(llmcore_session_id="owner")
+        return original
+
+    # Open the competing turn after the initial idle check but before publication.
+    client.get_session.reset_mock()
+    client.get_session.side_effect = load_while_turn_opens
     with pytest.raises(ValueError, match="pending turn"):
         await restore_compaction(*scope, 1)
+    client.get_session.assert_awaited_once_with("owner")
+    with pytest.raises(ValueError, match="pending turn"):
+        await restore_compaction(*scope, 1)
+    client.get_session.assert_awaited_once_with("owner")
     stream = handoff_stream(str(tmp_path), "owner", "owner")
     assert len(journal.events(str(tmp_path), CATEGORY, stream)) == 2

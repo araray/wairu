@@ -121,12 +121,12 @@ def format_compaction(review, flags) -> str:
         summary_state = f"\n{label} · {summary['outcome'].replace('_', ' ')}"
     if not applied and not review.get("proposal"):
         return (
-            f"Handoff declined · local token estimate {amount['source_tokens']:,} → {amount['handoff_tokens']:,}."
+            f"Lite history · Handoff declined · local token estimate {amount['source_tokens']:,} → {amount['handoff_tokens']:,}."
             f"{summary_state}"
         )
     action = "Compacted" if applied else "Proposed handoff for"
     text = (
-        f"{action} {len(review['source_ids'])} older messages. "
+        f"Lite history · {action} {len(review['source_ids'])} older messages. "
         f"{review['retained_messages']} recent messages kept. "
         f"Local estimate for covered context {amount['source_tokens']:,} → {amount['handoff_tokens']:,} tokens."
     )
@@ -365,7 +365,7 @@ class REPLCommandHandler:
             if spec.name == "help":
                 return spec.help + "\n/help --browse    Find a command and stage its name for review (Alt+K)."
             if spec.name == "engine":
-                return spec.help.replace("the F5 router", "the router", 1)
+                return spec.help.replace("the F5 classifier", "the classifier", 1)
             if spec.name == "memory":
                 return spec.help.replace(" (F6)", "", 1)
             if spec.name == "persona":
@@ -992,7 +992,7 @@ class REPLCommandHandler:
         "compact", options=("audit", "cancel", "history", "show", "restore", "--preview", "--keep-recent", "--summarize",
                             "--focus", "--offload-images", "--commit"),
         help=(
-            "Compact older Lite context and keep the full transcript\n"
+            "Compact older Lite context in Lite or recorded Auto and keep the full transcript\n"
             "/compact [--keep-recent N]\n"
             "/compact FOCUS or /compact --focus 'TEXT' [--keep-recent N]\n"
             "/compact --preview [--keep-recent N]\n"

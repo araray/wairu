@@ -1233,6 +1233,15 @@ report with turn IDs and context fingerprints removed, use `wairu trace export "
 
 #### Save a conversation handoff
 
+From Classic or NEXT in recorded Auto, use `/compact --preview` to review a
+cut of the saved Lite history. Use `/compact --commit PROPOSAL` to publish the
+reviewed cut, `/compact audit` to inspect it and `/compact restore SEQUENCE`
+to restore an earlier cut. Auto uses that handoff for later Lite requests.
+Darwin continues to read its bounded dialogue from the recorded conversation.
+NEXT can queue Lite compaction while a foreground turn runs. Publication
+waits for the current turn to settle, and manual preview, commit and restore
+require an idle conversation on both engines.
+
 In the same workspace and with the same configuration, select the latest closed
 recorded interactive turn. Preview an extract of older messages. The preview
 includes the exact private handoff text, original message occurrences, retained

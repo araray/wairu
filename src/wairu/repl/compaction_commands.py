@@ -11,6 +11,10 @@ from wairu.sessions.journal import default_journal
 COMPACTION_ACTIONS = frozenset({"audit", "history", "show", "restore"})
 
 
+def supports_lite_compaction(session):
+    return getattr(session, "active_engine", None) == "lite" or getattr(session, "recorded_auto", False) is True
+
+
 def _sequence(text):
     if re.fullmatch(r"[1-9][0-9]{0,18}", text) and (sequence := int(text)) <= 2**63 - 1:
         return sequence
@@ -38,7 +42,7 @@ async def compaction_command(session, args):
         if extra:
             raise ValueError("Use /compact audit [SEQUENCE] [--against SEQUENCE] [--from N] [--limit 1–50] [--text]")
         client = getattr(session, "_llmcore", None)
-        if client is None or session.active_engine != "lite":
+        if client is None or not supports_lite_compaction(session):
             raise ValueError("Auditing a handoff requires the original Lite session store")
         return await audit_compactions(client, *scope, **vars(options))
     before = sequence = None
@@ -56,7 +60,7 @@ async def compaction_command(session, args):
         sequence = _sequence(fields[0])
     if action == "restore":
         client = getattr(session, "_llmcore", None)
-        if client is None or session.active_engine != "lite":
-            raise ValueError("Restoring a handoff requires an open Lite conversation with a session store")
+        if client is None or not supports_lite_compaction(session):
+            raise ValueError("Restoring a handoff requires Lite or recorded Auto with the original session store")
         return await restore_compaction(client, *scope, sequence)
     return await asyncio.to_thread(inspect_compactions, *scope, show=action == "show", sequence=sequence, before=before)

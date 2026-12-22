@@ -1432,9 +1432,10 @@ class REPLSession:
         )
 
     async def compaction_anchor(self):
+        from wairu.repl.compaction_commands import supports_lite_compaction
         from wairu.sessions.coding_handoff import capture_compaction_anchor
 
-        if self.active_engine != "lite" or self._llmcore is None:
+        if self._llmcore is None or not supports_lite_compaction(self):
             return None
         return await asyncio.to_thread(
             capture_compaction_anchor, default_journal(), str(Path.cwd().resolve()),
@@ -1443,10 +1444,11 @@ class REPLSession:
 
     async def compact_history(self, keep_recent, *, preview=False, commit=None, summarize=False, focus=None,
                               offload_images=False, anchor=None):
+        from wairu.repl.compaction_commands import supports_lite_compaction
         from wairu.sessions.coding_handoff import review_live_handoff
 
-        if self.active_engine != "lite" or self._llmcore is None:
-            raise ValueError("Compaction requires an open Lite conversation with a session store")
+        if self._llmcore is None or not supports_lite_compaction(self):
+            raise ValueError("Compaction requires Lite or recorded Auto with a session store")
         if offload_images and not self._record_coding_turns:
             raise ValueError("Saved image references require recorded Lite turns")
         summarize = summarize or focus is not None

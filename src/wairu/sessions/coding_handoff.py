@@ -147,7 +147,7 @@ def _review_state(db, turn, *, admission=None):
         ):
             raise JournalConflict("The recorded worker turn changed during compaction")
         return _event(db, turn.workspace, turn.parent, source_session)
-    pending = pending_interactive_in(db, turn.workspace, turn.parent)
+    pending = pending_interactive_in(db, turn.workspace, turn.parent, include_darwin=True)
     if admission is not None:
         active = db.execute("SELECT tail FROM streams WHERE id=?", (pending,)).fetchone()
         if (
@@ -1022,7 +1022,7 @@ def _validate_closed(turn):
 
 
 def _local_review_state(db, workspace, parent, session_id):
-    if pending := pending_interactive_in(db, workspace, parent):
+    if pending := pending_interactive_in(db, workspace, parent, include_darwin=True):
         raise JournalConflict(f"Settle or archive the pending turn {pending} before preparing a handoff")
     archive = _archive_binding(db, workspace, parent, session_id)
     if archive and archive["destination_session"] != session_id:
@@ -1111,7 +1111,7 @@ async def review_live_handoff(client, journal, workspace, parent, session_id, ke
         if recorded:
             ident = await asyncio.to_thread(latest)
             if not ident:
-                raise ValueError("Complete a recorded turn before compacting this conversation")
+                raise ValueError("Complete a recorded Lite turn before compacting this conversation")
             turn = CodingReceipts(journal, workspace, ident, parent=parent)
             await asyncio.to_thread(turn.load)
             _validate_closed(turn)

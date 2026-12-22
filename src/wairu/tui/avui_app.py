@@ -2037,6 +2037,7 @@ class WairuAvui:
 
     def _queue_compaction(self, chat: _ForegroundChat, args: str) -> str | None:
         from wairu.repl.commands import parse_compaction
+        from wairu.repl.compaction_commands import supports_lite_compaction
 
         if args.casefold() == "cancel":
             queued = chat.queued_compaction is not None
@@ -2049,8 +2050,8 @@ class WairuAvui:
             return "Compaction is already running"
         if chat.queued_compaction is not None:
             return "Compaction is already queued. Use /compact cancel to remove it."
-        if getattr(self.session, "active_engine", None) != "lite":
-            return "Compaction requires a Lite conversation"
+        if not supports_lite_compaction(self.session):
+            return "Compaction requires Lite or recorded Auto"
         try:
             flags = parse_compaction(args)
             if flags.commit is not None:
