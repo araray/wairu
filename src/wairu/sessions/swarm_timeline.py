@@ -65,6 +65,7 @@ from wairu.sessions.trace_worker_inputs import (
     worker_input_origin,
 )
 from wairu.sessions.trace_worker_handoff import prepared_handoff_sources, saved_numbered_quote_sources
+from wairu.sessions.worktrees import UNCHECKED_REPAIR
 
 _BATCH_LABELS = {
     "batch.opened": "Roster admitted",
@@ -771,7 +772,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         else:
             binding = member_worktrees(manifest)[worker.member - 1]
             assignment = _verifier_events(db, journal=worker.journal, binding=binding, pin=fresh)[0]["body"]
-            if recovered := assignment.get("recovered_draft"):
+            recovered = assignment.get("recovered_draft")
+            if recovered and recovered["state"] != UNCHECKED_REPAIR:
                 entries[1]["recovered_base_check"] = {key: recovered[key] for key in (
                     "batch_id", "member", "generation", "turn_id", "edit_receipt", "run", "check", "state", "draft_commit",
                 )}

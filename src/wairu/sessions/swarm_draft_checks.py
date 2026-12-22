@@ -60,7 +60,9 @@ from wairu.sessions.worktree_verifiers import (
     valid_verifier_diagnostic_streams,
     verifier_output,
 )
-from wairu.sessions.worktrees import WorkerCheckoutChanged, _OID, _PATH_DIFF, _check_committed_content, _exact_oid, _git, _tree_entries
+from wairu.sessions.worktrees import (
+    UNCHECKED_REPAIR, WorkerCheckoutChanged, _OID, _PATH_DIFF, _check_committed_content, _exact_oid, _git, _tree_entries,
+)
 
 _CATEGORY = "swarm-draft-check"
 _BASE_STEP = -1
@@ -303,7 +305,8 @@ def base_check_prompt(turn, prompt, *, historical):
     try:
         checkout = worker.checkout
         manifest = checkout.worktrees._events(checkout.binding["assignment"])[0]["body"]
-        if recovered := manifest.get("recovered_draft"):
+        recovered = manifest.get("recovered_draft")
+        if recovered and recovered["state"] != UNCHECKED_REPAIR:
             from wairu.sessions.swarm_draft_recovery import recovered_draft_feedback_in
 
             if not historical:
@@ -814,11 +817,10 @@ def _git_file_mode(mode):
     return "100755" if mode & stat.S_IXUSR else "100644"
 
 
-def _require_repair_tree(turn, step, calls, previous, tree):
-    """The verifier's Git tree may differ from its prior input only by the approved file images."""
+def _repair_postimages(turn, step, calls, check):
+    """Resolve the ordered approval chain against its exact checked source."""
     checkout = turn.worker.checkout
     root = checkout.root
-    check = previous["evidence"]
     base = check["draft_commit"]
     assignment = checkout.binding["assignment"]
     check_ref = f"refs/wairu/worktrees/{assignment}/draft-checks/{check['run']}"
@@ -834,10 +836,6 @@ def _require_repair_tree(turn, step, calls, previous, tree):
         images.extend((Path(image["path"]).relative_to(root).as_posix(), image) for image, _ in approved)
 
     paths = tuple(dict.fromkeys(name for name, _ in images))
-    changed = _git(root, "diff", *_PATH_DIFF, base, tree, "--").stdout.split(b"\0")
-    if extras := {os.fsdecode(path) for path in changed if path}.difference(paths):
-        raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The verifier candidate includes an unapproved change at {min(extras)!r}")
-
     original = _tree_entries(root, base, paths=paths)
     expected = {name: _blob_revision(root, name, original.get(name)) for name in paths}
     for name, image in images:
@@ -849,11 +847,23 @@ def _require_repair_tree(turn, step, calls, previous, tree):
         expected[name] = (image["after"], None if image["after"] == "absent" else (
             _git_file_mode(after_mode) if after_mode is not None else mode or "100644"
         ))
+    return expected
 
-    candidate = _tree_entries(root, tree, paths=paths)
+
+def _require_repair_tree(turn, step, calls, check, expected, tree, *, run_id, parent, authorize):
+    """The verifier's Git tree may differ from its prior input only by the approved file images."""
+    root = turn.worker.checkout.root
+    candidate = _tree_entries(root, tree, paths=tuple(expected))
     for name, image in expected.items():
         if _blob_revision(root, name, candidate.get(name)) != image:
             raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The verifier candidate differs from the approved edit at {name!r}")
+    changed = _git(root, "diff", *_PATH_DIFF, check["draft_commit"], tree, "--").stdout.split(b"\0")
+    if extras := {os.fsdecode(path) for path in changed if path}.difference(expected):
+        from wairu.sessions.swarm_repair_candidates import retain_repair_candidate
+
+        retain_repair_candidate(turn, run_id, step, calls, check, parent,
+                                {name: candidate.get(name) for name in expected}, authorize)
+        raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The verifier candidate includes an unapproved change at {min(extras)!r}")
 
 
 def _check_round(turn, step, calls, *, historical=False):
@@ -908,16 +918,31 @@ def _check_round(turn, step, calls, *, historical=False):
                 return _feedback(source, run_id, admitted["head"], output, base=base)
             if historical:
                 raise ValueError("The historical draft check could not be found")
-            checkpoint = manager.worker_checkpoint(binding)
             if base:
+                checkpoint = manager.worker_checkpoint(binding)
                 head = source["base"]
                 _check_committed_content(Path(binding["path"]), head)
                 if checkpoint["head"] != head or manager.worker_checkpoint(binding) != checkpoint:
                     raise ValueError("The checkout changed before the base check")
             else:
-                tree, _ = WorkerCommit(manager, run_id, "swarm-draft-check").candidate(binding, {"checkpoint": checkpoint})
+                prior_check = repair_base["evidence"] if repair_base is not None else None
+                expected = _repair_postimages(turn, step, calls, prior_check) if prior_check is not None else None
+                try:
+                    checkpoint = manager.worker_checkpoint(binding)
+                    tree, _ = WorkerCommit(manager, run_id, "swarm-draft-check").candidate(binding, {"checkpoint": checkpoint})
+                except (OSError, ValueError) as exc:
+                    if expected is None:
+                        raise
+                    from wairu.sessions.swarm_repair_candidates import approved_checkout_entries, retain_repair_candidate
+
+                    # The full checkout may have staged changes or files outside the writer's scope.
+                    # The isolated candidate uses just the exact native postimages and the checked predecessor.
+                    entries = approved_checkout_entries(checkout, expected)
+                    retain_repair_candidate(turn, run_id, step, calls, prior_check, source["head"], entries, authorize)
+                    raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, str(exc)) from exc
                 if repair_base is not None:
-                    _require_repair_tree(turn, step, calls, repair_base, tree)
+                    _require_repair_tree(turn, step, calls, prior_check, expected, tree, run_id=run_id,
+                                         parent=checkpoint["head"], authorize=authorize)
                 head = _exact_oid(_git(
                     Path(binding["path"]), "-c", "user.name=Wairu", "-c", "user.email=wairu@localhost",
                     "-c", "commit.gpgSign=false", "commit-tree", tree, "-p", checkpoint["head"],

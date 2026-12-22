@@ -86,10 +86,16 @@ WORKTREE_CATEGORIES = (
 _ASSIGNMENT_BRANCHES = "refs/heads/wairu/assignments/"
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
+UNCHECKED_REPAIR = "awaiting_verification"
 _PATH_DIFF = (
     "--name-only", "-z", "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv",
     "--ignore-submodules=none",
 )
+
+
+def recovered_draft_ref(provenance):
+    category = "repair-candidates" if provenance["state"] == UNCHECKED_REPAIR else "draft-checks"
+    return f"refs/wairu/worktrees/{provenance['assignment']}/{category}/{provenance['run']}"
 
 
 def _valid_recovered_draft(provenance):
@@ -106,7 +112,7 @@ def _valid_recovered_draft(provenance):
             and all(isinstance(value := provenance[key], str) and _OID.fullmatch(value) for key in commits)
             and isinstance(digest := provenance["evidence_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", digest)
             and isinstance(provenance["state"], str)
-            and provenance["state"] in {"passed", "unconfirmed", "unavailable", *VERIFIER_FAILURE_STATES}
+            and provenance["state"] in {"passed", "unconfirmed", "unavailable", UNCHECKED_REPAIR, *VERIFIER_FAILURE_STATES}
             and isinstance(provenance["check"], str) and bool(provenance["check"]))
 
 
@@ -530,7 +536,7 @@ class Worktrees:
             if allocated is None:
                 commands = [f"create {branch} {base}", f"create {allocation} {base}"]
                 if recovered := manifest.get("recovered_draft"):
-                    ref = f"refs/wairu/worktrees/{recovered['assignment']}/draft-checks/{recovered['run']}"
+                    ref = recovered_draft_ref(recovered)
                     if self._ref(ref) != base:
                         raise ValueError("The source draft ref changed before provisioning")
                     commands.append(f"verify {ref} {base}")
@@ -613,7 +619,7 @@ class Worktrees:
             )
 
     def recover_draft(self, path: Path, provenance: dict, *, verification_profile: dict | None = None) -> dict:
-        """Provision a clean assignment from a retained draft with a settled check."""
+        """Provision a clean assignment from retained draft evidence."""
         if not _valid_recovered_draft(provenance) or path.is_symlink():
             raise ValueError("Choose an unused worktree directory and a valid checked draft")
         needs_replacement = provenance["state"] == "unconfirmed"
@@ -637,7 +643,7 @@ class Worktrees:
                       if key in source}
             if not profile_has_draft_check(policy.get("verification_profile"), provenance["check"]):
                 raise ValueError("The source verifier is not in the original assignment's pinned profile")
-            if needs_replacement or unavailable:
+            if needs_replacement or unavailable or provenance["state"] == UNCHECKED_REPAIR:
                 from wairu.sessions.swarm_draft_recovery import recovered_draft_feedback_in
 
                 if needs_replacement and verification_profile["sha256"] == policy["verification_profile"]["sha256"]:

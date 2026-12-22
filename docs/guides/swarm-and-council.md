@@ -288,6 +288,14 @@ directories that change the managed checkout's seal. If the checkout
 has changed, use `swarm recover-draft BATCH_ID MEMBER --worktree DIR` to
 continue from the retained checked draft in a fresh assignment.
 
+After a repair stops because the checkout changed, `/swarm recovery BATCH_ID`
+in either REPL reports **Approved repair awaiting verification** if Wairu
+could retain the approved file versions. Run the offered `recover-draft`
+command with `--repair --worktree DIR` to open a clean assignment. The
+original checkout, including staged changes, stays available. Run the
+returned `verification_command` before submitting the recovered work.
+Creation and verification use the existing receipts and local verifier.
+
 When a verifier times out, recover the saved revision and run its checks
 without another model request. Use `--run` to select the exact check
 shown by `swarm recovery`. If the original deadline was too short, pin

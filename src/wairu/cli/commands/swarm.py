@@ -1353,23 +1353,30 @@ def research_findings(
 def recover_draft(
     batch_id: str,
     member: int = typer.Argument(..., min=1, help="Original member ordinal to inspect."),
-    run: str | None = typer.Option(None, "--run", help="Select an exact verifier run ID from the worker timeline."),
+    run: str | None = typer.Option(None, "--run", help="Select a full run ID from swarm recovery or the worker timeline."),
     output: bool = typer.Option(False, "--output", help="Include the bounded diagnostic saved by the verifier."),
+    repair: bool = typer.Option(False, "--repair", help="Select approved edits retained after the checkout changed."),
     worktree: Path | None = typer.Option(None, "--worktree", help="Seed a fresh managed assignment at this path."),
     verifier_profile: Path | None = typer.Option(
         None, "--verifier-profile", help="Pin a replacement profile after an unavailable check, timeout, or unconfirmed test exit.",
     ),
 ) -> None:
-    """Inspect or recover a retained checked edit from a worktree writer."""
+    """Inspect or recover a retained draft from a worktree writer."""
     from wairu.sessions.swarm_draft_recovery import recover_checked_draft
     from wairu.sessions.worktree_verifiers import read_profile
 
     try:
         profile = read_profile(verifier_profile) if verifier_profile is not None else None
         report = recover_checked_draft(default_journal(), Path.cwd().resolve(), batch_id, member,
-                                      run=run, output=output, worktree=worktree, verification_profile=profile)
+                                      run=run, output=output, worktree=worktree, verification_profile=profile,
+                                      repair=repair)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    if repair and (recovered := report.get("worktree")) and recovered["target_head"] and recovered["head"]:
+        report["verification_command"] = (
+            f"wairu worktree verify-profile {recovered['assignment']} --base {recovered['target_head']}"
+            f" --head {recovered['head']}"
+        )
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
 
 

@@ -317,7 +317,7 @@ to that database revision.
 | `swarm read BATCH_ID READ_ID` | Inspect verified historical display rows from a worker's native file read |
 | `swarm reads BATCH_ID --member MEMBER` | List one worker's native file reads, newest first |
 | `swarm receipt BATCH_ID TURN_ID SEQUENCE` | Open a settled tool result from one recorded swarm worker turn |
-| `swarm recover-draft BATCH_ID MEMBER` | Inspect or recover a retained checked edit from a worktree writer |
+| `swarm recover-draft BATCH_ID MEMBER [--run RUN_ID] [--repair] [--worktree DIR]` | Inspect a retained draft or open it in a new assignment. `--repair` selects approved edits awaiting verification after checkout drift |
 | `swarm recovery BATCH_ID` | Inspect recovery options without starting any workers |
 | `swarm request-retry BATCH_ID --parent PARENT --generation GENERATION --at AT --member MEMBER` | Queue a selected retry for the original owner without running a model |
 | `swarm research-findings BATCH_ID` | List archived findings recorded by this swarm and their Council selectors |

@@ -58,7 +58,7 @@ from wairu.sessions.swarm_retry import (
 )
 from wairu.sessions.swarm_submissions import operator_manifest
 from wairu.sessions.swarm_worktrees import member_worktrees, writer_origin_has_turn
-from wairu.sessions.worktrees import Worktrees
+from wairu.sessions.worktrees import UNCHECKED_REPAIR, Worktrees
 
 _BLOCKERS = {
     "dispatch_paused": "Release the dispatch hold before recovery.",
@@ -373,12 +373,12 @@ def _parked_writer_instructions(member):
     return [message["sequence"] for message in pending]
 
 
-def _checked_draft_recovery(journal, workspace, batch, member, worker):
+def _checked_draft_recovery(journal, workspace, batch, member, worker, *, repair=False):
     from wairu.sessions.swarm_draft_recovery import recover_checked_draft
 
     try:
         draft = recover_checked_draft(
-            journal, Path(workspace), batch, member["ordinal"], require_recoverable=True,
+            journal, Path(workspace), batch, member["ordinal"], require_recoverable=True, repair=repair,
         )
     except (ValueError, OSError, sqlite3.Error):
         return None
@@ -387,9 +387,11 @@ def _checked_draft_recovery(journal, workspace, batch, member, worker):
     check = draft["check"]
     pipeline = check.get("test_pipeline_runner")
     command = f"wairu swarm recover-draft {shlex.quote(batch)} {member['ordinal']} --run {shlex.quote(check['run'])}"
+    if repair:
+        command += " --repair"
     worker["checked_draft"] = {
         "run": check["run"], "state": check["state"], "generation": draft["generation"],
-        "edit_receipt": draft["edit_receipt"], "inspect": command + " --output",
+        "edit_receipt": draft["edit_receipt"], "inspect": command if repair else command + " --output",
         **({"test_pipeline_runner": pipeline} if pipeline else {}),
     }
     if worker["action"] is None:
@@ -401,6 +403,7 @@ def _checked_draft_recovery(journal, workspace, batch, member, worker):
     if pipeline:
         destination += " --verifier-profile <profile>"
     return {"action": "recover_draft", "members": [member["ordinal"]], "retry_unknown": False,
+            **({"repair": True} if repair else {}),
             "command": command + destination}
 
 
@@ -532,8 +535,10 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 and worker["action"] in (None, "resume") and not member.get("continued_as")
                 and "stop_requested_at" not in member
             )
-            if (member.get("draft_check") and (context_stop or failed_writer)
-                    and (choice := _checked_draft_recovery(journal, workspace, batch, member, worker))):
+            snapshot_refused = bool(member.get("draft_snapshot_refused") and member["state"] == "failed")
+            if (member.get("draft_check") and (context_stop or failed_writer or snapshot_refused)
+                    and (choice := _checked_draft_recovery(journal, workspace, batch, member, worker,
+                                                         repair=snapshot_refused))):
                 (choices if worker["action"] == "recover_draft" else alternate_drafts).append(choice)
             if failed_writer and submission == "operator" and not blockers and (sequences := _parked_writer_instructions(member)):
                 if opening is None:
@@ -745,7 +750,10 @@ def format_swarm_recovery(report: dict) -> str:
                 lines.append(f"  Worktree edits recorded before the stop · {writes}")
             lines.append(f"  {command}")
         if draft := worker.get("checked_draft"):
-            lines.append(f"  Saved check {draft['state']} · edit receipt #{draft['edit_receipt']}")
+            if draft["state"] == UNCHECKED_REPAIR:
+                lines.append(f"  Approved repair awaiting verification · edit receipt #{draft['edit_receipt']}")
+            else:
+                lines.append(f"  Saved check {draft['state']} · edit receipt #{draft['edit_receipt']}")
             lines.append(f"  {draft['inspect']}")
             if draft["state"] == "timed_out":
                 lines.append("  Recover the saved revision and run its verifier without resending to the model.")
@@ -777,7 +785,10 @@ def format_swarm_recovery(report: dict) -> str:
         elif choice["action"] == "follow":
             lines.append("Replace <instruction> with a quoted instruction for the saved worker.")
         elif choice["action"] == "recover_draft":
-            lines.append("Replace <path> with a new managed worktree path for the checked revision.")
+            if choice.get("repair"):
+                lines.append("Recover the approved edits at <path>, then run the returned verification command.")
+            else:
+                lines.append("Replace <path> with a new managed worktree path for the checked revision.")
         elif choice["action"] == "withdraw":
             lines.append("Withdraw this unsent instruction only if you intend to discard it. Refresh recovery to follow up.")
         elif allowed := choice.get("retry_unknown_members"):

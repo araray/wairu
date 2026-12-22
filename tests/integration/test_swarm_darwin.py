@@ -1667,7 +1667,7 @@ main()
                                   "queued-darwin", "queued-lite", "queued-cut-darwin",
                                   "effect-darwin", "effect-lite", "effect-reopened", "effect-patch",
                                   "snapshot-darwin", "snapshot-lite", "snapshot-target", "snapshot-patch",
-                                  "repair-check-chain"])
+                                  "snapshot-staged", "snapshot-unowned", "repair-check-chain"])
 def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, monkeypatch, case):
     from llmcore import LLMCore
 
@@ -1780,6 +1780,8 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
             if case == "exhausted":
                 return clipped_text
             assert "passed" in input_text
+            if case == "snapshot-patch":
+                assert "Recorded base check" in input_text and '"exit_code": 0' in input_text
             return "Final Answer: The corrected draft passes the named check. GOAL_COMPLETE"
 
     script = Writer()
@@ -1828,6 +1830,8 @@ def check(self, step, calls, **options):
             (root / 'source.txt').write_text('verified\n\n')
         else:
             (root / 'context.txt').write_text('owner context change\n')
+            if boundary == 'snapshot-staged':
+                swarm_draft_checks._git(root, 'add', '--', 'context.txt')
     return original_check(self, step, calls, **options)
 
 swarm_draft_checks._check_round = check
@@ -1881,7 +1885,7 @@ main()
             return json.loads(out)
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
-                         *(("--owns", "context.txt") if effect_change or snapshot_change else ()),
+                         *(("--owns", "context.txt") if effect_change or (snapshot_change and case != "snapshot-unowned") else ()),
                          *(("--owns", "notes/repair.txt") if batch_patch else ()),
                          *(("--owns", "run.sh", "--owns", "deliver.sh") if case == "snapshot-patch" else ()),
                          "--verifier-profile", str(profile))["assignment"]
@@ -1945,9 +1949,66 @@ main()
             assert (checkout / file).read_text() == changed
             assert (checkout / "source.txt").read_text().strip() == "verified"
             batch = report["batch_id"]
-            [recovery] = run("swarm", "recovery", batch)["workers"]
+            recovery_report = run("swarm", "recovery", batch)
+            [recovery] = recovery_report["workers"]
             assert recovery["action"] == "resume" and not recovery["retry_unknown"]
             assert "resume verification" in recovery["reason"]
+            available = [choice for choice in recovery_report["choices"] if choice.get("repair")]
+            if case == "snapshot-target":
+                assert not available and "checked_draft" not in recovery
+                assert not fixture.git(origin, "for-each-ref", f"refs/wairu/worktrees/{assignment}/repair-candidates").strip()
+            else:
+                [choice] = available
+                assert choice["action"] == "recover_draft" and not choice["retry_unknown"]
+                run_id = recovery["checked_draft"]["run"]
+                select = ("swarm", "recover-draft", batch, "1", "--repair", "--run", run_id)
+                preview = run(*select)
+                assert preview["check"]["state"] == "awaiting_verification" and preview["check"]["exit_code"] is None
+                assert preview["check"]["draft_commit"] != preview["previous_check"]["draft_commit"]
+                assert "context.txt" not in preview["changed_paths"]
+                if case != "snapshot-darwin":
+                    (checkout / "source.txt").write_text("owner follow-up after refusal\n")
+                    destination = tmp_path / "recovered"
+                    recovered = run(*select, "--worktree", str(destination))
+                    assert run(*select, "--worktree", str(destination)) == recovered
+                    assert (checkout / "source.txt").read_text() == "owner follow-up after refusal\n"
+                    assert (checkout / file).read_text() == changed
+                    assert (destination / "source.txt").read_text() == "verified\n"
+                    assert (destination / "context.txt").read_text() == "checked context\n"
+                    if batch_patch:
+                        assert (destination / "notes" / "repair.txt").read_text() == "Verified draft\n"
+                        assert not (destination / "run.sh").exists()
+                        assert fixture.git(destination, "ls-tree", "HEAD", "deliver.sh").startswith("100755 blob ")
+                    new = recovered["worktree"]
+                    assert new["state"] == "ready" and not new["dirty"]
+                    assert ran.read_text().splitlines() == ["incomplete"]
+                    verified = run("worktree", "verify-profile", new["assignment"], "--base", new["target_head"],
+                                   "--head", new["head"])
+                    assert verified["state"] == "passed"
+                    assert ran.read_text().splitlines() == ["incomplete", "verified"]
+                    assert len(script.requests) == 4 and ledger.status(budget, attempts=True)["attempts"] == before
+                    assert (checkout / file).read_text() == changed
+                    if case == "snapshot-staged":
+                        assert fixture.git(checkout, "show", ":context.txt") == changed
+                    if batch_patch:
+                        from tests.unit.test_avui_app import run_terminal_case
+
+                        inspect = f"/swarm recovery {batch} --member 1"
+                        classic = subprocess.run([str(cli), *flags[:2]], cwd=origin, env=env, text=True,
+                                                 input=f"{inspect}\n/quit\n", capture_output=True, timeout=30)
+                        assert classic.returncode == 0 and "Approved repair awaiting verification" in classic.stdout
+                        run_terminal_case(
+                            [str(cli.with_name("wairu-next")), *flags[:2]],
+                            {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
+                            [("Enter sends", f"{inspect}\r".encode()),
+                             ("Approved repair awaiting verification", b"/quit\r")],
+                            cwd=origin, dimensions=(24, 80), visible=True, line_input=False, shutdown_timeout=15,
+                        )
+                        fresh = run("swarm", "run", "--task", "Confirm the recovered approved repair",
+                                    "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={new['assignment']}")
+                        assert fresh["state"] == "completed" and len(script.requests) == 5
+                        assert ran.read_text().splitlines() == ["incomplete", "verified", "verified"]
+                    return
             (checkout / file).write_text(restored)
             saved = run("swarm", "resume", batch, "--generation", "1", "--member", "1")
             assert saved["state"] == "completed" and len(script.requests) == 5
