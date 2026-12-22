@@ -19,6 +19,7 @@ from dataclasses import dataclass
 GOAL_COMPLETE = "GOAL_COMPLETE"
 NEEDS_ESCALATION = "NEEDS_ESCALATION"
 NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION"
+WORKER_ESCALATED = "subagent requested escalation"
 
 #: Boundary class for token detection — the STRICTER historical variant
 #: (letters, digits, underscore): "xGOAL_COMPLETE"/"goal_completeness" never

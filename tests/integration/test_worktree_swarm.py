@@ -6709,11 +6709,12 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert len(script.council_packets) == 2
 
 
-@pytest.mark.parametrize(("retry", "checked", "surface"), [
-    (True, False, "cli"), (False, True, "cli"), (False, False, "cli"),
-    (False, False, "classic"), (False, False, "next"),
-], ids=["same-writer-iteration", "checked-follow-up", "unchecked-follow-up", "classic-follow-up", "next-follow-up"])
-def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, monkeypatch, retry, checked, surface):
+@pytest.mark.parametrize(("retry", "checked", "surface", "escalated"), [
+    (True, False, "cli", False), (False, True, "cli", False), (False, False, "cli", False),
+    (False, False, "classic", False), (False, False, "next", False), (False, True, "cli", True),
+], ids=["same-writer-iteration", "checked-follow-up", "unchecked-follow-up", "classic-follow-up", "next-follow-up",
+        "checked-escalation"])
+def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, monkeypatch, retry, checked, surface, escalated):
     import asyncio
 
     from benchmarks import replacement as fixture
@@ -6797,6 +6798,8 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
             if edit := fixture.native_feedback(messages, "source-edit"):
                 if checked:
                     assert json.loads(edit[-1][1])["draft_check"]["state"] == "passed"
+                if escalated:
+                    return "The source change passed.\n\nNEEDS_ESCALATION: Should the regression check the verified value?"
                 return "The source change is ready. GOAL_COMPLETE"
             if read := fixture.native_feedback(messages, "source-read"):
                 return "source-edit", "patch_file", {"path": "source.txt", "old_string": "original",
@@ -6855,9 +6858,15 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
                 assert member["result"]["worktree_checkpoint"]["head"] == assignment["base"]
             recovery = run("swarm", "recovery", first["batch_id"])
             assert any("--finish-partial" in choice["command"] for choice in recovery["choices"])
+            if escalated:
+                assert recovery["workers"][0]["owner_input_required"]
+                assert recovery["workers"][0]["owner_question"] == "Should the regression check the verified value?"
+                assert member["result"]["error"] == "subagent requested escalation"
+                assert "Should the regression check the verified value?" in member["result"]["summary"]
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
             request = uuid.uuid4().hex
-            follow = ["swarm", "follow", member["agent_id"], "Finish the requested regression.", "--finish-partial",
+            response = "Yes, assert the verified value. " if escalated else ""
+            follow = ["swarm", "follow", member["agent_id"], response + "Finish the requested regression.", "--finish-partial",
                       "--request-id", request]
             if surface == "cli" and checked:
                 followed = run(*follow)

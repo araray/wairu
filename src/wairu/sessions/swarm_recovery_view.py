@@ -81,7 +81,7 @@ _FILE_OBSERVATIONS = {
 
 
 def _worker_action(roster, member, *, findings_required=False):
-    from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS
+    from wairu.sessions.swarm_required_paths import missing_partial_paths, partial_writer_waits_for_owner
 
     row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
     if failure := member.get("provider_failure"):
@@ -99,8 +99,15 @@ def _worker_action(roster, member, *, findings_required=False):
     seal = result.get("failed_draft")
     incomplete = result.get("incomplete_draft")
     missing = settled_missing_edit(member)
-    missing_paths = ((result.get("required_edits") or {}).get("missing", [])
-                     if result.get("error") == MISSING_REQUIRED_PATH_EDITS else [])
+    missing_paths = missing_partial_paths(result)
+    needs_owner = partial_writer_waits_for_owner(result)
+    owner_question = {}
+    if needs_owner:
+        from wairu.sessions.signals import worker_escalation
+        from wairu.sessions.swarm_view import clip_swarm_text
+
+        owner_question = {"owner_input_required": True,
+                          "owner_question": clip_swarm_text(worker_escalation(result["summary"]) or "", 512)}
     rejected = settled_tool_rejection(member)
     if rejected:
         batch = shlex.quote(roster["batch_id"])
@@ -110,7 +117,9 @@ def _worker_action(roster, member, *, findings_required=False):
         from wairu.sessions.swarm_follow_up import can_follow_review
 
         if member.get("agent_id") and can_follow_review(member, allow_failed_draft=True):
-            if missing_paths:
+            if needs_owner:
+                reason = "Answer the worker's escalation in the follow-up instruction. Its verified edits are saved."
+            elif missing_paths:
                 reason = "Finish the missing required file edits on the saved writer and preserve its verified changes."
             elif missing:
                 reason = "The worker settled without the required edit. Give its saved conversation a new instruction."
@@ -123,14 +132,19 @@ def _worker_action(roster, member, *, findings_required=False):
             return {**row, "action": "follow", "worker_id": member["agent_id"],
                     "require_edit": bool(missing or missing_paths or seal or incomplete or member.get("required_edit")),
                     **({"required_edit_paths": missing_paths, "finish_partial": True} if missing_paths else {}),
+                    **owner_question,
                     **({"verification_run": seal["failure"]["run"]} if seal else {}),
                     "reason": reason}
     if (missing_paths and not roster.get("submission")
             and not member.get("continued_as") and not member.get("stop_requested_at")
-            and result.get("worktree_checkpoint") and result.get("transcript") and member.get("agent_id")):
+            and (result.get("worktree_checkpoint") or (needs_owner and incomplete))
+            and result.get("transcript") and member.get("agent_id")):
         engine_grant = " Include --worker-engine darwin when granting the worktree again." if member.get("engine") == "darwin" else ""
+        guidance = ("Reply to the worker's escalation in a new user turn and ask the assistant to continue" if needs_owner
+                    else "In the original conversation, ask the assistant to continue")
         return {**row, "action": None, "worker_id": member["agent_id"], "required_edit_paths": missing_paths,
-                "reason": (f"In the original conversation, ask the assistant to continue worker {member['agent_id']} "
+                **owner_question,
+                "reason": (f"{guidance} worker {member['agent_id']} "
                            "with the remaining edits. Keep its original worktree and required file grant." + engine_grant)}
     if result.get("recovery_state") == WORKER_OPENING_OVER_BUDGET:
         return {**row, "action": None,
@@ -694,6 +708,8 @@ def format_swarm_recovery(report: dict) -> str:
         unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{pending}{unknown}")
         lines.append(f"  {worker['reason']}")
+        if question := worker.get("owner_question"):
+            lines.append(f"  Worker asks · {question}")
         if failure := worker.get("provider_failure"):
             route = f" · {failure['instance']}:{failure['model']}" if "instance" in failure and "model" in failure else ""
             lines.append(f"  Provider request{route} · g{failure['generation']} · model step {failure['step'] + 1}"

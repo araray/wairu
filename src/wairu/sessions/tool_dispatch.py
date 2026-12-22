@@ -9927,7 +9927,10 @@ class ToolDispatcher:
                     offer = receipts.requests.get(receipts.call_key(step, call["id"])) if receipts else None
                     if offer is None or "swarm_routes_sha256" in offer:
                         parent_step = receipts.steps.get(step) if receipts else None
-                        route_review = await asyncio.to_thread(tool_source.review_worker_routes, proposed_arguments, parent_step)
+                        route_review = await asyncio.to_thread(
+                            tool_source.review_worker_routes, proposed_arguments, parent_step,
+                            parent_turn=receipts.id if receipts else None,
+                        )
                         if route_review is not None:
                             rows, reviewed_worker_routes = route_review
                             swarm_review = {**(swarm_review or proposed_arguments), "worker_routes": rows}

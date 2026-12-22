@@ -12,8 +12,10 @@ from wairu.sessions.required_edits import (
     net_native_edits,
     valid_edit_paths,
 )
+from wairu.sessions.signals import WORKER_ESCALATED, worker_can_continue_after_tool_limit, worker_escalation
 
 MISSING_REQUIRED_PATH_EDITS = "The writer did not settle every required file edit"
+ESCALATION_NEEDS_NEW_TURN = "Reply to the worker's escalation in a new user turn before continuing it."
 HOSTED_REQUIRED_PATH_PROGRESS = 2
 
 
@@ -83,10 +85,26 @@ def admitted_retained_path_edits(opened):
     return opened.get("foreground_retained_path_edits", {})
 
 
+def missing_partial_paths(result) -> list[str]:
+    report = result.get("required_edits") or {}
+    missing = report.get("missing", [])
+    if result.get("error") == MISSING_REQUIRED_PATH_EDITS:
+        return missing
+    if (result.get("error") == WORKER_ESCALATED and missing and (report.get("edits") or report.get("retained"))
+            and (reason := worker_escalation(result.get("summary"))) and not worker_can_continue_after_tool_limit(reason)):
+        return missing
+    return []
+
+
+def partial_writer_waits_for_owner(result) -> bool:
+    return (result.get("error") == WORKER_ESCALATED and bool(missing_partial_paths(result))
+            and bool(result.get("worktree_checkpoint") or result.get("incomplete_draft")))
+
+
 def partial_writer_edits(opened, ordinal, result, required_paths):
     """Keep exact verified deliveries when continuing a saved partial assignment."""
     original = assigned_required_paths(opened, ordinal)
-    if not original or result.get("error") != MISSING_REQUIRED_PATH_EDITS:
+    if not original or not missing_partial_paths(result):
         return None
     if not set(original) <= set(required_paths):
         raise ValueError("Keep the original required file grant to finish this partial Swarm draft.")

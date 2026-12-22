@@ -18,6 +18,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.swarm_required_paths import partial_writer_waits_for_owner
 from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
 from wairu.sessions.tool_outcomes import TOOL_REJECTED
 
@@ -284,6 +285,7 @@ def retry_candidate(member: dict, *, fresh_reader=False) -> bool:
         and not (member.get("engine") == "darwin" and recovery == "context_recovery_stopped")
         and not settled_context_stop(member)
         and not settled_missing_edit(member)
+        and not partial_writer_waits_for_owner(result)
         and (fresh_reader or not settled_tool_rejection(member))
     )
 
@@ -359,6 +361,9 @@ def select_retry_members(roster, members, retry_unknown, *, fresh_members=(), re
         requested = set(members)
         if any(member["ordinal"] in requested and settled_missing_edit(member) for member in roster["members"]):
             raise ValueError("A required edit settled without changes. Use swarm recovery to find its follow-up command.")
+        if any(member["ordinal"] in requested and partial_writer_waits_for_owner(member.get("result") or {})
+               for member in roster["members"]):
+            raise ValueError("The worker is waiting for an answer. Use swarm recovery to continue its saved draft.")
         ineligible = requested.difference(m["ordinal"] for m in selected)
         if ineligible:
             if any(member["ordinal"] in ineligible and settled_context_stop(member) for member in roster["members"]):

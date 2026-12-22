@@ -458,6 +458,13 @@ files, and requires a new native edit for each missing file. The command
 opens the exact saved checkout. If the checkout has changed, inspect it
 before deciding how to proceed.
 
+When a worker asks for a decision after verifying part of its draft,
+the recovery report brings that decision back to you. In a recorded
+conversation, answer in a new message before asking the assistant to
+continue. For an operator worker, put the answer in the `--finish-partial`
+instruction. The continued worker sees its original question and the
+verified file changes.
+
 ## 3. Hand swarm evidence to the council
 
 Preview first. Nothing is sent to a model:

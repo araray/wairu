@@ -175,8 +175,8 @@ from wairu.sessions.swarm_submissions import (
     worker_generation_budget_from_config,
 )
 from wairu.sessions.swarm_required_paths import (
-    HOSTED_REQUIRED_PATH_PROGRESS, admitted_required_paths, admitted_retained_path_edits, partial_writer_edits,
-    require_owned_edit_paths,
+    ESCALATION_NEEDS_NEW_TURN, HOSTED_REQUIRED_PATH_PROGRESS, admitted_required_paths, admitted_retained_path_edits,
+    partial_writer_edits, partial_writer_waits_for_owner, require_owned_edit_paths,
     validate_required_worktree_paths, worktree_paths_by_member,
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
@@ -1452,7 +1452,9 @@ class LocalSwarm:
             if any(engine == "darwin" and tools is not None for engine, tools in zip(engines, eager)):
                 raise ValueError("Per-worker initial tool choices require Lite workers")
 
-    def review_worker_routes(self, arguments: dict[str, Any], step: dict | None) -> tuple[list[dict], str] | None:
+    def review_worker_routes(
+        self, arguments: dict[str, Any], step: dict | None, *, parent_turn: str | None = None,
+    ) -> tuple[list[dict], str] | None:
         """Resolve the destinations shown in a direct, unguarded Swarm approval."""
         if (self.budget_id is not None or self.worker_preset or arguments.get("fork") or "board_tasks" in arguments):
             return None
@@ -1494,6 +1496,9 @@ class LocalSwarm:
             if ordinal > len(members):
                 raise ValueError("Unknown source member ordinal")
             member = members[ordinal - 1]
+            if (parent_turn and parent_turn == (manifest.get("parent_effect") or {}).get("turn")
+                    and partial_writer_waits_for_owner(member.get("result") or {})):
+                raise ValueError(ESCALATION_NEEDS_NEW_TURN)
             if member.get("engine") == "darwin":
                 if not self.darwin_worker_policy:
                     raise ValueError("Grant the Darwin worker engine before continuing its saved writer")
@@ -1774,7 +1779,7 @@ class LocalSwarm:
         return resolved, authority
 
     async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, verifications=None,
-                             operator=False, partial_draft=None):
+                             operator=False, partial_draft=None, parent_turn=None):
         from wairu.sessions.swarm_darwin import member_engine
 
         sources, routes, items, packets = [], [], [], []
@@ -1821,6 +1826,9 @@ class LocalSwarm:
             if any(m["state"] not in ("delivered", "withdrawn") for m in member.get("messages", [])):
                 raise ValueError("Resolve outstanding steering in the original worker before continuing")
             result = member["result"]
+            if (parent_turn and parent_turn == (manifest.get("parent_effect") or {}).get("turn")
+                    and partial_writer_waits_for_owner(result)):
+                raise ValueError(ESCALATION_NEEDS_NEW_TURN)
             if member.get("worktree"):
                 binding = member_worktrees(manifest)[ordinal - 1]
                 if binding["assignment"] not in self.worktree_grants:
@@ -2367,6 +2375,7 @@ class LocalSwarm:
                             receipt, requests, policy, budget_id, scoped,
                             verifications=verifications, operator=_operator_submission is not None,
                             partial_draft=_operator_submission.partial_draft if _operator_submission else None,
+                            parent_turn=(_parent_effect or {}).get("turn"),
                         )
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return {"ok": False, "error": str(exc)}
@@ -4056,7 +4065,10 @@ class LocalSwarm:
             self.start_peer_wakes()
 
         async def member_event(position, result):
-            from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS, checked_worker_path_edits
+            from wairu.sessions.signals import WORKER_ESCALATED
+            from wairu.sessions.swarm_required_paths import (
+                MISSING_REQUIRED_PATH_EDITS, checked_worker_path_edits, missing_partial_paths,
+            )
             from wairu.sessions.tool_outcomes import TOOL_REJECTED
             from wairu.subagents import SubagentResult
 
@@ -4085,6 +4097,7 @@ class LocalSwarm:
                 result and result.error == TOOL_REJECTED and worker is not None and result.iterations > 0
                 and getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False)
             )
+            escalation_pinned = False
             checkout = (checkouts or {}).get(ordinal)
             if result and checkout:
                 result.worktree_writes = await asyncio.to_thread(
@@ -4116,6 +4129,7 @@ class LocalSwarm:
                     result.transcript = await self.plugin.review_transcript(
                         {**result.to_dict(), "session_id": session_id}, output_pin=output_pin,
                     )
+                    escalation_pinned = result.error == WORKER_ESCALATED and output_pin is not None
                     result.session_id = session_id
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     logging.getLogger(__name__).debug(
@@ -4201,8 +4215,11 @@ class LocalSwarm:
                         result.ok = False
                         result.error = "The writer could not seal a passing draft check"
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
-            if (path_checkpoint is not None and result.error == MISSING_REQUIRED_PATH_EDITS and result.transcript
-                    and not draft_check and not result.timed_out and not result.recovery_state):
+            incomplete_paths = path_checkpoint is not None and (
+                result.error == MISSING_REQUIRED_PATH_EDITS or (escalation_pinned and missing_partial_paths(result.to_dict()))
+            )
+            if (incomplete_paths and result.transcript and not draft_check and not result.timed_out
+                    and not result.recovery_state):
                 result.worktree_checkpoint = path_checkpoint
             inherited = (verifications or {}).get(str(ordinal), {}).get("draft_failure")
             unchanged_failure = (inherited and result and result.worktree_writes == 0

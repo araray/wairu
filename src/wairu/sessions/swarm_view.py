@@ -19,6 +19,7 @@ from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_evidence import format_nested_read_targets, read_evidence_summary
 from wairu.sessions.swarm_receipts import operator_settlement_command, operator_settlement_offer, read_swarm
+from wairu.sessions.swarm_required_paths import partial_writer_waits_for_owner
 from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
@@ -874,7 +875,7 @@ def swarm_batch_report(action: str, arguments: str, *, conversation: str | None 
             rows.append(f"Member {member['ordinal']} · {state}{detail}")
         rows.append(f"Use /swarm result {batch} MEMBER to read a saved result.")
         if any(member.get("retained_completion") or retry_candidate(member) or settled_missing_edit(member)
-               or settled_tool_rejection(member)
+               or settled_tool_rejection(member) or partial_writer_waits_for_owner(member.get("result") or {})
                for member in roster["members"]):
             rows.append(f"Use /swarm recovery {batch} to inspect recovery options.")
         return clip_swarm_text("\n".join(rows), 16_384)
@@ -1124,6 +1125,8 @@ def project_swarm_view(batch, roster, *, owner_controls=False):
                 display = "queued for recovery"
         elif settled_tool_rejection(member) and not member.get("continued_as"):
             retry_hint = f"Use /swarm recovery {batch} --member {ordinal} to inspect the rejected proposal and recovery options."
+        elif partial_writer_waits_for_owner(member.get("result") or {}) and not member.get("continued_as"):
+            retry_hint = f"The worker is waiting for an answer. Use /swarm recovery {batch} --member {ordinal} to continue its draft."
         elif settled_missing_edit(member) and not member.get("continued_as"):
             retry_hint = f"Use /swarm recovery {batch} --member {ordinal} to inspect the saved writer's follow-up."
         detail = (

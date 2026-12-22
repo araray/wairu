@@ -361,8 +361,10 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
 
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
-@pytest.mark.parametrize("writer_engine", ["lite", "darwin"])
-def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch, launcher, writer_engine):
+@pytest.mark.parametrize(("writer_engine", "escalated"), [
+    ("lite", False), ("darwin", False), ("lite", True), ("darwin", True),
+], ids=["lite", "darwin", "lite-escalated", "darwin-escalated"])
+def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch, launcher, writer_engine, escalated):
     cut_after_edit = launcher == "wairu-next"
     if cut_after_edit:
         pytest.importorskip("avui")
@@ -371,6 +373,7 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
     from wairu.sessions.swarm_continuations import claim_sources
     from wairu.sessions.swarm_parent import coding_parent_start
     from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+    from wairu.sessions.swarm_retry import select_retry_members
     from wairu.sessions.swarm_view import _summary
     from wairu.sessions.swarm_worktrees import _settled_worktree, worktree_binding_digest
 
@@ -379,8 +382,10 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
 
     workspace, checkout = create_workspace(tmp_path)
     prompt = "Delegate the source and its regression file to one worker."
-    follow = "Finish the missing regression without repeating the source edit."
-    assignment_follow = "Continue the saved draft and add its missing regression file."
+    question = "Should the assertion check the done value?"
+    answer = "Yes, assert that the value is done. " if escalated else ""
+    follow = answer + "Finish the missing regression without repeating the source edit."
+    assignment_follow = answer + "Continue the saved draft and add its missing regression file."
     paths = ["answer.txt", "regression check.txt"]
 
     class PartialWriter(Script):
@@ -416,6 +421,8 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
             if phase == 4:
                 return "verify", "read_file_lines", {"path": paths[1] if repair else paths[0]}
             assert phase == 5 and ("covers done" if repair else "state=done") in raw
+            if escalated and not repair:
+                return f"Final Answer: Verified the source change.\n\nNEEDS_ESCALATION: {question}"
             return "Final Answer: Verified my assigned file. GOAL_COMPLETE"
 
         def answer(self, body):
@@ -435,7 +442,17 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
                 if feedback := fixture.native_feedback(messages, "swarm"):
                     reader, writer = json.loads(feedback[-1][1])["members"]
                     assert reader["ok"] and not writer["ok"] and writer["required_edits"]["missing"] == paths[1:]
+                    if escalated:
+                        assert question in writer["summary"] and writer["error"] == "subagent requested escalation"
                     self.writer_id = writer["agent_id"]
+                    if escalated:
+                        if stopped := fixture.native_feedback(messages, "premature"):
+                            assert "escalation in a new user turn" in stopped[-1][1]
+                        else:
+                            return "premature", "agent_swarm", {
+                                "description": "Try again before the owner answers",
+                                "resume_agent_ids": {self.writer_id: "Guess the answer and continue."},
+                            }
                     return "RETAINED_PARTIAL_DRAFT"
                 return "swarm", "agent_swarm", {
                     "description": "Edit and verify both files", "prompt_template": "{{item}}",
@@ -464,6 +481,8 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
             if writer_engine == "darwin":
                 return self.darwin_answer(messages, repair=False)
             if fixture.native_feedback(messages, "edit"):
+                if escalated:
+                    return f"Verified the source change.\n\nNEEDS_ESCALATION: {question}"
                 return "Both changes are done. GOAL_COMPLETE"
             if fixture.native_feedback(messages, "read"):
                 return "edit", "patch_file", {
@@ -486,7 +505,7 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
                               if writer_engine == "darwin" else ""))
         status, expired, output, err = fixture.invoke(
             entry, [*flags[:2], "worktree", "create", str(checkout), "--target", "main", "--owns", paths[0],
-                    "--owns", paths[1]], env, workspace, 60,
+                    "--owns", paths[1]], env, workspace, 120,
         )
         assert status == 0 and not expired, err
         model.assignment = json.loads(output)["assignment"]
@@ -531,7 +550,7 @@ next_main()
                 peer.terminal(f"/deny {number}".encode())
                 peer.send(f"/allow {number}\r".encode())
 
-        with Peer(args, env, workspace, 210, tmp_path / "terminal.log") as peer:
+        with Peer(args, env, workspace, 360 if escalated else 210, tmp_path / "terminal.log") as peer:
             peer.terminal(b"wairu [" if launcher == "wairu" else b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
@@ -544,6 +563,11 @@ next_main()
             plan = read_swarm_recovery(journal, str(workspace), previous_id, [2], conversation="owner")
             [pending] = plan["workers"]
             assert pending["worker_id"] == model.writer_id and pending["required_edit_paths"] == paths[1:]
+            if escalated:
+                assert pending["owner_input_required"] and (checkout / paths[0]).read_text() == "state=done\n"
+                assert pending["owner_question"] == question
+                with pytest.raises(ValueError, match="waiting for an answer"):
+                    select_retry_members(read_swarm(journal, str(workspace), previous_id), [2], retry_unknown=True)
             peer.send((follow + "\r").encode())
             approve(peer, 2)
             if cut_after_edit:
@@ -604,6 +628,10 @@ next_main()
     [source] = successor["continuations"]
     with journal.transaction() as db, pytest.raises(ValueError, match="Retained file edits differ"):
         _settled_worktree(db, source, continued_paths=(paths, delivered["edits"]))
+    if escalated:
+        with journal.transaction(write=True) as db, pytest.raises(JournalConflict, match="escalation in a new user turn"):
+            claim_sources(db, successor_id, str(workspace), "owner", [source], effect=opening["body"]["parent_effect"],
+                          engines=successor.get("member_engines"))
     if writer_engine == "darwin":
         assert writer["engine"] == continued["engine"] == "darwin"
         assert successor["member_engines"][0]["follow_history"]["max_bytes"] == 8192

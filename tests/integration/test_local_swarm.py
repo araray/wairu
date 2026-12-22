@@ -40,7 +40,7 @@ async def test_invalid_swarm_proposal_returns_missing_field_before_approval(tmp_
     monkeypatch.setattr(plugin, "supports_continuations", lambda: continuations)
     swarm = LocalSwarm(parent, plugin)
     parent.add_source(swarm)
-    repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
+    repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite", _wairu_config_section=lambda _name: {}))
     await repl.handle("/swarm on")
     [definition] = swarm.get_tool_definitions()
     pending = []

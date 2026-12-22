@@ -199,9 +199,11 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
 
     from wairu.sessions.signals import (
         GOAL_COMPLETE,
+        WORKER_ESCALATED,
         strip_worker_control_tokens,
         token_regex,
         worker_completion,
+        worker_escalation,
     )
     from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS
     from wairu.sessions.swarm_worktrees import MISSING_REQUIRED_EDIT
@@ -229,11 +231,16 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
     failed_delivery = result.get("failed_draft") or result.get("incomplete_draft") or missing_edit
     cutoff = result.get("output_truncated") is True
     tool_stop = isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS
-    if not result["ok"] and (cutoff or tool_stop or missing_edit):
+    escalation = stall == WORKER_ESCALATED and output_pin is not None
+    if escalation and worker_escalation(text) is None:
+        raise ValueError("The recorded worker reply has no escalation")
+    if not result["ok"] and (cutoff or tool_stop or missing_edit or escalation):
         if output_pin is not None:
             from llmcore.sessions.input_pin import SessionInputPin
 
             if asdict(SessionInputPin.from_session(session_id, session)) != output_pin:
+                if escalation:
+                    raise ValueError("The recorded worker conversation changed after its escalation")
                 boundary = "output cutoff" if cutoff else "tool stop" if tool_stop else "required edit check"
                 raise ValueError(f"The recorded worker conversation changed after its {boundary}")
         elif not saved:

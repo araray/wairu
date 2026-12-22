@@ -166,6 +166,7 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
                   engines=None, keep_engine=False) -> None:
     """Run inside the new batch's journal append. Any failed claim rolls back the entire batch."""
     from wairu.sessions.swarm_darwin import member_engine
+    from wairu.sessions.swarm_required_paths import ESCALATION_NEEDS_NEW_TURN, partial_writer_waits_for_owner
 
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_continuations (
         source TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL,
@@ -195,6 +196,13 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
         manifest = json.loads(opening["body"]) if opening else None
         if manifest is None or (manifest.get("parent_effect") or {}).get("goal") != (effect or {}).get("goal"):
             raise JournalConflict("Continue this writer through its original goal runner")
+        if (turn := (effect or {}).get("turn")) and turn == (manifest.get("parent_effect") or {}).get("turn"):
+            terminal = db.execute(
+                "SELECT body FROM events WHERE stream=? AND command=? AND kind='member.result'",
+                (batch, f"{source['generation']}:result-{member}"),
+            ).fetchone()
+            if terminal and partial_writer_waits_for_owner(json.loads(terminal["body"])["result"]):
+                raise JournalConflict(ESCALATION_NEEDS_NEW_TURN)
         earlier = continuation_records(manifest)
         inherited = (earlier[member - 1]["authority"] == "inherited" if member <= len(earlier)
                      else bool(manifest.get("inherited_worker_route")))

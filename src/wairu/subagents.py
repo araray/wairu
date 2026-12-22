@@ -58,6 +58,7 @@ from wairu.sessions.signals import (
     NEEDS_ESCALATION as _ESCALATE_MARKER,
 )
 from wairu.sessions.signals import (
+    WORKER_ESCALATED,
     strip_worker_control_tokens,
     token_regex,
     worker_can_continue_after_hosted_limit,
@@ -1225,7 +1226,8 @@ class SubagentRunner:
             if escalate:
                 result.ok = False
                 result.summary = text.strip()
-                result.error = "subagent requested escalation"
+                result.error = WORKER_ESCALATED
+                result.terminal_output_pin = worker_output
                 break
             if summary_retried:
                 result.summary = strip_worker_control_tokens(text)
