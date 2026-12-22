@@ -91,7 +91,7 @@ def _goal_checkpoint(attempt, parent_effect):
 
 
 def _closed_checked_draft(turn):
-    if not turn.closed_with_checked_host_report or turn.worker.owner_memory:
+    if (summary := turn.closed_checked_draft_report) is None:
         return None
     step = turn.steps[max(turn.steps)]
     usage = step.get("worker_usage") or step.get("model_usage", {}).get("fields", {})
@@ -99,7 +99,7 @@ def _closed_checked_draft(turn):
                if usage.get(key)}
     store = (turn.provider_attempt or {}).get("completion", {}).get("store")
     if store and {"provider", "model", "configured_instance"} <= service.keys():
-        return store, service
+        return store, service, summary
     return None
 
 
@@ -157,7 +157,8 @@ def _saved_result_transaction(receipt, manifest, turns, checkout, parent_effect)
         if batch is None or batch["tail"] != receipt.tail:
             raise JournalConflict("The reviewed roster has changed")
         if parent_effect is not None:
-            bind_grant = {"workflow", "goal", "root_batch"}.intersection(parent_effect) or turns[-1].closed_with_checked_host_report
+            bind_grant = ({"workflow", "goal", "root_batch"}.intersection(parent_effect)
+                          or turns[-1].closed_checked_draft_report is not None)
             opening = manifest if bind_grant else None
             require_parent_effect(db, receipt, parent_effect, opened=opening)
         ensure_dispatch_control(db)
@@ -264,6 +265,8 @@ def _retain_checked_draft(receipt, manifest, turns, result, checkout, parent_eff
     with _saved_result_transaction(receipt, manifest, turns, checkout, parent_effect) as db:
         turn = turns[-1]
         worker = turn.worker
+        if turn.closed_checked_draft_report != result.summary:
+            raise JournalConflict("The saved worker report changed before delivery")
         turn._check_verified_draft_completion(db, turn.closed)
         if worker.steering and not close_idle_inbox_in(db, worker.batch, worker.member, worker.generation):
             raise _UnfinishedReply("The worker has a newer queued instruction")
@@ -280,7 +283,7 @@ def _retain_checked_draft(receipt, manifest, turns, result, checkout, parent_eff
         _retain_result(db, receipt, manifest, turns, result)
 
 
-async def _retain_checked_candidate(client, receipt, manifest, turns, parent_effect, store, service):
+async def _retain_checked_candidate(client, receipt, manifest, turns, parent_effect, store, service, summary):
     from wairu.subagents import SubagentResult
 
     turn = turns[-1]
@@ -291,13 +294,16 @@ async def _retain_checked_candidate(client, receipt, manifest, turns, parent_eff
     checkout = WorkerCheckout(worktrees, worker.checkout.binding)
     await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
     result = SubagentResult(
-        ok=True, summary=turn.closed["response"], iterations=len(turns), last_service=service,
+        ok=True, summary=summary, iterations=len(turns), last_service=service,
         lite_verified_draft_cutoff=bool(turn.closed.get("lite_verified_draft_cutoff")),
         darwin_verified_draft_stop=bool(turn.closed.get("darwin_verified_draft_stop")),
     )
-    if worker.engine is None:
+    if result.lite_verified_draft_cutoff:
         result.session_id = await publish_lite_cutoff_transcript(client, worker, result)
         output_pin = None
+    elif worker.engine is None:
+        result.session_id = worker.session
+        output_pin = turn.closed["output_pin"]
     else:
         from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
 

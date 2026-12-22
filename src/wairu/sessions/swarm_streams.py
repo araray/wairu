@@ -52,7 +52,14 @@ from wairu.sessions.pool_input import (
     worker_policy_profile_version,
 )
 from wairu.sessions.provider_failure import buffered_retry_failure
-from wairu.sessions.signals import NEEDS_CLARIFICATION, parse_control_signal, token_regex, worker_escalation
+from wairu.sessions.signals import (
+    GOAL_COMPLETE,
+    NEEDS_CLARIFICATION,
+    parse_control_signal,
+    token_regex,
+    worker_completion,
+    worker_escalation,
+)
 from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in
 from wairu.sessions.swarm_darwin import (
@@ -1273,11 +1280,22 @@ class RecordedWorkerTurn(CodingReceipts):
         return coding_wire_profile_version(self.opened) == VERIFIED_LITE_CUTOFF_TURN_VERSION
 
     @property
-    def closed_with_checked_host_report(self) -> bool:
+    def closed_checked_draft_report(self) -> str | None:
+        """Return the terminal report that a passing draft check can deliver."""
         closed = self.closed or {}
-        return bool(closed.get("verified_draft_completion") and (
-            closed.get("lite_verified_draft_cutoff") is True or closed.get("darwin_verified_draft_stop") is True
-        ))
+        worker = self.worker
+        if (not closed or not self.steps or not worker.draft_check or worker.owner_memory
+                or worker.required_reads or worker.finding_policy or self.inflight is not None
+                or self.cancelled or self.archive_request or self.pending_provider_retry or self.review_invalidation
+                or self.effects.keys() - self.results.keys()
+                or ({"output_truncated", "tool_stop", "draft_repair", "required_edit_reverted", "darwin_host_handoff"}
+                    & closed.keys())
+                or self.checked_summary_finish not in (None, "stop")):
+            return None
+        response = closed["response"]
+        if closed.get("verified_draft_completion"):
+            return token_regex(GOAL_COMPLETE).sub("", response).strip()
+        return worker_completion(response)
 
     def recovered_tool_cutoff(self, step, reply) -> bool:
         if self.checked_summary is not None and self.checked_summary[0] == step + 1:

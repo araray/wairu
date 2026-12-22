@@ -120,7 +120,7 @@ trade-off to Council](council.md#2-preview-a-decision).
 | A good report missed one edge case | `swarm follow AGENT_ID 'Show what this would do to the exit code of an existing wrapper.'` | Compare its new evidence with the original report |
 | Member 2 stopped | `swarm recovery BATCH --text` | Read the generation, last settled step and offered actions |
 | A worker finished before the coordinator exited | Run the `swarm resume … --settle --at …` command offered by recovery | The saved result appears at its original generation without a worker request |
-| The worker finished and its delivery is pending | Use the command from `/swarm recovery BATCH`. It offers `--settle` for a checked Lite cutoff with a saved host report | Wairu reuses the completed model requests and edits. Offline settlement needs access to the original transcript store and preserves the generation |
+| A checked Lite or Darwin writer finished and its delivery is pending | Use the settlement command from `/swarm recovery BATCH` in Classic or NEXT | Wairu opens the original transcript store, verifies the report and checked files, and publishes in the same generation. The worker needs no provider connection |
 | A sampled file changed while the worker waited for a provider | Inspect `/swarm recovery BATCH`, restore the reported file revision and use the offered resume command | `/swarm usage BATCH --attempts` records the earlier request as unsent |
 | Recovery permits a restart | `swarm resume BATCH --generation G --member 2` | Check the new generation. Keep member 1’s original report |
 | A request has no known outcome | Inspect the timeline and usage before considering `--retry-unknown` | A second request may incur a second charge |

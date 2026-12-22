@@ -68,6 +68,8 @@ async def add(self, kind, key, **body):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_VERIFIED_LITE_CLOSE") and kind == "turn.closed" and body.get("lite_verified_draft_cutoff"):
         os.killpg(os.getpid(), signal.SIGKILL)
+    if os.getenv("CUT_CHECKED_WRITER_REPORT") and kind == "turn.closed" and self.worker.member == 2:
+        await cut_after_sibling(self)
     if os.getenv("CUT_TOOL_CORRECTION") and (body.get("tool_rejection") or {}).get("repair"):
         os.killpg(os.getpid(), signal.SIGKILL)
     if (os.getenv("CUT_FOCUSED_READ") and kind == "tool.result"
@@ -6334,8 +6336,8 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
             assert invocations.read_text().splitlines() == ["checked", "checked"]
 
 
-@pytest.mark.parametrize("boundary", ["process-cut", "store-outage"])
-def test_foreground_swarm_publishes_a_checked_cutoff_without_starting_the_provider(tmp_path, monkeypatch, boundary):
+@pytest.mark.parametrize("boundary", ["process-cut", "store-outage", "completed-report"])
+def test_foreground_swarm_publishes_a_checked_writer_without_starting_the_provider(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -6356,6 +6358,8 @@ def test_foreground_swarm_publishes_a_checked_cutoff_without_starting_the_provid
                      "timeout_seconds=15\n")
     prompt = "Have the assigned Swarm worker fix answer.txt."
     clipped = "The check passed, and the re"
+    report = "Answer updated and checked."
+    cutoff = boundary != "completed-report"
     original_completion = fixture.completion
 
     def completion(body, answer):
@@ -6404,7 +6408,10 @@ LLMCore.create = classmethod(create)
                 assert result["ok"] and result["generation"] == 1
                 observer, member = result["members"]
                 assert observer["summary"] == "Inspected the assignment."
-                assert member["lite_verified_draft_cutoff"] and member["verified_draft"]["check"] == "answer"
+                assert member.get("lite_verified_draft_cutoff", False) is cutoff
+                assert member["verified_draft"]["check"] == "answer"
+                if not cutoff:
+                    assert member["summary"] == report
                 self.delivered.append(result["batch_id"])
                 return "SAVED_SWARM_DELIVERED"
             if any(row["role"] == "user" and row["content"] == prompt for row in messages):
@@ -6417,7 +6424,7 @@ LLMCore.create = classmethod(create)
                 return "Inspected the assignment. GOAL_COMPLETE"
             if pair := fixture.native_feedback(messages, "edit"):
                 assert json.loads(pair[-1][1])["draft_check"]["state"] == "passed"
-                return clipped
+                return clipped if cutoff else f"{report} GOAL_COMPLETE"
             return "edit", "patch_file", {"path": "answer.txt", "old_string": "old", "new_string": "new"}
 
     script = Script()
@@ -6441,20 +6448,24 @@ LLMCore.create = classmethod(create)
         assignment = script.assignment
         grant = f"/swarm on --worktree {assignment} --require-edit-path {assignment}=answer.txt --draft-check {assignment}=answer"
         budget = None
-        if boundary == "store-outage":
+        if boundary != "process-cut":
             budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
             grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
         launch = [*flags[:2], "run", "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL]
-        fault = {"CUT_VERIFIED_LITE_CLOSE": "1"} if boundary == "process-cut" else {"FIXTURE_STORAGE_OUTAGE": "1"}
+        fault = {
+            "process-cut": "CUT_VERIFIED_LITE_CLOSE",
+            "store-outage": "FIXTURE_STORAGE_OUTAGE",
+            "completed-report": "CUT_CHECKED_WRITER_REPORT",
+        }[boundary]
         with Peer([str(host), *launch, "--tui-backend", "avui", "--record-turns", "--session", "owner"],
-                  {**env, **fault}, origin, 65, tmp_path / "open.log") as peer:
+                  {**env, fault: "1"}, origin, 65, tmp_path / "open.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
             peer.send(prompt.encode() + b"\r")
             peer.terminal(b"/deny 1")
             peer.send(b"/allow 1\r")
-            if boundary == "process-cut":
+            if boundary != "store-outage":
                 assert peer.process.wait(timeout=45) == -signal.SIGKILL
             else:
                 peer.terminal(b"swarm_pending")
@@ -6465,9 +6476,10 @@ LLMCore.create = classmethod(create)
         original = cli("swarm", "status", batch)
         settled_observer, waiting = original["members"]
         assert settled_observer["state"] == "completed"
-        assert original["state"] == "open" and waiting["saved_lite_cutoff"] and waiting["state"] == "started"
+        assert original["state"] == "open" and waiting["saved_checked_draft"] and waiting["state"] == "started"
+        assert waiting.get("saved_lite_cutoff", False) is cutoff
         recovery = cli("swarm", "recovery", batch)
-        [choice] = [choice for choice in recovery["choices"] if choice["action"] == "settle_parent"]
+        [choice] = [choice for choice in recovery["choices"] if choice["action"] in {"settle_parent", "check_saved_reply"}]
         assert choice["members"] == [2] and not choice["retry_unknown"]
         requests = len(script.requests)
         charges = cli("budget", "show", budget, "--attempts")["attempts"] if budget else []
@@ -6486,7 +6498,7 @@ LLMCore.create = classmethod(create)
         assert len(script.requests) == requests and runs.read_text().splitlines() == ["checked"]
 
         config.write_text(saved_profile)
-        launcher = Path(sys.executable).with_name("wairu-next" if boundary == "process-cut" else "wairu")
+        launcher = Path(sys.executable).with_name("wairu-next" if boundary != "store-outage" else "wairu")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         with Peer([str(launcher), *launch, "--resume-turn", turn["id"]], env, origin, 45,
                   tmp_path / "resumed.log", dimensions=(24, 80)) as peer:

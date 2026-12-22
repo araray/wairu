@@ -1026,7 +1026,8 @@ def _settled_read_feedback(turn):
 def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, preflight_only=False):
     from wairu.sessions.signals import worker_can_continue_after_hosted_limit
     from wairu.sessions.swarm_draft_checks import (
-        draft_repair_for_turn, draft_repair_pin, settled_draft_edit_calls, settled_draft_feedback_in, verified_draft_stop,
+        draft_repair_for_turn, draft_repair_pin, passing_draft_in, settled_draft_edit_calls, settled_draft_feedback_in,
+        verified_draft_stop,
     )
     from wairu.sessions.swarm_inbox import next_queued_message
     from wairu.sessions.swarm_streams import FOCUSED_EDIT_REMINDER
@@ -1060,9 +1061,13 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             # Its final reply and effects are checked against the same snapshot.
             if pending is None and closed_turn is not None and _settled_worker_turn(db, closed_turn):
                 pending = SAVED_DARWIN_TURN if worker.engine is not None else SAVED_WORKER_TURN
-                if closed_turn.closed_with_checked_host_report:
-                    return {"dispatch_state": pending, "saved_checked_draft": True,
-                            **({"saved_lite_cutoff": True} if closed_turn.closed.get("lite_verified_draft_cutoff") else {})}
+                if closed_turn.closed_checked_draft_report is not None:
+                    receipt = JournalWriter(worker.journal, worker.workspace, worker.parent, "swarm", worker.batch)
+                    if closed_turn.closed.get("verified_draft_completion") or passing_draft_in(
+                        db, receipt, worker.member, worker.origin, worker.draft_check,
+                    ):
+                        return {"dispatch_state": pending, "saved_checked_draft": True,
+                                **({"saved_lite_cutoff": True} if closed_turn.closed.get("lite_verified_draft_cutoff") else {})}
             return {"dispatch_state": pending} if pending else None
         if last["kind"] == "turn.closed":
             if preflight_only:

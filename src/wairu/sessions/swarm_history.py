@@ -247,17 +247,16 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
     escalation = stall == WORKER_ESCALATED and output_pin is not None
     if escalation and worker_escalation(text) is None:
         raise ValueError("The recorded worker reply has no escalation")
-    if not result["ok"] and (cutoff or tool_stop or missing_edit or escalation):
-        if output_pin is not None:
-            from llmcore.sessions.input_pin import SessionInputPin
+    partial = not result["ok"] and (cutoff or tool_stop or missing_edit or escalation)
+    if output_pin is not None and (result["ok"] or partial):
+        from llmcore.sessions.input_pin import SessionInputPin
 
-            if asdict(SessionInputPin.from_session(session_id, session)) != output_pin:
-                if escalation:
-                    raise ValueError("The recorded worker conversation changed after its escalation")
-                boundary = "output cutoff" if cutoff else "tool stop" if tool_stop else "required edit check"
-                raise ValueError(f"The recorded worker conversation changed after its {boundary}")
-        elif not saved:
-            raise ValueError("The worker result has no verified saved conversation")
+        if asdict(SessionInputPin.from_session(session_id, session)) != output_pin:
+            boundary = ("completed report" if result["ok"] else "escalation" if escalation else
+                        "output cutoff" if cutoff else "tool stop" if tool_stop else "required edit check")
+            raise ValueError(f"The recorded worker conversation changed after its {boundary}")
+    elif partial and not saved:
+        raise ValueError("The worker result has no verified saved conversation")
     if not result["ok"] and (cutoff or tool_stop):
         text = strip_worker_control_tokens(text) if cutoff else stalled_tool_response(stall, text)
     elif not text:

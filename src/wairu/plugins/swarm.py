@@ -4162,7 +4162,7 @@ class LocalSwarm:
                     if (result.ok and worker is not None and (draft_check or require_edit or darwin_archive)
                             and isinstance(exc, (WorkerTranscriptUnavailable, OSError, sqlite3.OperationalError))):
                         pending_results.add(ordinal)
-                        if ((result.lite_verified_draft_cutoff or result.darwin_verified_draft_stop)
+                        if (draft_check and not (worker.owner_memory or worker.required_reads or worker.finding_policy)
                                 and retain_completions and not tower_plan
                                 and (not recorded_parent or is_foreground_swarm_effect(parent_effect))):
                             pending_checked_draft_publication = True

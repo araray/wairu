@@ -1446,14 +1446,18 @@ main()
     for scenario in ("resume", "stale-draft", "blocker", "missing-path", "failed-check")
     for engine in ("darwin", "lite", "darwin-host-finish", "darwin-host-cutoff")
 ] + [("closed-cutoff", "darwin-host-cutoff"), ("offline-closed-cutoff", "darwin-host-cutoff"),
-     ("offline-before-report", "darwin-host-finish"), ("offline-archive-outage", "darwin-host-cutoff")])
+     ("offline-before-report", "darwin-host-finish"), ("offline-archive-outage", "darwin-host-cutoff"),
+     ("offline-archive-report", "darwin")] + [
+    (scenario, engine) for scenario in ("offline-report", "offline-marked") for engine in ("darwin", "lite")
+])
 def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path, monkeypatch, engine, scenario):
     from wairu.sessions.journal import SessionJournal
 
     host_finish = engine == "darwin-host-finish"
     host_cutoff = engine == "darwin-host-cutoff"
     offline = scenario.startswith("offline-")
-    archive_outage = scenario == "offline-archive-outage"
+    archive_outage = scenario.startswith("offline-archive-")
+    marked = scenario == "offline-marked"
     clipped_tool = host_cutoff and scenario in {"resume", "offline-closed-cutoff"}
     if host_finish or host_cutoff:
         engine = "darwin"
@@ -1526,11 +1530,12 @@ def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path,
                 if host_finish:
                     assert owner_instruction in "\n".join(message["content"] or "" for message in wire["messages"])
                 return prefix + "The edit passed the check.\n\nNEEDS_ESCALATION: The owner must resolve a remaining requirement."
-            return prefix + report
+            return prefix + report + ("\nGOAL_COMPLETE" if marked else "")
 
     model = Writer()
     launcher = [sys.executable, "-B", "-c", """
 import os
+from pathlib import Path
 from wairu.cli.main import main
 from wairu.sessions import swarm_draft_checks
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
@@ -1540,7 +1545,7 @@ async def cut(self, kind, key, **extra):
     result = await save(self, kind, key, **extra)
     if os.environ.get('CUT_AFTER_OUTPUT_LIMIT') and kind == 'attempt.settled' and extra.get('stream_finish_reason') == 'length':
         os._exit(76)
-    if (kind == 'turn.closed' and extra.get('verified_draft_completion')
+    if (kind == 'turn.closed' and (extra.get('verified_draft_completion') or os.environ.get('CUT_AFTER_MARKED_REPORT'))
             and not os.environ.get('FIXTURE_DARWIN_ARCHIVE_OUTAGE')):
         os._exit(76)
     return result
@@ -1574,6 +1579,17 @@ if os.environ.get('FIXTURE_SESSIONS_ONLY'):
         return await original(*args, **kwargs)
 
     LLMCore.create = classmethod(sessions_only)
+
+if path := os.environ.get('FIXTURE_MOVE_CHECKED_DRAFT'):
+    from wairu.sessions import swarm_offline_settlement
+
+    publish = swarm_offline_settlement.commit_offline_swarm_settlement
+
+    def drift_before_publish(*args, **kwargs):
+        Path(path).write_text('state=changed before publication\\n')
+        return publish(*args, **kwargs)
+
+    swarm_offline_settlement.commit_offline_swarm_settlement = drift_before_publish
 
 if os.environ.get('CUT_AFTER_DRAFT_CHECK'):
     check = swarm_draft_checks._check_round
@@ -1630,6 +1646,8 @@ main()
             budget = command("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
             launch.extend(["--budget", budget])
         if cut_after_close or cut_after_check or cut_after_cutoff or archive_outage:
+            if marked:
+                env["CUT_AFTER_MARKED_REPORT"] = "1"
             if cut_after_check:
                 env["CUT_AFTER_DRAFT_CHECK"] = "1"
             if cut_after_cutoff:
@@ -1645,6 +1663,7 @@ main()
                 env["FIXTURE_DARWIN_ARCHIVE_REOPEN"] = "1"
             env.pop("CUT_AFTER_DRAFT_CHECK", None)
             env.pop("CUT_AFTER_OUTPUT_LIMIT", None)
+            env.pop("CUT_AFTER_MARKED_REPORT", None)
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
             [saved] = journal.streams(str(origin), "swarm")
             if host_cutoff:
@@ -1673,6 +1692,36 @@ main()
                 assert "offline" in worker["reason"]
                 resume = ("swarm", "resume", saved["id"], "--generation", "1")
                 settle = (*resume, "--settle", "--at", str(recovery["through_seq"]))
+
+                def refuse_settlement(**options):
+                    code, expired, out, err = fixture.invoke(
+                        launcher[0], [*launcher[1:], *flags[:2], *settle],
+                        {**env, "FIXTURE_SESSIONS_ONLY": "1", **options}, origin, command_timeout,
+                    )
+                    assert not expired and code == 2, (out + err).decode(errors="replace")
+                    status = command("swarm", "status", saved["id"])
+                    assert status["through_seq"] == recovery["through_seq"]
+                    return status
+
+                if engine == "lite" and marked:
+                    [stream] = journal.streams(str(origin), "swarm-turn")
+                    [closed] = [event["body"] for event in journal.replay(str(origin), "swarm-turn", stream["id"])
+                                if event["kind"] == "turn.closed"]
+                    source_session = tmp_path / "sessions" / f"{closed['output_pin']['session_id']}.json"
+                    original = source_session.read_bytes()
+                    data = json.loads(original)
+                    feedback = next(message for message in data["messages"] if message["role"] == "tool")
+                    feedback["content"] += "\nUnrelated transcript change."
+                    source_session.write_text(json.dumps(data))
+                    refuse_settlement()
+                    source_session.write_bytes(original)
+                if engine == "darwin" and marked:
+                    path = checkout / "assigned.txt"
+                    original = path.read_bytes()
+                    status = refuse_settlement(FIXTURE_MOVE_CHECKED_DRAFT=str(path))
+                    assert status["members"][0]["retained_completion"] is True
+                    assert path.read_text() == "state=changed before publication\n"
+                    path.write_bytes(original)
                 if archive_outage:
                     from importlib.util import find_spec
 
@@ -1702,23 +1751,22 @@ main()
                     original = archive.read_bytes()
                     data["messages"][-1]["content"] = "A different report."
                     archive.write_text(json.dumps(data))
-                    code, expired, out, err = fixture.invoke(
-                        launcher[0], [*launcher[1:], *flags[:2], *settle],
-                        {**env, "FIXTURE_SESSIONS_ONLY": "1"}, origin, command_timeout,
-                    )
-                    assert not expired and code == 2, (out + err).decode(errors="replace")
-                    assert command("swarm", "status", saved["id"])["through_seq"] == recovery["through_seq"]
+                    refuse_settlement()
                     archive.write_bytes(original)
                 result = command(*(resume if host_cutoff else settle), sessions_only=True)
                 assert result["generation"] == 1 and command(*settle, sessions_only=True) == result
                 delivery = result["members"][0]["result"]
-                assert delivery["darwin_verified_draft_stop"] is True
+                assert delivery.get("darwin_verified_draft_stop", False) is (host_finish or host_cutoff)
                 session = tmp_path / "sessions" / f"{delivery['session_id']}.json"
                 messages = json.loads(session.read_text())["messages"]
-                assert [message["role"] for message in messages] == ["system", "user", "assistant", "tool", "assistant", "tool", "assistant"]
-                assert json.loads(messages[3]["content"])["lines"] == ["1|state=pending"]
-                assert json.loads(messages[5]["content"])["draft_check"]["state"] == "passed"
-                assert messages[-1]["content"] == delivery["summary"]
+                if engine == "darwin":
+                    assert [message["role"] for message in messages] == [
+                        "system", "user", "assistant", "tool", "assistant", "tool", "assistant",
+                    ]
+                feedback = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+                assert feedback[0]["lines"] == ["1|state=pending"]
+                assert feedback[1]["draft_check"]["state"] == "passed"
+                assert messages[-1]["content"].strip() == delivery["summary"] + ("\nGOAL_COMPLETE" if marked else "")
             else:
                 result = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1",
                                  expected=1 if scenario in {"stale-draft", "blocker"} else 0)
@@ -1738,7 +1786,7 @@ main()
     proofs = [row["verified_draft_completion"] for row in timeline["worker_events"] if "verified_draft_completion" in row]
     assert any(row.get("darwin_verified_draft_stop") is True for row in timeline["worker_events"]) is local_completion
     assert any(row.get("darwin_verified_draft_cutoff") is True for row in timeline["worker_events"]) is (host_cutoff and local_completion)
-    if cut_after_close or (host_cutoff and complete):
+    if ((cut_after_close or archive_outage) and not marked) or (host_cutoff and complete):
         [proof] = proofs
         assert proof["state"] == "passed" and proof["check"] == "state-check"
     else:
@@ -1748,7 +1796,9 @@ main()
             "Wairu verified the required file edits. The named draft check `state-check` passed." if local_completion else report
         )
         assert member["result"]["iterations"] == 1
-        assert member["result"]["verified_draft"]["run"] == proof["run"]
+        if proofs:
+            assert member["result"]["verified_draft"]["run"] == proof["run"]
+        assert member["result"]["verified_draft"]["state"] == "passed"
     if scenario == "stale-draft":
         assert "verified_draft" not in member["result"]
         assert member["result"]["required_edits"]["missing"] == ["assigned.txt"]
