@@ -123,7 +123,10 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
     state = "archived" if turn.abandoned else "pending" if turn.pending else "settled"
     rows = ["Context recovery · Darwin", f"Turn {turn_id} · {state} · receipt {turn.writer.tail}"]
     config = turn.opening.get("darwin_config", {})
-    rows.extend(darwin_history_rows(darwin_history_limits(config), retry_iterations=turn.history_retry_iterations))
+    rows.extend(darwin_history_rows(
+        darwin_history_limits(config), retry_iterations=turn.history_retry_iterations,
+        finalize_retry_iterations=turn.synthesis_retry_iterations,
+    ))
     if dialogue := turn.opening.get("prior_dialogue"):
         rows.append(f"Bound prior dialogue · {dialogue['bytes']:,} bytes")
     totals = turn.native_input_summary()
@@ -142,7 +145,8 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
         rows.append(f"Request #{proof['attempt']} · {proof['phase'].replace('_', ' ')} · receipt {proof['sequence']}")
         rows.append(format_input_refusal(proof["rejection"]))
     if retry := turn.history_retry_status():
-        source = f"Shorter history · request #{retry['attempt']} · receipt {retry['sequence']}"
+        label = "Shorter synthesis" if retry["phase"] == "finalize" else "Shorter history"
+        source = f"{label} · request #{retry['attempt']} · receipt {retry['sequence']}"
         if attempt := retry.get("retry_attempt"):
             rows.extend((source, f"Replacement request #{attempt} · {retry['outcome']}"))
         else:

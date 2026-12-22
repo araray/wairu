@@ -52,7 +52,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
-from wairu.sessions.darwin_history import RETRY_HISTORY_EXCERPT, darwin_history_limits
+from wairu.sessions.darwin_history import (
+    FINALIZE_RETRY_EXCERPT,
+    RETRY_HISTORY_EXCERPT,
+    darwin_history_limits,
+)
 from wairu.sessions.darwin_history_retry import DarwinHistoryRetry
 from wairu.sessions.darwin_read_observation import READ_POST_HOOK
 from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK
@@ -345,6 +349,7 @@ async def run_headless_darwin_turn(
     recovered_read_iteration = None
     native_decision_stream_bytes = None
     earlier = recording.extra if recording is not None else {}
+    synthesis_reason, synthesis_reply = recording.resume_synthesis() if recording is not None else (None, None)
     findings = recording.findings if recording is not None else None
     if findings is not None:
         from wairu.sessions.turn_findings import required_findings_prompt
@@ -867,7 +872,9 @@ async def run_headless_darwin_turn(
     try:
         if snapshot := earlier.get("state"):
             state = bind_darwin_state(WairuDarwinState.from_resume_snapshot(snapshot), goal=prompt, session_id=session_id)
-            state.goal, state.context = prompt, initial_context
+            state.goal = prompt
+            if synthesis_reason is None:
+                state.context = initial_context
             state.invalidate_workspace_reads()
         else:
             state = WairuDarwinState(
@@ -876,9 +883,13 @@ async def run_headless_darwin_turn(
     except Exception as e:
         raise DarwinUnavailable("llmcore EnhancedAgentState unavailable") from e
 
+    if synthesis_reply is not None:
+        state.final_answer = synthesis_reply["answer"]
+        state.termination_reason = synthesis_reason
+        state.is_finished = True
     prior_iterations = earlier.get("iteration", 0)
     iterations = prior_iterations
-    exhausted = iterations >= max_iterations and not state.final_answer
+    exhausted = iterations >= max_iterations and not state.final_answer and synthesis_reason is None
     if exhausted and edit_gate is None:
         return DarwinHeadlessResult("", iterations, "interrupted", termination_reason="max_iterations")
     if effects is not None:
@@ -917,9 +928,11 @@ async def run_headless_darwin_turn(
     if attempts is not None and model_capacity is not None:
         model_capacity = max(0, model_capacity - attempts.started)
     history_retry = None
-    if recording is not None and (retry_iterations := recording.history_retry_iterations):
+    if recording is not None and (recording.history_retry_iterations or recording.synthesis_retry_iterations):
         history_retry = DarwinHistoryRetry(
-            recording, retry_iterations, excerpt_chars=history_limits.get(RETRY_HISTORY_EXCERPT),
+            recording, recording.history_retry_iterations, excerpt_chars=history_limits.get(RETRY_HISTORY_EXCERPT),
+            finalize_iterations=recording.synthesis_retry_iterations,
+            finalize_excerpt_chars=history_limits.get(FINALIZE_RETRY_EXCERPT),
         )
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
@@ -941,7 +954,7 @@ async def run_headless_darwin_turn(
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish,
             "interactive_recording": recording} if interactive else {}),
     )
-    usage.answer_truncated = earlier.get("answer_truncated", False)
+    usage.answer_truncated = synthesis_reply["truncated"] if synthesis_reply else earlier.get("answer_truncated", False)
     convergence = getattr(getattr(cognitive_cycle_of(manager), "agents_config", None), "convergence", None)
     finalize_reserve = getattr(convergence, "finalize_when_remaining", 0)
     reserved_finalize = (finalize_reserve if getattr(convergence, "forced_finalize_enabled", False)
@@ -1163,39 +1176,46 @@ async def run_headless_darwin_turn(
             return True
         return False
 
-    async def verify_before_publish(update: dict[str, Any]) -> None:
+    def iteration_checkpoint(iteration: int, *, final_ready: bool) -> dict[str, Any]:
         nonlocal pending_decline, pending_correction, pending_finding_deferral
 
+        from wairu.sessions.darwin_findings import FINDINGS_DEFERRAL
+
+        if recovered_read_iteration == state.iteration_count:
+            # OBSERVE recorded a historical result in the current read cache.
+            state.invalidate_workspace_reads()
+        snapshot = state.to_resume_snapshot(**checkpoint_limits)
+        if state.final_answer:
+            snapshot["final_answer"] = state.final_answer
+        extra = {
+            "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
+            "final_ready": final_ready,
+            **({FOCUSED_DECLINE: pending_decline} if pending_decline is not None else {}),
+            **({FOCUSED_CORRECTION: pending_correction} if pending_correction is not None and not state.is_finished else {}),
+            **(source_history.observe(state) if source_history is not None else {}),
+            **(swarm_reports.observe(state) if swarm_reports is not None else {}),
+            **({"answer_truncated": usage.answer_truncated} if final_ready and (response_contract or findings) else {}),
+            **({FINDINGS_DEFERRAL: pending_finding_deferral} if pending_finding_deferral is not None else {}),
+            **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
+            **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
+            **({READ_POST_HOOK: None} if (read_hook := recording.extra.get(READ_POST_HOOK))
+               and read_hook["observation"] is None else {}),
+            **{key: None for key in OBSERVATION_KEYS
+               if (pending := recording.extra.get(key)) and state.iteration_count >= pending["act"]["iteration"]},
+        }
+        pending_decline = None
+        pending_correction = None
+        pending_finding_deferral = None
+        return extra
+
+    if history_retry is not None and history_retry.enabled("finalize"):
+        usage.synthesis_checkpoint = lambda: iteration_checkpoint(state.iteration_count, final_ready=False)
+
+    async def verify_before_publish(update: dict[str, Any]) -> None:
         iteration = prior_iterations + update["darwin_iteration"]
         if recording is not None:
-            if recovered_read_iteration == state.iteration_count:
-                # OBSERVE recorded a historical result in the current read cache.
-                state.invalidate_workspace_reads()
-            snapshot = state.to_resume_snapshot(**checkpoint_limits)
-            if state.final_answer:
-                snapshot["final_answer"] = state.final_answer
             final_ready = bool(update["is_final"] and state.final_answer)
-            from wairu.sessions.darwin_findings import FINDINGS_DEFERRAL
-
-            await recording.checkpoint(session_id=session_id, extra={
-                "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
-                "final_ready": final_ready,
-                **({FOCUSED_DECLINE: pending_decline} if pending_decline is not None else {}),
-                **({FOCUSED_CORRECTION: pending_correction} if pending_correction is not None and not state.is_finished else {}),
-                **(source_history.observe(state) if source_history is not None else {}),
-                **(swarm_reports.observe(state) if swarm_reports is not None else {}),
-                **({"answer_truncated": usage.answer_truncated} if final_ready and (response_contract or findings) else {}),
-                **({FINDINGS_DEFERRAL: pending_finding_deferral} if pending_finding_deferral is not None else {}),
-                **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
-                **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
-                **({READ_POST_HOOK: None} if (read_hook := recording.extra.get(READ_POST_HOOK))
-                   and read_hook["observation"] is None else {}),
-                **{key: None for key in OBSERVATION_KEYS
-                   if (pending := recording.extra.get(key)) and state.iteration_count >= pending["act"]["iteration"]},
-            })
-            pending_decline = None
-            pending_correction = None
-            pending_finding_deferral = None
+            await recording.checkpoint(session_id=session_id, extra=iteration_checkpoint(iteration, final_ready=final_ready))
         if required_check is None:
             return
         if edit_gate is not None:
@@ -1299,6 +1319,7 @@ async def run_headless_darwin_turn(
                 observe_resume=observe_resume,
                 reflect_initial_context=reflect_context,
                 history_limits=history_limits,
+                **({"synthesis_resume": synthesis_reason} if synthesis_reason and synthesis_reply is None else {}),
                 **({"history_summary_projection": project_history}
                    if source_history is not None or swarm_reports is not None or findings is not None else {}),
                 **({"prepare_history_projection": prepare_history}
@@ -1311,7 +1332,9 @@ async def run_headless_darwin_turn(
                             and (required_check is None or earlier.get("terminal_verified")))
             if saved_verifier_guard is not None and any((act_resume, decision_resume, observe_resume)):
                 raise ValueError("Conflicting saved Darwin verifier guard and tool continuation.")
-            if edit_gate is not None and not any((act_resume, decision_resume, observe_resume)):
+            if synthesis_reason and any((saved_verifier_guard, act_resume, decision_resume, observe_resume)):
+                raise ValueError("Conflicting Darwin synthesis and tool continuation boundaries.")
+            if edit_gate is not None and not any((synthesis_reason, act_resume, decision_resume, observe_resume)):
                 with usage.track(state):
                     finished = await verify_edits(
                         prior_iterations, final=exhausted, restoring_guard=saved_verifier_guard is not None,

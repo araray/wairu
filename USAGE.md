@@ -6770,6 +6770,16 @@ accepts a positive character count and requires a positive
 text already present in model history when there is room. Use the
 original read receipt to inspect the complete result.
 
+For final synthesis, use `retry_finalize_history_iterations = 2` in
+`[wairu.darwin]`. Set `retry_finalize_excerpt_chars = 1024` in
+`[wairu.darwin.history_limits]` to shorten long result and observation
+text in that replacement. The synthesis settings are independent of
+the decision settings. After a recorded synthesis rejection, resume
+continues the final answer from the settled work. If the replacement
+answer already returned and was saved, recovery reuses it and
+completes any required verification. Both terminals label the
+synthesis attempt in `/context --recovery`.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

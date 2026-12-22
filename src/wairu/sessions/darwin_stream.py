@@ -403,26 +403,27 @@ class _MeteredDarwinProvider:
         if prior is None:
             try:
                 return await self._direct_phase(
-                    model, kwargs, wire_kwargs, native_budget, history=history if self._phase == "think" else None,
+                    model, kwargs, wire_kwargs, native_budget, history=history if history.enabled(self._phase) else None,
                 )
             except ContextRequestRejected:
                 prior = history.pending
                 if prior is None:
                     raise
-        shorter = history.shorter(wire_kwargs) if self._phase == "think" else None
+        shorter = history.shorter(wire_kwargs, self._phase) if self._phase == prior["phase"] else None
         if shorter is None:
-            raise DarwinStop("history_retry_changed", "The saved shorter Darwin decision cannot be rebuilt. Review the turn.")
+            raise DarwinStop("history_retry_changed", "The saved shorter Darwin request cannot be rebuilt. Review the turn.")
         self._native_input = None
         try:
             return await self._direct_phase(model, kwargs, shorter, native_budget, prior=prior)
         except (ContextRequestRejected, ContextRetryRefused) as exc:
             raise DarwinStop("history_retry_refused") from exc
         except Exception as exc:
-            raise DarwinStop("history_retry_failed", "The shorter Darwin decision did not settle. Review its attempt.") from exc
+            raise DarwinStop("history_retry_failed", "The shorter Darwin request did not settle. Review its attempt.") from exc
 
     async def _direct_phase(self, model, kwargs, wire_kwargs, native_budget, *, history=None, prior=None):
         from wairu.sessions.darwin_history_retry import (
             HISTORY_RETRY,
+            SYNTHESIS_REPLY,
             history_retry_binding,
             rejection_receipt,
         )
@@ -430,7 +431,7 @@ class _MeteredDarwinProvider:
         steering = self._usage.steering
         input_options = self._input_options(
             self._provider, self._instance, model, wire_kwargs,
-            history=history is not None and history.shorter(wire_kwargs) is not None,
+            history=history is not None and history.shorter(wire_kwargs, self._phase) is not None,
             prior=rejection_receipt(prior["rejection"]) if prior else None,
         )
         provider_name = self._provider.get_name()
@@ -519,21 +520,31 @@ class _MeteredDarwinProvider:
                     if self._native_input is not None:
                         record["native_input"] = self._native_input
                     if checkpoint is not None:
-                        extra = {HISTORY_RETRY: history_refusal} if history_refusal is not None else None
+                        extra = {}
+                        if history_refusal is not None:
+                            extra[HISTORY_RETRY] = history_refusal
+                            if self._phase == "finalize":
+                                extra.update(self._usage.synthesis_checkpoint())
                         if response is not None and failure is None:
                             if self._checkpoint_result is not None:
-                                extra = self._checkpoint_result(response)
-                                if isawaitable(extra):
-                                    extra = await extra
+                                settled = self._checkpoint_result(response)
+                                if isawaitable(settled):
+                                    settled = await settled
+                                extra.update(settled or {})
                             elif self._phase == "think" and kwargs.get("stream", False) is False:
-                                extra = self._usage.checkpoint_think_reply(
+                                extra.update(self._usage.checkpoint_think_reply(
                                     self._provider, model, response, number, native=bool(kwargs.get("tools")),
-                                )
+                                ) or {})
                             elif steering is not None and self._phase == "plan":
-                                extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get(),
-                                                             instance=self._instance)
-                            if evidence := self._usage.decision_evidence_checkpoint(number, self._phase, wire_kwargs):
-                                extra = {**(extra or {}), **evidence}
+                                extra.update(steering.record_plan(
+                                    number, self._provider, model, kwargs, response, _workspace_state.get(), instance=self._instance,
+                                ) or {})
+                            elif prior is not None and self._phase == "finalize":
+                                if answer := self._usage.synthesis_answer(self._provider, response):
+                                    extra[SYNTHESIS_REPLY] = {
+                                        "attempt": number, "answer": answer, "truncated": self._usage.answer_truncated,
+                                    }
+                            extra.update(self._usage.decision_evidence_checkpoint(number, self._phase, wire_kwargs))
                         guard = steering.finish_request(number, record["outcome"]) if steering is not None else None
                         await checkpoint.finish(number, record, extra=extra, **({"before_insert": guard} if guard else {}))
                         self._usage.checkpointed = len(self._usage.records)
@@ -1084,6 +1095,8 @@ class DarwinUsage:
         self.max_phase_input_tokens = max_phase_input_tokens
         self.question_feedback = question_feedback
         self.history_retry = history_retry
+        self.synthesis_checkpoint = None
+        self.synthesis_answer = None
         self.stage_deferred_reply = None
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
@@ -1465,6 +1478,7 @@ async def stream_cognitive_updates(
     observe_resume: ObserveResumeCheckpoint | None = None,
     reflect_initial_context: bool = False,
     history_limits: dict[str, int] | None = None,
+    synthesis_resume: str | None = None,
     history_summary_projection: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
     prepare_history_projection: Callable[[Any, tuple[int, ...]], Awaitable[None]] | None = None,
     project_source_observation: Callable[[Any, Any, int], Awaitable[str | None]] | None = None,
@@ -1510,6 +1524,7 @@ async def stream_cognitive_updates(
         observe_resume: The settled native result to observe in the saved iteration.
         reflect_initial_context: Include admitted run context in reflection requests.
         history_limits: Limits on prior iterations and excerpt text for this run.
+        synthesis_resume: The original reason of a recorded terminal synthesis phase.
         history_summary_projection: Apply a recorded run's prompt-only history projection.
         prepare_history_projection: Take bounded workspace snapshots for one history rendering.
         project_source_observation: Supply current source guidance before observing a saved read.
@@ -1592,6 +1607,16 @@ async def stream_cognitive_updates(
         agents_config = base.model_copy(update={"convergence": convergence})
     if agents_config is not None:
         kwargs["agents_config"] = agents_config
+    if usage is not None and usage.history_retry is not None and usage.history_retry.enabled("finalize"):
+        if getattr(cycle, "supports_synthesis_resume", False) is not True:
+            raise ValueError("The installed llmcore cannot recover Darwin synthesis.")
+        from llmcore.agents.cognitive.phases.cycle import synthesis_answer
+
+        usage.synthesis_answer = partial(synthesis_answer, convergence=getattr(agents_config, "convergence", None))
+    if synthesis_resume is not None:
+        from llmcore.agents.cognitive.models import TerminationReason
+
+        kwargs["synthesis_resume"] = TerminationReason(synthesis_resume)
     if act_resume is not None:
         if getattr(cycle, "supports_act_resume", False) is not True:
             raise ValueError("The installed llmcore cannot reopen the saved native proposal.")

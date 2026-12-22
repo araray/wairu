@@ -12,18 +12,18 @@ from tests.integration.test_recorded_darwin import cut, invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 
 
-def hold_after_history_rejection(barrier):
+def hold_after_history_rejection(barrier, *, reply=False):
     return [sys.executable, "-B", "-c", f"""
 import asyncio
 from pathlib import Path
 from wairu.cli.main import main
-from wairu.sessions.darwin_history_retry import HISTORY_RETRY
+from wairu.sessions.darwin_history_retry import HISTORY_RETRY, SYNTHESIS_REPLY
 from wairu.sessions.darwin_recording import DarwinRecording
 saved = DarwinRecording.checkpoint
 
 async def checkpoint(self, *, extra, **options):
     await saved(self, extra=extra, **options)
-    if HISTORY_RETRY in extra:
+    if (SYNTHESIS_REPLY if {reply!r} else HISTORY_RETRY) in extra:
         Path({str(barrier)!r}).touch()
         await asyncio.Event().wait()
 
@@ -293,3 +293,148 @@ retry_excerpt_chars = 1024
         receipt = invoke(workspace, env, profile, "turn", "receipt", turn, str(read), "--output", "--json", cli=[str(entry)])
         assert receipt.returncode == 0 and all(part in receipt.stdout for part in (start, middle, end))
         assert len(provider.requests) == 4 and not provider.failures
+
+
+@pytest.mark.parametrize("boundary", [
+    "budget-edge", "progress-stall", "classic-to-next", "saved-reply", "progress-stall-saved-reply",
+])
+def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_path, monkeypatch, boundary):
+    from llmcore.context.native_input import measure_native_input
+
+    terminal = boundary == "classic-to-next"
+    stall = boundary.startswith("progress-stall")
+    saved_reply = boundary.endswith("saved-reply")
+    if terminal:
+        pytest.importorskip("avui")
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "first.txt").write_text("EARLIER_RECORD " + "x" * 800 + "\n")
+    middle = "FULL_OUTPUT_ONLY"
+    material = "LATEST_VERDICT " + "y" * 560 + middle + "y" * 660 + " VERIFIER_DETAILS_AT_END"
+    second = workspace / "second.txt"
+    second.write_text(material + "\n" + ("BEFORE\n" if stall else ""))
+    checks = tmp_path / "checks"
+    verifier = tmp_path / "verify.py"
+    expected_edit = material + "\nAFTER\n"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        f"assert Path('second.txt').read_text() == {expected_edit!r}\n"
+        f"with Path({str(checks)!r}).open('a') as stream: stream.write('verified\\n')\n"
+    )
+    prompt = "Use the tool evidence and summarize the verifier verdict."
+    final = "The recorded evidence is ready."
+    reason = "progress_stall_finalized" if stall else "forced_finalize"
+    effects = []
+    failed_wires = []
+    provider = Script()
+
+    def answer(body):
+        text = "\n".join(row.get("content") or "" for row in body["messages"])
+        if "strategic planning agent" in text:
+            return "1. Collect the evidence.\n2. Report the verdict."
+        assert prompt in text
+        if reason in text:
+            assert "LATEST_VERDICT" in text, "Synthesis lost the latest record's opening marker."
+            assert "VERIFIER_DETAILS_AT_END" in text, "Synthesis lost the diagnostic tail."
+            if not failed_wires:
+                assert middle in text
+                assert len(effects) == (3 if stall else 2)
+                failed_wires.append(body)
+                return replacement.HttpFailure(
+                    400, {"code": "context_length_exceeded", "message": "Original synthesis exceeds fixture input."},
+                )
+            [original] = failed_wires
+            assert body.get("tools", []) == original.get("tools", []), "The synthesis tool definitions changed."
+            assert body["messages"][:-1] == original["messages"][:-1], "The synthesis system messages changed."
+            assert middle not in text and '"older_iterations_omitted":' in text, "Synthesis history stayed full."
+            assert all(new < old for new, old in zip(measure_native_input(body), measure_native_input(original), strict=True))
+            return "Final Answer: " + final
+        assert not failed_wires, "Darwin entered an ordinary tool decision during synthesis recovery."
+        if stall and not effects:
+            effects.append("patch")
+            return "apply-verdict", "patch_file", {"path": second.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        path = second.name if stall or effects else "first.txt"
+        effects.append(path)
+        return f"read-{len(effects)}", "read_file_lines", {"path": path, "offset": 1, "limit": 1}
+
+    provider.answer = answer
+    barrier = tmp_path / "synthesis-checkpoint"
+    launcher = hold_after_history_rejection(barrier, reply=saved_reply)
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        # The stall path includes a suppressed duplicate read after the successful read.
+        history_window = 2 if stall else 1
+        config = profile.read_text() + f"repl_record_turns = true\nretry_finalize_history_iterations = {history_window}\n"
+        if saved_reply:
+            config = config.replace("headless_max_model_attempts = 12", f"headless_max_model_attempts = {6 if stall else 5}")
+        if not stall:
+            config = config.replace("headless_max_iterations = 6", "headless_max_iterations = 3")
+            config = config.replace("finalize_when_remaining = 0", "finalize_when_remaining = 1")
+            config += "repl_max_iterations = 3\n"
+        config += "[wairu.darwin.history_limits]\nretry_finalize_excerpt_chars = 1024\n"
+        if stall:
+            config += "[agents.circuit_breaker]\nprogress_stall_threshold = 1\n"
+        profile.write_text(config)
+        allowed = "patch_file,read_file_lines,run_command" if stall else "read_file_lines"
+        args = ["--engine", "darwin", "--record-turn", "--allowed-tools", allowed, "--output-format", "jsonl", "-p", prompt]
+        if stall:
+            args += ["--require-check", f"{sys.executable} -B ../verify.py"]
+        command = ["--config", str(profile), "run", "--engine", "darwin", "--session", "owner"]
+        if terminal:
+            with Peer([*launcher, *command, "--no-tui"], env, workspace, 55,
+                      tmp_path / "classic.log", dimensions=(24, 80)) as peer:
+                peer.terminal(b"wairu [owner]>")
+                peer.send(prompt.encode() + b"\r")
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.04)
+                assert barrier.is_file(), provider.failures
+                peer.kill()
+            [row] = json.loads(invoke(workspace, env, profile, "turn", "list", cli=[str(entry)]).stdout)
+            turn = row["id"]
+        else:
+            turn = cut(workspace, env, profile, args, barrier.is_file, cli=launcher, timeout=55)
+        expected_count = 2 + len(effects) + int(saved_reply)
+        assert len(provider.requests) == expected_count and not provider.failures
+        assert not checks.exists()
+        profile.write_text(config.replace("retry_finalize_excerpt_chars = 1024", "retry_finalize_excerpt_chars = 8"))
+
+        if terminal:
+            with Peer([str(entry.with_name("wairu-next")), *command], env, workspace, 55,
+                      tmp_path / "next.log", dimensions=(24, 80)) as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/context --recovery\r")
+                peer.terminal(b"Shorter synthesis")
+                peer.send(b"/resume-turn\x1bv")
+                peer.terminal(b"FAROL")
+                peer.send(b"\r")
+                assert peer.terminal(final.encode(), b"could not reproduce", b"did not settle") == final.encode(), provider.failures
+                peer.send(b"/quit --after-turn\r")
+                assert peer.process.wait(timeout=10) == 0
+            with Peer([str(entry), *command, "--no-tui"], env, workspace, 35,
+                      tmp_path / "classic-inspect.log", dimensions=(24, 80)) as peer:
+                peer.terminal(b"wairu [owner]>")
+                peer.send(b"/context --recovery\r")
+                peer.terminal(b"Shorter synthesis")
+                peer.terminal(b"Replacement request #5 \xc2\xb7 completed")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        else:
+            done = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", cli=[str(entry)])
+            assert done.returncode == 0 and final in done.stdout, (done.stdout, done.stderr, provider.failures)
+            result = json.loads(done.stdout)
+            assert result["termination_reason"] == reason
+            assert result["iterations"] == len(effects)
+            if stall:
+                assert checks.read_text() == "verified\n" and result["required_check"]["status"] == "passed"
+                assert len(result["native_effects"]) == 1 and result["native_effects"][0]["tool"] == "patch_file"
+        saved = json.loads(invoke(workspace, env, profile, "turn", "show", turn, cli=[str(entry)]).stdout)
+        assert saved["state"] == "completed"
+        assert saved["history_limits"]["retry_finalize_excerpt_chars"] == 1024
+        assert saved["history_retry"]["phase"] == "finalize" and saved["history_retry"]["outcome"] == "completed"
+        assert len(provider.requests) == expected_count + (0 if saved_reply else 1) and not provider.failures

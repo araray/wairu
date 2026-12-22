@@ -9,25 +9,34 @@ _HISTORY_FIELDS = {
     "finalize_excerpt_chars": "finalize_history_observation_chars",
 }
 HISTORY_RETRY_OPTION = "retry_history_iterations"
+FINALIZE_RETRY_OPTION = "retry_finalize_history_iterations"
 RETRY_HISTORY_EXCERPT = "retry_excerpt_chars"
+FINALIZE_RETRY_EXCERPT = "retry_finalize_excerpt_chars"
 
 
-def retry_history_iterations(config: dict) -> int:
-    limit = config.get(HISTORY_RETRY_OPTION, 0)
+def retry_history_iterations(config: dict, *, finalize: bool = False) -> int:
+    option = FINALIZE_RETRY_OPTION if finalize else HISTORY_RETRY_OPTION
+    limit = config.get(option, 0)
     if type(limit) is not int or limit < 0:
-        raise ValueError("[wairu.darwin].retry_history_iterations must be a nonnegative integer.")
+        raise ValueError(f"[wairu.darwin].{option} must be a nonnegative integer.")
     return limit
 
 
 def darwin_history_limits(config: dict) -> dict[str, int]:
     limits = config.get("history_limits", {})
-    if not isinstance(limits, dict) or not limits.keys() <= (_HISTORY_FIELDS.keys() | {RETRY_HISTORY_EXCERPT}):
+    if not isinstance(limits, dict) or not limits.keys() <= (
+        _HISTORY_FIELDS.keys() | {RETRY_HISTORY_EXCERPT, FINALIZE_RETRY_EXCERPT}
+    ):
         raise ValueError("[wairu.darwin].history_limits must contain recognized history limits.")
     for name, value in limits.items():
         if type(value) is not int or value <= 0:
             raise ValueError(f"[wairu.darwin.history_limits].{name} must be a positive integer.")
     if RETRY_HISTORY_EXCERPT in limits and not retry_history_iterations(config):
         raise ValueError("[wairu.darwin.history_limits].retry_excerpt_chars requires a positive retry_history_iterations.")
+    if FINALIZE_RETRY_EXCERPT in limits and not retry_history_iterations(config, finalize=True):
+        raise ValueError(
+            "[wairu.darwin.history_limits].retry_finalize_excerpt_chars requires a positive retry_finalize_history_iterations."
+        )
     return dict(limits)
 
 
@@ -44,11 +53,12 @@ def limit_darwin_history(cycle, limits):
     return selected
 
 
-def darwin_history_rows(limits, *, retry_iterations=0):
+def darwin_history_rows(limits, *, retry_iterations=0, finalize_retry_iterations=0):
     policies = (
         ("Decision", limits.get("iterations"), limits.get("excerpt_chars")),
         ("Synthesis", limits.get("finalize_iterations"), limits.get("finalize_excerpt_chars")),
         ("Retry", retry_iterations, limits.get(RETRY_HISTORY_EXCERPT) if retry_iterations else None),
+        ("Synthesis retry", finalize_retry_iterations, limits.get(FINALIZE_RETRY_EXCERPT) if finalize_retry_iterations else None),
     )
     for phase, count, size in policies:
         details = []

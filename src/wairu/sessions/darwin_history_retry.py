@@ -1,4 +1,4 @@
-"""Prepare one smaller request after a definite Darwin decision refusal."""
+"""Prepare one smaller request after a definite Darwin phase refusal."""
 
 import json
 import re
@@ -13,6 +13,9 @@ from wairu.sessions.darwin_retry import provider_request_digest
 
 HISTORY_RETRY = "darwin_history_retry"
 HISTORY_RETRY_OF = "darwin_history_retry_of"
+SYNTHESIS_REPLY = "darwin_synthesis_retry_reply"
+SYNTHESIS_REASONS = frozenset({"forced_finalize", "synthesis_fallback", "progress_stall_finalized"})
+_PHASES = {"thinking_prompt": "think", "native_thinking_prompt": "think", "finalize_prompt": "finalize"}
 
 
 def rejection_receipt(proof):
@@ -28,12 +31,11 @@ def rejection_receipt(proof):
 class DarwinHistoryRetry:
     """Keep the alternate rendering private and bind it to the recorded attempt."""
 
-    def __init__(self, recording, iterations, *, excerpt_chars=None):
+    def __init__(self, recording, iterations, *, excerpt_chars=None, finalize_iterations=0, finalize_excerpt_chars=None):
         self.recording = recording
-        self.iterations = iterations
-        self.excerpt_chars = excerpt_chars
+        self._limits = {"think": (iterations, excerpt_chars), "finalize": (finalize_iterations, finalize_excerpt_chars)}
         self._clip_history = None
-        if excerpt_chars is not None:
+        if excerpt_chars is not None or finalize_excerpt_chars is not None:
             try:
                 from llmcore.agents.cognitive.history_projection import clip_retry_history
             except ImportError as exc:
@@ -41,6 +43,11 @@ class DarwinHistoryRetry:
             self._clip_history = clip_retry_history
         self._original = ()
         self._alternate = None
+        self._phase = None
+        self._synthesis_reason = None
+
+    def enabled(self, phase):
+        return phase in self._limits and self._limits[phase][0] > 0
 
     @property
     def pending(self):
@@ -57,14 +64,19 @@ class DarwinHistoryRetry:
 
             def render_messages(self, template, variables):
                 original = registry.render_messages(template, variables)
-                if template in {"thinking_prompt", "native_thinking_prompt"}:
-                    retry.render_alternate(registry, template, variables, original)
+                if retry.enabled(phase := _PHASES.get(template)):
+                    retry.render_alternate(registry, template, variables, original, phase)
                 return original
 
         return HistoryPrompts()
 
-    def render_alternate(self, registry, template, variables, original):
+    def render_alternate(self, registry, template, variables, original, phase):
         self._alternate = None
+        self._phase = phase
+        self._synthesis_reason = variables.get("reason") if phase == "finalize" else None
+        if phase == "finalize" and self._synthesis_reason not in SYNTHESIS_REASONS:
+            return
+        iterations, excerpt_chars = self._limits[phase]
         try:
             history = json.loads(variables.get("history", ""))
         except (TypeError, ValueError):
@@ -72,9 +84,9 @@ class DarwinHistoryRetry:
         rows = history.get("recent_iterations") if isinstance(history, dict) else None
         if not isinstance(rows, list) or not rows:
             return
-        retained = rows[-self.iterations:]
+        retained = rows[-iterations:]
         omitted = len(rows) - len(retained)
-        clipped = self._clip_history(retained, self.excerpt_chars, keep_tail=True) if self._clip_history else False
+        clipped = self._clip_history(retained, excerpt_chars, keep_tail=True) if excerpt_chars is not None else False
         if not omitted and not clipped:
             return
         alternate = registry.render_messages(template, {**variables, "history": json.dumps({
@@ -88,9 +100,9 @@ class DarwinHistoryRetry:
             self._original = tuple((row["role"], row["content"]) for row in original)
             self._alternate = alternate[-1]["content"]
 
-    def shorter(self, wire):
+    def shorter(self, wire, phase):
         messages = list(wire["context"])
-        if self._alternate is None or len(messages) != len(self._original):
+        if self._alternate is None or self._phase != phase or len(messages) != len(self._original):
             return None
         prior, last = messages[:-1], messages[-1]
         role, content = self._original[-1]
@@ -107,10 +119,15 @@ class DarwinHistoryRetry:
         ):
             return None
         proof = failure.receipt
-        if route != (proof.provider, proof.instance, proof.model) or (alternate := self.shorter(wire)) is None:
+        if route != (proof.provider, proof.instance, proof.model) or (alternate := self.shorter(wire, phase)) is None:
             return None
         digest = provider_request_digest(*route, phase, alternate)
-        return {"attempt": number, "rejection": proof.record(), "replacement": digest} if digest else None
+        if not digest:
+            return None
+        return {
+            "attempt": number, "rejection": proof.record(), "replacement": digest,
+            **({"reason": self._synthesis_reason} if phase == "finalize" else {}),
+        }
 
 
 def valid_replacement_digest(digest):
@@ -121,7 +138,7 @@ def history_retry_binding(prior, route, phase, wire):
     from wairu.sessions.darwin_stream import DarwinStop
 
     proof = rejection_receipt(prior["rejection"])
-    if (phase != "think" or route != (proof.provider, proof.instance, proof.model)
+    if (phase != prior["phase"] or route != (proof.provider, proof.instance, proof.model)
             or provider_request_digest(*route, phase, wire) != prior["replacement"]):
         raise DarwinStop("history_retry_changed", "The shorter Darwin request changed since rejection. Review the turn.")
     return {HISTORY_RETRY_OF: prior["attempt"]}
