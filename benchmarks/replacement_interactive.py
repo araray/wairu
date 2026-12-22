@@ -239,14 +239,14 @@ class PartialEditStream:
 class Peer:
     """Drive either a real terminal or the DeepSeek SDK's line-delimited RPC."""
 
-    def __init__(self, command, env, cwd, timeout, log, *, rpc=False, screen=False):
+    def __init__(self, command, env, cwd, timeout, log, *, rpc=False, screen=False, dimensions=(32, 120)):
         self.deadline = time.monotonic() + timeout
         self.buffer = bytearray()
         self.log = log
         self.rpc = rpc
         self.stderr = None
         self.screen = None
-        rows, columns = 32, 120
+        rows, columns = dimensions
         if screen:
             from avui.core import Size
             from avui.testing import VtScreen

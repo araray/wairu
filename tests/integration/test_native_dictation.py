@@ -101,7 +101,8 @@ def test_gemini_transcription_uses_the_named_speech_route(tmp_path, monkeypatch,
                 from replacement_interactive import Peer
 
                 command = [str(Path(sys.executable).with_name("wairu-next")), *flags[:2], "run", "--session", "speech-owner"]
-                with Peer(command, env, tmp_path, 50, tmp_path / "dictation.log", screen=True) as peer:
+                with Peer(command, env, tmp_path, 50, tmp_path / "dictation.log", screen=True,
+                          dimensions=(24, 80)) as peer:
                     peer.visible("Enter sends")
                     peer.send(b'/dictate "note.wav"\r')
                     peer.visible("Transcript added to draft", transcript)
