@@ -88,7 +88,8 @@ def test_editable_terminal_requirement_uses_the_python_subproject(monkeypatch, c
     )
 
 
-def test_preview_build_resolves_selected_sources_before_installing_dependencies(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("source_avui", [False, True])
+def test_preview_build_resolves_selected_sources_before_installing_dependencies(tmp_path, monkeypatch, capsys, source_avui):
     recorded = {}
     defaults = preview.SOURCES.copy()
 
@@ -98,14 +99,15 @@ def test_preview_build_resolves_selected_sources_before_installing_dependencies(
         return "a" * 40
 
     def dependencies(*args, **kwargs):
-        assert recorded.keys() == defaults.keys()
+        assert recorded.keys() == defaults.keys() - (set() if source_avui else {"avui"})
         raise OSError("dependency resolver unavailable")
 
     monkeypatch.setattr(preview, "_source_tree", archive)
     monkeypatch.setattr(preview, "_uv", dependencies)
     monkeypatch.setattr(sys, "argv", [
         "preview.py", "build", str(tmp_path / "bundle"), "--wairu-ref", "wairu-test",
-        "--source-ref", "llmcore=refs/heads/main", "--source-ref", "avui=ui-test",
+        "--source-ref", "llmcore=refs/heads/main",
+        *(["--source-ref", "avui=ui-test"] if source_avui else []),
     ])
 
     assert preview.main() == 1
@@ -114,7 +116,9 @@ def test_preview_build_resolves_selected_sources_before_installing_dependencies(
     assert recorded["llmcore"].ref == "refs/heads/main"
     assert recorded["llmcore"].distribution == "namandu-llmcore"
     assert recorded["llmcore"].extras == defaults["llmcore"].extras
-    assert recorded["avui"].ref == "ui-test" and recorded["avui"].subdir == "python"
+    assert ("next" in recorded["wairu"].extras.split(",")) is not source_avui
+    if source_avui:
+        assert recorded["avui"].ref == "ui-test" and recorded["avui"].subdir == "python"
     assert recorded["semantiscan"] == defaults["semantiscan"]
     assert preview.SOURCES == defaults
     assert not (tmp_path / "bundle").exists()
@@ -136,8 +140,10 @@ def test_preview_build_rejects_invalid_source_refs_without_archiving(tmp_path, m
     assert not tuple(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("failure", [None, "qualification failed", "no longer provides locked extras"])
-def test_rebuild_keeps_unselected_wheels_and_requires_qualification(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(("failure", "source_avui"), [
+    (None, False), (None, True), ("qualification failed", False), ("no longer provides locked extras", False),
+])
+def test_rebuild_keeps_unselected_wheels_and_requires_qualification(tmp_path, monkeypatch, failure, source_avui):
     base = tmp_path / "base"
     wheels = base / "wheels"
     wheels.mkdir(parents=True)
@@ -145,10 +151,11 @@ def test_rebuild_keeps_unselected_wheels_and_requires_qualification(tmp_path, mo
     python = Path(sys.executable)
     for name, source in preview.SOURCES.items():
         distribution = source.distribution or name
-        extras = ["openrouter"] if name == "llmcore" else []
+        extras = {"llmcore": ["openrouter"], "wairu": ["next"]}.get(name, [])
         wheel = _fake_wheel(wheels, distribution, extras=extras)
         projects[name] = {"commit": "a" * 40, "wheel": wheel.name, "distribution": distribution, "extras": extras}
     projects["llmcore"]["patch_sha256"] = "b" * 64
+    projects["avui"]["origin"] = "pypi"
     _fake_wheel(wheels, "dependency")
     manifest = {
         "schema": preview.SCHEMA, "sources": projects, "interpreter": preview._interpreter(python),
@@ -168,6 +175,9 @@ def test_rebuild_keeps_unselected_wheels_and_requires_qualification(tmp_path, mo
         assert {"--offline", "--no-build-isolation", "--no-cache"}.issubset(args)
         output = args[args.index("--out-dir") + 1]
         output.mkdir()
+        if args[-1].name == "avui":
+            _fake_wheel(output, "avui", "0.0.0")
+            return
         extras = ["openrouter"] if failure != "no longer provides locked extras" else []
         _fake_wheel(output, "namandu-llmcore", "2", extras)
 
@@ -175,6 +185,7 @@ def test_rebuild_keeps_unselected_wheels_and_requires_qualification(tmp_path, mo
         assert not destination.exists()
         assert proposed == preview.verify(candidate)
         assert extras["namandu-llmcore"] == ["openrouter"]
+        assert extras["wairu"] == ([] if source_avui else ["next"])
         assert "namandu-llmcore[openrouter]==2 --hash=sha256:" in preview._requirements(proposed["wheels"], extras)
         if failure:
             raise ValueError(failure)
@@ -184,6 +195,8 @@ def test_rebuild_keeps_unselected_wheels_and_requires_qualification(tmp_path, mo
     monkeypatch.setattr(preview, "_uv", build_wheel)
     monkeypatch.setattr(preview, "_install", qualify)
     refs = {"llmcore": "refs/heads/main"}
+    if source_avui:
+        refs["avui"] = "local-ui"
     if failure:
         with pytest.raises(ValueError, match=failure):
             preview.rebuild(base, tmp_path, destination, python, source_refs=refs)
@@ -195,13 +208,20 @@ def test_rebuild_keeps_unselected_wheels_and_requires_qualification(tmp_path, mo
             **{key: projects["llmcore"][key] for key in ("distribution", "extras")},
             "commit": "c" * 40, "wheel": "namandu_llmcore-2-py3-none-any.whl",
         }
-        assert result["sources"]["avui"] == projects["avui"]
+        assert result["sources"]["wairu"]["extras"] == ([] if source_avui else ["next"])
+        if source_avui:
+            assert result["sources"]["avui"] == {
+                "commit": "c" * 40, "distribution": "avui", "wheel": "avui-0.0.0-py3-none-any.whl", "extras": [],
+            }
+        else:
+            assert result["sources"]["avui"] == projects["avui"]
         assert result["source_distributions"] == manifest["source_distributions"]
-        reused = [wheel for wheel in manifest["wheels"] if wheel["name"] != "namandu-llmcore"]
+        replaced = {projects[name]["distribution"] for name in refs}
+        reused = [wheel for wheel in manifest["wheels"] if wheel["name"] not in replaced]
         assert all(wheel in result["wheels"] for wheel in reused)
         assert not os.path.samefile(wheels / reused[0]["file"], destination / "wheels" / reused[0]["file"])
         assert json.loads((destination / "qualification.json").read_text(encoding="utf-8")) == {"ready": True}
-    assert archived == [("llmcore", "refs/heads/main")]
+    assert archived == list(refs.items())
     assert preview.verify(base) == manifest
 
 

@@ -35,6 +35,11 @@ UNICODE_WINDOWS_WHEEL = {
     "requirement": UNICODE_SOURCE["requirement"],
     "sha256": "43d87b6eb830a66e300e49769039e87ce11a83ec9aea651dd00ebca009bbe553",
 }
+AVUI_RELEASE = {
+    "version": "1.0.0rc1",
+    "wheel": "avui-1.0.0rc1-py3-none-any.whl",
+    "sha256": "5f910f50742c5a3e1a8ff55a84cade21de972bb8315bfea000d878fd5806abe4",
+}
 
 
 @dataclass(frozen=True)
@@ -46,7 +51,7 @@ class Source:
 
 
 SOURCES = {
-    "avui": Source("329e74aa0c21b476705d578647d8fcbfce8bbcc3", "python"),
+    "avui": Source("d50b55e01710e7d93a1d4da4d60b5894ab606265", "python"),
     "confy": Source("7f2fd678a58a9d774ba2e5284d614471186566b0", distribution="namandu-confy"),
     "grimoire": Source("c1681a727bb61be9ea64488208372bb4eed16c01", distribution="namandu-grimoire"),
     "llmcore": Source("e9a8724306b218d8d5e7047e846559e2f5b89e8e",
@@ -736,6 +741,22 @@ def _build_source_wheel(
     return wheel
 
 
+def _download_avui_release(scratch: Path, python: Path, wheels: Path) -> Path:
+    lock = scratch / "avui-release.txt"
+    lock.write_text(f"avui=={AVUI_RELEASE['version']} --hash=sha256:{AVUI_RELEASE['sha256']}\n", encoding="utf-8")
+    _run(
+        [python, "-I", "-m", "pip", "--isolated", "download", "--no-cache-dir", "--require-hashes",
+         "--only-binary=:all:", "--no-deps", "--index-url", "https://pypi.org/simple", "--dest", wheels, "-r", lock],
+        cwd=scratch,
+    )
+    wheel = wheels / AVUI_RELEASE["wheel"]
+    metadata = _wheel(wheel)
+    if metadata != {"name": "avui", "version": AVUI_RELEASE["version"], "file": wheel.name,
+                    "sha256": AVUI_RELEASE["sha256"]}:
+        raise ValueError("The published AVUI wheel does not match the preview release pin")
+    return wheel
+
+
 def _publish_bundle(
     bundle: Path, destination: Path, python: Path, manifest: dict,
     *, extras: dict[str, list[str]] | None = None,
@@ -768,6 +789,9 @@ def build(
             raise ValueError("Specify Wairu's revision with either --wairu-ref or --source-ref")
         refs["wairu"] = wairu_ref
     sources = {**SOURCES, **_selected_sources(refs)}
+    published_avui = "avui" not in refs
+    if published_avui:
+        sources["wairu"] = replace(sources["wairu"], extras=f"{sources['wairu'].extras},next")
     if destination.exists() or destination.is_symlink():
         raise ValueError("Choose a new bundle directory")
     with TemporaryDirectory(dir=destination.parent, prefix=".wairu-preview-") as directory:
@@ -776,7 +800,8 @@ def build(
         wheels = bundle / "wheels"
         wheels.mkdir(parents=True)
         commits = {
-            name: _source_tree(repositories / name, source, scratch / name)
+            name: source.ref if name == "avui" and published_avui else
+            _source_tree(repositories / name, source, scratch / name)
             for name, source in sources.items()
         }
         resolver = scratch / "resolver"
@@ -817,11 +842,16 @@ def build(
         projects = {}
         roots = []
         for name, source in sources.items():
-            built = _build_source_wheel(scratch, name, interpreter)
-            wheel = wheels / built.name
-            shutil.copyfile(built, wheel)
+            uses_release = name == "avui" and published_avui
+            if uses_release:
+                wheel = _download_avui_release(scratch, interpreter, wheels)
+            else:
+                built = _build_source_wheel(scratch, name, interpreter)
+                wheel = wheels / built.name
+                shutil.copyfile(built, wheel)
             distribution = source.distribution or name
-            if _wheel(wheel)["name"] != distribution:
+            selected_extras = source.extras.split(",") if source.extras else []
+            if _wheel(wheel, required_extras=selected_extras)["name"] != distribution:
                 raise ValueError(f"Unexpected wheel built for {name}")
             extras = f"[{source.extras}]" if source.extras else ""
             roots.append(f"{distribution}{extras} @ {wheel.as_uri()}")
@@ -829,7 +859,8 @@ def build(
                 "commit": commits[name],
                 "distribution": distribution,
                 "wheel": wheel.name,
-                "extras": source.extras.split(",") if source.extras else [],
+                "extras": selected_extras,
+                **({"origin": "pypi"} if uses_release else {}),
             }
         _run(
             [
@@ -856,7 +887,8 @@ def build(
             "source_distributions": [] if windows_wheel else [UNICODE_SOURCE],
             "wheels": locked,
         }
-        _publish_bundle(bundle, destination, interpreter, manifest)
+        _publish_bundle(bundle, destination, interpreter, manifest,
+                        extras={project["distribution"]: project["extras"] for project in projects.values()})
     return manifest
 
 
@@ -882,6 +914,11 @@ def rebuild(
         ):
             raise ValueError(f"Invalid locked extras for {name}")
         extras[distributions[name]] = requested
+    wairu_distribution = distributions["wairu"]
+    if "avui" in selected and "next" in extras[wairu_distribution]:
+        # Explicit source builds can carry AVUI's development version.
+        extras[wairu_distribution] = [extra for extra in extras[wairu_distribution] if extra != "next"]
+        projects["wairu"] = {**projects["wairu"], "extras": extras[wairu_distribution]}
     replacing = {distributions[name] for name in selected}
     reused = {wheel["name"]: wheel for wheel in original["wheels"] if wheel["name"] not in replacing}
     with TemporaryDirectory(dir=destination.parent, prefix=".wairu-preview-") as directory:

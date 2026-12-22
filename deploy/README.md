@@ -5,13 +5,13 @@ running Wairu as a system service.
 
 ## Install the pinned preview
 
-Build from the Wairu checkout with the six source repositories available
+Build from the Wairu checkout with its source dependencies available
 under `/av/repos`. The builder uses the Python that will run Wairu. It needs
 `uv`, Git, `tar` and a C compiler for AVUI's pinned Unicode dependency.
 
 ```sh
 (
-    preview_root=$(mktemp -d /av/venvs/wairu/.preview.XXXXXXXX)
+    preview_root=$(mktemp -d /media/araray/merlin/sandbox/wairu/.preview.XXXXXXXX)
     export TMPDIR="$preview_root" XDG_CACHE_HOME="$preview_root/cache"
     /av/venvs/wairu/bin/python deploy/preview.py build "$preview_root/bundle" \
         --python /av/venvs/wairu/bin/python
@@ -22,15 +22,19 @@ under `/av/repos`. The builder uses the Python that will run Wairu. It needs
 
 The bundle contains the installer, source commit manifest, SHA-256 lock,
 runtime wheels and the clean-install check report. The builder archives
-committed sources, including Wairu `HEAD` by default. Use `--wairu-ref` to
+committed sources, including Wairu `HEAD` by default. It downloads the
+published AVUI `1.0.0rc1` wheel by its pinned hash and qualifies the
+`next` extra against the locked wheels. Use `--wairu-ref` to
 select a specific committed Wairu revision. Copy the whole bundle to install
 on a compatible host with `uv` and the matching Python version. To check the wheel
 bytes before installing, run `python BUNDLE/preview.py verify BUNDLE`.
 
 To qualify a local library revision, add `--source-ref llmcore=refs/heads/main`
 to the build command. Repeat `--source-ref REPOSITORY=REF` for each checkout
-you want to select. The builder resolves every ref before dependency
-resolution and records the exact commits in the bundle. The separate
+you want to select. The builder resolves each selected Git ref before
+dependency resolution and records the exact commits in the bundle. An
+explicit `--source-ref avui=REF` uses the selected AVUI checkout and
+qualifies its capabilities with the base Wairu extras. The separate
 `github-requirements` command uses the published dependency pins.
 
 For Wairu 0.5.1, the default bundle and GitHub requirements select Confy
@@ -39,7 +43,17 @@ llmcore commit with the same version number, pass its exact source ref.
 
 ### Include the AVUI terminal in an editable install
 
-The full bundle includes the terminal. For an editable Wairu checkout with a pinned AVUI dependency, generate the requirements in the active environment and install them together with Wairu.
+For the published AVUI release with an editable Wairu checkout, install
+the `next` extra with the Git-pinned Wairu dependencies.
+
+```sh
+python deploy/preview.py github-requirements > next-requirements.txt
+python -m pip install -r next-requirements.txt -e '.[next]'
+python -m wairu.preview_check --editable --avui
+```
+
+For a pinned AVUI source checkout, include `--avui` in the generated
+requirements and install the base editable Wairu package.
 
 ```sh
 python deploy/preview.py github-requirements --avui > next-requirements.txt
@@ -71,8 +85,10 @@ has the selected projects' build backends installed.
 
 Repeat `--source-ref REPOSITORY=REF` to rebuild multiple packages together.
 The new bundle copies every other wheel byte for byte and records a fresh
-lock and qualification report. Qualification resolves the original extras
+lock and qualification report. Qualification resolves the recorded extras
 against the locked wheels before running the installed capability checks.
+When rebuilding AVUI from an explicit source, the report qualifies its
+terminal capabilities and the base Wairu extras.
 If a change requires a distribution or version absent from the lock, use
 `build` to produce a new lock. The destination is created only after
 qualification passes.
