@@ -2012,9 +2012,14 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             if attempt.get("capacity_queue"):
                 schedule = schedule.for_request(receipts.id, attempt["sequence"])
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
-            if (request.tools and spend_guard is None and receipts.worker.checkout is not None
+            if (request.tools and receipts.worker.checkout is not None
                     and _accepts_kwarg(client.chat, "accept_truncated_tool_stream")):
-                options["accept_truncated_tool_stream"] = True
+                can_recover = getattr(client, "can_recover_guarded_tool_cutoff", None)
+                if spend_guard is None or (
+                    pool is None and route.openrouter_quote is None and options["expected_destinations"]
+                    and callable(can_recover) and can_recover(route.target)
+                ):
+                    options["accept_truncated_tool_stream"] = True
         input_limit = receipts.worker.engine.get("max_phase_input_tokens")
         if input_limit or receipts.worker.engine["descriptor"].get("retry_history_iterations"):
             rejection = receipts.darwin_context_rejection if attempt.get("darwin_context_retry") else None

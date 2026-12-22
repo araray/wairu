@@ -6712,11 +6712,13 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
 @pytest.mark.parametrize(("retry", "checked", "surface", "stop"), [
     (True, False, "cli", None), (False, True, "cli", None), (False, False, "cli", None),
     (False, False, "classic", None), (False, False, "next", None), (False, True, "cli", "escalated"),
-    (False, False, "cli", "cutoff"),
+    (False, False, "cli", "cutoff"), (False, False, "cli", "tool-cutoff"),
 ], ids=["same-writer-iteration", "checked-follow-up", "unchecked-follow-up", "classic-follow-up", "next-follow-up",
-        "checked-escalation", "darwin-guarded-cutoff"])
+        "checked-escalation", "darwin-guarded-cutoff", "darwin-guarded-tool-cutoff"])
 def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, monkeypatch, retry, checked, surface, stop):
     import asyncio
+
+    from llmcore import LLMCore
 
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -6727,8 +6729,10 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
     from wairu.sessions.swarm_worktrees import _settled_worktree
 
     escalated = stop == "escalated"
-    cutoff = stop == "cutoff"
+    cutoff = stop in ("cutoff", "tool-cutoff")
     darwin = surface == "next" or cutoff
+    if stop == "tool-cutoff" and not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
+        pytest.skip("Installed llmcore predates guarded DeepSeek tool cutoff receipts")
 
     origin = tmp_path / "origin"
     origin.mkdir()
@@ -6741,14 +6745,21 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
     check = [sys.executable, "-B", "-c", "assert open('source.txt').read() == 'verified\\n'"]
     profile.write_text(f'version=1\n[[checks]]\nname="contract"\ntimeout_seconds=15\nargv={json.dumps(check)}\n')
     truncated = "Final Answer: Source is ready. Still missing the regression. GOAL_COMPLETE"
+    truncated_tool = ("clipped-proposal", "patch_file", {
+        "path": test_path, "old_string": "", "new_string": "must stay unpublished\n", "expected_revision": "absent",
+    })
     if cutoff:
         original_completion = fixture.completion
 
         def completion(body, answer):
-            mime, payload = original_completion(body, answer)
+            mime, payload = original_completion(body, answer, fragment_tools=answer == truncated_tool)
             if answer == truncated:
                 assert mime == "text/event-stream" and '"finish_reason": "stop"' in payload
                 payload = payload.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+            elif answer == truncated_tool:
+                prefix, tail, terminal = payload.split("\n\n", 2)
+                assert mime == "text/event-stream" and '"arguments"' in tail and '"finish_reason": "tool_calls"' in terminal
+                payload = prefix + "\n\n" + terminal.replace('"finish_reason": "tool_calls"', '"finish_reason": "length"')
             return mime, payload
 
         monkeypatch.setattr(fixture, "completion", completion)
@@ -6784,7 +6795,7 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
                 return "verify", "read_file_lines", {"path": test_path if continuing else "source.txt"}
             assert phase == 5 and ("regression proof" if continuing else "verified") in raw, (continuing, phase)
             if cutoff and not continuing:
-                return truncated
+                return truncated_tool if stop == "tool-cutoff" else truncated
             return "Final Answer: Verified the assigned file. GOAL_COMPLETE"
 
         def answer(self, body):
@@ -6827,7 +6838,9 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
     cli = Path(sys.executable).with_name("wairu")
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
-        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (
+            str(Path(wairu.__file__).resolve().parents[1]), os.environ.get("PYTHONPATH"),
+        )))
         if darwin and not cutoff:
             config_path = Path(flags[1])
             configured = config_path.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
@@ -6920,6 +6933,7 @@ main()
             if cutoff:
                 assert member["result"]["output_truncated"] and member["result"]["transcript"]
                 assert "GOAL_COMPLETE" not in member["result"]["summary"]
+                assert "clipped-proposal" not in json.dumps(member["result"])
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
             request = uuid.uuid4().hex
             response = "Yes, assert the verified value. " if escalated else ""
