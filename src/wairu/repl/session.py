@@ -2883,7 +2883,7 @@ class REPLSession:
     def trace_capture_status(self) -> str:
         """Describe capture for the next turn in this terminal."""
         if not self._trace_capture_supported():
-            return "Unavailable · requires recorded Lite turns or Darwin"
+            return "Unavailable · requires recorded Lite, recorded Auto or Darwin"
         mode = self._interactive_trace_mode()
         if mode == "launch":
             details = ["Provider metadata"]
@@ -2902,13 +2902,13 @@ class REPLSession:
 
     def set_trace_capture(self, mode: str) -> None:
         if mode in ("metadata", "http", "context") and not self._trace_capture_supported():
-            raise ValueError("Trace capture requires recorded Lite turns or /engine darwin.")
+            raise ValueError("Trace capture requires recorded Lite, recorded Auto or Darwin.")
         self._trace_capture_override = None if mode == "default" else mode
         if mode == "off":
             self._tracked_context = None
 
     def _trace_capture_supported(self) -> bool:
-        return self.active_engine == ("lite" if self._record_coding_turns else "darwin")
+        return self.recorded_auto or self.active_engine == ("lite" if self._record_coding_turns else "darwin")
 
     async def _open_darwin_trace(self, *, turn_id=None) -> "TraceRecorder | None":
         mode = self._interactive_trace_mode()

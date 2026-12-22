@@ -223,6 +223,17 @@ class TestEngineCommand:
         await handler.handle("/engine")
         assert "unavailable" in capsys.readouterr().out
 
+    def test_recorded_auto_can_select_trace_capture_before_engine_selection(self):
+        from wairu.sessions.trace_capture import interactive_trace_capture
+
+        session = make_session()
+        session._lite_recording = True
+        assert session.set_engine("auto")[0]
+        assert interactive_trace_capture(session, "capture context").endswith("Prepared context and HTTP timings")
+        for engine in ("lite", "darwin"):
+            with session.use_recorded_engine(engine):
+                assert session.trace_capture_status() == "Prepared context and HTTP timings"
+
     async def test_darwin_capture_context_enables_comparison_without_bodies(self, tmp_path):
         from wairu.sessions.trace_capture import interactive_trace_capture
 
