@@ -284,7 +284,8 @@ class SwarmReceipts(JournalWriter):
                     deferred_worktree_members(manifest, body)
                     if "owner_recovery" in body:
                         require_parent_effect(db, self, validate_owner_recovery(body, manifest), opened=manifest)
-                    fresh = resumed_fresh_members(body, manifest.get("worker_checkpoint", {}).get("version"))
+                    fresh = resumed_fresh_members(body, manifest.get("worker_checkpoint", {}).get("version"),
+                                                  guarded=manifest.get("worker_transport") == GUARDED_WORKER_TRANSPORT)
                     bindings = member_worktrees(manifest) if fresh else ()
                     restart = recorded_worktree_restart(manifest, {**body, "generation": self.generation}, bindings)
                     if restart:
@@ -676,6 +677,26 @@ def swarm_parent_report(roster, result, *, allow_pending=False):
     return parent
 
 
+def _require_unsent_writer_source_stop_in(db, receipt, ordinal, origin, stop):
+    latest = db.execute("""
+        SELECT s.id AS turn_id, tail.kind, tail.seq, json_extract(tail.body,'$.worker_generation') AS generation
+        FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='turn.opened'
+        JOIN events tail ON tail.stream=s.id AND tail.seq=s.tail
+        WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+          AND json_extract(opening.body,'$.worker.batch')=?
+          AND json_extract(opening.body,'$.worker.member')=?
+          AND json_extract(opening.body,'$.worker.origin')=?
+        ORDER BY json_extract(opening.body,'$.worker.iteration') DESC LIMIT 1
+    """, (receipt.workspace, receipt.parent, receipt.id, ordinal, origin)).fetchone()
+    if (not latest or latest["kind"] != "attempt.started" or latest["turn_id"] != stop["turn_id"]
+            or (latest["generation"], latest["seq"]) != (stop["generation"], stop["attempt_sequence"])):
+        raise JournalConflict("The writer's recorded source stop changed before recovery")
+    refusals = refused_worker_dispatches_in(db, receipt.workspace, receipt.id, ordinal, stop["turn_id"])
+    refusal = refusals.get((stop["generation"], stop["attempt_sequence"]), {})
+    if refusal.get("reason") != WORKER_RETRY_SOURCE_CHANGED:
+        raise JournalConflict("The writer's provider request is no longer confirmed unsent")
+
+
 def _require_writer_restart_in(db, receipt, restart):
     ordinal, origin = restart["member"], restart["previous_origin"]
     if any(member == ordinal for _, member in member_stops_in(db, receipt.workspace, receipt.id)):
@@ -702,6 +723,12 @@ def _require_writer_restart_in(db, receipt, restart):
             or writer_origin_has_turn(db, receipt.workspace, receipt.parent, receipt.id, ordinal, origin)
         ):
             raise JournalConflict("Replace the checkout only before the restarted writer opens a turn")
+    elif stop := restart.get("unsent_source_stop"):
+        if (prior["kind"] != "member.started" or saved.get("stream_origin") != origin
+                or saved.get("generation") != stop["generation"]):
+            raise JournalConflict("The writer's recorded source stop changed before recovery")
+        _require_unsent_writer_source_stop_in(db, receipt, ordinal, origin, stop)
+        require_settled_writer_effects(db, receipt, ordinal, origin)
     else:
         start = db.execute("SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
                            (receipt.id, f"{saved['generation']}:start-{ordinal}")).fetchone()
@@ -1084,6 +1111,9 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                     reason = refusal.get("reason")
                     if reason == WORKER_RETRY_SOURCE_CHANGED:
                         return {"dispatch_state": SAVED_CAPACITY_REQUEST, "source_dispatch_refused": True,
+                                **({"unsent_source_stop": {"generation": latest_start[0], "turn_id": turn.id,
+                                                           "attempt_sequence": latest_start[1]}}
+                                   if last["kind"] == "attempt.started" else {}),
                                 **({"source_refusal": source} if (source := refusal.get("source_refusal")) else {})}
                     if worker.draft_check and reason == "draft_check_changed":
                         return {"dispatch_state": SAVED_CAPACITY_REQUEST, "draft_dispatch_refused": True}
@@ -1849,7 +1879,7 @@ def read_swarm(
             owner_recovery = "owner_recovery" in body
             if owner_recovery:
                 validate_owner_recovery(body, opened)
-            fresh = resumed_fresh_members(body, (checkpoint or {}).get("version"))
+            fresh = resumed_fresh_members(body, (checkpoint or {}).get("version"), guarded=transport == GUARDED_WORKER_TRANSPORT)
             restart = recorded_worktree_restart(opened, body, worktrees) if fresh else None
             if (
                 body.get("worker_transport") != transport or body.get("guarded_inputs") != guarded_inputs
@@ -1883,6 +1913,14 @@ def read_swarm(
                                     or member["restart_checkpoint"] != restart["supersedes_checkpoint"]
                                     or member.get("restart_operator_inputs", []) != restart.get("operator_inputs", [])):
                                 raise ValueError("A replacement checkout requires its earlier restart admission")
+                        elif stop := restart.get("unsent_source_stop"):
+                            if member["state"] != "started" or prior["generation"] != stop["generation"]:
+                                raise ValueError("A writer restart must match the interrupted worker's generation")
+                            receipt = SwarmReceipts(journal, workspace, opened["session_id"], batch)
+                            with journal.transaction() as db:
+                                db.execute("BEGIN")
+                                _require_unsent_writer_source_stop_in(db, receipt, ordinal, restart["previous_origin"], stop)
+                            prior["unsent_source_stop"] = stop
                         elif (member["state"] != "failed" or (member.get("result") or {}).get("recovery_state")
                               != WORKER_RETRY_SOURCE_CHANGED):
                             raise ValueError("A writable member restart requires its recorded source stop")

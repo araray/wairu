@@ -211,11 +211,12 @@ def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, 
         raise ValueError("This swarm still has an active coordinator")
     selected = select_retry_members(roster, members, retry_unknown,
                                     fresh_members=fresh_members, retry_unknown_members=resend)
-    if fresh_members and (not roster.get("worker_checkpoint") or set(fresh_members) - set(members)):
-        raise ValueError("A fresh restart requires selected workers with buffered checkpoints.")
     writers = [member for member in selected if member["ordinal"] in fresh_members and member.get("worktree")]
+    if fresh_members and (set(fresh_members) - set(members)
+                          or not (roster.get("worker_checkpoint") or (roster.get("worker_transport") and writers))):
+        raise ValueError("A fresh restart requires selected workers with recorded checkpoints.")
     if checkout_sha256 is not None or writers:
-        if (checkout_sha256 is None or len(writers) != 1 or opening.get("continuations")
+        if (checkout_sha256 is None or len(writers) != 1 or len(selected) != 1 or opening.get("continuations")
                 or opening.get("parent_effect") or not can_restart_changed_writer(roster, writers[0])):
             raise ValueError("Use the reviewed command from /swarm recovery to restart a background writer.")
     require_detached_credentials(credential_session, lambda: operator_recovery_routes(opening, selected))

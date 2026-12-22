@@ -3259,8 +3259,10 @@ class LocalSwarm:
                 fresh_members = fresh_worker_selection(members, restart, restart_members)
                 validate_restart_checkout(checkout_sha256, generation, reviewed_at, members, fresh_members,
                                           retry_unknown or retry_members)
-                if (restart or fresh_members) and (not checkpoint or generation is None or not members or retry_request or attached):
-                    raise ValueError("A fresh worker restart requires the buffered checkpoint profile, generation and individual members")
+                guarded = manifest.get("worker_transport") == GUARDED_WORKER_TRANSPORT
+                if (restart or fresh_members) and (not (checkpoint or guarded) or generation is None
+                                                    or not members or retry_request or attached):
+                    raise ValueError("A fresh worker restart requires recorded workers, a generation and individual members")
                 if "reader_catalog" in manifest:
                     scoped = freeze_readers(scoped)
                     if manifest["reader_catalog"] != reader_catalog(scoped):
@@ -3284,7 +3286,6 @@ class LocalSwarm:
                         "This batch requires supported llmcore request scheduling to resume"
                     )
                 budget_id = manifest.get("budget_id")
-                guarded = manifest.get("worker_transport") == GUARDED_WORKER_TRANSPORT
                 guarded_steering = manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS
                 guarded_peers = manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS
                 guarded_wake = manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS
@@ -3348,6 +3349,8 @@ class LocalSwarm:
                 carried_inputs = {}
                 selected_bindings = [(n, bindings[n - 1]) for n in ordinals if bindings and bindings[n - 1]]
                 restarting_writer = any(ordinal in fresh_members for ordinal, _ in selected_bindings)
+                if fresh_members and not checkpoint and not restarting_writer:
+                    raise ValueError("Use the reviewed recovery command to restart a guarded writer")
                 if checkout_sha256 is not None and not restarting_writer:
                     raise ValueError("A reviewed checkout requires a managed writer restart.")
                 if selected_bindings:
@@ -3386,6 +3389,8 @@ class LocalSwarm:
                                 if restart_checkpoint == previous_checkpoint:
                                     raise ValueError("The checkout matches its pending restart. Resume that origin.")
                                 writer_restart["supersedes_checkpoint"] = previous_checkpoint
+                            elif member["state"] == "started" and (stop := member.get("unsent_source_stop")):
+                                writer_restart["unsent_source_stop"] = stop
                             origin = roster["generation"] + 1
                         if restarting_writer or "restart_operator_inputs" in member:
                             inputs = await asyncio.to_thread(restart_inputs, ordinal, origin)
@@ -3549,11 +3554,11 @@ class LocalSwarm:
                     selection["deferred_worktrees"] = sorted(deferred_worktrees)
                 if not attached:
                     checkpoint_resume = {}
-                    if checkpoint:
-                        if writer_restart:
-                            checkpoint_resume = {"worker_checkpoint": WORKTREE_CHECKPOINT_RESTART, "restart": True,
-                                                 "worktree_restart": writer_restart}
-                        elif fresh_members and len(fresh_members) < len(ordinals):
+                    if writer_restart:
+                        checkpoint_resume = {"worker_checkpoint": WORKTREE_CHECKPOINT_RESTART, "restart": True,
+                                             "worktree_restart": writer_restart}
+                    elif checkpoint:
+                        if fresh_members and len(fresh_members) < len(ordinals):
                             checkpoint_resume = {"worker_checkpoint": MIXED_CHECKPOINT_RESUME,
                                                  "restart_members": sorted(fresh_members)}
                             if owner_recovery_effect is not None:

@@ -30,6 +30,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_PEER_EFFECTS,
     GUARDED_WAKE_INPUTS,
     GUARDED_WORKER_INPUTS,
+    GUARDED_WORKER_TRANSPORT,
     OPERATOR_WORKER_STREAM,
     RecordedWorker,
 )
@@ -118,7 +119,9 @@ def _batch_timeline(rows, opening, batch):
                 from wairu.sessions.swarm_retry import resumed_fresh_members
 
                 checkpoint = opening.get("worker_checkpoint", {})
-                entry["restart_members"] = sorted(resumed_fresh_members(body, checkpoint.get("version")))
+                entry["restart_members"] = sorted(resumed_fresh_members(
+                    body, checkpoint.get("version"), guarded=opening.get("worker_transport") == GUARDED_WORKER_TRANSPORT,
+                ))
                 if restart := recorded_worktree_restart(opening, body, member_worktrees(opening)):
                     entry["worktree_restart"] = {**restart, "origin": generation}
                     writer_origins[restart["member"]] = generation
@@ -1234,6 +1237,8 @@ def format_swarm_batch_entry(entry, parent):
                          f"previous origin {restart['previous_origin']}")
             if "supersedes_checkpoint" in restart:
                 lines.append("  Replaced the checkout before the earlier origin opened a worker turn")
+            if stop := restart.get("unsent_source_stop"):
+                lines.append(f"  Source stop before dispatch · turn {stop['turn_id']} · request #{stop['attempt_sequence']}")
             if operator_inputs := restart.get("operator_inputs"):
                 lines.append(f"  Carried operator instructions · {len(operator_inputs)}")
         elif entry["restart"]:

@@ -176,11 +176,11 @@ def swarm_recovery_command(operation, batch, generation, cursor, members, fresh,
     return command + "".join(f" --retry-unknown-member {ordinal}" for ordinal in retry_unknown_members)
 
 
-def resumed_fresh_members(body, checkpoint_version) -> set[int]:
+def resumed_fresh_members(body, checkpoint_version, *, guarded=False) -> set[int]:
     marker = body.get("worker_checkpoint")
     if "worktree_restart" in body:
         ordinals = body.get("ordinals")
-        if (checkpoint_version != 1 or marker != WORKTREE_CHECKPOINT_RESTART
+        if ((checkpoint_version != 1 and not guarded) or marker != WORKTREE_CHECKPOINT_RESTART
                 or body.get("restart") is not True or "restart_members" in body
                 or not isinstance(ordinals, list) or len(ordinals) != 1
                 or type(ordinals[0]) is not int or ordinals[0] < 1):
@@ -328,11 +328,16 @@ def can_restart_changed_writer(roster: dict, member: dict) -> bool:
         roster["state"] != "open" and member["state"] == "failed"
         and (member.get("result") or {}).get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED
     )
+    unsent_source_stop = (
+        member["state"] == "started" and (source_stop := member.get("unsent_source_stop"))
+        and source_stop["generation"] == member.get("generation", 1)
+        and not (member.get("pending_buffered_reply") or member.get("pending_guarded_reply"))
+    )
     return bool(
-        roster.get("submission") == "operator" and roster.get("worker_checkpoint") == 1
+        roster.get("submission") == "operator" and (roster.get("worker_checkpoint") == 1 or roster.get("worker_transport"))
         and not any(roster.get(field) for field in ("peer_messages", "peer_group", "wake_request"))
         and member.get("worktree") and not member.get("source_id")
-        and retry_candidate(member) and (source_stopped or can_refresh_writer_restart(member))
+        and retry_candidate(member) and (source_stopped or unsent_source_stop or can_refresh_writer_restart(member))
         and all(
             message["state"] == "withdrawn"
             or (message["state"] in {"delivered", "parked", "queued"}

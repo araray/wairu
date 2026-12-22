@@ -92,7 +92,7 @@ def recorded_worktree_restart(opened, resume, bindings):
         or any(opened.get(field) for field in ("peer_messages", "peer_group", "wake_request"))
         or resume.get("retry_unknown") is not False or "retry_unknown_members" in resume
         or not isinstance(restart, dict)
-        or set(restart) - {"operator_inputs", "supersedes_checkpoint"} != {"member", "previous_origin", "checkpoint"}
+        or set(restart) - {"operator_inputs", "supersedes_checkpoint", "unsent_source_stop"} != {"member", "previous_origin", "checkpoint"}
         or type(ordinal := restart["member"]) is not int or not 1 <= ordinal <= len(bindings)
         or resume.get("ordinals") != [ordinal] or not (binding := bindings[ordinal - 1])
         or type(origin := restart["previous_origin"]) is not int or not 1 <= origin < resume["generation"]
@@ -100,6 +100,14 @@ def recorded_worktree_restart(opened, resume, bindings):
         or checkpoint["head"] != binding.get("checkpoint", {}).get("head", binding["base"])
     ):
         raise ValueError("Invalid recorded managed writer restart")
+    if "unsent_source_stop" in restart:
+        stop = restart["unsent_source_stop"]
+        if ("supersedes_checkpoint" in restart or not isinstance(stop, dict)
+                or stop.keys() != {"generation", "turn_id", "attempt_sequence"}
+                or type(stop["generation"]) is not int or not origin <= stop["generation"] < resume["generation"]
+                or not isinstance(stop["turn_id"], str) or not ASSIGNMENT_ID.fullmatch(stop["turn_id"])
+                or type(stop["attempt_sequence"]) is not int or not 1 < stop["attempt_sequence"] < 2**63):
+            raise ValueError("A writer restart requires its exact unsent source stop")
     if "supersedes_checkpoint" in restart:
         previous_checkpoint = restart["supersedes_checkpoint"]
         if (not _valid_checkpoint(previous_checkpoint) or previous_checkpoint["head"] != checkpoint["head"]

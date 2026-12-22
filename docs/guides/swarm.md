@@ -138,6 +138,12 @@ expected revision. An expected revision of `missing` is a recorded
 absence. Classic and NEXT show the same path even after the coordinator
 exits before it records the worker result.
 
+To keep the current files, use the reviewed fresh-writer command when
+recovery offers it. It starts the same assignment in a new session on
+the reviewed checkout. Wairu checks the file fingerprint again at
+admission. The original unsent attempt stays in the timeline. New work
+can incur provider charges.
+
 For a Swarm launched by a recorded turn, the settlement command publishes
 finished workers locally. Reopen the original turn to continue the parent.
 If siblings still have unfinished work, refresh recovery and select them

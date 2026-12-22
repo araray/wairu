@@ -57,7 +57,11 @@ from wairu.sessions.swarm_retry import (
     swarm_recovery_command,
 )
 from wairu.sessions.swarm_submissions import operator_manifest
-from wairu.sessions.swarm_worktrees import member_worktrees, writer_origin_has_turn
+from wairu.sessions.swarm_worktrees import (
+    member_worktrees,
+    require_settled_writer_effects,
+    writer_origin_has_turn,
+)
 from wairu.sessions.worktrees import UNCHECKED_REPAIR, Worktrees
 
 _BLOCKERS = {
@@ -417,11 +421,15 @@ def _checked_draft_recovery(journal, workspace, batch, member, worker, *, repair
 
 def _writer_restart_checkout(journal, workspace, batch, owner, opening, member, *, replacing):
     ordinal = member["ordinal"]
-    if replacing:
-        with journal.transaction() as db:
-            if writer_origin_has_turn(db, workspace, owner, batch, ordinal, member["stream_origin"]):
-                return None
     try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            if replacing:
+                if writer_origin_has_turn(db, workspace, owner, batch, ordinal, member["stream_origin"]):
+                    return None
+            else:
+                receipt = JournalWriter(journal, workspace, owner, "swarm", batch)
+                require_settled_writer_effects(db, receipt, ordinal, member["stream_origin"])
         binding = member_worktrees(opening)[ordinal - 1]
         current = Worktrees(journal, Path(workspace)).worker_checkpoint(binding)
     except (ValueError, OSError):
@@ -650,9 +658,11 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 replacing = worker["ordinal"] in refreshable
                 carried = sum(message["state"] == "delivered" for message in member.get("messages", ()))
                 queued = sum(message["state"] in {"parked", "queued"} for message in member.get("messages", ()))
+                stop = member.get("unsent_source_stop") if member["state"] == "started" and not replacing else None
                 choices.append({"action": "refresh_restart_checkout" if replacing else "restart_from_current",
                                 "members": members, "retry_unknown": False, "checkout": checkout,
                                 **({"superseded_origin": member["stream_origin"]} if replacing else {}),
+                                **({"unsent_source_stop": stop} if stop else {}),
                                 **({"carried_operator_instructions": carried} if carried else {}),
                                 **({"queued_operator_instructions": queued} if queued else {}),
                                 "command": command_for(members, members, False, checkout_sha256=digest)})

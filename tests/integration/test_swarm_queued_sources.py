@@ -71,6 +71,12 @@ def _inspect_source_stop_in_terminals(cli, args, env, origin, report, tmp_path, 
             else:
                 peer.terminal(b"Swarm recovery")
                 peer.terminal(b"limits.txt")
+            if any(choice["action"] == "restart_from_current" for choice in report["choices"]):
+                if next_ui:
+                    peer.visible("Start a fresh writer", "--checkout-sha256")
+                else:
+                    peer.terminal(b"Start a fresh writer")
+                    peer.terminal(b"--checkout-sha256")
             if report["workers"][0].get("source_refusal"):
                 peer.send(f'/swarm usage {report["batch_id"]} --attempts\r'.encode())
                 if next_ui:
@@ -83,13 +89,17 @@ def _inspect_source_stop_in_terminals(cli, args, env, origin, report, tmp_path, 
             assert peer.process.wait(timeout=15) == 0
 
 
-@pytest.mark.parametrize(("engine", "guarded", "cut_after_refusal"), [
-    ("lite", False, False), ("lite", True, True), ("darwin", True, False), ("darwin", True, True),
+@pytest.mark.parametrize(("engine", "guarded", "cut_after_refusal", "fresh_restart"), [
+    ("lite", False, False, False), ("lite", True, True, False),
+    ("darwin", True, False, False), ("darwin", True, True, False),
+    ("lite", True, True, True), ("darwin", True, True, True),
 ])
-def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch, engine, guarded, cut_after_refusal):
+def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch, engine, guarded, cut_after_refusal,
+                                                          fresh_restart):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     old, changed = "read the approved limit 41\n", "the owner changed the limit to 73\n"
+    delivered = "verified the owner's new limit\n"
     (origin / "limits.txt").write_text(old)
     replacement.git(origin, "init", "-qb", "main")
     replacement.git(origin, "add", ".")
@@ -101,10 +111,21 @@ def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch,
             self.requests, self.failures = [], []
 
         def answer(self, body):
-            if len(self.requests) == 1:
+            attempt = len(self.requests)
+            text = json.dumps(body["messages"])
+            if attempt == 1 or (fresh_restart and attempt == 2):
+                assert old.strip() not in text and changed.strip() not in text
                 return "read", "read_file_lines", {"path": "limits.txt", "limit": 1}
-            assert len(self.requests) == 2
-            assert old.strip() in json.dumps(body["messages"])
+            if fresh_restart:
+                assert old.strip() not in text
+                if attempt == 3:
+                    assert changed.strip() in text
+                    return "edit", "patch_file", {"path": "limits.txt", "old_string": changed.strip(),
+                                                  "new_string": changed.strip() + "\n" + delivered.strip(),
+                                                  "expected_revision": byte_revision(changed.encode())}
+                assert attempt == 4 and (checkout / "limits.txt").read_text() == changed + delivered
+                return "Final Answer: Verified the new limit with a recorded edit. GOAL_COMPLETE"
+            assert attempt == 2 and old.strip() in text
             return "Final Answer: Confirmed limit 41 from the read. GOAL_COMPLETE"
 
     worker = Worker()
@@ -128,8 +149,11 @@ def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch,
             return json.loads(out)
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "limits.txt")["assignment"]
-        launch = ["swarm", "run", "--task", "Read and report the current limit.", "--model", f"deepseek:{replacement.MODEL}",
+        task = "Read and record your independent verification of the current limit." if fresh_restart else "Read and report the current limit."
+        launch = ["swarm", "run", "--task", task, "--model", f"deepseek:{replacement.MODEL}",
                   "--worktree", f"1={assignment}", "--member-engine", f"1={engine}"]
+        if fresh_restart:
+            launch += ["--require-edit", "1"]
         if budget:
             launch += ["--budget", budget]
         holder = JournalWriter(journal, str(origin), "source-test-holder", "swarm")
@@ -188,20 +212,82 @@ def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch,
         assert observed_stop["dispatch_refusal"] == "worker_retry_source_changed"
         assert "unconfirmed" not in usage["provider_latency"]["route_outcomes"]
         assert (checkout / "limits.txt").read_text() == changed
+        if fresh_restart:
+            [choice] = [choice for choice in report["choices"] if choice["action"] == "restart_from_current"]
+            assert choice["checkout"]["content_sha256"] in choice["command"] and not choice["retry_unknown"]
         if cut_after_refusal or not guarded:
             _inspect_source_stop_in_terminals(cli, flags[:2], env, origin, report, tmp_path, monkeypatch)
             assert run("swarm", "recovery", batch["id"]) == report
             assert len(worker.requests) == 1
 
-        (checkout / "limits.txt").write_text(old)
-        roster = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
-        assert roster["members"][0]["state"] == "completed" and len(worker.requests) == 2
+        if fresh_restart:
+            original = run("swarm", "status", batch["id"])["members"][0]
+            assert original["state"] == "started"
+            command = choice["command"].split()[1:]
+            (checkout / "limits.txt").write_text(changed + "Another owner edit after review\n")
+            code, expired, out, err = replacement.invoke(cli, [*flags[:2], *command], env, origin, 50)
+            assert code == 2 and not expired and b"checkout changed since review" in err.lower(), (out, err)
+            assert len(worker.requests) == 1
+            (checkout / "limits.txt").write_text(changed)
+            if engine == "darwin":
+                cut_restart = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+record = SwarmReceipts.record
+async def cut(self, command, kind, body, **kwargs):
+    await record(self, command, kind, body, **kwargs)
+    if kind == 'batch.resumed' and body.get('worktree_restart'):
+        os._exit(74)
+
+SwarmReceipts.record = cut
+main()
+"""
+                code, expired, out, err = replacement.invoke(
+                    sys.executable, ["-B", "-c", cut_restart, *flags[:2], *command], env, origin, 50,
+                )
+                assert (code, expired, len(worker.requests)) == (74, False, 1), (out, err)
+                interrupted = run("swarm", "status", batch["id"])
+                assert interrupted["generation"] == 2 and interrupted["members"][0]["stream_origin"] == 2
+                assert interrupted["members"][0]["state"] == "queued"
+                roster = run("swarm", "resume", batch["id"], "--generation", "2", "--member", "1")
+            else:
+                # Revoke the test slot's unsent evidence while the reviewed command is still current.
+                slot = (batch["id"], unsent["turn_id"], unsent["start_sequence"])
+                with journal.write_receipts() as db:
+                    updated = db.execute("""UPDATE swarm_slots SET state='failed'
+                        WHERE batch=? AND request_stream=? AND request_start_seq=? AND state='source_changed_before_dispatch'""", slot)
+                    assert updated.rowcount == 1
+                try:
+                    unsafe = run("swarm", "recovery", batch["id"])
+                    assert not any(choice["action"] == "restart_from_current" for choice in unsafe["choices"])
+                    code, expired, out, err = replacement.invoke(cli, [*flags[:2], *command], env, origin, 50)
+                    assert (code, expired, len(worker.requests)) == (2, False, 1), (out, err)
+                    assert (checkout / "limits.txt").read_text() == changed
+                finally:
+                    with journal.write_receipts() as db:
+                        db.execute("""UPDATE swarm_slots SET state='source_changed_before_dispatch'
+                            WHERE batch=? AND request_stream=? AND request_start_seq=? AND state='failed'""", slot)
+                roster = run(*command)
+            [worker_result] = roster["members"]
+            assert worker_result["id"] == original["id"] and worker_result["stream_origin"] == 2
+            [admission] = [row["worktree_restart"] for row in run("swarm", "timeline", batch["id"])["batch_events"]
+                           if "worktree_restart" in row]
+            assert admission["unsent_source_stop"] == {"generation": 1, "turn_id": unsent["turn_id"],
+                                                       "attempt_sequence": unsent["start_sequence"]}
+            assert (checkout / "limits.txt").read_text() == changed + delivered
+        else:
+            (checkout / "limits.txt").write_text(old)
+            roster = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        expected_calls = 4 if fresh_restart else 2
+        assert roster["members"][0]["state"] == "completed" and len(worker.requests) == expected_calls
         [recovered_stop] = [attempt for attempt in run("swarm", "usage", batch["id"], "--attempts")["attempts"]
                             if attempt["state"] == "not_sent"]
         assert recovered_stop["start_sequence"] == unsent["start_sequence"]
         assert recovered_stop["source_refusal"] == refused_source and recovered_stop["usage"] is None
         if budget:
-            assert [charge["state"] for charge in ledger.status(budget, attempts=True)["attempts"]] == ["settled", "settled"]
+            assert [charge["state"] for charge in ledger.status(budget, attempts=True)["attempts"]] == ["settled"] * expected_calls
     assert (origin / "limits.txt").read_text() == old
 
 
