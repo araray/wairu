@@ -183,7 +183,7 @@ async def publish_worker_transcript(client, ident, source, metadata, rows):
             or any(_message_input(saved, expected) != expected
                    for saved, expected in zip(session.messages, rows, strict=True))):
         raise ValueError("The saved worker transcript differs from the settled journal")
-    return ident
+    return session
 
 
 def _worker_instruction(session: Any) -> str:

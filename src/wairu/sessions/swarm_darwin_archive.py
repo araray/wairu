@@ -22,6 +22,7 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 _SCHEMA = "wairu.swarm.darwin-transcript.v1"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _FOLLOW_HISTORY_SPELL = "wairu/subagents/follow_history"
+DEFAULT_FOLLOW_HISTORY_BYTES = 16_384
 
 
 class DarwinReadArchive:
@@ -305,18 +306,23 @@ def _prepare_follow_sources(messages, checkout, limits):
     return projected, exact, replaced
 
 
-async def darwin_follow_history(client, source, max_bytes, runtime=None, *, recall_source_reads=False,
-                                checkout=None, source_limits=None, exact_grep=False):
+def validate_follow_history_bytes(max_bytes):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
+    if type(max_bytes) is not int or not 0 < max_bytes <= MAX_HANDOFF_BYTES:
+        raise ValueError(f"Set wairu.swarm_darwin.follow_history_bytes from 1 through {MAX_HANDOFF_BYTES}")
+    return max_bytes
+
+
+async def darwin_follow_history(client, source, max_bytes, runtime=None, *, recall_source_reads=False,
+                                checkout=None, source_limits=None, exact_grep=False):
     from wairu.integrations.grimoire_runtime import bundled_runtime
     from wairu.sessions.coding_handoff import (
         HandoffSizeExceeded,
         _archive_extract,
         _bounded_literal_extract,
     )
-    if type(max_bytes) is not int or not 0 < max_bytes <= MAX_HANDOFF_BYTES:
-        raise ValueError(f"Set wairu.swarm_darwin.follow_history_bytes from 1 through {MAX_HANDOFF_BYTES}")
+    validate_follow_history_bytes(max_bytes)
     _, messages = await read_review_prefix(client, source)
     options = {"native_calls": True, "worker_evidence": True, "line_evidence": True, "alias_repeated_user_text": True}
     replaced = ()
@@ -502,7 +508,7 @@ def _public_rows(worker, iterations, prefix=(), *, start=0, turn_openings=None):
     return rows, turns
 
 
-async def publish_darwin_transcript(client, worker, result, *, source=None):
+async def publish_darwin_transcript(client, worker, result, *, source=None, include_output_pin=False):
     """Import once at a reserved ID and verify the original projection on reopen."""
     from wairu.sessions.swarm_history import read_review_prefix
 
@@ -518,4 +524,11 @@ async def publish_darwin_transcript(client, worker, result, *, source=None):
     metadata = {"schema": _SCHEMA, "source": worker.session, "turns": turns, "sha256": contract_digest({"rows": rows})}
     if source is not None:
         metadata["continued_from"] = source
-    return await publish_worker_transcript(client, ident, worker.session, metadata, rows)
+    session = await publish_worker_transcript(client, ident, worker.session, metadata, rows)
+    if include_output_pin:
+        from dataclasses import asdict
+
+        from llmcore.sessions.input_pin import SessionInputPin
+
+        return ident, asdict(SessionInputPin.from_session(ident, session))
+    return ident

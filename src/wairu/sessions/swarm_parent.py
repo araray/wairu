@@ -102,6 +102,7 @@ def _headless_base_scope(scope, route):
         ),
         **roles,
         **({"darwin_worker_policy": scope["darwin_worker_policy"]} if "darwin_worker_policy" in scope else {}),
+        **({"darwin_follow_history_bytes": scope["darwin_follow_history_bytes"]} if "darwin_follow_history_bytes" in scope else {}),
     }
 
 
@@ -148,9 +149,14 @@ def prepare_headless_swarm_scope(client, runtime, journal, workspace, scope, dar
             if paths := scope.get("required_worktree_paths", {}).get(assignment):
                 require_owned_edit_paths(binding, paths)
     if darwin_config is not None:
+        from wairu.sessions.swarm_darwin_archive import DEFAULT_FOLLOW_HISTORY_BYTES, validate_follow_history_bytes
+
         saved["darwin_worker_policy"] = admit_darwin_binding(
             client, darwin_config, runtime, guarded=scope["guarded_streams"],
             pooled=any(route.startswith("pool:") for route in scope["routes"]),
+        )
+        saved["darwin_follow_history_bytes"] = validate_follow_history_bytes(
+            darwin_config.get("follow_history_bytes", DEFAULT_FOLLOW_HISTORY_BYTES),
         )
     if role_selectors:
         roles = archive_worker_roles(runtime, role_selectors, worktrees=grants)
@@ -169,7 +175,8 @@ def validate_swarm_scope(scope, session):
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
                 "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "required_worktree_paths",
                 "worker_tool_schema",
-                "darwin_worker_policy", "worker_role_bindings", "review_readers", "require_reads", SWARM_BATCH_LIMIT}
+                "darwin_worker_policy", "darwin_follow_history_bytes", "worker_role_bindings", "review_readers", "require_reads",
+                SWARM_BATCH_LIMIT}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
@@ -190,6 +197,12 @@ def validate_swarm_scope(scope, session):
 
         if not scope.get("worktree_grants") or read_darwin_binding(scope["darwin_worker_policy"]).get("workflow_reader"):
             raise ValueError("The foreground Darwin grant requires managed writer worktrees")
+    if "darwin_follow_history_bytes" in scope:
+        from wairu.sessions.swarm_darwin_archive import validate_follow_history_bytes
+
+        if "darwin_worker_policy" not in scope:
+            raise ValueError("A Darwin history limit requires a recorded Darwin worker grant")
+        validate_follow_history_bytes(scope["darwin_follow_history_bytes"])
     if "worker_compaction" in scope:
         from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
 
@@ -658,28 +671,39 @@ def _require_worker_tool_schema(scope, opened, arguments):
 
 
 def _require_worker_engines(scope, opened, arguments):
-    if "member_engines" not in arguments:
-        if "member_engines" in opened:
-            raise ValueError("Swarm engines differ from the recorded parent proposal")
+    recorded = opened.get("member_engines")
+    choices = arguments.get("member_engines")
+    if recorded is None and choices is None:
         return
     from wairu.sessions.swarm_darwin import darwin_writer_binding, fresh_worker_engines
+    from wairu.sessions.swarm_darwin_archive import DEFAULT_FOLLOW_HISTORY_BYTES
     from wairu.sessions.swarm_submissions import admitted_draft_check
 
     policy = scope.get("darwin_worker_policy")
     continued = len(continuation_records(opened))
     worktrees = arguments.get("member_worktrees")
-    choices = fresh_worker_engines(arguments["member_engines"], len(opened["items"]) - continued, worktrees)
+    count = len(opened["items"])
     if not policy:
         raise ValueError("The recorded parent did not grant Darwin work")
-    if "darwin" not in choices and "member_engines" not in opened:
-        return
+    fresh = fresh_worker_engines(choices, count - continued, worktrees) if choices is not None else [None] * (count - continued)
     bindings = member_worktrees(opened)
     routes = manifest_routes(opened)
-    if "darwin" in choices and not routes:
+    if ("darwin" in fresh or any(recorded or ())) and not routes:
         raise ValueError("A Darwin writer must use an approved route")
     required = required_edit_members(opened)
-    expected = [None] * len(opened["items"])
-    for position, engine in enumerate(choices, continued + 1):
+    expected = [None] * count
+    for position, engine in enumerate((recorded or ())[:continued], 1):
+        if engine is None:
+            continue
+        checkout = bindings[position - 1] if bindings else None
+        history = engine.get("follow_history") or {}
+        if not checkout or checkout["assignment"] not in scope.get("worktree_grants", ()):
+            raise ValueError("A continued Darwin writer must use its granted worktree")
+        if history.get("max_bytes") != scope.get("darwin_follow_history_bytes", DEFAULT_FOLLOW_HISTORY_BYTES):
+            raise ValueError("Darwin continuation history differs from the recorded parent's limit")
+        # The continuation claim compares the rest of this descriptor to the exact source engine.
+        expected[position - 1] = engine
+    for position, engine in enumerate(fresh, continued + 1):
         if engine == "darwin":
             checkout = bindings[position - 1] if bindings else None
             if not checkout or checkout["assignment"] != worktrees[position - continued - 1]:
@@ -689,7 +713,7 @@ def _require_worker_engines(scope, opened, arguments):
                 checked=bool(admitted_draft_check(opened, position)),
                 required_edit=position in required, iterations=opened["policy"]["iterations"],
             )
-    if opened.get("member_engines") != expected:
+    if (recorded is not None or any(expected)) and recorded != expected:
         raise ValueError("Swarm engines differ from the recorded parent proposal or grant")
 
 

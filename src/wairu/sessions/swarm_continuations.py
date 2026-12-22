@@ -200,8 +200,11 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
                      else bool(manifest.get("inherited_worker_route")))
         if inherited != (source["authority"] == "inherited"):
             raise JournalConflict("The original worker route authority changed")
-        if engines and (binding := engines[position - 1]) is not None:
-            original = member_engine(manifest, member)
+        binding = engines[position - 1] if engines else None
+        original = member_engine(manifest, member) if binding is not None or (effect or {}).get("turn") else None
+        if binding is None and original is not None:
+            raise JournalConflict("A recorded Darwin continuation must keep its original worker engine")
+        if binding is not None:
             replaceable = {"follow_history", "draft_check_feedback", "apply_edit_tool_reserve"}
             if not original or (
                 {key: value for key, value in original.items() if key not in replaceable}

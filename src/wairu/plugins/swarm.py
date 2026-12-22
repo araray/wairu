@@ -319,6 +319,7 @@ class ContinuedWriter:
     manifest: dict
     exact_checkpoint: bool
     retained_edits: list[dict] | None
+    darwin_engine: dict | None
 
 
 class LocalSwarm:
@@ -376,6 +377,7 @@ class LocalSwarm:
         self.require_reads = False
         self._worker_tool_schema: dict = {}
         self.darwin_worker_policy: dict | None = None
+        self.darwin_follow_history_bytes: int | None = None
         self.board_draft_checks: dict = {}
         self.foreground_draft_checks: dict = {}
         self.code_index: str | None = None
@@ -484,6 +486,7 @@ class LocalSwarm:
         worker_tool_schema: dict | None = None,
         allow_darwin_workers: bool = False,
         darwin_worker_policy: dict | None = None,
+        darwin_follow_history_bytes: int | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
         from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
@@ -598,6 +601,7 @@ class LocalSwarm:
                 raise ValueError("Grant a managed worktree to enable Darwin workers")
             if allow_darwin_workers:
                 from wairu.sessions.swarm_darwin import admit_darwin_binding
+                from wairu.sessions.swarm_darwin_archive import DEFAULT_FOLLOW_HISTORY_BYTES
 
                 if not self._recorded_parent or not self._recorded_parent():
                     raise ValueError("Enable turn recording before granting Darwin workers")
@@ -607,6 +611,13 @@ class LocalSwarm:
                     self.dispatcher._llmcore, self._worker_darwin_config, self.runtime, guarded=guarded_streams,
                     pooled=isinstance(default_route, CodingPool) or any(pool_grant(route) for route in routes or ()),
                 )
+                darwin_follow_history_bytes = self._worker_darwin_config.get("follow_history_bytes", DEFAULT_FOLLOW_HISTORY_BYTES)
+            if darwin_follow_history_bytes is not None or allow_darwin_workers:
+                from wairu.sessions.swarm_darwin_archive import validate_follow_history_bytes
+
+                validate_follow_history_bytes(darwin_follow_history_bytes)
+        elif enabled and darwin_follow_history_bytes is not None:
+            raise ValueError("A Darwin history limit requires a recorded Darwin worker grant")
         output_limit = None
         if enabled and budget_id is not None:
             balance = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
@@ -720,6 +731,7 @@ class LocalSwarm:
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self._worker_tool_schema = deepcopy(schema_policy)
         self.darwin_worker_policy = deepcopy(darwin_worker_policy) if enabled else None
+        self.darwin_follow_history_bytes = darwin_follow_history_bytes if enabled else None
         self.allow_fork = enabled and allow_fork
         self._history = None
         properties = self._tool.parameters["properties"]
@@ -796,8 +808,10 @@ class LocalSwarm:
             continuation = ("Map worker agent IDs to new instructions. Continued workers see their own prior conversation "
                             "and precede fresh items.")
             if self.required_worktree_paths:
-                continuation += (" A saved Lite writer can finish missing file edits under its original required file grant. "
+                continuation += (" A saved writer can finish missing file edits under its original required file grant. "
                                  "Wairu preserves the already verified edits for that repair.")
+            if self.darwin_worker_policy:
+                continuation += " Continue an admitted Darwin writer to keep its recorded engine policy."
             properties["resume_agent_ids"] = {
                 "type": "object",
                 "maxProperties": MAX_MEMBERS,
@@ -1244,6 +1258,7 @@ class LocalSwarm:
             **({"worker_role_bindings": deepcopy(self._worker_role_bindings)} if self._worker_role_bindings else {}),
             **({"worker_tool_schema": deepcopy(self._worker_tool_schema)} if self._worker_tool_schema else {}),
             **({"darwin_worker_policy": deepcopy(self.darwin_worker_policy)} if self.darwin_worker_policy else {}),
+            **({"darwin_follow_history_bytes": self.darwin_follow_history_bytes} if self.darwin_follow_history_bytes is not None else {}),
             **({"code_index": self.code_index} if self.code_index else {}),
             **({"worker_preset": deepcopy(self.worker_preset),
                 "worker_preset_routes": [route.record() for route in self._preset_routes.values()]} if self.worker_preset else {}),
@@ -1462,6 +1477,7 @@ class LocalSwarm:
         parent_id = self.dispatcher.session_id
         saved = {}
         routes, sources = [], []
+        continued_darwin = set()
         for agent in requests:
             head = current_member(self.journal, workspace, parent_id, agent)
             batch, ordinal = member_ref(head)
@@ -1477,6 +1493,10 @@ class LocalSwarm:
             if ordinal > len(members):
                 raise ValueError("Unknown source member ordinal")
             member = members[ordinal - 1]
+            if member.get("engine") == "darwin":
+                if not self.darwin_worker_policy:
+                    raise ValueError("Grant the Darwin worker engine before continuing its saved writer")
+                continued_darwin.add(len(sources))
             route, _ = self._continuation_route(member, manifest, ordinal, None)
             routes.append(route)
             sources.append({"agent_id": member["agent_id"], "source_id": head, "generation": member.get("generation", 1)})
@@ -1489,6 +1509,7 @@ class LocalSwarm:
                 "route": f"{instance}:{model}",
                 **({"effort": effort} if effort else {}),
                 **({"continuing": sources[index]["agent_id"]} if index < len(sources) else {}),
+                **({"engine": "darwin"} if index in continued_darwin else {}),
             })
         return rows, swarm_route_digest(routes, sources)
 
@@ -1753,6 +1774,8 @@ class LocalSwarm:
 
     async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, verifications=None,
                              operator=False):
+        from wairu.sessions.swarm_darwin import member_engine
+
         sources, routes, items, packets = [], [], [], []
         writers = {}
         batches = {}
@@ -1786,8 +1809,9 @@ class LocalSwarm:
             if ordinal > len(roster["members"]):
                 raise ValueError("Unknown source member ordinal")
             member = roster["members"][ordinal - 1]
-            if not operator and member.get("engine") == "darwin":
-                raise ValueError("Use /swarm follow WORKER with --engine darwin to continue a saved Darwin writer")
+            original_engine = member_engine(manifest, ordinal)
+            if original_engine and not operator and (not self.darwin_worker_policy or not member.get("worktree")):
+                raise ValueError("Grant the Darwin worker engine and its managed worktree before continuing the writer")
             if member["agent_id"] in seen or member.get("continued_as"):
                 raise ValueError("Repeated agent or stale continuation handle")
             seen.add(member["agent_id"])
@@ -1816,6 +1840,7 @@ class LocalSwarm:
                 )
                 writers[position] = ContinuedWriter(
                     binding, checkpoint, manifest, requires_exact_continuation(result, manifest), retained_edits,
+                    original_engine,
                 )
             resolved, authority = await asyncio.to_thread(
                 self._continuation_route, member, manifest, ordinal, budget_id,
@@ -2411,12 +2436,16 @@ class LocalSwarm:
                 native_stream = bool(_operator_submission and _operator_submission.stream)
                 if native_stream:
                     await asyncio.to_thread(self._require_streaming_workers, routes)
-                resumed_engines = (_operator_submission.resume_engines or {}) if _operator_submission else {}
+                if _operator_submission:
+                    resumed_engines = _operator_submission.resume_engines or {}
+                    engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
+                else:
+                    engine_names = ["darwin" if position in writers and writers[position].darwin_engine else None
+                                    for position in range(1, len(sources) + 1)]
                 fresh_engines = _operator_submission.member_engines if _operator_submission else native_engines
                 workflow_engines = workflow_review.get("member_engines") if workflow_review else None
                 if workflow_engines is not None:
                     fresh_engines = ["darwin" if binding else None for binding in workflow_engines]
-                engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
                 engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
                 worker_tool_schema = {}
                 if (guarded or worker_store) and any(name != "darwin" for name in engine_names):
@@ -2742,10 +2771,9 @@ class LocalSwarm:
                     from wairu.sessions.swarm_darwin import (
                         admit_darwin_binding,
                         darwin_writer_binding,
-                        member_engine,
                         require_darwin_descriptor,
                     )
-                    from wairu.sessions.swarm_darwin_archive import darwin_follow_history
+                    from wairu.sessions.swarm_darwin_archive import DEFAULT_FOLLOW_HISTORY_BYTES, darwin_follow_history
                     from wairu.sessions.swarm_darwin_live_sources import ARCHIVED_GREP_SOURCE_POLICY, LIVE_SOURCE_LIMITS
 
                     if not (guarded or worker_checkpoint):
@@ -2769,15 +2797,17 @@ class LocalSwarm:
                         engine = fresh_binding
                         if ordinal <= len(sources):
                             source = sources[ordinal - 1]
-                            _, prior_member = member_ref(source["source_id"])
                             writer = writers.get(ordinal)
-                            prior_engine = member_engine(writer.manifest, prior_member) if writer else None
+                            prior_engine = writer.darwin_engine if writer else None
                             if prior_engine is None:
                                 raise ValueError("A Darwin follow-up needs a saved Darwin worktree result")
+                            require_darwin_descriptor(client, prior_engine)
+                            history_limit = (self._worker_darwin_config.get("follow_history_bytes", DEFAULT_FOLLOW_HISTORY_BYTES)
+                                             if _operator_submission else self.darwin_follow_history_bytes or DEFAULT_FOLLOW_HISTORY_BYTES)
                             engine = {
                                 **prior_engine,
                                 "follow_history": await darwin_follow_history(
-                                    client, source["history"], self._worker_darwin_config.get("follow_history_bytes", 16_384),
+                                    client, source["history"], history_limit,
                                     self.runtime, recall_source_reads=prior_engine.get("recall_source_reads") is True,
                                     checkout=checkout_mounts.get(ordinal),
                                     source_limits=prior_engine.get(LIVE_SOURCE_LIMITS),
@@ -4062,19 +4092,21 @@ class LocalSwarm:
             ):
                 try:
                     session_id = result.session_id
+                    output_pin = result.terminal_output_pin
                     if darwin_archive:
                         from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
 
                         source = sources[position - 1] if sources and position <= len(sources) else None
-                        session_id = await publish_darwin_transcript(
+                        session_id, output_pin = await publish_darwin_transcript(
                             self.dispatcher._llmcore, worker, result, source=source["history"] if source else None,
+                            include_output_pin=True,
                         )
                     elif rejected_archive:
                         from wairu.sessions.swarm_rejected_proposal import publish_rejected_transcript
 
                         session_id = await publish_rejected_transcript(self.dispatcher._llmcore, worker, result)
                     result.transcript = await self.plugin.review_transcript(
-                        {**result.to_dict(), "session_id": session_id}, output_pin=result.terminal_output_pin,
+                        {**result.to_dict(), "session_id": session_id}, output_pin=output_pin,
                     )
                     result.session_id = session_id
                 except (ValueError, OSError, sqlite3.Error) as exc:

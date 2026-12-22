@@ -361,12 +361,14 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
 
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
-def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch, launcher):
+@pytest.mark.parametrize("writer_engine", ["lite", "darwin"])
+def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch, launcher, writer_engine):
     cut_after_edit = launcher == "wairu-next"
     if cut_after_edit:
         pytest.importorskip("avui")
     from wairu.sessions.coding_receipts import pending_interactive
-    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.journal import JournalConflict, JournalWriter
+    from wairu.sessions.swarm_continuations import claim_sources
     from wairu.sessions.swarm_parent import coding_parent_start
     from wairu.sessions.swarm_recovery_view import read_swarm_recovery
     from wairu.sessions.swarm_view import _summary
@@ -384,6 +386,37 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
     class PartialWriter(Script):
         assignment = None
         writer_id = None
+        initial_phases = 0
+        repair_phases = 0
+
+        def darwin_answer(self, messages, *, repair):
+            raw = json.dumps(messages)
+            if repair:
+                self.repair_phases += 1
+                phase = self.repair_phases
+            else:
+                self.initial_phases += 1
+                phase = self.initial_phases
+            if phase == 1:
+                if repair:
+                    assert "previous assignment" in raw and "Verified edits from your partial draft" in raw
+                return "Plan:\n1. Read the source.\n2. Apply and check the assigned change.\nReasoning:\nKeep the worktree isolated."
+            if phase == 2:
+                return "assigned-read", "read_file_lines", {"path": paths[0]}
+            if phase == 3:
+                if repair:
+                    assert "state=done" in raw
+                    return "regression", "patch_file", {
+                        "path": paths[1], "old_string": "", "new_string": "covers done\n", "expected_revision": "absent",
+                    }
+                return "edit", "patch_file", {
+                    "path": paths[0], "old_string": "state=pending", "new_string": "state=done",
+                    "expected_revision": byte_revision(b"state=pending\n"),
+                }
+            if phase == 4:
+                return "verify", "read_file_lines", {"path": paths[1] if repair else paths[0]}
+            assert phase == 5 and ("covers done" if repair else "state=done") in raw
+            return "Final Answer: Verified my assigned file. GOAL_COMPLETE"
 
         def answer(self, body):
             messages = body["messages"]
@@ -408,8 +441,11 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
                     "description": "Edit and verify both files", "prompt_template": "{{item}}",
                     "items": ["Confirm the original source is unchanged", "Write changes in the managed checkout"],
                     "member_worktrees": [None, self.assignment],
+                    **({"member_engines": ["lite", "darwin"]} if writer_engine == "darwin" else {}),
                 }
             if any(assignment_follow in message for message in users):
+                if writer_engine == "darwin":
+                    return self.darwin_answer(messages, repair=True)
                 if feedback := fixture.native_feedback(messages, "regression"):
                     assert 'error' not in json.loads(feedback[-1][1])
                     return "Added the missing regression. GOAL_COMPLETE"
@@ -425,6 +461,8 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
                 }
             if any(row["role"] == "user" and "Confirm the original source is unchanged" in row["content"] for row in messages):
                 return "The original source is unchanged. GOAL_COMPLETE"
+            if writer_engine == "darwin":
+                return self.darwin_answer(messages, repair=False)
             if fixture.native_feedback(messages, "edit"):
                 return "Both changes are done. GOAL_COMPLETE"
             if fixture.native_feedback(messages, "read"):
@@ -442,7 +480,10 @@ def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch
         profile = Path(flags[1])
         pinned = profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
         profile.write_text(pinned.replace('thinking="disabled"\n', "")
-                           + "\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+                           + "\n[wairu.subagents]\nmax_iterations_per_child=1\n"
+                           + ('\n[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
+                              "observe_source_reads=true\nmax_tool_attempts=6\nfollow_history_bytes=8192\n"
+                              if writer_engine == "darwin" else ""))
         status, expired, output, err = fixture.invoke(
             entry, [*flags[:2], "worktree", "create", str(checkout), "--target", "main", "--owns", paths[0],
                     "--owns", paths[1]], env, workspace, 60,
@@ -463,7 +504,11 @@ add = RecordedWorkerTurn.add
 
 async def hold_after_edit(self, kind, key, **body):
     await add(self, kind, key, **body)
-    if kind == 'tool.result' and body['result'].get('call_id') == 'regression' and body['result'].get('success'):
+    if kind != 'tool.result':
+        return
+    result = body['result']
+    if (result['tool_name'] == 'patch_file' and result['success']
+            and result['result']['path'] == {str(checkout / paths[1])!r}):
         Path({str(marker)!r}).touch()
         await asyncio.Event().wait()
 
@@ -476,6 +521,8 @@ next_main()
             args.append("--no-tui")
         grant = (f'/swarm on --worktree {model.assignment} --require-edit-path {model.assignment}={paths[0]} '
                  f'--require-edit-path="{model.assignment}={paths[1]}"')
+        if writer_engine == "darwin":
+            grant += " --worker-engine darwin"
         def approve(peer, number):
             if launcher == "wairu":
                 peer.terminal(b"Approve agent_swarm? [y/N]")
@@ -515,6 +562,8 @@ next_main()
             assert turn and (checkout / paths[1]).read_text() == "covers done\n"
             previous_id = model.writer_id.partition("/")[0]
             [batch] = [row["id"] for row in journal.streams(str(workspace), "swarm") if row["id"] != previous_id]
+            if writer_engine == "darwin":
+                profile.write_text(profile.read_text().replace("follow_history_bytes=8192", "follow_history_bytes=512"))
             with Peer([str(entry), *common, "--resume-turn", turn], env, workspace, 150,
                       tmp_path / "reopened.log") as peer:
                 completed = b"FINISHED_PARTIAL_DRAFT"
@@ -551,9 +600,16 @@ next_main()
     with journal.transaction() as db, pytest.raises(ValueError, match="Required file edits differ"):
         coding_parent_start(db, owner, altered["parent_effect"], opened=altered)
     [new_opening] = journal.events(str(workspace), "swarm", successor_id, limit=1)
-    [source] = new_opening["body"]["continuations"]
+    successor = new_opening["body"]
+    [source] = successor["continuations"]
     with journal.transaction() as db, pytest.raises(ValueError, match="Retained file edits differ"):
         _settled_worktree(db, source, continued_paths=(paths, delivered["edits"]))
+    if writer_engine == "darwin":
+        assert writer["engine"] == continued["engine"] == "darwin"
+        assert successor["member_engines"][0]["follow_history"]["max_bytes"] == 8192
+        assert model.initial_phases == model.repair_phases == 5
+        with journal.transaction(write=True) as db, pytest.raises(JournalConflict, match="keep its original worker engine"):
+            claim_sources(db, successor_id, str(workspace), "owner", [source], effect=successor["parent_effect"])
 
 
 @pytest.mark.parametrize(("engine", "boundary", "route"), [

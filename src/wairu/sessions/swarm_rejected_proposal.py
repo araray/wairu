@@ -78,7 +78,8 @@ async def publish_rejected_transcript(client, worker, result):
         "schema": _SCHEMA, "source": worker.session, "turn": turn.id, "through_seq": turn.tail,
         "output_pin": closed["output_pin"], "sha256": contract_digest({"rows": rows}),
     }
-    return await publish_worker_transcript(client, rejected_transcript_id(worker.session), worker.session, metadata, rows)
+    session = await publish_worker_transcript(client, rejected_transcript_id(worker.session), worker.session, metadata, rows)
+    return session.id
 
 
 def verify_rejected_member(db, receipt, body):
