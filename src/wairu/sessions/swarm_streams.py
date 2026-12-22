@@ -544,6 +544,8 @@ class RecordedWorkerTurn(CodingReceipts):
         self._step_inputs: dict[int, dict] = {}
         self._peer_inputs: dict[int, dict] = {}
         self.checked_summary: tuple[int, dict] | None = None
+        self.draft_check_refused_at: int | None = None
+        self.draft_check_refusal_boundary = 0
         self.darwin_context_rejection: dict | None = None
         self.darwin_live_source_revisions: dict[int, dict[str, str]] = {}
         self.darwin_pool_input_refusals: dict[tuple[str, str], dict] = {}
@@ -570,6 +572,10 @@ class RecordedWorkerTurn(CodingReceipts):
         return self.steps.get(step - 1, {}).get("worker_output_session")
 
     def _apply(self, kind, body, sequence):
+        if kind == "recovery.blocked" and body.get("state") == "draft_check_changed":
+            if self.draft_check_refused_at != sequence - 1:
+                self.draft_check_refusal_boundary = sequence - 1
+            self.draft_check_refused_at = sequence
         if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
             self._budget_wait_attempt(body)
         if kind == REVIEW_SOURCE_INVALIDATED:
@@ -1502,20 +1508,38 @@ class RecordedWorkerTurn(CodingReceipts):
             for saved in self.results.values()
         )
 
-    def _verify_repair_request_draft(self, repair: dict) -> None:
+    def _verify_checked_repair_draft(self, repair: dict, *, before_edit: bool = False) -> None:
         from wairu.sessions.swarm_draft_checks import (
             latest_draft_for_turn,
             require_repair_checkpoint,
         )
 
         current = latest_draft_for_turn(self) if self.has_settled_worktree_edit else None
-        require_repair_checkpoint(self.worker, current or repair)
+        try:
+            require_repair_checkpoint(self.worker, current or repair)
+        except UnsettledTurn as exc:
+            if not before_edit:
+                raise
+            raise UnsettledTurn(exc.state, "The checked draft changed before the approved repair edit") from exc
 
     def schedule_provider_request(self, schedule):
         if self.repair_input is None:
             return schedule.for_request(self.id, self.provider_attempt["sequence"])
         return schedule.for_request(self.id, self.provider_attempt["sequence"],
-                                    check_dispatch=partial(self._verify_repair_request_draft, self.repair_input))
+                                    check_dispatch=partial(self._verify_checked_repair_draft, self.repair_input))
+
+    def repair_edit_checkpoint(self, step: int) -> Callable[[], None] | None:
+        """Each model reply starts its native edit group on the most recent checked draft."""
+        if self.repair_input is None:
+            return None
+        from wairu.sessions.required_edits import native_edit_images
+
+        if any(sequence > self.step_sequences[step] for _, sequence, _ in native_edit_images(self, through_step=step)):
+            return None  # The reply has already advanced the draft with a confirmed edit in this group.
+        return partial(self._verify_checked_repair_draft, self.repair_input, before_edit=True)
+
+    def _approved_edit_recovery_tail(self) -> int:
+        return self.draft_check_refusal_boundary if self.draft_check_refused_at == self.tail else self.tail
 
     @property
     def focused_edit_read_rounds(self) -> int | None:
@@ -1760,7 +1784,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 or "darwin_reply" not in phase or not phase["calls"]):
             return None
         pending = self.effects.keys() - self.results.keys()
-        boundary = self.tail - int((self.blocked or {}).get("state") == "worker_source_changed")
+        boundary = self._approved_edit_recovery_tail() - int((self.blocked or {}).get("state") == "worker_source_changed")
         latest = self.step_sequences[step]
         prefix = 0
         unfinished = False
@@ -1817,11 +1841,12 @@ class RecordedWorkerTurn(CodingReceipts):
         if not self.step_scoped or checkout is None or self.worker.engine is not None:
             return None
         pending_effects = self.effects.keys() - self.results.keys()
+        boundary = self._approved_edit_recovery_tail()
         if len(calls) == 1 and calls[0]["name"] == PATCH_FILES:
             call = calls[0]
             key = self.call_key(step, call["id"])
             if (not pending_effects and self.pending_worktree_write_approval(step, call)
-                    and (not require_latest or self.approval_sequences[key] == self.tail)):
+                    and (not require_latest or self.approval_sequences[key] == boundary)):
                 return 0
             return None
         names = {call["name"] for call in calls}
@@ -1895,7 +1920,7 @@ class RecordedWorkerTurn(CodingReceipts):
                     or (payload.get("path"), payload.get("revision")) != (proof["path"], proof["after"])):
                 return None
             latest_sequence = max(latest_sequence, self.result_sequences[key])
-        if pending_effects != adopted_effects or (require_latest and latest_sequence != self.tail):
+        if pending_effects != adopted_effects or (require_latest and latest_sequence != boundary):
             return None
         return prefix
 
@@ -2241,7 +2266,7 @@ class RecordedWorkerTurn(CodingReceipts):
             cutoff.admit()
         if kind == "attempt.started":
             if self.repair_input is not None:
-                await asyncio.to_thread(self._verify_repair_request_draft, self.repair_input)
+                await asyncio.to_thread(self._verify_checked_repair_draft, self.repair_input)
             body["worker_generation"] = self.worker.generation
             if self.worker.pin_goal_candidate and (checkout := self.worker.checkout) is not None:
                 body["goal_candidate_checkpoint"] = await asyncio.to_thread(

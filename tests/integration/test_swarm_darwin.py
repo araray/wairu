@@ -1664,7 +1664,8 @@ main()
 
 @pytest.mark.parametrize("case", ["phase", "handoff", "stale", "disabled", "escalated", "exhausted",
                                   "late-opening", "late-after-read", "late-after-edit", "late-lite-opening",
-                                  "queued-darwin", "queued-lite", "queued-cut-darwin"])
+                                  "queued-darwin", "queued-lite", "queued-cut-darwin",
+                                  "effect-darwin", "effect-lite", "effect-reopened", "effect-patch"])
 def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, monkeypatch, case):
     from llmcore import LLMCore
 
@@ -1675,13 +1676,17 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
     late_change = case.startswith("late-")
     queued_change = case.startswith("queued-")
     queued_cut = case == "queued-cut-darwin"
-    engine = "lite" if case in {"late-lite-opening", "queued-lite"} else "darwin"
+    effect_change = case.startswith("effect-")
+    batch_patch = case == "effect-patch"
+    engine = "lite" if case in {"late-lite-opening", "queued-lite", "effect-lite"} else "darwin"
     drift_step = int(case in {"late-after-read", "late-after-edit"})
     if clipped_tool and not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
         pytest.skip("Installed llmcore predates guarded DeepSeek tool cutoff receipts")
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
+    if effect_change:
+        (origin / "context.txt").write_text("checked context\n")
     fixture.git(origin, "init", "-qb", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
@@ -1743,6 +1748,12 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
                     return "inspect-draft", "read_file_lines", {"path": "source.txt"}
                 if late_change and not drift_step:
                     return "Final Answer: NEEDS_ESCALATION: The stale request reached the server."
+                if batch_patch:
+                    return "repair", "patch_files", {"files": [
+                        {"path": "source.txt", "expected_revision": byte_revision(b"incomplete\n"),
+                         "edits": [{"old": "incomplete", "new": "verified"}]},
+                        {"path": "notes/repair.txt", "expected_revision": "absent", "content": "Verified draft\n"},
+                    ]}
                 return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                 "new_string": "another failed draft" if case == "exhausted" else "verified",
                                                 "expected_revision": byte_revision(b"incomplete\n")}
@@ -1759,6 +1770,7 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
 import asyncio
 import os
 from wairu.cli.main import main
+from wairu.sessions.file_effect import FileEffectAdmission
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
@@ -1776,8 +1788,18 @@ async def at_boundary(self, kind, key, **body):
     if (boundary == 'phase' and kind == 'attempt.settled' and body.get('stream_finish_reason') == 'length') or (
             boundary == 'handoff' and kind == 'turn.closed' and body.get('output_truncated') and body.get('draft_repair')):
         os._exit(74)
+    if boundary == 'approved' and self.iteration == 1 and kind == 'approval.decided' and body.get('approved'):
+        os._exit(74)
 
 RecordedWorkerTurn.add = at_boundary
+
+original_start = FileEffectAdmission._start
+def start(self):
+    if os.environ['CUT_BOUNDARY'] == 'effect' and self.turn.iteration == 1:
+        (self.turn.worker.checkout.root / 'context.txt').write_text('owner context change\n')
+    original_start(self)
+
+FileEffectAdmission._start = start
 
 original_admit = RouteScheduler.admit
 async def admit(self, token, owner, provider, model):
@@ -1828,6 +1850,8 @@ main()
             return json.loads(out)
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
+                         *(("--owns", "context.txt") if effect_change else ()),
+                         *(("--owns", "notes/repair.txt") if batch_patch else ()),
                          "--verifier-profile", str(profile))["assignment"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(origin))
@@ -1870,6 +1894,57 @@ main()
                 report = run("swarm", "status", batch["id"])
             else:
                 report = json.loads(out)
+        elif effect_change:
+            reopened = case == "effect-reopened"
+            command = launch
+            if reopened:
+                code, expired, out, err = fixture.invoke(
+                    sys.executable, ["-B", "-c", interrupt, *flags[:2], *launch],
+                    {**env, "CUT_BOUNDARY": "approved"}, origin, 140,
+                )
+                assert not expired and code == 74 and not script.failures, (out, err, script.failures)
+                [batch] = run("swarm", "list")
+                command = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", interrupt, *flags[:2], *command],
+                {**env, "CUT_BOUNDARY": "effect"}, origin, 140,
+            )
+            assert not expired and not script.failures, (out, err, script.failures)
+            report = json.loads(out)
+            assert (checkout / "source.txt").read_text() == "incomplete\n"
+            assert (checkout / "context.txt").read_text() == "owner context change\n"
+            assert not (checkout / "notes").exists()
+            [member] = report["members"]
+            assert code == int(reopened) and member["result"]["error"] == (
+                "draft_check_changed: The checked draft changed before the approved repair edit"
+            )
+            assert len(script.requests) == 4 and ran.read_text().splitlines() == ["incomplete"]
+            before = ledger.status(budget, attempts=True)["attempts"]
+            assert len(before) == 4 and all(row["state"] == "settled" for row in before)
+            with journal.transaction() as db:
+                assert db.execute("""SELECT count(*) FROM events WHERE kind='effect.started'
+                    AND json_extract(body,'$.call_id')='repair'""").fetchone()[0] == 0
+            batch = report["batch_id"]
+            [recovery] = run("swarm", "recovery", batch)["workers"]
+            assert recovery["action"] == "resume" and not recovery["retry_unknown"]
+            assert "before the approved edit" in recovery["reason"]
+            generation = 2 if reopened else 1
+            if reopened:
+                stale = run("swarm", "resume", batch, "--generation", str(generation), "--member", "1", expected=1)
+                assert len(script.requests) == 4 and "draft_check_changed" in stale["members"][0]["result"]["error"]
+                generation += 1
+                [recovery] = run("swarm", "recovery", batch)["workers"]
+                assert recovery["action"] == "resume" and not recovery["retry_unknown"]
+            (checkout / "context.txt").write_text("checked context\n")
+            saved = run("swarm", "resume", batch, "--generation", str(generation), "--member", "1")
+            assert saved["state"] == "completed" and len(script.requests) == 5
+            assert (checkout / "source.txt").read_text() == "verified\n"
+            if batch_patch:
+                assert (checkout / "notes/repair.txt").read_text() == "Verified draft\n"
+            assert ran.read_text().splitlines() == ["incomplete", "verified"]
+            after = {row["id"]: row for row in ledger.status(budget, attempts=True)["attempts"]}
+            assert len(after) == 5 and all(after[row["id"]] == row for row in before)
+            return
         else:
             report = run(*launch)
         [member] = report["members"]

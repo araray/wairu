@@ -1010,6 +1010,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                       json_extract(e.body,'$.tool_stop') AS tool_stop,
                       json_extract(e.body,'$.result.tool_name') AS tool_name,
                       json_type(e.body,'$.draft_repair') AS draft_repair,
+                      json_extract(e.body,'$.state') AS blocked_state,
                       json_type(e.body,'$.checked_draft_summary') AS checked_draft_summary,
                       json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason,
                       coalesce(json_extract(o.body,'$.draft_verifier_block_profile_version'),
@@ -1066,6 +1067,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             "tools.stalled", "attempt.settled", "attempt.reconciled",
         }
         checked_summary = last["kind"] in {"attempt.settled", "attempt.reconciled"} and last["checked_draft_summary"] == "object"
+        draft_check_refused = (worker.draft_check and last["kind"] == "recovery.blocked"
+                               and last["blocked_state"] == "draft_check_changed")
         if worker.draft_check and last["kind"] in {"attempt.started", "recovery.blocked"}:
             refused = refused_worker_dispatches_in(db, worker.workspace, worker.batch, worker.member, turn.id)
             if refused:
@@ -1073,7 +1076,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                     WHERE stream=? AND kind='attempt.started' ORDER BY seq DESC LIMIT 1""", (turn.id,)).fetchone()
                 if latest_start is not None and tuple(latest_start) in refused:
                     return {"dispatch_state": SAVED_CAPACITY_REQUEST, "draft_dispatch_refused": True}
-        if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary) and (
+        if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary
+                                   or draft_check_refused) and (
             worker.engine is not None or last["kind"] != "context.retry.stopped"
         ):
             # Check the request boundary before replaying a guarded worker's journal.
@@ -1153,6 +1157,13 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": input_refusal_status(refusal)}
         if read_feedback and _settled_read_feedback(turn):
             return {"dispatch_state": SAVED_READ_FEEDBACK}
+        if (draft_check_refused and turn.inflight is None and turn.draft_check_refused_at == turn.tail
+                and not (turn.closed or turn.cancelled or turn.pending_provider_retry or turn.archive_request)):
+            step = max(turn.steps, default=-1)
+            if (any(turn.pending_worktree_write_approval(step, call) for call in turn.steps.get(step, {}).get("calls", ()))
+                    and (turn.darwin_worktree_recovery_prefix(step) is not None
+                         or turn.worktree_edit_recovery_prefix(step) is not None)):
+                return {"dispatch_state": SAVED_WORKTREE_FEEDBACK, "draft_edit_refused": True}
         if preflight_only:
             return None
         if (

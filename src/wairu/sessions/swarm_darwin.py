@@ -2808,7 +2808,7 @@ async def run_darwin_worker(dispatcher, receipts):
                                       or (proposal["name"] == PATCH_FILES and result["result"]["status"] != "applied")):
                 raise UnsettledTurn("outcome_unknown", "The admitted worktree patch did not publish all approved file images")
         except UnsettledTurn as exc:
-            if not recovering_worktree:
+            if not recovering_worktree and exc.state != "draft_check_changed":
                 raise
             local_failure = exc
             raise HostedToolDeferred("effect_unconfirmed") from None

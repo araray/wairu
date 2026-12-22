@@ -15,13 +15,14 @@ from wairu.sessions.turn_pausing import HeadlessPauseQueued, require_no_pause
 class FileEffectAdmission:
     """The file worker commits the start, then the owner projects it after the worker drains."""
 
-    def __init__(self, turn, step, call_id, proof, *, authorize=None):
+    def __init__(self, turn, step, call_id, proof, *, authorize=None, verify_draft=None):
         self.turn = turn
         self.expected_tail = turn.tail
         self.key = turn.call_key(step, call_id)
         self.body = {"step": step, "call_id": call_id, "proof": proof}
         turn.check_native_file_effect(self.body)
         self.authorize = authorize
+        self.verify_draft = verify_draft
         self.sequence = None
         self.failure = None
 
@@ -68,11 +69,15 @@ class FileEffectAdmission:
             "body": self.body,
         }
         try:
+            if self.verify_draft is not None:
+                self.verify_draft()
             try:
                 self.sequence = turn.journal.append(**record, before_insert=self._check)
             except sqlite3.OperationalError as exc:
                 if not _is_contention(exc):
                     raise
+                if self.verify_draft is not None:
+                    self.verify_draft()
                 self._retry_start(record)
         except (OSError, sqlite3.Error, ValueError, StopBeforeDispatch) as exc:
             self.failure = exc
@@ -94,7 +99,7 @@ class FileEffectAdmission:
                     self.turn.adopt_file_effect(self.body, self.sequence)
         if isinstance(self.failure, StopBeforeDispatch):
             raise asyncio.CancelledError(MEMBER_STOP) from None
-        if isinstance(self.failure, (CancellationQueued, HeadlessPauseQueued)):
+        if isinstance(self.failure, (CancellationQueued, HeadlessPauseQueued, UnsettledTurn)):
             raise self.failure
         if self.failure is not None:
             if _is_contention(self.failure):
