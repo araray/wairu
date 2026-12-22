@@ -70,7 +70,20 @@ def _prior_turns(db, turn):
 
 def prior_source_turns(turn):
     with turn.journal.transaction() as db:
-        return _prior_turns(db, turn)
+        db.execute("BEGIN")
+        candidates = _prior_turns(db, turn)
+        if not candidates:
+            return []
+        # A closed turn can have question or shell receipts without any
+        # workspace source to refresh. Avoid requiring its native history.
+        boundaries = {row["id"]: row["through"] for row in candidates}
+        sources = {row["stream"] for row in db.execute("""
+            SELECT DISTINCT result.stream FROM json_each(?) source
+            JOIN events result ON result.stream=source.key AND result.seq<source.value
+            WHERE result.kind='tool.result'
+              AND json_extract(result.body,'$.result.tool_name') IN (SELECT value FROM json_each(?))
+        """, (json.dumps(boundaries), json.dumps(sorted(_SOURCE_TOOLS))))}
+        return [row for row in candidates if row["id"] in sources]
 
 
 def refresh_prior_native_sources(turn, session, options, live, candidates, copied, *, bounded_handoff=None):
