@@ -13,14 +13,6 @@ from wairu.sessions.darwin_retry import provider_request_digest
 
 HISTORY_RETRY = "darwin_history_retry"
 HISTORY_RETRY_OF = "darwin_history_retry_of"
-HISTORY_RETRY_OPTION = "retry_history_iterations"
-
-
-def retry_history_iterations(config):
-    limit = config.get(HISTORY_RETRY_OPTION, 0)
-    if type(limit) is not int or limit < 0:
-        raise ValueError("[wairu.darwin].retry_history_iterations must be a nonnegative integer.")
-    return limit
 
 
 def rejection_receipt(proof):
@@ -36,9 +28,17 @@ def rejection_receipt(proof):
 class DarwinHistoryRetry:
     """Keep the alternate rendering private and bind it to the recorded attempt."""
 
-    def __init__(self, recording, iterations):
+    def __init__(self, recording, iterations, *, excerpt_chars=None):
         self.recording = recording
         self.iterations = iterations
+        self.excerpt_chars = excerpt_chars
+        self._clip_history = None
+        if excerpt_chars is not None:
+            try:
+                from llmcore.agents.cognitive.history_projection import clip_retry_history
+            except ImportError as exc:
+                raise ValueError("The installed llmcore cannot apply Darwin retry excerpts.") from exc
+            self._clip_history = clip_retry_history
         self._original = ()
         self._alternate = None
 
@@ -70,12 +70,17 @@ class DarwinHistoryRetry:
         except (TypeError, ValueError):
             return
         rows = history.get("recent_iterations") if isinstance(history, dict) else None
-        if not isinstance(rows, list) or len(rows) <= self.iterations:
+        if not isinstance(rows, list) or not rows:
+            return
+        retained = rows[-self.iterations:]
+        omitted = len(rows) - len(retained)
+        clipped = self._clip_history(retained, self.excerpt_chars, keep_tail=True) if self._clip_history else False
+        if not omitted and not clipped:
             return
         alternate = registry.render_messages(template, {**variables, "history": json.dumps({
             **history,
-            "recent_iterations": rows[-self.iterations:],
-            "older_iterations_omitted": len(rows) - self.iterations,
+            "recent_iterations": retained,
+            "older_iterations_omitted": omitted,
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))})
         if (original and alternate and original[:-1] == alternate[:-1]
                 and original[-1]["role"] == alternate[-1]["role"] == "user"

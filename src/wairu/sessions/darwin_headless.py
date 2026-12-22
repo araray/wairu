@@ -52,8 +52,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
-from wairu.sessions.darwin_history import darwin_history_limits
-from wairu.sessions.darwin_history_retry import DarwinHistoryRetry, retry_history_iterations
+from wairu.sessions.darwin_history import RETRY_HISTORY_EXCERPT, darwin_history_limits
+from wairu.sessions.darwin_history_retry import DarwinHistoryRetry
 from wairu.sessions.darwin_read_observation import READ_POST_HOOK
 from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK
 
@@ -917,9 +917,10 @@ async def run_headless_darwin_turn(
     if attempts is not None and model_capacity is not None:
         model_capacity = max(0, model_capacity - attempts.started)
     history_retry = None
-    if recording is not None and parent_spend is None:
-        if retry_iterations := retry_history_iterations(recording.opening["darwin_config"]):
-            history_retry = DarwinHistoryRetry(recording, retry_iterations)
+    if recording is not None and (retry_iterations := recording.history_retry_iterations):
+        history_retry = DarwinHistoryRetry(
+            recording, retry_iterations, excerpt_chars=history_limits.get(RETRY_HISTORY_EXCERPT),
+        )
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,

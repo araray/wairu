@@ -29,12 +29,11 @@ from wairu.sessions.darwin_edit_gate import (
     repair_evidence_limit, scope_focused_patch_schema,
     terminal_verifier_edit_images, terminal_verifier_edit_plan,
 )
-from wairu.sessions.darwin_history import darwin_history_limits
+from wairu.sessions.darwin_history import HISTORY_RETRY_OPTION, darwin_history_limits, retry_history_iterations
 from wairu.sessions.darwin_history_retry import (
     HISTORY_RETRY,
     HISTORY_RETRY_OF,
     rejection_receipt,
-    retry_history_iterations,
     valid_replacement_digest,
 )
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
@@ -2085,6 +2084,7 @@ class DarwinRecording:
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             **({"history_limits": history} if (history := darwin_history_limits(config)) else {}),
+            **({HISTORY_RETRY_OPTION: iterations} if (iterations := self.history_retry_iterations) else {}),
             **({"history_retry": retry} if (retry := self.history_retry_status()) else {}),
             **({"required_findings": self.completed["required_findings"],
                 "findings_repair_attempts": self.completed["findings_repair_attempts"]}
@@ -2383,6 +2383,12 @@ class DarwinRecording:
                     or route != tuple(self.attempts[origin][key] for key in ("provider", "configured_instance", "model"))):
                 raise ValueError("The shorter Darwin decision does not follow its recorded rejection.")
             self.history_retry_origins[number] = origin
+
+    @property
+    def history_retry_iterations(self) -> int:
+        if PARENT_SPEND in self.opening:
+            return 0
+        return retry_history_iterations(self.opening.get("darwin_config", {}))
 
     def pending_history_retry(self):
         return self.history_retries.get(len(self.attempts))

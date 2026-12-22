@@ -6762,6 +6762,14 @@ on the wire. Classic, NEXT and headless recovery read the original
 setting from the turn. `/context --recovery` and `wairu turn show` link
 the refusal to its replacement.
 
+Set `retry_excerpt_chars = 1024` in `[wairu.darwin.history_limits]` to
+also shorten result and observation text in a replacement. This can
+help when the most recent iteration alone is too large. The cap
+accepts a positive character count and requires a positive
+`retry_history_iterations`. The excerpt keeps both ends of the
+text already present in model history when there is room. Use the
+original read receipt to inspect the complete result.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

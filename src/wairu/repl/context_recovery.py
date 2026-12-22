@@ -122,7 +122,8 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
     turn.load_in(db)
     state = "archived" if turn.abandoned else "pending" if turn.pending else "settled"
     rows = ["Context recovery · Darwin", f"Turn {turn_id} · {state} · receipt {turn.writer.tail}"]
-    rows.extend(darwin_history_rows(darwin_history_limits(turn.opening.get("darwin_config", {}))))
+    config = turn.opening.get("darwin_config", {})
+    rows.extend(darwin_history_rows(darwin_history_limits(config), retry_iterations=turn.history_retry_iterations))
     if dialogue := turn.opening.get("prior_dialogue"):
         rows.append(f"Bound prior dialogue · {dialogue['bytes']:,} bytes")
     totals = turn.native_input_summary()
