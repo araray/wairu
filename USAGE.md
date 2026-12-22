@@ -15677,8 +15677,12 @@ for future turns.
 
 If a pre-tool guard settled before the shell was approved, resume uses
 the saved guard decision and continues with the original moderation and
-tool approval. An interrupted guard with an unknown outcome blocks the
-shell. Review its effects before starting a new turn.
+tool approval. Classic, NEXT, and headless can resume the local verifier
+with the model credential unavailable. If an early checkpoint settles
+offline, `wairu turn recovery ID` then offers the continuation on the
+recorded model route, with the original `--key-from-dotenv` mode when
+applicable. An interrupted guard with an unknown outcome blocks the shell.
+Review its effects before starting a new turn.
 
 If a post-tool hook was due when the host stopped, resume runs the original
 hook using the saved shell result. If the hook started and its outcome is

@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from wairu.sessions.darwin_attempts import format_darwin_attempt_failure
-from wairu.sessions.darwin_terminal_verifier import ready_named_edit_candidate, terminal_verifier_pending
+from wairu.sessions.darwin_terminal_verifier import local_verifier_pending, ready_named_edit_candidate, terminal_verifier_pending
 from wairu.sessions.darwin_verifier_job import (
     VERIFIER_POST_HOOK,
     pending_verifier_job,
@@ -31,7 +31,9 @@ def inspect_headless_darwin_recovery(recording, *, config_path=None):
     kind, detail, command = _next_boundary(recording, snapshot)
     if config_path is not None:
         command = [command[0], "--config", str(config_path), *command[1:]]
-    if kind in {"resume", "retry_provider", "recover_provider_reply", "recover_pool_fallback", "recover_swarm"} and recording.opening.get("isolated_key"):
+    if (recording.opening.get("isolated_key")
+            and kind in {"resume", "retry_provider", "recover_provider_reply", "recover_pool_fallback", "recover_swarm"}
+            and (kind != "resume" or not local_verifier_pending(recording, allow_paused=True))):
         command = [*command, "--key-from-dotenv", "KEY_FILE", "KEY_VARIABLE"]
         snapshot["requires_dotenv_key"] = True
     snapshot["recovery"] = {"kind": kind, "detail": detail, "command": command}

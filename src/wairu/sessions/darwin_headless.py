@@ -78,6 +78,13 @@ class DarwinUnavailable(RuntimeError):
     """Darwin could not be set up before entering its cycle."""
 
 
+def headless_iteration_limit(config: dict[str, Any]) -> int:
+    try:
+        return max(1, int(config.get("headless_max_iterations", config.get("repl_max_iterations", 10))))
+    except (TypeError, ValueError):
+        return 10
+
+
 @dataclass(frozen=True)
 class DarwinHeadlessLimits:
     max_model_attempts: int | None

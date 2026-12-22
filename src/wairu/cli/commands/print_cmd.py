@@ -3464,6 +3464,7 @@ async def _run_headless_darwin(
     from wairu.sessions.darwin_headless import (
         DarwinHeadlessResult,
         DarwinUnavailable,
+        headless_iteration_limit,
         run_headless_darwin_turn,
     )
     from wairu.sessions.darwin_attempts import phase_input_limit
@@ -3503,12 +3504,7 @@ async def _run_headless_darwin(
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return True, EXIT_FATAL
-    try:
-        max_iterations = max(
-            1, int(darwin_config.get("headless_max_iterations", darwin_config.get("repl_max_iterations", 10)))
-        )
-    except (TypeError, ValueError):
-        max_iterations = 10
+    max_iterations = headless_iteration_limit(darwin_config)
     check = None
     if verifier_arguments is not None:
         try:

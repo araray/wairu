@@ -4921,6 +4921,7 @@ main()
     pytest.param("go_test", "queued", id="queued-checkpoint"),
     pytest.param(None, "hook-due", id="checkpoint-post-hook"),
     pytest.param(None, "guard-ready", id="checkpoint-pre-guard"),
+    pytest.param(None, "guard-isolated", id="checkpoint-isolated-guard"),
     pytest.param("vitest", "lost-output", id="missing-checkpoint-output"),
 ])
 def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_runner, boundary):
@@ -4932,6 +4933,8 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
     barrier = tmp_path / "native-exit"
     secret_marker = "sk-fixtureOnlyNeverSendThisText"
     failed_exit = 0 if masked_runner else 7
+    has_guard = boundary in {"guard-ready", "guard-isolated"}
+    isolated = boundary == "guard-isolated"
     failures = {
         "go_test": "FAIL\texample.org/fixture\t0.004s\nFAIL",
         "vitest": " Test Files  1 failed (1)\n      Tests  no tests\n   Start at  14:00:02\n   Duration  128ms",
@@ -4975,7 +4978,7 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
                 f"    with Path({str(hooks)!r}).open('a') as out: print(json.load(sys.stdin)['success'], file=out)\n"
             )
             profile.write_text(profile.read_text() + f"\n[wairu.hooks]\npost_tool = {json.dumps([sys.executable, str(hook)])}\n")
-        if boundary == "guard-ready":
+        if has_guard:
             guard = tmp_path / "guard.py"
             guards = tmp_path / "guard-results"
             guard.write_text(
@@ -4991,36 +4994,65 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
                     hold_verifier_job_checkpoint(
                         barrier, queued=boundary == "queued", early=True, before_post_hook=boundary == "hook-due",
                     ))
-        if boundary == "guard-ready":
+        if has_guard:
             launcher = hold_verifier_pre_guard(barrier, "allowed")
+        source = ()
+        if isolated:
+            key_file = tmp_path / "fixture-credentials.env"
+            parked_key_file = tmp_path / "fixture-credentials.parked"
+            key_file.write_text(f"DARWIN_KEY={replacement.KEY}\n")
+            profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"\n', ""))
+            source = ("--key-from-dotenv", str(key_file), "DARWIN_KEY")
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
             "--allowed-tools", "read_file_lines,patch_file,run_command", "--require-check", f"{sys.executable} -B ../verify.py",
+            *(["--provider", "deepseek", "--model", replacement.MODEL, *source] if isolated else []),
             "-p", "Repair the candidate if necessary.",
         ], barrier.is_file, cli=launcher)
-        if boundary in ("queued", "guard-ready"):
+        if boundary == "queued" or has_guard:
             assert not ledger.exists()
         else:
             assert ledger.read_text() == "BEFORE\n"
         if boundary == "hook-due":
             assert not hooks.exists()
         snapshot = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
-        if boundary == "guard-ready":
+        if has_guard:
             assert snapshot["verifier_guard_allowed"] and snapshot["recovery"]["kind"] == "resume", snapshot
+            assert "--key-from-dotenv" not in snapshot["recovery"]["command"]
             job_id = snapshot["verifier_guard_job_id"]
         elif boundary != "saved":
             assert snapshot["pending_verifier"] and snapshot["recovery"]["kind"] == "resume", snapshot
             assert snapshot["verifier_job_state"] == ("queued" if boundary == "queued" else "exited")
-        if boundary != "guard-ready":
+        if not has_guard:
             job_id = snapshot["checkpoint_verifier_job_id"]
         if boundary == "queued":
             profile.write_text(profile.read_text().replace("headless_check_after_iterations = 1", "headless_check_after_iterations = 0"))
         before = len(provider.requests)
+        if has_guard or boundary == "queued":
+            online = profile.read_text()
+            if isolated:
+                key_file.rename(parked_key_file)
+            else:
+                profile.write_text(online.replace(f'api_key="{replacement.KEY}"\n', ""))
+            offline = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+            assert offline.returncode != 0
+            if isolated:
+                assert "recorded Darwin credential loading mode" in offline.stderr
+                next_step = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
+                assert next_step["requires_dotenv_key"] and "--key-from-dotenv" in next_step["recovery"]["command"]
+                parked_key_file.rename(key_file)
+            else:
+                assert json.loads(offline.stdout)["state"] == "provider_credentials_required"
+                profile.write_text(online)
+            assert len(provider.requests) == before and ledger.read_text().splitlines() == ["BEFORE"]
+            saved = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+            assert saved["checkpoint_verifier_job_id"] == job_id
+            assert saved["required_check"]["checkpoint"]["exit_code"] == failed_exit
         if boundary == "lost-output":
             jobs_path = Path(env["XDG_DATA_HOME"]) / "wairu/journal/process-jobs/sessions.sqlite3"
             with sqlite3.connect(jobs_path) as db:
                 assert db.execute("DELETE FROM local_job_bytes WHERE job=?", (job_id,)).rowcount > 0
-        recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", *source)
         if boundary == "lost-output":
             assert recovered.returncode == 1 and "verifier's stdout evidence is no longer retained" in recovered.stderr
             assert ledger.read_text() == "BEFORE\n" and len(provider.requests) == before
@@ -5047,5 +5079,5 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
     assert target.read_text() == "AFTER\n" and ledger.read_text() == "BEFORE\nAFTER\n"
     if boundary == "hook-due":
         assert hooks.read_text().splitlines() == ["False", "True"]
-    if boundary == "guard-ready":
+    if has_guard:
         assert guards.read_text().splitlines() == ["guard", "guard"]

@@ -534,7 +534,7 @@ def test_recorded_darwin_verifies_exact_named_edits_before_synthesis(tmp_path, m
     command = f"{shlex.quote(sys.executable)} -B ../verifier.py"
     repairing = boundary in ("repair", "failed-exit-cut", "failed-job-exit")
     queued = boundary in ("queued-job", "queued-stale-job")
-    offline_approval = boundary.startswith("offline-")
+    offline_approval = boundary.startswith("offline-") or boundary == "guard-approval"
     approval_cut = offline_approval or boundary in ("approval-cut", "guard-approval")
     job_cut = queued or boundary in ("job-exit", "failed-job-exit", "restored-job")
     exit_cut = job_cut or boundary in ("exit-cut", "failed-exit-cut", "post-hook-due")
@@ -713,7 +713,8 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                     peer.terminal(b"The verifier shell finished")
                 if offline_approval:
                     peer.send(b"/recovery\r")
-                    peer.terminal(b"The edits have saved revisions")
+                    peer.terminal(b"The verifier pre-tool guard allowed the call" if boundary == "guard-approval"
+                                  else b"The edits have saved revisions")
                     peer.send(b"/resume-turn\x1bv")
                     peer.terminal(b"FAROL")
                     peer.send(b"\r")
@@ -743,7 +744,7 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                     peer.terminal(delivered)
                 peer.send(b"/quit --after-turn\r")
                 assert peer.process.wait(timeout=10) == 0
-            if boundary == "offline-approval-cut":
+            if boundary in {"offline-approval-cut", "guard-approval"}:
                 with Peer([str(entry), *options, "--no-tui"], env, workspace, 35,
                           tmp_path / "classic-check.log", dimensions=dimensions) as peer:
                     peer.terminal(b"wairu [")
