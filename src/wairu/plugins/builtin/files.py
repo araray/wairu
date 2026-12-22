@@ -41,6 +41,7 @@ import stat
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from pathlib import Path
 from threading import Event
 from typing import Any, ClassVar, Literal
@@ -425,7 +426,21 @@ class FilesPlugin(WairuPlugin):
         definitions = super()._discover_tools()
         if not self.config.get("batch_reads", False):
             return [definition for definition in definitions if definition.name != READ_FILE_RANGES]
-        batch = next(definition for definition in definitions if definition.name == READ_FILE_RANGES)
+        self._configure_range_schema(next(definition for definition in definitions if definition.name == READ_FILE_RANGES))
+        return definitions
+
+    def recorded_range_tool(self):
+        """Project the implicit range tool onto a saved turn with the current file grant."""
+        if "batch_reads" in self.config:
+            return None
+        method = self.read_file_ranges
+        definition = deepcopy(method._tool_definition)
+        definition.handler = method
+        self._configure_range_schema(definition)
+        return definition
+
+    @staticmethod
+    def _configure_range_schema(batch):
         if _cpp_symbols_available():
             if _ecmascript_symbols_available():
                 batch.parameters = file_range_parameters(
@@ -443,7 +458,6 @@ class FilesPlugin(WairuPlugin):
             batch.description = SYMBOL_RANGE_DESCRIPTION
         else:
             batch.parameters = file_range_parameters()
-        return definitions
 
     # ------------------------------------------------------------------
     # Helpers

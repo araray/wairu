@@ -164,6 +164,7 @@ class TestPluginMetadata:
 
     def test_batched_read_catalog_is_opt_in(self):
         assert "read_file_ranges" not in {tool.name for tool in FilesPlugin().get_tools()}
+        assert FilesPlugin(config={"batch_reads": False}).recorded_range_tool() is None
         [batch] = [tool for tool in FilesPlugin(config={"batch_reads": True}).get_tools()
                    if tool.name == "read_file_ranges"]
         schema = batch.parameters["ranges"]
@@ -172,7 +173,8 @@ class TestPluginMetadata:
         assert batch.idempotent and not batch.requires_approval
 
 
-async def test_batch_source_ranges_keep_order_limits_revisions_and_grants(tmp_path):
+@pytest.mark.parametrize("replay", [False, True], ids=["advertised", "saved-tool"])
+async def test_batch_source_ranges_keep_order_limits_revisions_and_grants(tmp_path, replay):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     source = workspace / "source.txt"
@@ -180,10 +182,17 @@ async def test_batch_source_ranges_keep_order_limits_revisions_and_grants(tmp_pa
     outside = tmp_path / "private.txt"
     outside.write_text("private bytes\n")
     (workspace / "outside").symlink_to(outside)
-    plugin = FilesPlugin(config={"allowed_dirs": [str(workspace)], "batch_reads": True})
+    config = {"allowed_dirs": [str(workspace)]}
+    if not replay:
+        config["batch_reads"] = True
+    plugin = FilesPlugin(config=config)
     await plugin.initialize()
+    reader = plugin.read_file_ranges
+    if replay:
+        reader = plugin.recorded_range_tool().handler
+        assert "read_file_ranges" not in {tool.name for tool in plugin.get_tools()}
 
-    pages = (await plugin.read_file_ranges([
+    pages = (await reader([
         {"path": str(source), "limit": 1},
         {"path": str(workspace / "outside")},
         {"path": str(source), "tail_lines": 1, "limit": 1},
@@ -192,10 +201,10 @@ async def test_batch_source_ranges_keep_order_limits_revisions_and_grants(tmp_pa
     assert "outside allowed directories" in pages[1]["error"] and "private bytes" not in str(pages)
     assert pages[2]["lines"] == ["2|last line"]
     continuation = pages[0]["next_read"]
-    [following] = (await plugin.read_file_ranges([continuation]))["results"]
+    [following] = (await reader([continuation]))["results"]
     assert following["revision"] == pages[0]["revision"] and following["lines"][0].endswith("x" * 100)
     source.write_text("new source bytes\n")
-    [stale] = (await plugin.read_file_ranges([continuation]))["results"]
+    [stale] = (await reader([continuation]))["results"]
     assert "error" in stale and "new source bytes" not in str(stale)
 
 

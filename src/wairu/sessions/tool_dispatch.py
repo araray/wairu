@@ -3169,6 +3169,24 @@ class ToolDispatcher:
             })
         return sorted(tools, key=lambda row: row["name"])
 
+    def _restore_recorded_range_reader(self, entries, attempt):
+        """Recover a launcher default without changing the live plugin catalog."""
+        inventory = attempt.get("tool_inventory", {})
+        if any(td.name == "read_file_ranges" for td, _ in entries):
+            return
+        if not any(row["name"] == "read_file_ranges" and row["source"] == "files"
+                   and row["exposure"] in {"prepared", "withheld", "on demand"}
+                   for row in inventory.get("catalog", ())):
+            return
+        for index, (reader, source) in enumerate(entries):
+            if reader.name == "read_file_lines" and source is None and _foreground_file_read(reader):
+                files = reader.handler.__self__
+                if definition := files.recorded_range_tool():
+                    if self._rune_catalog is not None:
+                        definition = self._rune_catalog.inspect_plugin_tool(files.name, definition, version=files.version)
+                    entries.insert(index + 1, (definition, None))
+                return
+
     def local_tool_snapshot(self) -> list[Any]:
         """Copy the permitted direct tools without listing or changing live sources."""
         direct = {}
@@ -4285,6 +4303,8 @@ class ToolDispatcher:
                                 previous_completion.get("runtime"))
             if expected_runtime and previous_attempt.get("tool_inventory", {}).get("runtime") == expected_runtime:
                 saved_mcp_attempt = previous_attempt
+                if receipts.interactive:
+                    self._restore_recorded_range_reader(tool_entries, previous_attempt)
         mcp_catalog_sha256 = None
         mcp_catalog_names = None
         mcp_catalog_blocked_names = None
@@ -8044,9 +8064,7 @@ class ToolDispatcher:
 
     def _can_stream_recorded_tools(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
         return (
-            (not use_preferences or (
-                self._stream_tools and (self._on_token is not None or self._on_stream_preview is not None)
-            ))
+            (not use_preferences or self._stream_tools)
             and self.coding_loop
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and (bool(options.get("tools")) or bool(options.get("required_tool_result_ids")))

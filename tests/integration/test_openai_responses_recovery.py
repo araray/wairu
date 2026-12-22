@@ -104,10 +104,13 @@ class ResponsesCodingScript(replacement.CodingScript):
         self.reject_effort = reject_effort
 
     def answer(self, body):
-        if bool(body.get("stream")) is not self.stream or body.get("store") is not False or body.get("previous_response_id"):
-            raise ValueError("Unexpected transport or server storage in the Responses request")
-        if (body.get("reasoning") or {}).get("effort") != self.effort:
-            raise ValueError("The request did not use the selected reasoning effort")
+        if bool(body.get("stream")) is not self.stream:
+            raise ValueError(f"Expected stream={self.stream}, received {body.get('stream')!r}")
+        if body.get("store") is not False or body.get("previous_response_id"):
+            raise ValueError("Unexpected server storage in the Responses request")
+        effort = (body.get("reasoning") or {}).get("effort")
+        if effort != self.effort:
+            raise ValueError(f"Expected reasoning effort {self.effort!r}, received {effort!r}")
         items = body["input"]
         for call_id, (name, arguments) in zip(self.call_ids[:len(self.checks)], self.steps):
             positions = [index for index, row in enumerate(items)
@@ -1494,6 +1497,87 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
         assert [step["stream_finish_reason"] for step in settled] == ["tool_calls"] * 3 + ["stop"]
 
 
+@pytest.mark.parametrize(("provider", "model", "wire_effort", "first_launcher"), [
+    ("kimi", "moonshot-v1-8k", None, "wairu"),
+    ("deepseek", "deepseek-v4-flash", "none", "wairu-next"),
+])
+def test_recorded_native_responses_approval_survives_switching_launchers(
+    tmp_path, monkeypatch, provider, model, wire_effort, first_launcher,
+):
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    pytest.importorskip("avui")
+    if not hasattr(KimiProvider, "supports_recorded_stream"):
+        pytest.skip("requires llmcore verified SDK Responses streaming")
+    classic = Path(sys.executable).with_name("wairu")
+    next_entry = classic.with_name("wairu-next")
+    if not classic.is_file() or not next_entry.is_file():
+        pytest.skip("Requires both installed Wairu launchers")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    monkeypatch.setattr(replacement, "MODEL", model)
+    workspace = tmp_path / "checkout"
+    executions = workspace / "verifier-count"
+    replacement.seed(workspace, verifier_counter=executions)
+    script = ResponsesCodingScript(workspace, stream=True, effort=wire_effort)
+    captures = tmp_path / "traces"
+    captures.mkdir()
+    start_classic = first_launcher == "wairu"
+    with replacement.serve(script, responses=responses_completion, count_kimi=lambda _: 20) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True, provider=provider, model=model)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        options = ["--config", str(profile), "run", "--engine", "lite", "--provider", provider,
+                   "--model", model, "--trace-dir", str(captures), "--trace-http"]
+        classic_args = [str(classic), *options, "--no-tui"]
+        next_args = [str(next_entry), *options, "--tui-backend", "avui"]
+        first, second = (classic_args, next_args) if start_classic else (next_args, classic_args)
+        with Peer([*first, "--session", "owner"], env, workspace, 60, tmp_path / "first.log") as peer:
+            peer.terminal(b"wairu [owner]>" if start_classic else b"Enter sends")
+            peer.send(replacement.PROMPT.encode() + b"\r")
+            approval = b"Approve edit_file?" if start_classic else b"/allow 1"
+            try:
+                observed = peer.terminal(approval, b"failed (HTTP", b"provider_outcome_unknown")
+            except TimeoutError:
+                assert not script.failures, script.failures
+                raise
+            assert observed == approval, script.failures
+            assert len(script.requests) == 2, script.failures
+            assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
+            peer.kill()
+
+        [turn] = journal.streams(str(workspace), "coding")
+        with Peer([*second, "--resume-turn", turn["id"]], env, workspace, 60, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"/allow 1" if start_classic else b"Approve edit_file?")
+            assert len(script.requests) == 2 and not executions.exists()
+            peer.send(b"/allow 1\r" if start_classic else b"y\r")
+            peer.terminal(b"/allow 2" if start_classic else b"Approve run_command?")
+            assert (workspace / "quote.py").read_text() == replacement.EXPECTED and not executions.exists()
+            peer.send(b"/allow 2\r" if start_classic else b"y\r")
+            peer.terminal(replacement.FINAL.encode())
+            while not any(event["kind"] == "turn.closed" for event in journal.events(str(workspace), "coding", turn["id"])):
+                assert peer.process.poll() is None and monotonic() < peer.deadline
+                sleep(0.02)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not script.failures and script.checks == list(replacement.MAIN_STEPS)
+    assert [request["path"] for request in script.requests] == ["/v1/responses"] * 4
+    assert executions.read_text().splitlines() == ["verified"]
+    events = journal.events(str(workspace), "coding", turn["id"])
+    settled = [row["body"]["stream_finish_reason"] for row in events if row["kind"] == "attempt.settled"]
+    assert settled == ["tool_calls"] * 3 + ["stop"]
+    offers = [{item["name"] for item in request["body"]["tools"]} for request in script.requests[:3]]
+    assert all(("read_file_ranges" in offered) == (not start_classic) for offered in offers)
+    traces = [inspect_trace(path) for path in captures.glob("*.jsonl")]
+    assert len(traces) == 2 and all(trace["turn_id"] == turn["id"] for trace in traces)
+    for trace in traces:
+        assert len(trace["provider_attempts"]) == 2
+        for number in ("1", "2"):
+            [exchange] = inspect_http(trace, number)["exchanges"]
+            assert exchange["request"]["endpoint"] == "responses" and exchange["response"]["state"] == "eof"
+
+
 def test_incomplete_responses_edit_is_rejected_before_repair(tmp_path, monkeypatch):
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -1636,30 +1720,39 @@ def test_buffered_responses_keeps_an_incomplete_function_pending(tmp_path, monke
     assert [step["step"] for step in settled] == [0]
 
 
-@pytest.mark.parametrize("fault", [
-    "disconnect", "conflict", "output-cap", "reject-effort", "conflicting-function-done", "incomplete-function",
+@pytest.mark.parametrize(("provider", "model", "fault"), [
+    *(("openai", MODEL, fault) for fault in (
+        "disconnect", "conflict", "output-cap", "reject-effort", "conflicting-function-done", "incomplete-function",
+    )),
+    ("kimi", "moonshot-v1-8k", "conflicting-function-done"),
+    ("deepseek", "deepseek-v4-flash", "disconnect"),
 ])
-def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatch, fault):
+def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatch, provider, model, fault):
+    from llmcore.providers.kimi_provider import KimiProvider
+
     pytest.importorskip("avui")
+    if provider != "openai" and not hasattr(KimiProvider, "supports_recorded_stream"):
+        pytest.skip("requires llmcore verified SDK Responses streaming")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
-    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "MODEL", model)
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
     reject_effort = fault == "reject-effort"
-    script = ResponsesCodingScript(workspace, stream=True, effort="high" if reject_effort else None,
+    effort = {"deepseek": "none"}.get(provider)
+    script = ResponsesCodingScript(workspace, stream=True, effort="high" if reject_effort else effort,
                                    reject_effort=reject_effort)
     responder = partial(responses_completion, truncate_edit=fault == "output-cap", stream_fault=fault)
     captures = tmp_path / "traces"
     captures.mkdir()
-    with replacement.serve(script, responses=responder) as endpoint:
-        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+    with replacement.serve(script, responses=responder, count_kimi=lambda _: 20) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True, provider=provider, model=model)
         command = [str(entry), "--config", str(profile)]
-        with Peer([*command, "run", "--session", "owner", "--provider", "openai", "--model", MODEL,
+        with Peer([*command, "run", "--session", "owner", "--provider", provider, "--model", model,
                    "--trace-dir", str(captures), "--trace-http"],
                   env, workspace, 60, tmp_path / "first.log") as peer:
             peer.terminal(b"Enter sends")

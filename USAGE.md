@@ -1521,24 +1521,29 @@ retry. An authorized retry uses the saved request's transport, including if
 you reopen it with `--no-tui` or have changed your streaming preference.
 
 Recorded interactive coding streams native tool rounds by default on supported
-direct routes, including OpenAI Responses and OpenRouter, Kimi and DeepSeek
-Chat Completions.
-Start with
-`wairu run --engine lite --record-turns --tui-backend avui`. To use buffered
-tool requests on an unbudgeted route, set:
+direct routes. Kimi and DeepSeek can also use their native SDK Responses
+route when the provider configuration sets `responses_api = "always"`.
+Use `wairu run --engine lite --record-turns --no-tui` for Classic or
+`wairu-next run --engine lite --record-turns` for NEXT. To use buffered
+tool requests on an unbudgeted route, set the following option.
 
 ```toml
 [wairu.protocol]
 stream_tools = false
 ```
 
-Only text is shown while the provider assembles a tool call. The whole call
-group must be saved and validated before the first approval or effect. Direct
+The stream preview shows prose while the provider assembles a tool call.
+The whole call group must be saved and validated before the first approval or effect. Direct
 feedback rounds reuse the saved calls and provider replay data. A reasoning
 effort selected with `/model` or `/effort` can stream on a direct route with
 completion receipts. Wairu pins the provider instance, model and effort for
 that turn. Buffered dispatch covers adapters without completion receipts and
 reactive context recovery. Guarded pools use their own admitted streaming profile.
+
+Use `run --resume-turn TURN_ID` in either launcher to continue the same
+turn. The saved tool catalog governs recovery, including the implicit NEXT
+range reader when the turn used it. The current file grants and any explicit
+`[wairu.plugins.files] batch_reads` setting still apply.
 
 An OpenRouter turn with the default `responses_api = "never"` can use the
 OpenAI-compatible SDK, direct HTTP, or the OpenRouter SDK. For example, use
