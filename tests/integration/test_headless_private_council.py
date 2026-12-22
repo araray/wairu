@@ -706,6 +706,59 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         assert len(model.requests) == before_requests
 
         resumed = [*flags[:2], "council", "resume", child, "--parent-turn", parent]
+        inspect = [*flags[:2], "turn", "recovery", parent, "--json"]
+        if mode == "decision" and boundary in {"effect.started", "seat.returned"}:
+            recovery = invoke(cli, inspect)["private_council"]
+            assert recovery["started"] == 1
+            [link] = recovery["pending"]
+            assert link == {"council_id": child, "state": "open" if cut_at_seat_return else "unopened",
+                            "command": ["wairu", *resumed[2:]]}
+            assert len(model.requests) == before_requests
+        if mode == "decision" and boundary == "seat.returned":
+            from importlib.util import find_spec
+
+            from wairu.sessions.journal import JournalWriter
+            from wairu.sessions.turn_recovery import turn_recovery_in
+
+            child_writer = JournalWriter(journal, str(project), f"session/headless-{parent}", "council", child)
+            with child_writer.claim():
+                [live] = invoke(cli, inspect)["private_council"]["pending"]
+                assert live["command"] == ["wairu", "council", "watch", child]
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE events SET body=json_set(body, '$.question', 'Unrelated question') "
+                           "WHERE stream=? AND kind='council.opened'", (child,))
+                damaged = turn_recovery_in(db, turn, live=False)["private_council"]
+                assert damaged["pending"] == [{"state": "unavailable"}]
+                db.rollback()
+
+            log_env = dict(env, TERM="xterm-256color", COLORTERM="truecolor")
+            log_env.pop("NO_COLOR", None)
+            saved_config = config.read_bytes()
+            saved_events = journal.events(str(project), "coding", parent)
+            if find_spec("avui"):
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [str(cli.with_name("wairu-next")), *flags[:2]], log_env,
+                    [
+                        ("Enter sends", b"/status workspace view\r"),
+                        ((child, "awaiting Council result"), b"\x1bv"),
+                        (("FAROL", child, "awaiting Council result"), b"\x1b"),
+                        ("Enter sends", b"/quit\r"),
+                    ],
+                    cwd=project, visible=True, line_input=False, dimensions=(24, 80),
+                )
+            classic = subprocess.run(
+                [str(cli), *flags[:2]], env=log_env, cwd=project, capture_output=True,
+                input="/status workspace\n/quit\n", text=True, timeout=25,
+            )
+            assert classic.returncode == 0, classic.stderr
+            terminal_text = " ".join(classic.stdout.split())
+            assert "Private Council grant" in terminal_text and "awaiting Council result" in terminal_text
+            assert f"wairu council resume {child} --parent-turn {parent}" in terminal_text
+            assert config.read_bytes() == saved_config
+            assert journal.events(str(project), "coding", parent) == saved_events
+            assert len(model.requests) == before_requests
         if boundary == "verified.tamper":
             with journal.transaction(write=True) as db:
                 db.execute("UPDATE council_verified_text_replies SET reply=json_set(reply, '$.text', 'changed')")
@@ -716,6 +769,9 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             return
         report = invoke(cli, resumed)
         assert report["council_id"] == child
+        if mode == "decision" and boundary in {"effect.started", "seat.returned"}:
+            [link] = invoke(cli, inspect)["private_council"]["pending"]
+            assert link == {"council_id": child, "state": "sealed", "command": ["wairu", "--resume-turn", parent]}
         if retired_role:
             [opening_event] = journal.events(str(project), "council", child, limit=1)
             assert opening_event["body"]["voter_roles"]["analyst"]["persona"]["sha256"] == persona.sha256

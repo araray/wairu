@@ -557,7 +557,7 @@ def _headless_workspace_status(db, journal, workspace: str) -> dict:
                 entry["recorded_route"] = route
             if check := recovery.get("required_check"):
                 entry["required_check"] = check["status"]
-            for key in ("repair_attempt", "repair_followup"):
+            for key in ("repair_attempt", "repair_followup", "private_council"):
                 if value := recovery.get(key):
                     entry[key] = value
         entries.append(entry)
@@ -569,7 +569,9 @@ def _headless_workspace_status(db, journal, workspace: str) -> dict:
 
 def _headless_darwin_status_in(db, journal, workspace, row):
     from wairu.sessions.darwin_recording import load_darwin_turn_in
+    from wairu.sessions.private_council import darwin_council_recovery_in
     from wairu.sessions.required_check import required_check_failed
+    from wairu.sessions.turn_recovery import private_council_phase
 
     recording = load_darwin_turn_in(db, journal, workspace, row["id"], parent="", include_headless=True)
     if recording is None:
@@ -599,10 +601,14 @@ def _headless_darwin_status_in(db, journal, workspace, row):
     route = {"pool": pool} if (pool := snapshot.get("parent_pool")) else {
         key: snapshot[key] for key in ("provider", "model") if snapshot.get(key)
     }
+    council = darwin_council_recovery_in(db, recording, active=active, continuing=bool(row["pending"]))
+    if phase == "effects":
+        status = private_council_phase(council) or status
     return {
         "phase": phase, "coordinator_active": active, "through_seq": snapshot["through_seq"],
         "required_check": snapshot.get("required_check"),
         "recorded_route": route,
+        **({"private_council": council} if council else {}),
     }, status
 
 
@@ -624,7 +630,7 @@ def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
     count = headless["pending_turns"]
     rows.append(("Pending headless turns", f"{count} · showing {len(pending)}" if count > len(pending) else str(count)))
     if latest := headless["latest"]:
-        from wairu.sessions.turn_recovery import recorded_route_row, repair_recovery_rows
+        from wairu.sessions.turn_recovery import private_council_recovery_rows, recorded_route_row, repair_recovery_rows
 
         entries = [latest, *(row for row in pending if row["turn_id"] != latest["turn_id"])]
         finished = headless.get("latest_finished")
@@ -647,6 +653,7 @@ def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
                 detail.append(f"verification {check}")
             rows.append((label, " · ".join(detail)))
             rows.extend(repair_recovery_rows(entry))
+            rows.extend(private_council_recovery_rows(entry))
             if command := entry.get("command"):
                 rows.append(("Watch headless turn" if entry["coordinator_active"] else "Inspect headless turn", command))
     return rows

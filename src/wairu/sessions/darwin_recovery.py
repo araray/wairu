@@ -14,13 +14,19 @@ from wairu.sessions.darwin_verifier_job import (
     pending_verifier_job_status,
 )
 from wairu.sessions.foreground_jobs import format_foreground_job
+from wairu.sessions.private_council import darwin_council_recovery_in
 from wairu.sessions.required_check import required_check_summary
+from wairu.sessions.turn_recovery import private_council_recovery_rows
 
 
 def inspect_headless_darwin_recovery(recording, *, config_path=None):
-    recording.load()
-    snapshot = recording.status()
-    snapshot["coordinator_active"] = recording.writer.claimed()
+    with recording.writer.journal.transaction() as db:
+        db.execute("BEGIN")
+        recording.load_in(db)
+        snapshot = recording.status()
+        active = snapshot["coordinator_active"] = recording.writer.claimed()
+        if council := darwin_council_recovery_in(db, recording, active=active, continuing=recording.pending):
+            snapshot["private_council"] = council
     snapshot.update(pending_verifier_job_status(recording))
     kind, detail, command = _next_boundary(recording, snapshot)
     if config_path is not None:
@@ -117,16 +123,18 @@ def _next_boundary(recording, snapshot):
 
     effect = recording.extra.get("darwin_effect") or {}
     if effect.get("state") in {"started", "unknown"}:
-        if council := effect.get("private_council"):
-            from wairu.sessions.private_council import darwin_council_result
-
-            delivery, _ = darwin_council_result(recording, effect)
-            child = council["child"]
+        if effect.get("private_council"):
+            [council] = snapshot["private_council"]["pending"]
+            if not (child := council.get("council_id")):
+                return "inspect", "The pending private Council receipts could not be verified.", inspect
             snapshot["council_child"] = child
-            if delivery in {"delivered", "withheld"}:
-                return "resume", f"Resume observes the sealed Council {child} in its original iteration.", resume
-            return ("recover_council", f"Continue the approved Council {child} before resuming its parent turn.",
-                    ["wairu", "council", "resume", child, "--parent-turn", ident])
+            if council["state"] in {"sealed", "withheld"}:
+                return "resume", f"Resume observes the completed Council {child} in its original iteration.", resume
+            if not (command := council.get("command")):
+                return "inspect", "Inspect the recorded private Council boundary.", inspect
+            if command[1:3] == ["council", "watch"]:
+                return "watch_council", f"The private Council {child} is active.", command
+            return "recover_council", f"Continue the approved Council {child} before resuming its parent turn.", command
         if swarm := effect.get("swarm"):
             from wairu.sessions.swarm_parent import darwin_swarm_result
 
@@ -185,6 +193,8 @@ def format_headless_darwin_recovery(snapshot):
         lines.append(f"Swarm reviewers · {reviewer['route']}{scope}")
     if check := snapshot["required_check"]:
         lines.append(f"Required shell check · {required_check_summary(check)}")
+    lines.extend(f"{label} · {value}" for label, value in private_council_recovery_rows(snapshot)
+                 if label != "Council recovery")
     command = recovery["command"]
     lines.append(subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command))
     if recovery["kind"] == "resolve_shell":

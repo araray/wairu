@@ -8,7 +8,7 @@ from wairu.repl.usage_stats import run_route_tokens
 from wairu.sessions.journal import default_journal
 from wairu.sessions.session_history import workspace_headless_status
 from wairu.sessions.turn_comparison import read_turn_usage_history, turn_usage_history_rows
-from wairu.sessions.turn_recovery import recorded_route_row, repair_recovery_rows
+from wairu.sessions.turn_recovery import private_council_recovery_rows, recorded_route_row, repair_recovery_rows
 
 from .inspector import Inspector, Row, line
 
@@ -90,6 +90,7 @@ def queue_rows(queue):
         if check := entry.get("required_check"):
             detail.append(f"Required shell check · {check}")
         detail.extend(f"{label} · {value}" for label, value in repair_recovery_rows(entry))
+        detail.extend(f"{label} · {value}" for label, value in private_council_recovery_rows(entry))
         if command := entry.get("command"):
             detail.extend(("", "Watch this turn in a shell" if entry["coordinator_active"] else "Review in a shell", command))
         rows.append(Row(ident[:10], summary, "\n".join(detail), ident))

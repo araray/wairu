@@ -15,6 +15,7 @@ from wairu.sessions.context_retry_evidence import format_context_retry_stop, sav
 from wairu.sessions.foreground_jobs import format_foreground_job
 from wairu.sessions.journal import JournalConflict, UninitializedJournal
 from wairu.sessions.mcp_recovery import resolvable_mcp_effect
+from wairu.sessions.private_council import lite_council_recovery_in
 from wairu.sessions.process_jobs import JobError, ProcessJobs
 from wairu.sessions.provider_replay import replay_change_labels
 from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in, read_timeout_resend_route
@@ -185,6 +186,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True, include_repair_fo
         approvals=approvals, approved=approved, questions=questions, effects=effects,
         context=context, blocked=blocked, settled_tools=len(turn.results),
     )
+    if council := lite_council_recovery_in(db, turn, active=live, continuing=open_turn):
+        snapshot["private_council"] = council
     if open_turn:
         snapshot.update(turn.pool_cooldown_status())
     if phase == "provider":
@@ -306,6 +309,8 @@ def describe_recovery_phase(snapshot):
                               or snapshot.get("required_edits", {}).get("status") == "missing"
                               or spec_completion_failed(snapshot.get("spec_verification"))):
         return "Turn closed · verification incomplete"
+    if phase == "effects" and (council := private_council_phase(snapshot.get("private_council"))):
+        return council
     if snapshot.get("saved_reply"):
         return "Saved reply awaiting recovery"
     if (snapshot.get("recovery") or {}).get("state") == "openai_response_accepted":
@@ -564,6 +569,39 @@ def repair_recovery_rows(snapshot):
         yield "Inspect saved repair", f"wairu turn recovery {ident}"
 
 
+def private_council_phase(report):
+    pending = report["pending"] if report else []
+    if not pending:
+        return None
+    if len(pending) > 1:
+        return f"{len(pending)} private Council calls pending"
+    return {
+        "unopened": "Approved Council awaiting launch", "opening": "Private Council launching",
+        "open": "Awaiting Council result", "sealed": "Council memo ready for parent",
+        "withheld": "Council memo delivery withheld", "unavailable": "Private Council receipts unavailable",
+    }[pending[0]["state"]]
+
+
+def private_council_recovery_rows(snapshot):
+    if not (report := snapshot.get("private_council")):
+        return
+    quota = f"{report['started']} of {report['limit']} calls started"
+    if report.get("grant_expired"):
+        quota += " · grant expired"
+    yield "Private Council grant", quota
+    for child in report["pending"]:
+        label = {
+            "unopened": "approved, awaiting launch", "opening": "launch in progress",
+            "open": "awaiting Council result",
+            "sealed": "memo ready for parent", "withheld": "memo delivery withheld",
+            "unavailable": "receipts unavailable",
+        }[child["state"]]
+        ident = child.get("council_id")
+        yield "Private Council", f"{ident} · {label}" if ident else label
+        if command := child.get("command"):
+            yield "Council recovery", " ".join(command)
+
+
 def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     """Render receipt coordinates and the actions available in this client."""
     ident, at = snapshot["turn_id"], snapshot["through_seq"]
@@ -719,6 +757,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     if live:
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
     lines.extend(f"{label} · {value}" for label, value in repair_recovery_rows(snapshot))
+    lines.extend(f"{label} · {value}" for label, value in private_council_recovery_rows(snapshot))
     if surface == "cli" and phase == "closed" and snapshot.get("repair_source") and not snapshot.get("repair_followup"):
         lines.append(f"Use wairu turn repair {ident} --plan to inspect a new repair using the saved verifier evidence.")
     if regression := snapshot.get("repair_regression"):
@@ -731,6 +770,11 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         if surface == "cli" and phase == "closed" and snapshot.get("repair_source"):
             lines.append(f"Use wairu turn restore-repair {ident} to preview restoration of tracked files.")
     if surface == "picker" or phase in {"closed", "archived"}:
+        return "\n".join(lines)
+    if (surface == "cli" and snapshot.get("interactive") is False and phase == "effects"
+            and (snapshot.get("private_council") or {}).get("pending")):
+        if any(child["state"] == "unavailable" for child in snapshot["private_council"]["pending"]):
+            lines.append(f"Use wairu turn show {ident} --events to inspect the recorded boundary.")
         return "\n".join(lines)
     if surface == "observer" and phase == "approval":
         lines.append("Use /review to inspect a saved approval.")

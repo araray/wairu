@@ -208,6 +208,9 @@ allow_tools=["read_file_lines"]
         state = run("turn", "recovery", turn, "--json")
         assert state.returncode == 0, state.stderr
         status = json.loads(state.stdout)
+        council = status["private_council"]
+        assert council["limit"] == 1 and council["deadline"] > 0
+        assert council["started"] == (0 if approval_cut or mixed else 1)
         if mixed:
             assert status["native_decision_stream_bytes"] == 4096
         if guarded_parent:
@@ -220,6 +223,9 @@ allow_tools=["read_file_lines"]
             assert status["recovery"]["kind"] == "recover_council"
             command = status["recovery"]["command"]
             assert command[-5:] == ["council", "resume", child, "--parent-turn", turn]
+            [link] = council["pending"]
+            assert link == {"council_id": child, "state": "unopened" if boundary == "parent" else "open",
+                            "command": ["wairu", *command[-5:]]}
             calls = len(provider.requests)
             partial = json.loads(run("turn", "usage", turn, "--json").stdout)
             assert "council_unavailable" not in partial
@@ -234,8 +240,15 @@ allow_tools=["read_file_lines"]
             assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
             sealed = json.loads(run("turn", "recovery", turn, "--json").stdout)
             assert sealed["council_child"] == child and sealed["recovery"]["kind"] == "resume"
+            [link] = sealed["private_council"]["pending"]
+            assert link == {"council_id": child, "state": "sealed", "command": ["wairu", "--resume-turn", turn]}
         else:
             assert status["recovery"]["kind"] == "resume"
+            if boundary == "seal":
+                [link] = council["pending"]
+                assert link["state"] == "sealed"
+            elif approval_cut or mixed:
+                assert not council["pending"]
         if approval_cut:
             original = profile.read_bytes()
             profile.write_bytes(original.replace(b"revision=1", b"revision=2")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from wairu.sessions.council_consultation import (
     require_consultation_packet,
 )
 from wairu.sessions.council_research import RESEARCH_SELECTOR, research_receipt
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import JournalWriter, contract_digest
 
 DARWIN_COUNCIL_EFFECT = "wairu.private-council.darwin.v1"
 COUNCIL_DELIVERY_WITHHELD_MESSAGE = "The private Council closed before delivery."
@@ -439,6 +440,83 @@ def darwin_council_effect(recording, invocation: str, arguments: dict) -> dict:
     return {**identity, "child": contract_digest(identity)[:32]}
 
 
+def lite_council_invocations(turn):
+    """Yield the recorded parent calls with a durable private Council dispatch."""
+    for step, proposed in turn.steps.items():
+        for call in proposed["calls"]:
+            key = turn.call_key(step, call["id"])
+            if effect := (turn.effects.get(key, {}).get("proof") or {}).get("private_council"):
+                yield key, call, effect
+
+
+def lite_council_recovery_in(db, turn, *, active, continuing):
+    scope = turn.opened.get("private_council_scope")
+    if not scope:
+        return None
+    calls = list(lite_council_invocations(turn))
+    pending = []
+    if continuing:
+        for key, call, effect in calls:
+            if key not in turn.results:
+                pending.append(_observe_council_in(db, turn, scope, call["arguments"], effect, active=active))
+    return _council_recovery(scope, turn.opened.get("private_council_deadline"), len(calls), continuing, pending)
+
+
+def darwin_council_recovery_in(db, recording, *, active, continuing):
+    scope = recording.opening.get("private_council_scope")
+    if not scope:
+        return None
+    current = recording.extra.get("darwin_effect") or {}
+    pending = []
+    if continuing and current.get("state") in {"started", "unknown"} and (effect := current.get("private_council")):
+        arguments = current.get("council_arguments")
+        if not isinstance(arguments, dict) or effect != darwin_council_effect(recording, current["id"], arguments):
+            pending.append({"state": "unavailable"})
+        else:
+            pending.append(_observe_council_in(db, recording.writer, scope, arguments, effect, active=active))
+    started = sum("council_id" in invocation for invocation in recording.native_effects.values())
+    return _council_recovery(scope, recording.opening.get("private_council_deadline"), started, continuing, pending)
+
+
+def _council_recovery(scope, deadline, started, continuing, pending):
+    limit = scope["max_calls"]
+    return {
+        "started": started, "limit": limit, "pending": pending,
+        **({"deadline": deadline} if deadline is not None else {}),
+        **({"grant_expired": True} if continuing and deadline is not None and time.time() >= deadline else {}),
+    }
+
+
+def _observe_council_in(db, writer, scope, arguments, effect, *, active):
+    child = effect["child"]
+    try:
+        state, _ = _recorded_council_result_in(
+            db, writer.journal, writer.workspace, scope, arguments, effect, include_result=False,
+        )
+        child_active = (state in {"unopened", "open"} and JournalWriter(
+            writer.journal, writer.workspace, f"session/{effect['parent']}", "council", child,
+        ).claimed())
+        can_continue = effect.get("headless") and parent_accepts_delivery(db, writer.workspace, effect)
+    except (KeyError, OSError, sqlite3.Error, TypeError, ValueError):
+        return {"state": "unavailable"}
+    if state == "unopened" and child_active:
+        return {"council_id": child, "state": "opening"}
+    status = {"council_id": child, "state": "sealed" if state == "delivered" else state}
+    if not can_continue:
+        return status
+    if state in {"delivered", "withheld"}:
+        command = ["wairu", "--resume-turn", writer.id] if not active else ["wairu", "turn", "watch", writer.id]
+    elif child_active or (active and state == "open"):
+        command = ["wairu", "council", "watch", child]
+    elif active:
+        command = ["wairu", "turn", "watch", writer.id]
+    elif state == "unopened" and "launch" not in scope:
+        return status
+    else:
+        command = ["wairu", "council", "resume", child, "--parent-turn", writer.id]
+    return {**status, "command": command}
+
+
 def _parent_council_scope(db, effect):
     kind = "darwin.opened" if effect["schema"] == DARWIN_COUNCIL_EFFECT else "turn.opened"
     row = db.execute(
@@ -735,15 +813,15 @@ def _private_council_opening_in(db, workspace, effect):
 def _recorded_council_result(journal, workspace, scope, arguments, effect):
     with journal.transaction() as db:
         db.execute("BEGIN")
-        require_parent_effect(db, workspace, effect)
-        opened = _private_council_opening_in(db, workspace, effect)
-        if opened is None:
-            return "unopened", None
-        last = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq DESC LIMIT 1", (effect["child"],)).fetchone()
-        if last is not None and last["kind"] == "council.closed" and scope.get("source_projection"):
-            events = list(journal.replay_in(db, workspace, "council", effect["child"]))
-        else:
-            events = None
+        return _recorded_council_result_in(db, journal, workspace, scope, arguments, effect)
+
+
+def _recorded_council_result_in(db, journal, workspace, scope, arguments, effect, *, include_result=True):
+    require_parent_effect(db, workspace, effect)
+    opened = _private_council_opening_in(db, workspace, effect)
+    if opened is None:
+        return "unopened", None
+    last = db.execute("SELECT kind, body FROM events WHERE stream=? ORDER BY seq DESC LIMIT 1", (effect["child"],)).fetchone()
     admission, options = _check_opening(scope, arguments, effect, opened)
     if last["kind"] != "council.closed":
         return "open", None
@@ -753,8 +831,10 @@ def _recorded_council_result(journal, workspace, scope, arguments, effect):
         raise ValueError("The saved private Council memo has a different identity")
     if memo.get("private_delivery") != "authorized":
         return "withheld", None
-    if events is not None:
+    if scope.get("source_projection"):
         from wairu.sessions.council_review import CouncilReview
 
-        CouncilReview(effect["child"], events)
+        CouncilReview(effect["child"], list(journal.replay_in(db, workspace, "council", effect["child"])))
+    if not include_result:
+        return "delivered", None
     return "delivered", _consultation_result(memo, options, admission, source_packet=opened.get("source_packet"))

@@ -17,6 +17,7 @@ from wairu.sessions.private_council import (
     PrivateCouncilCall,
     darwin_council_effect,
     freeze_private_council_sources,
+    lite_council_invocations,
     private_council_limits,
     private_council_source,
     restore_private_launch,
@@ -107,12 +108,7 @@ def _restore_print_council(llmcore, runtime, writer, opening, started, settings,
 
 def restore_print_lite_council(llmcore, runtime, receipts, settings, *, capture=None):
     """Count all started calls from the validated parent, including unsettled ones."""
-    started = [
-        call["arguments"]
-        for step, recorded in receipts.steps.items()
-        for call in recorded["calls"]
-        if "private_council" in (receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") or {})
-    ]
+    started = [call["arguments"] for _, call, _ in lite_council_invocations(receipts)]
     return _restore_print_council(llmcore, runtime, receipts, receipts.opened, started, settings, capture)
 
 

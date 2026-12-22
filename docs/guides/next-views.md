@@ -167,6 +167,12 @@ The queue shows up to five open turns and the most recent finished turn. Select 
 
 When a failed Lite turn already has a repair, **Saved repair** shows its latest attempt and **Inspect saved repair** names the exact child to inspect. A repair row shows its ordinal and original limit. The shell inspection works even after the queue advances to a newer finished turn.
 
+For a standalone Lite or Darwin turn using a private Council, the
+queue shows the recorded call allowance and the child it is waiting
+for. **Council recovery** shows a command for the exact child or for
+the parent once the memo is sealed. A live Council offers a watch command. Run a
+displayed command from the original workspace with its original profile.
+
 ## Compare two recorded turns
 
 In a checkout try `python -m benchmarks.next_tour usage`. Press Enter to open the run page, then **5**. The tour writes two synthetic turns to its own local journal. An actual session needs closed recorded turns in the current conversation. A fresh session may have live counters with no history yet.
