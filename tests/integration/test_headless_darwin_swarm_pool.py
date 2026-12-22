@@ -19,7 +19,7 @@ from wairu.sessions.swarm_parent import darwin_parent_start
 from wairu.sessions.swarm_receipts import read_swarm
 
 
-@pytest.mark.parametrize("boundary", ["launch", "partial", "saved-fallback", "saved-final"])
+@pytest.mark.parametrize("boundary", ["launch", "partial", "saved-fallback", "saved-fallback-parent", "saved-final"])
 def test_headless_darwin_recovers_the_original_swarm_pool(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -30,6 +30,7 @@ def test_headless_darwin_recovers_the_original_swarm_pool(tmp_path, boundary):
     final = "Both receipts were independently verified through the admitted pool."
     proposed = False
     calls = []
+    saved_fallback = boundary in {"saved-fallback", "saved-fallback-parent"}
     parent, primary, fallback, replacement_route = (Script() for _ in range(4))
 
     def unexpected_request(_):
@@ -92,10 +93,10 @@ save = SessionManager.save_session
 
 async def save_reply(self, session):
     await save(self, session)
-    if {boundary!r} in ('saved-fallback', 'saved-final') and session.messages:
+    if ({saved_fallback!r} or {boundary == "saved-final"!r}) and session.messages:
         message = session.messages[-1]
         completion = message.metadata.get('llmcore_saved_completion', {{}})
-        target = 'POOL-ALPHA-048' if {boundary!r} == 'saved-fallback' else 'POOL-BETA-582'
+        target = 'POOL-ALPHA-048' if {saved_fallback!r} else 'POOL-BETA-582'
         if completion.get('version') == 4 and completion.get('tool_results') and f'Verified {{target}}' in message.content:
             Path({str(marker)!r}).touch()
             await asyncio.Event().wait()
@@ -194,7 +195,7 @@ allow_tools=["read_file_lines"]
             return
         else:
             assert calls == alpha and status["recovery"]["kind"] == "review_swarm"
-            selection = reviewed_selection(1 if boundary == "saved-fallback" else 2)
+            selection = reviewed_selection(1 if saved_fallback else 2)
         attempts = ledger.status(budget, attempts=True)["attempts"]
         if boundary == "launch":
             assert not attempts
@@ -214,9 +215,15 @@ allow_tools=["read_file_lines"]
         assert ledger.status(budget, attempts=True)["attempts"] == attempts
         profile.write_text(config)
 
-        if boundary == "saved-fallback":
+        if saved_fallback:
             before = list(calls), len(parent.requests)
-            run(*resume, *selection)
+            if boundary == "saved-fallback-parent":
+                blocked = run(*resume)
+                assert blocked.returncode != 0
+                detail = blocked.stdout + blocked.stderr
+                assert "1 of 2 workers settled" in detail and f"wairu swarm recovery {batch} --text" in detail
+            else:
+                run(*resume, *selection)
             assert (calls, len(parent.requests)) == before
             assert ledger.status(budget, attempts=True)["attempts"] == attempts
             first, second = read_swarm(journal, str(workspace), batch)["members"]

@@ -6560,6 +6560,162 @@ LLMCore.create = classmethod(create)
         assert runs.read_text().splitlines() == ["checked"] and (writer / "answer.txt").read_text() == "new\n"
 
 
+def test_darwin_resume_delivers_checked_workers_independently(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from tests.integration.test_recorded_darwin import invoke, profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.journal import SessionJournal
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    files = ("left.txt", "right.txt")
+    for path in files:
+        (origin / path).write_text("original\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    checks, ran = tmp_path / "checks.toml", tmp_path / "checks.log"
+    specifications = ["version=1\n"]
+    for path in files:
+        command = [sys.executable, "-B", "-c", f"from pathlib import Path; "
+                   f"assert Path({path!r}).read_text() == 'verified\\n'; "
+                   f"Path({str(ran)!r}).open('a').write({path + chr(10)!r})"]
+        specifications.append(f"[[checks]]\nname={json.dumps(Path(path).stem)}\ntimeout_seconds=15\n"
+                              f"argv={json.dumps(command)}\n")
+    checks.write_text("\n".join(specifications))
+    prompt = "Assign both repairs to their approved worktrees."
+    final = "BOTH_CHECKED_REPAIRS_DELIVERED"
+    assignments = []
+    requested_workers = []
+    proposed = False
+    provider = Script()
+
+    def answer(body):
+        nonlocal proposed
+        wire = json.dumps(body["messages"])
+        if prompt in wire:
+            if "strategic planning agent" in wire:
+                return "1. Delegate the edits.\n2. Report the checked results."
+            if not proposed:
+                proposed = True
+                return "delegate", "agent_swarm", {
+                    "description": "Repair the two assigned files", "prompt_template": "Repair only {{item}}.",
+                    "items": list(files), "member_worktrees": assignments,
+                }
+            assert "Executed agent_swarm" in wire and all(f"Checked {path}" in wire for path in files)
+            if "You are a reflective AI agent" in wire:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return f"Final Answer: {final}"
+        [path] = [name for name in files if f"Repair only {name}" in wire]
+        requested_workers.append(path)
+        if feedback := fixture.native_feedback(body["messages"], "edit"):
+            assert json.loads(feedback[-1][1])["draft_check"]["state"] == "passed"
+            return f"Checked {path}. GOAL_COMPLETE"
+        return "edit", "patch_file", {"path": path, "old_string": "original", "new_string": "verified"}
+
+    provider.answer = answer
+    cut = [sys.executable, "-B", "-c", """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+record = SwarmReceipts.record
+
+async def hold(self, command, kind, body, **kwargs):
+    if kind == "member.result":
+        if body["ordinal"] == 2:
+            os.killpg(os.getpid(), signal.SIGKILL)
+        raise ValueError("fixture interruption before first result publication")
+    return await record(self, command, kind, body, **kwargs)
+
+SwarmReceipts.record = hold
+main()
+"""]
+    classic = Path(sys.executable).with_name("wairu")
+    with fixture.serve(provider) as endpoint:
+        env, config = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        with config.open("a") as settings:
+            settings.write("repl_record_turns=true\nrepl_max_iterations=4\n"
+                           f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n"
+                           "\n[wairu.subagents]\nmax_parallel=1\nmax_tool_rounds_per_iteration=1\n")
+
+        def cli(*args):
+            output = invoke(origin, env, config, *args, timeout=60)
+            assert output.returncode == 0, (output.stdout, output.stderr)
+            return json.loads(output.stdout)
+
+        grant = "/swarm on"
+        for file in files:
+            name = Path(file).stem
+            assignment = cli("worktree", "create", str(tmp_path / name), "--target", "main", "--owns", file,
+                             "--require-verification", "--verifier-profile", str(checks))["assignment"]
+            assignments.append(assignment)
+            grant += f" --worktree {assignment} --require-edit-path {assignment}={file} --draft-check {assignment}={name}"
+        launch = ["--config", str(config), "run", "--engine", "darwin", "--session", "owner"]
+        with Peer([*cut, *launch, "--tui-backend", "avui"], env, origin, 95, tmp_path / "owner.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(grant.encode() + b"\r")
+            peer.terminal(b"Local swarm on.")
+            peer.send(prompt.encode() + b"\r")
+            peer.terminal(b"/deny 1")
+            peer.send(b"/allow 1\r")
+            with suppress(ValueError):
+                while peer.process.poll() is None:
+                    peer.read("both retained results")
+            assert peer.process.wait(timeout=5) == -signal.SIGKILL
+        [row] = cli("swarm", "list")
+        batch = row["id"]
+        [turn] = cli("turn", "list")
+        roster = cli("swarm", "status", batch)
+        assert roster["generation"] == 1 and all(row.get("retained_completion") for row in roster["members"])
+        assert requested_workers == [files[0], files[0], files[1], files[1]]
+        requests = len(provider.requests)
+        changed = tmp_path / "left" / files[0]
+        changed.write_text("operator edit\n")
+        with Peer([str(classic.with_name("wairu-next")), *launch], env, origin, 50, tmp_path / "next.log",
+                  dimensions=(24, 80)) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn")
+            peer.send(b"\x1bv")
+            peer.terminal(b"FAROL")
+            peer.send(b"\r")
+            peer.terminal(b"1 of 2 workers settled")
+            peer.terminal(b"Member 1")
+            peer.terminal(b"verified revision.")
+            peer.terminal(f"/swarm recovery {batch}".encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        partial = cli("swarm", "status", batch)
+        assert partial["through_seq"] == roster["through_seq"] + 1
+        assert partial["members"][0]["retained_completion"] and partial["members"][1]["state"] == "completed"
+        assert not partial.get("coding_result_sealed") and len(provider.requests) == requests
+        assert cli("turn", "show", turn["id"])["state"] == "open" and changed.read_text() == "operator edit\n"
+        changed.write_text("verified\n")
+        with Peer([str(classic), *launch, "--no-tui"], env, origin, 50, tmp_path / "classic.log",
+                  dimensions=(24, 80)) as peer:
+            peer.terminal(b"wairu [owner]>")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(final.encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        sealed = cli("swarm", "status", batch)
+        assert sealed["generation"] == 1 and sealed["coding_result_sealed"]
+        assert sealed["members"][1] == partial["members"][1]
+        assert cli("turn", "show", turn["id"])["state"] == "completed"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        members = [event["body"]["ordinal"] for event in journal.events(str(origin), "swarm", batch)
+                   if event["kind"] == "member.result"]
+        assert members == [2, 1] and ran.read_text().splitlines() == list(files)
+        assert requested_workers == [files[0], files[0], files[1], files[1]]
+        assert not provider.failures
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered-dirty", "guarded-committed"])
 def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")

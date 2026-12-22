@@ -151,8 +151,10 @@ For a Swarm launched by a recorded turn, the settlement command publishes
 finished workers locally. Reopen the original turn to continue the parent.
 Darwin's ordinary resume also checks and publishes eligible saved worker
 replies before continuing the parent. This uses the original generation.
-If siblings still have unfinished work, refresh recovery and select them
-using the new cursor.
+A changed checked checkout holds that member's report while other
+verified results can publish. The resume message names the member and
+shows the settled count. If siblings still have unfinished work, refresh
+recovery and select them using the new cursor.
 
 ## 5. Scale the review deliberately
 

@@ -2370,8 +2370,11 @@ saves the report for its original parent call. In Classic or NEXT,
 `/resume-turn` can finish this handoff when Darwin stopped just after the
 last worker. It can also publish a worker's verified final reply from the
 original session store. Headless Darwin uses `wairu --resume-turn TURN_ID`.
-The parent receives the report in its original tool call. For workers
-that still need execution, `/swarm recovery BATCH_ID` offers the eligible retries.
+If a checked checkout changed, ordinary Darwin resume can publish other
+verified results and report the blocked member and settled count. The
+parent receives the report in its original tool call when the roster
+settles. For workers that still need execution, `/swarm recovery BATCH_ID`
+offers the eligible retries.
 
 If a managed writer stops before saving its file-tool result, recovery can
 show each affected path's current state once the coordinator has exited.

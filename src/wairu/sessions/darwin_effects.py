@@ -174,14 +174,15 @@ class DarwinEffectCheckpoint:
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
                 recorded = {**recorded, "state": "succeeded" if state == "delivered" else "failed", "evidence": {}}
             elif skip is None and recorded.get("swarm"):
-                opened, result = await self.swarm_result(recorded, reconcile=True)
+                refusals: dict[int, str] = {}
+                opened, result = await self.swarm_result(recorded, reconcile=True, refusals=refusals)
                 if result is None:
                     from wairu.sessions.darwin_recording import DARWIN_RECORDING
 
+                    if opened:
+                        raise ValueError(await self._pending_swarm_message(recorded["swarm"]["batch"], refusals))
                     if self._manager.writer.category == DARWIN_RECORDING:
                         selection = recorded["swarm"]["batch"]
-                        if opened:
-                            selection = f"'{selection} --generation G'"
                         raise ValueError(f"Recover the original Swarm with --resume-turn {self.turn_id} "
                                          f"--swarm-retry {selection}. Inspect it with wairu turn recovery.")
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
@@ -283,7 +284,7 @@ class DarwinEffectCheckpoint:
 
         return await asyncio.to_thread(darwin_council_result, self._manager, receipt)
 
-    async def swarm_result(self, receipt: dict, *, reconcile=False):
+    async def swarm_result(self, receipt: dict, *, reconcile=False, refusals=None):
         from wairu.sessions.darwin_recording import DARWIN_RECORDING
         from wairu.sessions.darwin_swarm_reports import project_swarm_reports, swarm_report_context_limit
         from wairu.sessions.swarm_parent import darwin_swarm_feedback, darwin_swarm_result
@@ -295,7 +296,7 @@ class DarwinEffectCheckpoint:
             writer = self._manager.writer
             effect = receipt["swarm"]
             batch = SwarmReceipts(writer.journal, writer.workspace, self._manager.opening["swarm_session_id"], effect["batch"])
-            result = await batch.reconcile_parent(effect, open_sessions=self._swarm_sessions)
+            result = await batch.reconcile_parent(effect, open_sessions=self._swarm_sessions, refusals=refusals)
         if result is None:
             return admitted, None
         if swarm_report_context_limit(self._manager.opening["darwin_config"]):
@@ -306,6 +307,22 @@ class DarwinEffectCheckpoint:
             report_budget_denials=(self._manager.writer.category == DARWIN_RECORDING
                                    and "worker_default" in scope and scope["guarded_streams"]),
         )
+
+    async def _pending_swarm_message(self, batch, refusals):
+        from wairu.sessions.darwin_recording import DARWIN_RECORDING
+        from wairu.sessions.swarm_receipts import read_swarm, unresolved_parent_members
+
+        writer = self._manager.writer
+        roster = await asyncio.to_thread(read_swarm, writer.journal, writer.workspace, batch, reconcile_stops=True)
+        total = len(roster["members"])
+        settled = total - len(unresolved_parent_members(roster))
+        inspect = f"wairu swarm recovery {batch} --text" if writer.category == DARWIN_RECORDING else f"/swarm recovery {batch}"
+        return "\n".join([
+            f"Darwin Swarm {batch} has no sealed result.",
+            f"Generation {roster['generation']} · {settled} of {total} workers settled.",
+            *(f"Member {ordinal} · {reason}" for ordinal, reason in sorted(refusals.items())),
+            f"Inspect with {inspect}.",
+        ])
 
     def _shell_feedback(self, receipt: dict) -> dict:
         return {name: text for name, text in receipt.get("shell_feedback", {}).items()

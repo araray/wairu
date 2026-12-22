@@ -90,7 +90,7 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
             "recovered_context_stop": {"turn_id": turn.id, "sequence": stop["sequence"]}}
 
 
-def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=None, tower_plan=None):
+def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=None, tower_plan=None, deferred_drafts=None):
     """Publish proved results and optionally close the original generation in one transaction."""
     journal, batch, generation = receipt.journal, receipt.id, receipt.generation
     check_draft = any(member.get("retained_completion") and member.get("draft_check") for member in members)
@@ -134,15 +134,18 @@ def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=No
                     if worktrees is None or not (check := admitted_draft_check(manifest, ordinal)):
                         raise JournalConflict("The checked writer's admission changed before delivery")
                     checkout = WorkerCheckout(worktrees, member_worktrees(manifest)[ordinal - 1])
-                    reason = f"Member {ordinal} · The checked checkout or verifier receipt changed. Restore the verified revision."
+                    reason = "The checked checkout or verifier receipt changed. Restore the verified revision."
                     try:
-                        checkpoint, verdict = verified_checkpoint_in(
+                        current = verified_checkpoint_in(
                             db, checkout, receipt, ordinal, member["stream_origin"], check,
                         )
+                        if current != (body["result"]["worktree_checkpoint"], body["result"]["verified_draft"]):
+                            raise ValueError("The current verified draft differs from the retained result")
                     except (ValueError, OSError) as exc:
-                        raise JournalConflict(reason) from exc
-                    if (checkpoint, verdict) != (body["result"]["worktree_checkpoint"], body["result"]["verified_draft"]):
-                        raise JournalConflict(reason)
+                        if deferred_drafts is None:
+                            raise JournalConflict(f"Member {ordinal} · {reason}") from exc
+                        deferred_drafts[ordinal] = reason
+                        continue
             else:
                 body = _stopped_member_result(db, receipt, manifest, starts, member)
             validate_member_result_in(db, receipt, manifest, body)

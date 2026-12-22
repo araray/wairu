@@ -560,7 +560,7 @@ class SwarmReceipts(JournalWriter):
         expected = {"ordinal": ordinal, "generation": self.generation, "result": result.to_dict()}
         return row is not None and contract_digest(json.loads(row["body"])) == contract_digest(expected)
 
-    async def reconcile_parent(self, effect, *, generation=None, reviewed_at=None, open_sessions=None):
+    async def reconcile_parent(self, effect, *, generation=None, reviewed_at=None, open_sessions=None, refusals=None):
         """Publish an admitted parent's settled results without a provider request."""
         try:
             with self.claim():
@@ -577,7 +577,9 @@ class SwarmReceipts(JournalWriter):
                 if reviewed_at is not None and roster["through_seq"] != reviewed_at:
                     raise ValueError("The reviewed Swarm roster changed.")
                 if "dispatch_paused_at" not in roster:
-                    roster = await self.publish_parent_completions(effect, roster, open_sessions=open_sessions)
+                    roster = await self.publish_parent_completions(
+                        effect, roster, open_sessions=open_sessions, refusals=refusals, defer_changed_drafts=refusals is not None,
+                    )
                 return await self.seal_ready_parent(effect, roster)
         except CoordinatorBusy:
             return None
@@ -600,7 +602,8 @@ class SwarmReceipts(JournalWriter):
         await self.seal_recovered_parent(effect, result, settled_from=settled_from)
         return result
 
-    async def publish_parent_completions(self, effect, roster, *, open_sessions=None, selection=(), refusals=None):
+    async def publish_parent_completions(self, effect, roster, *, open_sessions=None, selection=(), refusals=None,
+                                         defer_changed_drafts=False):
         """Publish saved worker results while holding the original batch lease."""
         from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
         from wairu.sessions.swarm_saved_answers import retain_saved_worker_answers
@@ -618,7 +621,10 @@ class SwarmReceipts(JournalWriter):
             return roster
         published = await self.journal.run_write(
             commit_offline_swarm_settlement, self, "open", members, parent_effect=effect,
+            deferred_drafts=refusals if defer_changed_drafts else None,
         )
+        if not published:
+            return roster
         if self._on_receipt is not None:
             for sequence, body in published:
                 self._on_receipt(self.id, "member.result", body, sequence)
