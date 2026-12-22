@@ -890,9 +890,9 @@ def test_failed_operator_writer_can_recover_the_checked_snapshot_as_an_alternati
     monkeypatch.setattr(swarm_recovery_view, "read_swarm", lambda *_, **kwargs: roster)
     monkeypatch.setattr(swarm_recovery_view, "batch_retries", lambda *_: [])
 
-    def retained(journal_seen, path, batch_seen, ordinal, *, require_recoverable):
+    def retained(journal_seen, path, batch_seen, ordinal, *, require_recoverable, repair):
         assert (journal_seen, path, batch_seen, ordinal) == (journal, tmp_path, batch, 1)
-        assert require_recoverable
+        assert require_recoverable and not repair
         return {"member_result": "failed", "stream_origin": 1, "generation": 1,
                 "edit_receipt": 17, "check": {"run": check_run, "state": "failed"}}
 
