@@ -194,6 +194,8 @@ streaming = true
 # (requires llmcore's enhanced agent manager; uses the F5 heuristic
 # classifier — no [wairu.model_tiers] config needed). Default OFF.
 repl_routing = false
+# Allow recorded Auto to route eligible complex image prompts through Darwin.
+repl_auto_images = true
 
 # Darwin iteration budget for one routed REPL turn.
 repl_max_iterations = 10

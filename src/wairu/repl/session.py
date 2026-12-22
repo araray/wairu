@@ -987,7 +987,7 @@ class REPLSession:
             self._recorded_notice(str(exc))
             if self.can_edit_terminal_draft:
                 self._next_prompt_draft = message
-                if (self.active_engine in ("lite", "darwin") and self._recorded_budget is None
+                if ((self.active_engine in ("lite", "darwin") or self.recorded_auto) and self._recorded_budget is None
                         and (self.needs_model_selection or isinstance(exc, VisionRouteUnavailable))):
                     try:
                         route = await choose_route(self, PromptSession().prompt_async, vision_required=True)
@@ -1016,10 +1016,18 @@ class REPLSession:
             return submission.engine
         if options.get("darwin_findings") is not None:
             return "darwin"
-        if (isinstance(submission, TurnSubmission) or options.get("draft_images") or self._has_classic_images()
-                or options.get("participant_guidance") or options.get("spec_workflow_scope")
+        if (isinstance(submission, TurnSubmission) or options.get("participant_guidance") or options.get("spec_workflow_scope")
                 or self.required_check or self._required_edit_paths or self._swarm_needs_lite()):
             return "lite"
+        images = options.get("draft_images") or (
+            self.staged_images if submission is None and self._has_classic_images() else ()
+        )
+        if images:
+            from wairu.sessions.handoff_images import can_snapshot_terminal_images
+
+            if (self._wairu_config_section("darwin").get("repl_auto_images", True) is not True
+                    or not can_snapshot_terminal_images(images)):
+                return "lite"
         council = getattr(self, "_agent_council", None)
         council_engine = getattr(self, "_agent_council_engine", None) if council and council.remaining_calls else None
         if council_engine == "lite":
@@ -1030,7 +1038,15 @@ class REPLSession:
         plan = await self._session_plan(execution=True)
         if plan_pin(plan) or plan.get("execution"):
             return "lite"
-        return "darwin" if preview or await self._ensure_repl_darwin_manager() is not None else "lite"
+        manager = self._darwin_manager if preview else await self._ensure_repl_darwin_manager()
+        if manager is None:
+            return "darwin" if preview else "lite"
+        if images:
+            from wairu.sessions.darwin_stream import darwin_model_calls_metered
+
+            if not darwin_model_calls_metered(manager):
+                return "lite"
+        return "darwin"
 
     async def _chat_turn(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
                          draft_images=None, model_prompt: str | None = None, spec_workflow_scope: dict | None = None,
@@ -1113,7 +1129,8 @@ class REPLSession:
 
         # F5: route this turn to a model tier (no-op unless enabled AND the
         # decision differs from the current model). Prints a subtle note.
-        route = None if darwin_reply else self._maybe_route(message)
+        has_images = bool(draft_images or (submission is None and self._has_classic_images()))
+        route = None if darwin_reply else self._maybe_route(message, require_vision=has_images)
 
         # Live thinking/streaming indicator if TUI enabled (F2).  The Textual
         # bridge (F2 "Full") owns its own live region, so the rich
@@ -1657,12 +1674,12 @@ class REPLSession:
 
     def _require_draft_image_route(self, route):
         if self.active_engine == "darwin" and self._recorded_budget is None:
-            from wairu.sessions.handoff_images import require_vision_model
+            from wairu.sessions.handoff_images import require_vision_model, require_vision_route
 
             if self._llmcore is None:
                 raise ValueError("Select a direct vision model for image attachments")
-            require_vision_model(self._llmcore, route.provider if route else self.provider,
-                                 route.model if route else self.model)
+            require = require_vision_route if self._turn_engine.get() == "darwin" else require_vision_model
+            require(self._llmcore, route.provider if route else self.provider, route.model if route else self.model)
             return
         if (self.active_engine != "lite" and not self._record_coding_turns
                 or self._tool_dispatcher is None or self._recorded_budget is not None):
@@ -1672,7 +1689,15 @@ class REPLSession:
         )
 
     def check_draft_image_route(self, prompt):
-        self._require_draft_image_route(self._maybe_route(prompt, announce=False))
+        route = self._maybe_route(prompt, announce=False, require_vision=True)
+        if (self.recorded_auto and self.darwin_recording_enabled and self._recorded_budget is None
+                and self._llmcore is not None):
+            from wairu.sessions.handoff_images import require_vision_route
+
+            require_vision_route(self._llmcore, route.provider if route else self.provider,
+                                 route.model if route else self.model)
+        else:
+            self._require_draft_image_route(route)
 
     @property
     def accepts_background_replies(self):
@@ -2279,9 +2304,11 @@ class REPLSession:
             omissions.append("Staged image positions are included. Image token costs require provider accounting.")
         instance = model = pressure_preview = None
         if not routes:
-            route = self._maybe_route(draft, announce=False)
-            instance, model = ((route.provider, route.model) if route is not None
-                               else (self.provider, self.model) if self.manual_route else (None, None))
+            route = self._maybe_route(draft, announce=False, require_vision=bool(self.staged_images))
+            if route is not None:
+                instance, model = route.provider, route.model
+            elif self.manual_route or self.staged_images:
+                instance, model = self.provider, self.model
             if self._recorded_budget is not None and pool is None:
                 if self._pending_attachments:
                     raise ValueError("Budgeted interactive turns require text-only input. Remove staged images to preview this draft.")
@@ -5531,12 +5558,14 @@ class REPLSession:
                 return f"{section}\n\n{message}"
         return message
 
-    def _maybe_route(self, message: str, *, announce: bool = True) -> Optional[Any]:
+    def _maybe_route(self, message: str, *, announce: bool = True, require_vision: bool = False) -> Optional[Any]:
         """Route one turn via the F5 smart router (``None`` = default model).
 
         Returns a :class:`~wairu.router.RouteDecision` only when the router
         is enabled, classification succeeded, the suggested tier is
         configured, AND the target differs from the current provider/model.
+        Image drafts skip incompatible automatic tiers. Persona tier overrides
+        retain their authority and are checked at admission.
         Prints the subtle one-line routing note when a decision applies.
         """
         if self._router is None or self.recorded_pool_name:
@@ -5550,6 +5579,13 @@ class REPLSession:
             return None
         if (decision.provider, decision.model) == (self.provider, self.model):
             return None  # already on the tier's model — nothing to do
+        if require_vision and decision.complexity != "persona" and self._llmcore is not None:
+            from wairu.sessions.handoff_images import VisionRouteUnavailable, require_vision_model
+
+            try:
+                require_vision_model(self._llmcore, decision.provider, decision.model)
+            except VisionRouteUnavailable:
+                return None
         if announce:
             console.print(f"[dim]{decision.note}[/dim]")
         return decision

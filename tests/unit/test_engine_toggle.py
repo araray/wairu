@@ -468,3 +468,29 @@ async def test_recorded_auto_uses_a_turn_local_engine_and_keeps_lite_fallback():
     assert chosen == [("lite", True), ("darwin", False), ("lite", True)]
     assert session.active_engine == "auto" and session._record_coding_turns
     assert session._router.classify.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("complexity", "allow_images", "metered", "expected"),
+    [
+        ("complex", True, True, "darwin"),
+        ("simple", True, True, "lite"),
+        ("complex", False, True, "lite"),
+        ("complex", True, False, "lite"),
+    ],
+)
+async def test_recorded_auto_image_respects_runtime_and_operator_limits(
+    monkeypatch, complexity, allow_images, metered, expected,
+):
+    from wairu.sessions.handoff_images import encode_draft_image
+
+    session = make_session({"repl_auto_images": allow_images}, complexity=complexity)
+    session._lite_recording = True
+    assert session.set_engine("auto")[0]
+    session._session_plan = AsyncMock(return_value={"state": "inactive"})
+    session._ensure_repl_darwin_manager = AsyncMock(return_value=object())
+    monkeypatch.setattr("wairu.sessions.darwin_stream.darwin_model_calls_metered", lambda manager: metered)
+    image = encode_draft_image(b"GIF89asaved terminal fixture")
+
+    assert await session._recorded_auto_engine("Read this image", {"draft_images": [image]}) == expected
+    assert session._ensure_repl_darwin_manager.await_count == int(complexity == "complex" and allow_images)

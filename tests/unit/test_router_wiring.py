@@ -142,6 +142,22 @@ class TestREPLRouting:
         session._router = None
         assert session._maybe_route("hello") is None
 
+    def test_image_route_skips_an_incompatible_automatic_tier(self, session, monkeypatch):
+        from wairu.sessions.handoff_images import VisionRouteUnavailable
+
+        def require_vision_model(client, provider, model):
+            assert (provider, model) == ("ollama", "gemma3:4b")
+            raise VisionRouteUnavailable("Image attachments require a model with known vision support")
+
+        session._llmcore = object()
+        session._router = SmartRouter(ALL_TIERS, enabled=True)
+        monkeypatch.setattr("wairu.sessions.handoff_images.require_vision_model", require_vision_model)
+
+        assert session._maybe_route("hello") is not None
+        assert session._maybe_route("hello", require_vision=True) is None
+        session._router.set_tier_override("fast")
+        assert session._maybe_route("hello", require_vision=True).complexity == "persona"
+
     @pytest.mark.asyncio
     async def test_cognitive_cycle_passes_route_to_dispatcher(self, session):
         session._tool_dispatcher = MagicMock()

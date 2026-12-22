@@ -125,6 +125,21 @@ def draft_image_type(data):
     raise ValueError("Attach a PNG, JPEG, GIF or WebP image")
 
 
+def can_snapshot_terminal_images(images):
+    """Screen staged image headers without decoding whole attachments during routing."""
+    for image in images:
+        if not isinstance(image, dict) or set(image) != {"data", "media_type"}:
+            return False
+        try:
+            # Sixteen base64 characters contain the twelve-byte format header.
+            mime = draft_image_type(b64decode(image["data"][:16], validate=True))
+        except (Error, TypeError, ValueError):
+            return False
+        if mime != image["media_type"]:
+            return False
+    return True
+
+
 def encode_draft_image(data, *, expected_type=None):
     if not 0 < len(data) <= MAX_IMAGE_BYTES:
         raise ValueError("Choose a nonempty image up to 20 MiB")

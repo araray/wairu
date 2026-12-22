@@ -57,7 +57,8 @@ default_model = "gpt-4o-mini"
 
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
-def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkeypatch, launcher):
+@pytest.mark.parametrize("engine", ["darwin", "auto"])
+def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkeypatch, launcher, engine):
     if launcher == "wairu-next":
         pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -73,7 +74,8 @@ def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkey
         f"data:{mime};base64,{b64encode(content).decode()}"
         for mime, content in (("image/png", png), ("image/gif", gif))
     ]
-    caption = "Describe the attached example."
+    caption = ("Analyze the attached screenshots and create a comprehensive report with recommendations."
+               if engine == "auto" else "Describe the attached example.")
     started, release = Event(), Event()
     provider = Script()
 
@@ -93,8 +95,20 @@ def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkey
     assert entry.is_file()
     with replacement.serve(provider) as endpoint:
         env, profile = _vision_profile(tmp_path, endpoint)
-        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--session", "vision-fixture",
-                   "--provider", "openai", "--model", "gpt-4o-mini"]
+        model = "auto" if engine == "auto" else "gpt-4o-mini"
+        command = [str(entry), "--config", str(profile), "run", "--engine", engine, "--session", "vision-fixture",
+                   "--provider", "openai", "--model", model]
+        if engine == "auto":
+            command.append("--record-turns")
+            with profile.open("a") as settings:
+                settings.write('''
+[wairu.router]
+enabled = true
+[wairu.model_tiers]
+fast = {provider = "deepseek", model = "deepseek-chat"}
+balanced = {provider = "deepseek", model = "deepseek-chat"}
+capable = {provider = "deepseek", model = "deepseek-chat"}
+''')
         classic = launcher == "wairu"
         if classic:
             command.append("--no-tui")
@@ -104,6 +118,11 @@ def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkey
                 peer.terminal(ready)
                 peer.send(b"/image draft.png\r")
                 peer.terminal(b"Attached draft.png" if classic else b"1 staged image")
+                if engine == "auto":
+                    peer.send(f"/context {caption}\r".encode())
+                    peer.terminal("Auto preview · recorded Darwin".encode())
+                    peer.terminal("Staged images · 1".encode())
+                    assert not provider.requests
                 peer.send(f"/image draft.gif {caption}\r".encode())
                 assert started.wait(18), "Darwin did not send the image prompt"
                 peer.kill()
@@ -130,6 +149,7 @@ def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkey
         assert not provider.failures
         assert _recorded_darwin_status(workspace, env, profile)["state"] == "completed"
         for row in provider.requests[:2]:
+            assert row["body"]["model"] == "gpt-4o-mini"
             request = row["body"]
             parts = [part for message in request["messages"] if isinstance(message["content"], list)
                      for part in message["content"]]
@@ -140,7 +160,8 @@ def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkey
 
 
 @pytest.mark.parametrize("queue_in_next", [False, True], ids=["classic-to-next", "next-to-classic"])
-def test_darwin_queued_image_survives_two_terminal_exits(tmp_path, monkeypatch, queue_in_next):
+@pytest.mark.parametrize("run_engine", ["darwin", "auto"])
+def test_darwin_queued_image_survives_two_terminal_exits(tmp_path, monkeypatch, queue_in_next, run_engine):
     pytest.importorskip("avui")
     from wairu.sessions.followups import ConversationFollowups
     from wairu.sessions.journal import SessionJournal
@@ -154,7 +175,8 @@ def test_darwin_queued_image_survives_two_terminal_exits(tmp_path, monkeypatch, 
     image = b"\x89PNG\r\n\x1a\nqueued terminal image"
     source.write_bytes(image)
     original = "Explain the queued screenshot."
-    caption = "Explain the screenshot and summarize."
+    caption = ("Analyze the screenshot and create a comprehensive report with recommendations."
+               if run_engine == "auto" else "Explain the screenshot and summarize.")
     captured, release = Event(), Event()
     provider = Script()
 
@@ -176,10 +198,11 @@ def test_darwin_queued_image_survives_two_terminal_exits(tmp_path, monkeypatch, 
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         queue = ConversationFollowups(journal, str(workspace), parent)
 
-        def peer(next_ui, name, engine="darwin"):
+        def peer(next_ui, name, engine=run_engine):
             entry = Path(sys.executable).with_name("wairu-next" if next_ui else "wairu")
             command = [str(entry), "--config", str(profile), "run", "--engine", engine, "--session", parent,
-                       "--provider", "openai", "--model", "gpt-4o-mini", "--no-record-turns"]
+                       "--provider", "openai", "--model", "gpt-4o-mini",
+                       "--record-turns" if engine == "auto" else "--no-record-turns"]
             if not next_ui:
                 command.append("--no-tui")
             return Peer(command, env, workspace, 45, tmp_path / f"{name}.log", dimensions=(24, 80))
@@ -187,7 +210,8 @@ def test_darwin_queued_image_survives_two_terminal_exits(tmp_path, monkeypatch, 
         def ready(host, next_ui):
             host.terminal(b"Enter sends" if next_ui else b"wairu [durable-vision]>")
 
-        with peer(queue_in_next, "queue", "lite" if queue_in_next else "darwin") as host:
+        queue_engine = "lite" if queue_in_next and run_engine == "darwin" else run_engine
+        with peer(queue_in_next, "queue", queue_engine) as host:
             ready(host, queue_in_next)
             host.send(b"/queue pause\r")
             host.terminal(b"queue is empty")
@@ -195,7 +219,7 @@ def test_darwin_queued_image_survives_two_terminal_exits(tmp_path, monkeypatch, 
             host.terminal(b"1 staged image" if queue_in_next else b"Attached sample.png")
             host.send(f"/queue add {original}\r".encode())
             host.terminal(b"Follow-ups")
-            if queue_in_next:
+            if queue_engine == "lite":
                 assert not queue.entries()
                 host.send(b"/engine darwin\r")
                 host.terminal(b"Engine switched to 'darwin'")

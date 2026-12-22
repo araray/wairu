@@ -20,9 +20,11 @@ The [live walkthrough](next-live-session.md) starts with a blank directory and a
 
 Use `/engine darwin` in a settled conversation, or start either launcher with `run --engine darwin`. Use `/model` to choose a direct vision route without a parent budget. Use `/image "path to screenshot.png"` to stage a file. In NEXT, `/image paste` also stages an image from the clipboard. Enter your question to send the staged images in order.
 
+With `run --engine auto --record-turns`, either launcher can choose Darwin for a complex prompt with staged images. Use `/context QUESTION` to preview the engine and model before sending. If automatic model tiers suggest a text-only model, the image prompt keeps the session's selected vision route.
+
 Darwin records the original image bytes when it admits the prompt. If the terminal stops mid-turn, reopen the same conversation and use `/recovery` then `/resume-turn`. A request whose outcome is unknown requires explicit resend approval. Recovery uses the saved bytes even if the original files moved.
 
-To save an image and question for later, use `/queue pause`, stage the image and run `/queue add QUESTION`. Reopen the same conversation with either launcher and select Darwin. Use `/queue list` to inspect the saved item, `/queue edit ID QUESTION` to change the caption, and `/queue resume` to send it. NEXT also exposes these actions in the queue inspector. A refusal leaves the item paused with its images.
+To save an image and question for later, use `/queue pause`, stage the image and run `/queue add QUESTION`. Reopen the same conversation in either launcher with Darwin or recorded Auto. Use `/queue list` to inspect the saved item, `/queue edit ID QUESTION` to change the caption, and `/queue resume` to send it. NEXT also exposes these actions in the queue inspector. A refusal leaves the item paused with its images.
 
 ## Take a guided tour without a model account
 

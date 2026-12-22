@@ -53,10 +53,10 @@ async def preview_darwin_context(session, draft, *, routes, show_text, compact, 
         context = "\n\n".join(filter(None, (context, response_instruction)))
 
     pool = session.recorded_pool_name if not routes else None
-    if not routes and not pool:
-        choice = session._maybe_route(draft, announce=False)
-        routes = ((choice.provider, choice.model) if choice else (session.provider, session.model),)
     images = session.staged_images
+    if not routes and not pool:
+        choice = session._maybe_route(draft, announce=False, require_vision=bool(images))
+        routes = ((choice.provider, choice.model) if choice else (session.provider, session.model),)
     measure = EstimateCounter().count("\n\n".join(filter(None, (draft, context))))
     route_rows = ([f"Pool {pool} · serving route resolved at admission"] if pool else
                   await asyncio.to_thread(_route_windows, session._llmcore, routes, images=bool(images)))
