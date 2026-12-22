@@ -93,7 +93,7 @@ wairu status
 For the published package, use an active Python 3.11+ virtual environment.
 
 ```sh
-python -m pip install "wairu[next]==0.5.0"
+python -m pip install "wairu[next]==0.5.1"
 wairu-next --version
 wairu-next
 ```

@@ -4,6 +4,13 @@ All notable changes to wairu are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); wairu adheres to semantic
 versioning.
 
+## [0.5.1] · Recipe review shortcuts
+
+- Ctrl+C closes an open Grimoire recipe review and returns to the
+  composer without rendering the recipe.
+- Tab and Shift+Tab work from the first visible frame of the review in
+  Minuano, Farol, Revoada and Cais.
+
 ## [0.5.0] · Wairu NEXT, Swarm and repair history
 
 - Install `wairu[next]` for the AVUI terminal. `wairu-next` opens in

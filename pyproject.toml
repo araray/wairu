@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wairu"
-version = "0.5.0"
+version = "0.5.1"
 description = "General-purpose AI agent harness for software development, research and multi-model deliberation"
 readme = "README.md"
 license = { text = "MIT" }
