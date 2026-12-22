@@ -130,6 +130,9 @@ def check_runtime(python: Path, *, avui: bool = False) -> None:
                            if check["status"] != "available")
     except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as error:
         raise ValueError("Could not run the editable runtime check. Use a Wairu branch that includes it.") from error
+    if issues := report.get("editable_metadata_issues"):
+        names = ", ".join(issues)
+        raise ValueError(f"The editable installation metadata differs from its source for {names}. Rerun the installer.")
     if result.returncode or not ready or unavailable:
         missing = ", ".join(unavailable) or "probe failed"
         raise ValueError(

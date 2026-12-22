@@ -112,6 +112,42 @@ def test_editable_runtime_check_reports_missing_capabilities(monkeypatch):
         check_runtime(Path(sys.executable))
 
 
+def test_editable_preview_detects_metadata_from_before_a_source_update(monkeypatch, tmp_path):
+    from wairu import preview_check
+
+    checkout = tmp_path / "working copy é"
+    checkout.mkdir()
+    manifest = checkout / "pyproject.toml"
+    manifest.write_text('[project]\nname = "wairu"\nversion = "0.5.1"\n', encoding="utf-8")
+
+    class StaleMetadata:
+        version = "0.4.0"
+
+        def read_text(self, name):
+            assert name == "direct_url.json"
+            return json.dumps({"url": checkout.as_uri(), "dir_info": {"editable": True}})
+
+    original = preview_check.distribution
+    monkeypatch.setattr(preview_check, "distribution", lambda name: StaleMetadata() if name == "wairu" else original(name))
+    monkeypatch.setattr(preview_check, "_probe", lambda _: {"status": "available"})
+    report = preview_check.preview_report(editable=True)
+    assert report["editable_metadata_issues"] == {"wairu": {
+        "reason": "editable_version_drift", "checkout_version": "0.5.1", "installed_version": "0.4.0",
+    }}
+    assert report["ready"] is False
+
+    manifest.write_text('[project]\nname = "wairu"\nversion = "0.4.0"\n', encoding="utf-8")
+    assert preview_check.preview_report(editable=True)["ready"] is True
+
+
+def test_editable_installer_names_the_stale_source(monkeypatch):
+    report = {"ready": False, "packages": {"wairu": "0.4.0"}, "capabilities": {},
+              "editable_metadata_issues": {"wairu": {"reason": "editable_version_drift"}}}
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: subprocess.CompletedProcess(command, 1, json.dumps(report)))
+    with pytest.raises(ValueError, match="metadata differs from its source for wairu"):
+        check_runtime(Path(sys.executable))
+
+
 def test_editable_preview_excludes_provider_and_interface_extras(monkeypatch):
     from wairu import preview_check
 

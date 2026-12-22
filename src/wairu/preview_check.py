@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import tomllib
 from collections.abc import Callable
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distribution
 from inspect import iscoroutinefunction, signature
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 DISTRIBUTIONS = ("avui", "confy", "grimoire", "llmcore", "semantiscan", "wairu")
 EDITABLE_DISTRIBUTIONS = ("confy", "grimoire", "llmcore", "wairu")
@@ -364,10 +367,30 @@ def _probe(check: Callable[[], bool]) -> dict[str, str]:
         return {"status": "unavailable", "reason": type(exc).__name__}
 
 
+def _editable_metadata_issue(installed) -> dict[str, str] | None:
+    """A package can import live sources while keeping stale wheel metadata."""
+    try:
+        provenance = json.loads(installed.read_text("direct_url.json") or "{}")
+        if provenance.get("dir_info", {}).get("editable") is not True:
+            return None
+        url = urlsplit(provenance["url"])
+        if url.scheme != "file" or not url.path:
+            return {"reason": "editable_source_unavailable"}
+        location = url.path if url.netloc in ("", "localhost") else f"//{url.netloc}{url.path}"
+        with (Path(url2pathname(location)) / "pyproject.toml").open("rb") as stream:
+            declared = tomllib.load(stream).get("project", {}).get("version")
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return {"reason": "editable_source_unavailable"}
+    if declared is not None and declared != installed.version:
+        return {"reason": "editable_version_drift", "checkout_version": declared, "installed_version": installed.version}
+    return None
+
+
 def preview_report(*, editable: bool = False, index_evidence: bool = False, avui: bool = False) -> dict:
     packages = {}
     distributions = {}
     conflicts = {}
+    editable_issues = {}
     required = EDITABLE_DISTRIBUTIONS if editable else DISTRIBUTIONS
     if editable and index_evidence:
         required += ("semantiscan",)
@@ -378,12 +401,15 @@ def preview_report(*, editable: bool = False, index_evidence: bool = False, avui
         installed = {}
         for alias in aliases:
             try:
-                installed[alias] = version(alias)
+                installed[alias] = distribution(alias)
             except PackageNotFoundError:
                 continue
         packages[name] = None
         if len(installed) == 1:
-            ((distributions[name], packages[name]),) = installed.items()
+            ((owner, metadata),) = installed.items()
+            distributions[name], packages[name] = owner, metadata.version
+            if issue := _editable_metadata_issue(metadata):
+                editable_issues[name] = issue
         elif installed:
             conflicts[name] = list(installed)
     checks = {
@@ -424,10 +450,11 @@ def preview_report(*, editable: bool = False, index_evidence: bool = False, avui
     available = all(row["status"] == "available" for row in capabilities.values())
     return {
         "schema": "wairu.preview.check.v1",
-        "ready": available and all(packages.values()),
+        "ready": available and all(packages.values()) and not editable_issues,
         "packages": packages,
         "distributions": distributions,
         "package_conflicts": conflicts,
+        "editable_metadata_issues": editable_issues,
         "capabilities": capabilities,
     }
 

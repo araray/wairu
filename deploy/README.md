@@ -33,6 +33,10 @@ you want to select. The builder resolves every ref before dependency
 resolution and records the exact commits in the bundle. The separate
 `github-requirements` command uses the published dependency pins.
 
+For Wairu 0.5.1, the default bundle and GitHub requirements select Confy
+0.4.7, Grimoire 0.4.5 and llmcore 0.57.0. To qualify a newer local
+llmcore commit with the same version number, pass its exact source ref.
+
 ### Include the AVUI terminal in an editable install
 
 The full bundle includes the terminal. For an editable Wairu checkout with a pinned AVUI dependency, generate the requirements in the active environment and install them together with Wairu.
@@ -45,6 +49,11 @@ wairu-next
 ```
 
 Combine `--avui` with `--index-evidence` on both the requirements and check commands when using Semantiscan. The AVUI requirement names the exact commit and the Python subdirectory. Check `avui_workflow` and `avui_next_views` in the report. The second check compiles the registered themes and arranges a picker with Farol selected, ensuring the first row is visible. For a separate editable AVUI checkout, use [the branch installer](../docs/guides/getting-started.md#install-the-four-next-views).
+
+The preview reports a stale editable installation under
+`editable_metadata_issues`. A source checkout can advance while Python
+still loads older distribution metadata. Reinstall the editable checkout
+with its current dependencies, then rerun the preview check.
 
 ### Rebuild selected source wheels offline
 
