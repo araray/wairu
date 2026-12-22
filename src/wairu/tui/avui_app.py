@@ -972,11 +972,12 @@ class WairuAvui:
                 return
             _, *args = command.split(maxsplit=1)
             self.inspection = asyncio.create_task(self._inspect_mcp(args[0] if args else ""))
-        elif token == "context" and command.split()[1:2] == ["--recovery"]:
+        elif token == "context" and (context_args := command.split(maxsplit=2)[1:2]) in ([], ["--recovery"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
-            self.inspection = asyncio.create_task(self._inspect_context_recovery(command.split(maxsplit=1)[1]))
+            args = command.split(maxsplit=1)[1] if context_args else ""
+            self.inspection = asyncio.create_task(self._inspect_context(args))
         elif token in {"recovery", "archive-review"}:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -4753,7 +4754,7 @@ class WairuAvui:
             self._unmount_view(self.attempt_history)
             self.attempt_history = None
 
-    async def _inspect_context_recovery(self, args: str) -> None:
+    async def _inspect_context(self, args: str) -> None:
         try:
             report = await self.session.inspect_context(args)
         except (ValueError, OSError, sqlite3.Error) as exc:

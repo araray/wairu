@@ -58,24 +58,29 @@ def context_observation(details, service):
     return values if valid_context_observation(values) else None
 
 
+def read_saved_context_in(db, workspace, parent, session_id, *, turn_id=None):
+    row = db.execute(f"""
+        SELECT attempt.at, json_extract(attempt.body,'$.context_observation') AS observation
+        FROM streams s
+        JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        JOIN events attempt ON attempt.stream=s.id AND attempt.kind='attempt.settled'
+        WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+          AND json_extract(opening.body,'$.llmcore_session_id')=?
+          AND (? IS NULL OR s.id=?)
+          AND json_type(attempt.body,'$.context_observation')='object'
+          AND NOT EXISTS (
+              SELECT 1 FROM events terminal WHERE terminal.stream=s.id AND terminal.kind='turn.archived'
+          )
+        ORDER BY attempt.rowid DESC LIMIT 1
+    """, (workspace, parent, session_id, turn_id, turn_id)).fetchone()
+    if row and valid_context_observation(values := json.loads(row["observation"])):
+        return values, row["at"]
+    return None
+
+
 def _read_saved_context(workspace, parent, session_id):
     with default_journal().transaction() as db:
-        row = db.execute(f"""
-            SELECT attempt.at, json_extract(attempt.body,'$.context_observation') AS observation
-            FROM streams s
-            JOIN events opening ON opening.stream=s.id AND opening.seq=1
-            JOIN events attempt ON attempt.stream=s.id AND attempt.kind='attempt.settled'
-            WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
-              AND json_extract(opening.body,'$.llmcore_session_id')=?
-              AND json_type(attempt.body,'$.context_observation')='object'
-              AND NOT EXISTS (
-                  SELECT 1 FROM events terminal WHERE terminal.stream=s.id AND terminal.kind='turn.archived'
-              )
-            ORDER BY attempt.rowid DESC LIMIT 1
-        """, (workspace, parent, session_id)).fetchone()
-        if row and valid_context_observation(values := json.loads(row["observation"])):
-            return values, row["at"]
-    return None
+        return read_saved_context_in(db, workspace, parent, session_id)
 
 
 async def read_saved_context(workspace, parent, session_id):

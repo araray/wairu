@@ -87,7 +87,7 @@ consultation and the action to continue it on its saved engine.
 | `/clear` | `/cls` | Clear the screen |
 | `/compact` | — | Compact older Lite context and keep the full transcript |
 | `/config` | — | Apply MCP profile edits with `/config` reload |
-| `/context` | — | Show the last context, preview with `/context` [--route INSTANCE:MODEL ...] [--text] [--track] DRAFT, or inspect saved decisions with `/context` --recovery [TURN_ID] |
+| `/context` | — | Show the latest context or preview a draft with `/context [--route INSTANCE:MODEL ...] [--text] DRAFT`. Recorded Auto forecasts Lite or Darwin from the draft. Use `--track` for recorded Lite or `--recovery [TURN_ID]` for saved decisions |
 | `/copy` | — | Copy the latest completed assistant reply to the clipboard. `/copy` |
 | `/cost` | — | Show token usage and estimated cost |
 | `/council` | — | Consult selected models and inspect recorded decisions. Use `/council` for options |

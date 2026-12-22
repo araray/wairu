@@ -36,6 +36,8 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
     warm_answer = "Ready to review the sales fixture."
     complex_prompt = "Analyze the sales data and create a comprehensive report with visualizations. First read sales.csv."
     review = "The saved sales report found 19 units."
+    guidance = "Use exact quantities when reporting sales."
+    (workspace / "AGENTS.md").write_text(guidance + "\n")
     queued_prompt = "Read the sales note."
     queued_answer = "The report confirms nineteen units."
     provider = Script()
@@ -52,7 +54,7 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
             assert warmup in context and "strategic planning agent" not in context
             return warm_answer
         if phase == "review":
-            assert complex_prompt in context and warm_answer in context
+            assert complex_prompt in context and warm_answer in context and guidance in context
             if "strategic planning agent" in context:
                 if not started.is_set():
                     return hold_plan
@@ -67,6 +69,8 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("[wairu.project]\nscoped_instructions = true\n[wairu.interactive]\nnext_motion = false\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         parent = "auto-fixture"
         entry = str(Path(sys.executable).with_name(launcher))
@@ -86,17 +90,39 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
 
         try:
             engine = "lite" if classic else "auto"
-            with Peer([*flags, "--engine", engine], env, workspace, 60, tmp_path / "auto.log", dimensions=(24, 80)) as peer:
+            with Peer([*flags, "--engine", engine], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
+                      tmp_path / "auto.log", dimensions=(24, 80)) as peer:
                 peer.terminal(ready)
                 if classic:
                     peer.send(b"/engine auto\r")
                     peer.terminal(b"Engine switched to 'auto'.")
+                peer.send(f"/context {warmup}\r".encode())
+                peer.terminal("Auto preview · recorded Lite".encode())
+                peer.terminal(b"Initial Lite request.")
+                assert not provider.requests and not journal.path.exists()
                 peer.send(f"{warmup}\r".encode())
                 peer.terminal(warm_answer.encode())
                 settled(peer, warm_answer, "lite")
+                peer.send(f"/context --track {complex_prompt}\r".encode())
+                peer.terminal(b"Tracking is available for recorded Lite drafts.")
+                peer.send(f"/context {complex_prompt}\r".encode())
+                peer.terminal("Auto preview · recorded Darwin".encode())
+                peer.terminal(b"Opening text")
+                peer.terminal(b"1 exchange")
+                peer.terminal(b"tool schemas at send time.")
+                peer.send(f"/context --text {complex_prompt}\r".encode())
+                peer.terminal(b"reporting sales.")
+                peer.terminal(b"Bound dialogue")
+                peer.terminal(b"fixture.")
+                assert len(provider.requests) == 1 and not journal.streams(str(workspace), "darwin-interactive")
                 phase = "review"
                 peer.send(f"{complex_prompt}\r".encode())
                 assert started.wait(25), "The complex turn did not reach a Darwin plan"
+                if not classic:
+                    peer.send(b"/context\r")
+                    peer.terminal(b"Context recovery")
+                    peer.terminal(b"Request #1 is awaiting a verified model result.")
+                    assert len(provider.requests) == 2
                 peer.kill()
         finally:
             release.set()
@@ -104,7 +130,8 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
         assert len(provider.requests) == 2
         saved = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
         [pending] = [row for row in saved if row.get("engine") == "darwin"]
-        with Peer([*flags, "--engine", "auto"], env, workspace, 65, tmp_path / "resume.log", dimensions=(24, 80)) as peer:
+        with Peer([*flags, "--engine", "auto"], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
+                  tmp_path / "resume.log", dimensions=(24, 80)) as peer:
             peer.terminal(ready)
             peer.send(b"/resume-turn\r")
             peer.terminal(b"Darwin model attempt 1 is unconfirmed")
@@ -112,12 +139,33 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
             peer.send(b"/resume-turn --retry-provider-at 1\r")
             peer.terminal(review.encode())
             settled(peer, review, "darwin")
+            prior_calls = len(provider.requests)
+            peer.send(b"/context\r")
+            retry = "Command kept · Enter runs it".encode()
+            if not classic and peer.terminal(b"Context recovery", retry) == retry:
+                peer.send(b"\r")
+                peer.terminal(b"Context recovery")
+            elif classic:
+                peer.terminal(b"Context recovery")
+            peer.terminal(f"Turn {pending['id']}".encode())
+            peer.terminal(b"Measured input")
+            assert len(provider.requests) == prior_calls
             phase = "queue"
             peer.send(f"/queue add {queued_prompt}\r".encode())
             if not classic and peer.terminal(b"Follow-ups", "Command kept · Enter runs it".encode()) != b"Follow-ups":
                 peer.send(b"\r")
             peer.terminal(queued_answer.encode())
             settled(peer, queued_answer, "lite")
+            prior_calls = len(provider.requests)
+            peer.send(b"/context\r")
+            lite_context = "Last context · Lite".encode()
+            if not classic and peer.terminal(lite_context, retry) == retry:
+                peer.send(b"\r")
+                peer.terminal(lite_context)
+            elif classic:
+                peer.terminal(lite_context)
+            peer.terminal(b"Saved context")
+            assert len(provider.requests) == prior_calls
 
         assert not provider.failures
         assert provider.requests[1] == provider.requests[2]

@@ -1007,7 +1007,7 @@ class REPLSession:
         with self.use_recorded_engine(engine):
             return await self._chat_turn(message, **options)
 
-    async def _recorded_auto_engine(self, message: str, options: dict[str, Any]) -> str:
+    async def _recorded_auto_engine(self, message: str, options: dict[str, Any], *, preview=False) -> str:
         from wairu.sessions.background_questions import BackgroundFollowup
         from wairu.sessions.turn_submissions import TurnSubmission
 
@@ -1030,7 +1030,7 @@ class REPLSession:
         plan = await self._session_plan(execution=True)
         if plan_pin(plan) or plan.get("execution"):
             return "lite"
-        return "darwin" if await self._ensure_repl_darwin_manager() is not None else "lite"
+        return "darwin" if preview or await self._ensure_repl_darwin_manager() is not None else "lite"
 
     async def _chat_turn(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
                          draft_images=None, model_prompt: str | None = None, spec_workflow_scope: dict | None = None,
@@ -2079,10 +2079,11 @@ class REPLSession:
             )
         if not draft:
             workspace = str(Path.cwd().resolve())
-            if self.active_engine == "darwin":
+            if self.active_engine == "darwin" or self.recorded_auto:
                 return await asyncio.to_thread(
                     inspect_context_recovery, default_journal(), workspace,
-                    self.session_id, self.llmcore_session_id, darwin_only=True,
+                    self.session_id, self.llmcore_session_id, darwin_only=self.active_engine == "darwin",
+                    latest=self.recorded_auto,
                 )
             from wairu.sessions.context_observation import read_live_context, read_prepared_native_context, read_saved_context
 
@@ -2137,6 +2138,24 @@ class REPLSession:
         return await self.preview_draft_context(draft, routes=routes, show_text=show_text, track=track)
 
     async def preview_draft_context(self, draft, *, routes=(), show_text=False, compact=False, track=False) -> str:
+        if pending := await self._pending_recorded_turn():
+            raise ValueError(f"Resume the pending turn with wairu run --resume-turn {pending}")
+        automatic = self.recorded_auto
+        engine = self.active_engine
+        if automatic:
+            engine = await self._recorded_auto_engine(draft, {"draft_images": self.staged_images}, preview=True)
+        if engine == "darwin":
+            if track:
+                raise ValueError("Tracking is available for recorded Lite drafts. Use /engine lite to track this draft.")
+            from wairu.repl.darwin_context import preview_darwin_context
+
+            return await preview_darwin_context(self, draft, routes=routes, show_text=show_text, compact=compact,
+                                                automatic=automatic)
+        with self.use_recorded_engine(engine):
+            report = await self._preview_lite_context(draft, routes=routes, show_text=show_text, compact=compact, track=track)
+        return "Auto preview · recorded Lite\n" + report if automatic and not compact else report
+
+    async def _preview_lite_context(self, draft, *, routes, show_text, compact, track) -> str:
         from llmcore.exceptions import RequiredContextOverflow
 
         from wairu.repl.context_view import (
@@ -2150,8 +2169,6 @@ class REPLSession:
             raise ValueError("Draft context preview requires the Lite dispatcher")
         if track and not self._record_coding_turns:
             raise ValueError("Tracking a draft requires recorded Lite turns")
-        if pending := await self._pending_recorded_turn():
-            raise ValueError(f"Resume the pending turn with wairu run --resume-turn {pending}")
         if (archive := await self._find_archive_binding()) and archive["destination_session"] != self.llmcore_session_id:
             raise ValueError("Reopen this session to inspect context on its archived continuation")
         workspace = Path.cwd().resolve()
@@ -4798,6 +4815,22 @@ class REPLSession:
             verdict = required_check_summary(receipts.report)
             return f"Required shell check {verdict}.\n\n{receipts.opening['answer']}"
 
+    def _darwin_initial_context(self, request_guidance: str | None) -> str:
+        from wairu.workspace_instructions import workspace_guidance_as_context
+
+        guidance = self._project_snapshot.instructions
+        if request_guidance:
+            guidance = (
+                "Wairu has already read the instruction files listed below. Apply their quoted rules to the task. "
+                "Open an instruction file when the task calls for examining the file itself.\n\n"
+                "The scope below is the launch directory, relative to the checkout root. "
+                "Guidance source labels are checkout-relative. For local file and shell tools, use paths "
+                "relative to the launch directory and use '.' for that directory itself. "
+                "For a specific range of source lines, prefer a tool that can read that range when available.\n\n"
+                + workspace_guidance_as_context(request_guidance)
+            )
+        return "\n\n".join(filter(None, (self._persona_prompt_section(), guidance)))
+
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
@@ -4826,7 +4859,6 @@ class REPLSession:
         )
         from wairu.sessions.journal import JournalWriter
         from wairu.sessions.trace_darwin import BREAKER_LABELS, circuit_breaker_reason
-        from wairu.workspace_instructions import workspace_guidance_as_context
 
         section = self._wairu_config_section("darwin")
         # [wairu.darwin] skip_validation (default True): bypass llmcore's
@@ -4869,17 +4901,7 @@ class REPLSession:
         if section.get("repl_finish_on_verified_edits") and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to use repl_finish_on_verified_edits.")
 
-        guidance = self._project_snapshot.instructions
-        if request_guidance:
-            guidance = (
-                "Wairu has already read the instruction files listed below. Apply their quoted rules to the task. "
-                "Open an instruction file when the task calls for examining the file itself.\n\n"
-                "The scope below is the launch directory, relative to the checkout root. "
-                "Guidance source labels are checkout-relative. For local file and shell tools, use paths "
-                "relative to the launch directory and use '.' for that directory itself. "
-                "For a specific range of source lines, prefer a tool that can read that range when available.\n\n"
-                + workspace_guidance_as_context(request_guidance)
-            )
+        context = self._darwin_initial_context(request_guidance)
         tool_allow = self._darwin_tool_allow(manager)
         verifier = receipts = None
         if command := self.required_check:
@@ -4902,7 +4924,7 @@ class REPLSession:
 
             try:
                 return await start_recorded_darwin(
-                    self, manager, prompt=message, context="\n\n".join(filter(None, (self._persona_prompt_section(), guidance))),
+                    self, manager, prompt=message, context=context,
                     provider=route.provider if route is not None else self.provider,
                     model=route.model if route is not None else self.model,
                     effort=self.reasoning_effort if route is None else None, listed_effort=listed_effort,
@@ -4923,8 +4945,8 @@ class REPLSession:
             except ValueError as exc:
                 return _UnavailableReply(str(exc))
 
-        context = "\n\n".join(filter(None, (self._persona_prompt_section(), guidance,
-                                            verifier.guidance() if verifier is not None else None)))
+        if verifier is not None:
+            context = "\n\n".join(filter(None, (context, verifier.guidance())))
         if context and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True:
             return _UnavailableReply("Interactive Darwin requires compatible llmcore preparation for turn guidance.")
         try:

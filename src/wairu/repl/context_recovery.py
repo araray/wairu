@@ -44,7 +44,7 @@ _RECOVERY_EVENTS = """
 """
 
 
-def _select_turn(db, workspace, parent, turn_id, *, darwin_only=False):
+def _select_turn(db, workspace, parent, turn_id, *, darwin_only=False, latest=False):
     scope = {"workspace": workspace, "parent": parent, "darwin": INTERACTIVE_DARWIN_RECORDING}
     select = f"SELECT s.id,s.category {_TURN_SCOPE}"
     if darwin_only:
@@ -57,6 +57,8 @@ def _select_turn(db, workspace, parent, turn_id, *, darwin_only=False):
     pending = pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent)
     if pending is not None:
         return db.execute(f"{select} AND s.id=:turn", {**scope, "turn": pending}).fetchone()
+    if latest:
+        return db.execute(f"{select} ORDER BY opening.rowid DESC LIMIT 1", scope).fetchone()
     row = db.execute(
         f"""{select} AND (s.category=:darwin OR EXISTS (
                 SELECT 1 FROM events e WHERE e.stream=s.id AND {_RECOVERY_EVENTS}
@@ -68,7 +70,7 @@ def _select_turn(db, workspace, parent, turn_id, *, darwin_only=False):
 
 
 def inspect_context_recovery(journal, workspace: str, parent: str, session_id: str, reference: str = "",
-                             *, darwin_only=False) -> str:
+                             *, darwin_only=False, latest=False) -> str:
     """Select and replay one scoped turn and read its handoff in the same snapshot."""
     turn_id = None
     if reference:
@@ -76,17 +78,21 @@ def inspect_context_recovery(journal, workspace: str, parent: str, session_id: s
             turn_id = UUID(reference).hex
         except ValueError:
             raise ValueError("Use /context --recovery [TURN_ID] with a complete recorded turn ID.") from None
-    turn = None
+    turn = observation = None
     sequence, handoff = 0, None
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            if stream := _select_turn(db, workspace, parent, turn_id, darwin_only=darwin_only):
+            if stream := _select_turn(db, workspace, parent, turn_id, darwin_only=darwin_only, latest=latest):
                 if stream["category"] == INTERACTIVE_DARWIN_RECORDING:
                     return _darwin_recovery(db, journal, workspace, parent, stream["id"])
                 turn = CodingReceipts(journal, workspace, stream["id"], parent=parent)
                 turn.load_in(db)
                 session_id = turn.opened["llmcore_session_id"]
+                if latest:
+                    from wairu.sessions.context_observation import read_saved_context_in
+
+                    observation = read_saved_context_in(db, workspace, parent, session_id, turn_id=turn.id)
             if not darwin_only:
                 sequence, handoff = _event(db, workspace, parent, session_id)
     except (FileNotFoundError, UninitializedJournal):
@@ -94,6 +100,13 @@ def inspect_context_recovery(journal, workspace: str, parent: str, session_id: s
             raise ValueError("Unknown recorded turn in this conversation.") from None
     if darwin_only:
         return "Darwin context\nNo recorded Darwin turn in this conversation."
+    if latest and turn is not None:
+        report = _format_recovery(turn, sequence, handoff, heading="Last context · Lite")
+        if observation:
+            from wairu.repl.context_view import format_saved_context
+
+            return report + "\n" + format_saved_context(*observation)
+        return report + "\nNo prepared context measurement was saved for this turn."
     return _format_recovery(turn, sequence, handoff)
 
 
@@ -245,8 +258,8 @@ def _turn_rows(turn):
     yield f"Full receipt status · wairu turn show {turn.id}"
 
 
-def _format_recovery(turn, sequence, handoff):
-    rows = ["Context recovery"]
+def _format_recovery(turn, sequence, handoff, *, heading="Context recovery"):
+    rows = [heading]
     if turn:
         rows.extend(_turn_rows(turn))
     if handoff:
