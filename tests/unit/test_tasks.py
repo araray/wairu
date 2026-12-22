@@ -91,7 +91,12 @@ async def test_repl_relaunches_only_an_unstarted_background_swarm(tmp_path, monk
 
     def expire(job):
         with jobs.journal.transaction(write=True) as db:
-            db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, job))
+            # A dispatched job gets a fresh grace period at launch_retry_at.
+            age = 2 * START_GRACE
+            db.execute(
+                "UPDATE local_jobs SET created=created-?, launch_retry_at=launch_retry_at-? WHERE id=?",
+                (age, age, job),
+            )
 
     batch, job = queue()
     expire(job)
