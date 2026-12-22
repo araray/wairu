@@ -24,8 +24,7 @@ DIALOGUE_TERMINAL_TIMEOUT = 100
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
 def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path, monkeypatch, launcher):
     classic = launcher == "wairu"
-    if not classic:
-        pytest.importorskip("avui")
+    pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
@@ -75,18 +74,20 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         parent = "auto-fixture"
         entry = str(Path(sys.executable).with_name(launcher))
-        flags = [entry, "--config", str(profile), "run", "--session", parent]
+        flags = [entry, "--config", str(profile), "run"]
         if classic:
             flags += ["--no-tui", "--record-turns"]
         ready = b"wairu [auto-fixture]>" if classic else b"Enter sends"
 
-        def inspect(peer, command, marker):
+        auto_markers = (b"Active engine: auto", b"Active engine:\x1b[0m auto")
+
+        def inspect(peer, command, *markers, text_terminal=classic):
             peer.send(f"{command}\r".encode())
-            if classic:
-                peer.terminal(marker)
-            elif peer.terminal(marker, "Command kept · Enter runs it".encode()) != marker:
+            if text_terminal:
+                peer.terminal(*markers)
+            elif peer.terminal(*markers, "Command kept · Enter runs it".encode()) not in markers:
                 peer.send(b"\r")
-                peer.terminal(marker)
+                peer.terminal(*markers)
 
         def settled(peer, response, engine):
             while time.monotonic() < peer.deadline and peer.process.poll() is None:
@@ -99,7 +100,7 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
 
         try:
             engine = "lite" if classic else "auto"
-            with Peer([*flags, "--engine", engine], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
+            with Peer([*flags, "--session", parent, "--engine", engine], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
                       tmp_path / "auto.log", dimensions=(24, 80)) as peer:
                 peer.terminal(ready)
                 if classic:
@@ -139,9 +140,11 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
         assert len(provider.requests) == 2
         saved = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
         [pending] = [row for row in saved if row.get("engine") == "darwin"]
-        with Peer([*flags, "--engine", "auto"], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
+        reopen = ["--resume", parent] if classic else ["--resume-turn", pending["id"]]
+        with Peer([*flags, *reopen, "--engine", "auto"], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
                   tmp_path / "resume.log", dimensions=(24, 80)) as peer:
             peer.terminal(ready)
+            inspect(peer, "/engine", *auto_markers)
             inspect(peer, "/usage last", "Darwin · recorded turn".encode())
             peer.terminal(pending["id"].encode())
             inspect(peer, "/status", b"awaiting a verified result")
@@ -171,7 +174,31 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
             inspect(peer, "/context", "Last context · Lite".encode())
             peer.terminal(b"Saved context")
             inspect(peer, "/usage last", b"Last recorded turn")
+            inspect(peer, "/engine", *auto_markers)
             assert len(provider.requests) == prior_calls
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=12) == 0
+
+        other = "wairu-next" if classic else "wairu"
+        command = [str(Path(sys.executable).with_name(other)), "--config", str(profile), "run", "--continue",
+                   "--engine", "auto"]
+        continued = b"wairu [auto-fixture]>" if other == "wairu" else b"Enter sends"
+        if other == "wairu":
+            command.append("--no-tui")
+        with Peer(command, env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
+                  tmp_path / "continue.log", dimensions=(24, 80), screen=other == "wairu-next") as peer:
+            peer.terminal(continued)
+            inspect(peer, "/engine", *auto_markers, text_terminal=other == "wairu")
+            peer.send(f"/resume {parent}\r".encode())
+            peer.terminal(b"Reopening recorded turn")
+            if peer.screen is not None:
+                peer.visible(queued_answer, "Enter sends")
+            else:
+                peer.terminal(continued)
+            inspect(peer, "/engine", *auto_markers, text_terminal=other == "wairu")
+            assert len(provider.requests) == prior_calls
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=12) == 0
 
         assert not provider.failures
         assert provider.requests[1] == provider.requests[2]

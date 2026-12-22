@@ -279,8 +279,8 @@ def run_command(
         if engine is not None and normalize_engine(engine) not in ("auto", selected_engine):
             raise ConfigurationError(f"{selector} uses the saved {selected_engine.title()} engine.")
         session, resume_turn = selection.session_id, selection.turn_id
-        engine = selected_engine
-        if engine == "lite":
+        engine = "auto" if normalize_engine(engine) == "auto" else selected_engine
+        if engine in ("lite", "auto"):
             record_turns = True
 
     use_saved_key_route = (key_from_dotenv is not None and not resume_route_override
@@ -567,6 +567,7 @@ async def _prepare_interactive(
                 launch_effort = fresh.effort or "default"
             else:
                 provider = model = None
+    reopen_in_auto = not engine_is_default and normalize_engine(engine) == "auto"
     saved_darwin_route = darwin = None
     if resume_turn is not None:
         from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
@@ -616,7 +617,7 @@ async def _prepare_interactive(
             budget, pool = guard["budget"], guard["pool"]
             if named_launch_route is not None:
                 raise ConfigurationError("Open this guarded branch without --route.")
-            if engine is not None and normalize_engine(engine) != "lite":
+            if engine is not None and normalize_engine(engine) not in ("lite", "auto"):
                 raise ConfigurationError("Open this guarded branch in recorded Lite.")
             if pool is not None and any(value is not None for value in (provider, model, launch_effort)):
                 raise ConfigurationError("Open this guarded branch without route overrides.")
@@ -626,8 +627,10 @@ async def _prepare_interactive(
         from wairu.sessions.darwin_parent_spending import PARENT_SPEND
         from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 
-        engine, record_turns = "darwin", False
-        if spend := darwin.opening.get(PARENT_SPEND):
+        spend = darwin.opening.get(PARENT_SPEND)
+        engine = "auto" if reopen_in_auto and spend is None else "darwin"
+        record_turns = engine == "auto"
+        if spend is not None:
             budget, pool = spend["budget"], spend.get("pool", {}).get("name")
         saved_darwin_route = FlyDarwinRoute.from_extra(darwin.opening)
         provider, model = saved_darwin_route.provider, saved_darwin_route.model
@@ -669,7 +672,7 @@ async def _prepare_interactive(
             raise ConfigurationError("Resume a headless turn with wairu --resume-turn ID.")
         if engine is not None and not engine_is_default and normalize_engine(engine) not in ("lite", "auto"):
             raise ConfigurationError("Reopen this turn with its saved Lite engine.")
-        engine = "lite"
+        engine = "auto" if reopen_in_auto and receipts.budget_id is None else "lite"
         parent = receipts.opened["parent_session"]
         if session_id is not None and session_id != parent:
             raise ConfigurationError("The recorded turn belongs to a different session.")

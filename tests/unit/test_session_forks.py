@@ -77,11 +77,12 @@ async def test_cold_rewind_launch_uses_its_recorded_spending_guard(tmp_path, mon
     monkeypatch.setattr(run, "REPLSession", lambda **kwargs: captured.append(kwargs) or session)
     options = {"config": None, "provider": None, "model": None, "session_id": parent,
                "enable_tui": False, "early_config": {}}
-    await run._run_interactive(**options)
-    assert captured[0]["budget"] == "workspace-budget" and captured[0]["pool"] == "review-pool"
-    assert captured[0]["record_turns"] and captured[0]["engine"] == "lite"
+    for engine in (None, "auto"):
+        await run._run_interactive(**options, engine=engine)
+        assert captured[-1]["budget"] == "workspace-budget" and captured[-1]["pool"] == "review-pool"
+        assert captured[-1]["record_turns"] and captured[-1]["engine"] == "lite"
     with pytest.raises(ConfigurationError, match="recorded budget"):
         await run._run_interactive(**options, budget="another-budget")
     with pytest.raises(ConfigurationError, match="without route overrides"):
         await run._run_interactive(**{**options, "provider": "deepseek"})
-    assert len(captured) == 1
+    assert len(captured) == 2

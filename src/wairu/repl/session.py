@@ -1298,6 +1298,8 @@ class REPLSession:
         if (preserve_swarm and selection.session_id == self.session_id and selection.turn_id is not None
                 and self._record_coding_turns and self._swarm is not None):
             selection = replace(selection, swarm_grant=self._swarm.terminal_grant())
+        if self.recorded_auto:
+            selection = replace(selection, engine="auto")
         self.session_selection = replace(selection, required_check_override=self._required_check_override)
 
     async def check_profile_reload(self) -> None:

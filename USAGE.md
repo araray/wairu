@@ -525,6 +525,14 @@ by its exact ID. Read earlier settled Darwin turns with
 `wairu session show SESSION_ID --at-turn TURN_ID`. Resume a pending
 editor-bound Darwin turn in its original editor session.
 
+For an unbudgeted mixed conversation, add `--engine auto` when reopening
+with `--continue`, `--resume SESSION_ID`, or `run --resume-turn TURN_ID`.
+For example, `wairu-next run --continue --engine auto`. The reopened turn
+uses its recorded engine and route. New prompts use Auto, and opening a
+conversation with `/resume` or `/sessions` from a recorded Auto terminal
+keeps that mode. Use `/engine` to check it in Classic or NEXT. Budget-bound
+sessions use their recorded engine and spending settings.
+
 To reopen a settled, unbudgeted Lite conversation on another route for the current launch, use
 `wairu --resume SESSION_ID --model INSTANCE:MODEL --effort LEVEL` or
 `wairu --continue --route NAME`. A pending turn or a budget-bound

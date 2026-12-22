@@ -171,7 +171,8 @@ class TestRunCommand:
         (["run", "--provider", "fixture", "--model", "team/model", "--key-from-dotenv", "keys.env", "CHOSEN_KEY"], "lite", True),
         (["run", "--no-tui", "--budget", "workspace"], "lite", True),
         (["run", "--no-tui", "--no-record-turns"], "lite", False),
-        (["run", "--no-tui", "--engine", "darwin"], "darwin", False),
+        (["run", "--no-tui", "--engine", "darwin"], "darwin", True),
+        (["run", "--no-tui", "--engine", "darwin", "--no-record-turns"], "darwin", False),
     ])
     def test_next_entry_point_selects_recording_and_honors_flags(self, tmp_path, monkeypatch, flags, engine, recorded):
         run = AsyncMock(return_value=None)
