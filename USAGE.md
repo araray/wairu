@@ -6790,6 +6790,14 @@ response schema still apply. A schema correction that needs another model
 request uses the recorded route. Both terminals label the synthesis
 attempt in `/context --recovery`.
 
+For a new recorded direct turn, a skipped repeat of a numbered file
+read shares one retry slot with the successful original read when
+both iterations appear in the prepared history. Wairu keeps the
+original result up to the excerpt limit. Set
+`retry_preserve_repeated_results = false` under `[wairu.darwin]` to
+keep a strictly chronological retry window. Recorded turns keep the
+policy they started with.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

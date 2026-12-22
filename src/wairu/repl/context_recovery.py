@@ -126,6 +126,7 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
     rows.extend(darwin_history_rows(
         darwin_history_limits(config), retry_iterations=turn.history_retry_iterations,
         finalize_retry_iterations=turn.synthesis_retry_iterations,
+        preserve_repeated_results=turn.preserves_repeated_retry_results,
     ))
     if dialogue := turn.opening.get("prior_dialogue"):
         rows.append(f"Bound prior dialogue · {dialogue['bytes']:,} bytes")

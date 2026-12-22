@@ -267,7 +267,9 @@ async def start_recorded_darwin(
     from wairu.sessions.darwin_history import (
         FINALIZE_RETRY_OPTION,
         HISTORY_RETRY_OPTION,
+        RETRY_PRESERVE_REPEATED_RESULTS,
         darwin_history_limits,
+        preserve_repeated_retry_results,
         retry_history_iterations,
     )
 
@@ -438,6 +440,8 @@ async def start_recorded_darwin(
         darwin_config[HISTORY_RETRY_OPTION] = retry_iterations
     if finalize_retry_iterations := retry_history_iterations(cfg, finalize=True):
         darwin_config[FINALIZE_RETRY_OPTION] = finalize_retry_iterations
+    if RETRY_PRESERVE_REPEATED_RESULTS in cfg:
+        darwin_config[RETRY_PRESERVE_REPEATED_RESULTS] = preserve_repeated_retry_results(cfg)
     darwin_config[SEARCH_POLICY] = search_history_enabled(cfg, bool(source_limits))
     grouped = cfg.get("repl_grouped_patches", observe_edits)
     if type(grouped) is not bool or (grouped and not observe_edits):

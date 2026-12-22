@@ -12,6 +12,30 @@ from tests.integration.test_recorded_darwin import cut, invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 
 
+def test_retry_keeps_only_the_matching_projected_read():
+    from wairu.sessions.darwin_history_retry import _retain_retry_history
+
+    action = {"id": "read-1", "name": "read_file_lines", "arguments": {"path": "report.txt", "offset": 1}}
+    result = {"tool_call_id": "read-1", "execution_success": True, "is_error": False, "content": "Source superseded"}
+    read = {"iteration_number": 1, "action": action, "status": "completed", "phases_completed": ["act"],
+            "tool_result": result}
+    repeat = {
+        "iteration_number": 2, "action": {**action, "id": "read-2"}, "status": "completed",
+        "phases_completed": ["think", "observe"], "tool_result": None,
+        "observation": {
+            "content": "REPEATED ACTION: you already ran read_file_lines with identical arguments in iteration 1; "
+                       "its result was: older data.",
+            "insights": ["Repeated identical action skipped — reuse the earlier result"],
+        },
+    }
+    assert _retain_retry_history([read, repeat], 1) == ([read], [{"iteration_number": 2, "reuses_iteration": 1}])
+    assert _retain_retry_history([repeat], 1) == ([repeat], [])
+    mismatch = {**read, "action": {**action, "arguments": {**action["arguments"], "offset": True}}}
+    failed = {**read, "tool_result": {**result, "execution_success": False}}
+    for candidate in (mismatch, failed):
+        assert _retain_retry_history([candidate, repeat], 1) == ([repeat], [])
+
+
 def hold_after_history_rejection(barrier, *, reply=False):
     return [sys.executable, "-B", "-c", f"""
 import asyncio
@@ -298,12 +322,15 @@ retry_excerpt_chars = 1024
 @pytest.mark.parametrize("boundary", [
     "budget-edge", "progress-stall", "classic-to-next", "saved-reply", "progress-stall-saved-reply",
     "classic-to-next-saved-reply", "progress-stall-failed-check-saved-reply", "schema-saved-reply",
+    "progress-stall-repeat", "classic-to-next-repeat",
 ])
 def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_path, monkeypatch, boundary):
     from llmcore.context.native_input import measure_native_input
 
     terminal = boundary.startswith("classic-to-next")
-    stall = boundary.startswith("progress-stall")
+    retain_repeat = boundary.endswith("-repeat")
+    stall = boundary.startswith("progress-stall") or retain_repeat
+    edit_and_verify = stall and not terminal
     saved_reply = boundary.endswith("saved-reply")
     schema = boundary == "schema-saved-reply"
     failed_check = "failed-check" in boundary
@@ -346,7 +373,7 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
             assert "VERIFIER_DETAILS_AT_END" in text, "Synthesis lost the diagnostic tail."
             if not failed_wires:
                 assert middle in text
-                assert len(effects) == (3 if stall else 2)
+                assert len(effects) == (3 if edit_and_verify else 2)
                 failed_wires.append(body)
                 return replacement.HttpFailure(
                     400, {"code": "context_length_exceeded", "message": "Original synthesis exceeds fixture input."},
@@ -355,10 +382,18 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
             assert body.get("tools", []) == original.get("tools", []), "The synthesis tool definitions changed."
             assert body["messages"][:-1] == original["messages"][:-1], "The synthesis system messages changed."
             assert middle not in text and '"older_iterations_omitted":' in text, "Synthesis history stayed full."
+            if retain_repeat:
+                start = text.index('{"older_iterations_omitted":')
+                history, _ = json.JSONDecoder().raw_decode(text[start:])
+                read_iteration = 2 if edit_and_verify else 1
+                assert [row["iteration_number"] for row in history["recent_iterations"]] == [read_iteration]
+                assert history["suppressed_repeats"] == [
+                    {"iteration_number": read_iteration + 1, "reuses_iteration": read_iteration},
+                ]
             assert all(new < old for new, old in zip(measure_native_input(body), measure_native_input(original), strict=True))
             return answer_text if schema else "Final Answer: " + answer_text
         assert not failed_wires, "Darwin entered an ordinary tool decision during synthesis recovery."
-        if stall and not effects:
+        if edit_and_verify and not effects:
             effects.append("patch")
             return "apply-verdict", "patch_file", {"path": second.name, "old_string": "BEFORE", "new_string": "AFTER"}
         path = second.name if stall or effects else "first.txt"
@@ -373,9 +408,11 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
                    TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
-        # The stall path includes a suppressed duplicate read after the successful read.
-        history_window = 2 if stall else 1
+        legacy = boundary == "progress-stall"
+        history_window = 2 if stall and not retain_repeat else 1
         config = profile.read_text() + f"repl_record_turns = true\nretry_finalize_history_iterations = {history_window}\n"
+        if legacy:
+            config += "retry_preserve_repeated_results = false\n"
         if saved_reply:
             config = config.replace("headless_max_model_attempts = 12", f"headless_max_model_attempts = {6 if stall else 5}")
         if not stall:
@@ -386,9 +423,9 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
         if stall:
             config += "[agents.circuit_breaker]\nprogress_stall_threshold = 1\n"
         profile.write_text(config)
-        allowed = "patch_file,read_file_lines,run_command" if stall else "read_file_lines"
+        allowed = "patch_file,read_file_lines,run_command" if edit_and_verify else "read_file_lines"
         args = ["--engine", "darwin", "--record-turn", "--allowed-tools", allowed, "--output-format", "jsonl", "-p", prompt]
-        if stall:
+        if edit_and_verify:
             args += ["--require-check", f"{sys.executable} -B ../verify.py"]
         if schema:
             schema_file = tmp_path / "answer.schema.json"
@@ -412,6 +449,12 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
         assert len(provider.requests) == expected_count and not provider.failures
         assert not checks.exists()
         changed = config.replace("retry_finalize_excerpt_chars = 1024", "retry_finalize_excerpt_chars = 8")
+        if retain_repeat:
+            changed = changed.replace("[wairu.darwin.history_limits]", (
+                "retry_preserve_repeated_results = false\n[wairu.darwin.history_limits]"
+            ))
+        if legacy:
+            changed = changed.replace("retry_preserve_repeated_results = false", "retry_preserve_repeated_results = true")
         if saved_reply:
             changed = changed.replace('default_provider="deepseek"', 'default_provider="unavailable-fixture"')
             changed = changed.replace(f'api_key="{replacement.KEY}"\n', "")
@@ -471,12 +514,13 @@ def test_darwin_recovers_shorter_synthesis_without_another_tool_iteration(tmp_pa
             if schema:
                 assert result["structured_response"] == {"answer": final}
                 assert result["response_validation"]["repair_attempts"] == 0
-            if stall:
+            if edit_and_verify:
                 assert checks.read_text() == "verified\n"
                 assert result["required_check"]["status"] == ("failed" if failed_check else "passed")
                 assert len(result["native_effects"]) == 1 and result["native_effects"][0]["tool"] == "patch_file"
         saved = json.loads(invoke(workspace, env, profile, "turn", "show", turn, cli=[str(entry)]).stdout)
         assert saved["state"] == "completed"
         assert saved["history_limits"]["retry_finalize_excerpt_chars"] == 1024
+        assert saved["retry_preserve_repeated_results"] is not legacy
         assert saved["history_retry"]["phase"] == "finalize" and saved["history_retry"]["outcome"] == "completed"
         assert len(provider.requests) == expected_count + (0 if saved_reply else 1) and not provider.failures

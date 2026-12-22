@@ -9,7 +9,9 @@ from llmcore.context.recovery import (
     LocalInputLimitRejection,
 )
 
+from wairu.sessions.darwin_read_observation import SOURCE_READERS
 from wairu.sessions.darwin_retry import provider_request_digest
+from wairu.sessions.journal import contract_bytes
 
 HISTORY_RETRY = "darwin_history_retry"
 HISTORY_RETRY_OF = "darwin_history_retry_of"
@@ -17,6 +19,7 @@ SYNTHESIS_REPLY = "darwin_synthesis_retry_reply"
 SYNTHESIS_ADOPTED = "darwin_synthesis_retry_adopted"
 SYNTHESIS_REASONS = frozenset({"forced_finalize", "synthesis_fallback", "progress_stall_finalized"})
 _PHASES = {"thinking_prompt": "think", "native_thinking_prompt": "think", "finalize_prompt": "finalize"}
+_REPEAT_INSIGHT = "Repeated identical action skipped — reuse the earlier result"
 
 
 def rejection_receipt(proof):
@@ -27,6 +30,56 @@ def rejection_receipt(proof):
         return receipt_type(**proof)
     except TypeError as exc:
         raise ValueError("Invalid Darwin history rejection.") from exc
+
+
+def _reused_read(row, by_iteration):
+    action, observation, phases = row.get("action"), row.get("observation"), row.get("phases_completed")
+    if (row.get("status") != "completed" or row.get("tool_result") is not None
+            or not isinstance(phases, list) or "act" in phases
+            or not isinstance(action, dict) or not isinstance(name := action.get("name"), str)
+            or name not in SOURCE_READERS or not isinstance(action.get("arguments"), dict)
+            or not isinstance(observation, dict) or observation.get("insights") != [_REPEAT_INSIGHT]
+            or not isinstance(content := observation.get("content"), str)):
+        return None
+    prefix = f"REPEATED ACTION: you already ran {name} with identical arguments in iteration "
+    if not content.startswith(prefix):
+        return None
+    number, marker, _ = content[len(prefix):].partition("; its result was: ")
+    original = by_iteration.get(number) if marker else None
+    if original is None or original["iteration_number"] >= row["iteration_number"]:
+        return None
+    prior, result, phases = original.get("action"), original.get("tool_result"), original.get("phases_completed")
+    if (original.get("status") == "completed" and isinstance(phases, list) and "act" in phases
+            and isinstance(prior, dict) and prior.get("name") == name
+            and isinstance(prior.get("arguments"), dict)
+            and contract_bytes(prior["arguments"]) == contract_bytes(action["arguments"])
+            and isinstance(result, dict) and result.get("is_error") is False
+            and result.get("execution_success") is True
+            and isinstance(call := prior.get("id"), str) and call and result.get("tool_call_id") == call):
+        return original
+    return None
+
+
+def _retain_retry_history(rows, limit):
+    """Spend a history slot on the source already present in the rendered history."""
+    by_iteration = {
+        str(row["iteration_number"]): row
+        for row in rows if isinstance(row, dict) and type(row.get("iteration_number")) is int
+    }
+    if len(by_iteration) != len(rows):
+        return rows[-limit:], []
+    retained, repeats = {}, []
+    for row in reversed(rows):
+        number = row["iteration_number"]
+        if original := _reused_read(row, by_iteration):
+            source = original["iteration_number"]
+            repeats.append({"iteration_number": number, "reuses_iteration": source})
+            retained[source] = original
+        else:
+            retained[number] = row
+        if len(retained) == limit:
+            break
+    return [retained[number] for number in sorted(retained)], list(reversed(repeats))
 
 
 class DarwinHistoryRetry:
@@ -85,15 +138,19 @@ class DarwinHistoryRetry:
         rows = history.get("recent_iterations") if isinstance(history, dict) else None
         if not isinstance(rows, list) or not rows:
             return
-        retained = rows[-iterations:]
-        omitted = len(rows) - len(retained)
+        retained, repeats = (
+            _retain_retry_history(rows, iterations)
+            if self.recording.preserves_repeated_retry_results else (rows[-iterations:], [])
+        )
+        omitted = len(rows) - len(retained) - len(repeats)
         clipped = self._clip_history(retained, excerpt_chars, keep_tail=True) if excerpt_chars is not None else False
-        if not omitted and not clipped:
+        if not omitted and not repeats and not clipped:
             return
         alternate = registry.render_messages(template, {**variables, "history": json.dumps({
             **history,
             "recent_iterations": retained,
             "older_iterations_omitted": omitted,
+            **({"suppressed_repeats": repeats} if repeats else {}),
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))})
         if (original and alternate and original[:-1] == alternate[:-1]
                 and original[-1]["role"] == alternate[-1]["role"] == "user"

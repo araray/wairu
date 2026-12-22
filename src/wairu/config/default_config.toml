@@ -180,6 +180,8 @@ resource_throttle_wait_seconds = 0.0
 native_context_receipts = true
 # Estimated serialized input ceiling per standalone REPL or headless Darwin phase. Zero disables.
 max_phase_input_tokens = 0
+# Spend a retry history slot on the original numbered read when Darwin skips its repeat.
+# retry_preserve_repeated_results = true
 # Bounded prompt history for sealed foreground Swarm reports. Defaults to 16384 in checked Swarms and 0 otherwise.
 # swarm_report_context_bytes = 16384
 # Maximum encoded page size for read_swarm_report.

@@ -32,7 +32,9 @@ from wairu.sessions.darwin_edit_gate import (
 from wairu.sessions.darwin_history import (
     FINALIZE_RETRY_OPTION,
     HISTORY_RETRY_OPTION,
+    RETRY_PRESERVE_REPEATED_RESULTS,
     darwin_history_limits,
+    preserve_repeated_retry_results,
     retry_history_iterations,
 )
 from wairu.sessions.darwin_history_retry import (
@@ -155,6 +157,7 @@ _DARWIN_PARTICIPANT_REVIEW_OFFSET = 1 << 40
 _DARWIN_HISTORY_LIMITS_OFFSET = 1 << 41
 _DARWIN_HISTORY_RETRY_OFFSET = 1 << 42
 _DARWIN_SYNTHESIS_RETRY_OFFSET = 1 << 43
+_DARWIN_RETRY_REPEATED_RESULTS_OFFSET = 1 << 44
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -177,7 +180,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_BUFFERED_RETRY_OFFSET | _DARWIN_BUFFERED_SOURCE_OFFSET | _DARWIN_STREAM_SOURCE_OFFSET
     | _DARWIN_TERMINAL_RETRY_OFFSET
     | _DARWIN_TERMINAL_IMAGES_OFFSET | _DARWIN_PARTICIPANT_REVIEW_OFFSET | _DARWIN_HISTORY_LIMITS_OFFSET
-    | _DARWIN_HISTORY_RETRY_OFFSET | _DARWIN_SYNTHESIS_RETRY_OFFSET
+    | _DARWIN_HISTORY_RETRY_OFFSET | _DARWIN_SYNTHESIS_RETRY_OFFSET | _DARWIN_RETRY_REPEATED_RESULTS_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -620,6 +623,12 @@ class DarwinRecording:
                 raise ValueError("The Darwin recording version and shorter-history policy disagree.")
             if bool(body["version"] & _DARWIN_SYNTHESIS_RETRY_OFFSET) != bool(retry_history_iterations(config, finalize=True)):
                 raise ValueError("The Darwin recording version and shorter-synthesis policy disagree.")
+            repeated_results = preserve_repeated_retry_results(config)
+            if (bool(body["version"] & _DARWIN_RETRY_REPEATED_RESULTS_OFFSET) != repeated_results
+                    or (repeated_results and (PARENT_SPEND in body or not body["version"] & (
+                        _DARWIN_HISTORY_RETRY_OFFSET | _DARWIN_SYNTHESIS_RETRY_OFFSET
+                    )))):
+                raise ValueError("The Darwin recording version and repeated-result retry policy disagree.")
             from wairu.sessions.darwin_swarm_reports import (
                 SWARM_COVERAGE_LIMIT,
                 SWARM_REPORT_CARRY,
@@ -1604,10 +1613,18 @@ class DarwinRecording:
             version += _DARWIN_INPUT_LIMIT_OFFSET
         if darwin_history_limits(body.get("darwin_config", {})):
             version += _DARWIN_HISTORY_LIMITS_OFFSET
-        if retry_history_iterations(body.get("darwin_config", {})):
+        config = body.get("darwin_config", {})
+        if retry_history_iterations(config):
             version += _DARWIN_HISTORY_RETRY_OFFSET
-        if retry_history_iterations(body.get("darwin_config", {}), finalize=True):
+        if retry_history_iterations(config, finalize=True):
             version += _DARWIN_SYNTHESIS_RETRY_OFFSET
+        repeat_enabled = preserve_repeated_retry_results(config, default=True)
+        if (repeat_enabled and PARENT_SPEND not in body
+                and version & (_DARWIN_HISTORY_RETRY_OFFSET | _DARWIN_SYNTHESIS_RETRY_OFFSET)):
+            body = {**body, "darwin_config": {**config, RETRY_PRESERVE_REPEATED_RESULTS: True}}
+            version |= _DARWIN_RETRY_REPEATED_RESULTS_OFFSET
+        elif RETRY_PRESERVE_REPEATED_RESULTS in config:
+            body = {**body, "darwin_config": {**config, RETRY_PRESERVE_REPEATED_RESULTS: False}}
         if recover_read_decisions(body.get("darwin_config", {})):
             version += _DARWIN_READ_DECISION_OFFSET
         if self.writer.category == DARWIN_RECORDING and pin_headless_buffered_requests(body.get("darwin_config", {})):
@@ -2112,6 +2129,8 @@ class DarwinRecording:
             **({"history_limits": history} if (history := darwin_history_limits(config)) else {}),
             **({HISTORY_RETRY_OPTION: iterations} if (iterations := self.history_retry_iterations) else {}),
             **({FINALIZE_RETRY_OPTION: iterations} if (iterations := self.synthesis_retry_iterations) else {}),
+            **({RETRY_PRESERVE_REPEATED_RESULTS: self.preserves_repeated_retry_results}
+               if self.history_retry_iterations or self.synthesis_retry_iterations else {}),
             **({"history_retry": retry} if (retry := self.history_retry_status()) else {}),
             **({"required_findings": self.completed["required_findings"],
                 "findings_repair_attempts": self.completed["findings_repair_attempts"]}
@@ -2489,6 +2508,10 @@ class DarwinRecording:
         if PARENT_SPEND in self.opening:
             return 0
         return retry_history_iterations(self.opening.get("darwin_config", {}), finalize=True)
+
+    @property
+    def preserves_repeated_retry_results(self) -> bool:
+        return bool(self.opening.get("version", 0) & _DARWIN_RETRY_REPEATED_RESULTS_OFFSET)
 
     def pending_history_retry(self):
         return self.history_retries.get(len(self.attempts))

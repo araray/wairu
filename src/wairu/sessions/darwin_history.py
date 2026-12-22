@@ -10,6 +10,7 @@ _HISTORY_FIELDS = {
 }
 HISTORY_RETRY_OPTION = "retry_history_iterations"
 FINALIZE_RETRY_OPTION = "retry_finalize_history_iterations"
+RETRY_PRESERVE_REPEATED_RESULTS = "retry_preserve_repeated_results"
 RETRY_HISTORY_EXCERPT = "retry_excerpt_chars"
 FINALIZE_RETRY_EXCERPT = "retry_finalize_excerpt_chars"
 
@@ -20,6 +21,13 @@ def retry_history_iterations(config: dict, *, finalize: bool = False) -> int:
     if type(limit) is not int or limit < 0:
         raise ValueError(f"[wairu.darwin].{option} must be a nonnegative integer.")
     return limit
+
+
+def preserve_repeated_retry_results(config: dict, *, default: bool = False) -> bool:
+    enabled = config.get(RETRY_PRESERVE_REPEATED_RESULTS, default)
+    if type(enabled) is not bool:
+        raise ValueError(f"[wairu.darwin].{RETRY_PRESERVE_REPEATED_RESULTS} must be a boolean.")
+    return enabled
 
 
 def darwin_history_limits(config: dict) -> dict[str, int]:
@@ -53,7 +61,7 @@ def limit_darwin_history(cycle, limits):
     return selected
 
 
-def darwin_history_rows(limits, *, retry_iterations=0, finalize_retry_iterations=0):
+def darwin_history_rows(limits, *, retry_iterations=0, finalize_retry_iterations=0, preserve_repeated_results=False):
     policies = (
         ("Decision", limits.get("iterations"), limits.get("excerpt_chars")),
         ("Synthesis", limits.get("finalize_iterations"), limits.get("finalize_excerpt_chars")),
@@ -67,5 +75,7 @@ def darwin_history_rows(limits, *, retry_iterations=0, finalize_retry_iterations
             details.append(f"{count:,} {unit}")
         if size:
             details.append(f"{size:,} characters per excerpt")
+        if preserve_repeated_results and phase in {"Retry", "Synthesis retry"} and count:
+            details.append("keeps original reads")
         if details:
             yield " · ".join([f"{phase} history", *details])
