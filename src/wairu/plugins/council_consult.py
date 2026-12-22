@@ -279,7 +279,7 @@ class LocalCouncilConsult:
                         from wairu.sessions.council_dialogue import dialogue_reference
 
                         return {**dialogue_reference(entry), **{key: entry[key] for key in fields}}
-                    if entry.get("origin") == "worker_archive":
+                    if entry.get("origin") in ("worker_archive", "conversation_file"):
                         from wairu.sessions.council_consultation import source_range
 
                         return source_range(entry)

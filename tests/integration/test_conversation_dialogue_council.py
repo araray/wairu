@@ -18,14 +18,18 @@ from wairu.sessions.spending import BudgetLedger
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["live", "reopen", "darwin-to-lite", "excerpt-reopen", "mixed-reopen"])
+@pytest.mark.parametrize("scenario", ["live", "reopen", "darwin-to-lite", "excerpt-reopen", "mixed-reopen", "file-read-reopen"])
 async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(tmp_path, monkeypatch, capsys, scenario):
     workspace = tmp_path / "repo"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
     earlier = "Record the rollout choice."
     source_text = "The previous decision used rollout λ-19."
-    mixed = scenario == "mixed-reopen"
+    saved_read = scenario == "file-read-reopen"
+    source_file = workspace / "rollout.txt"
+    if saved_read:
+        source_file.write_text(f"The decision ledger.\n{source_text}\n", encoding="utf-8")
+    mixed = scenario == "mixed-reopen" or saved_read
     excerpt = scenario in {"excerpt-reopen", "mixed-reopen"}
     rule_text = "Repository rule R-209 requires a rollback check."
     if mixed:
@@ -36,13 +40,13 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
                     "commit", "-qm", "Save candidate rule")
     excluded = "Unrelated note outside the grant. " * (90 if mixed else 70)
     source_bytes = 2400 if mixed else 1600
-    saved_answer = f"{source_text}\n{excluded}" if excerpt else source_text
+    saved_answer = "The file read was recorded." if saved_read else f"{source_text}\n{excluded}" if excerpt else source_text
     prompt = "Ask the Council to check the earlier decision."
     question = "What evidence can be verified about the rollout?"
     provider = Script()
     briefs = []
     result = None
-    earlier_engine = "darwin" if scenario == "darwin-to-lite" else "lite"
+    earlier_engine = "darwin" if scenario == "darwin-to-lite" or saved_read else "lite"
 
     def answer(body):
         nonlocal result
@@ -56,6 +60,8 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             return "1. Record the user's prior decision."
         if last == earlier or (earlier_engine == "darwin" and isinstance(last, str)
                                and not last.lstrip().startswith("{") and earlier in last):
+            if saved_read and source_text not in json.dumps(messages, ensure_ascii=False):
+                return "read-rollout", "read_file_lines", {"path": source_file.name, "limit": 2}
             return f"Final Answer: {saved_answer}" if earlier_engine == "darwin" else saved_answer
         if last == prompt:
             return "consult", "agent_council", {"question": question, "deliverables": ["Check"]}
@@ -64,15 +70,19 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
         assert excluded not in json.dumps(brief, ensure_ascii=False)
         citation = None
         if passages:
-            [passage] = [row for row in passages if row.get("origin") == "dialogue"]
+            origin = "conversation_file" if saved_read else "dialogue"
+            [passage] = [row for row in passages if row.get("origin") == origin]
             if mixed:
                 [repository] = [row for row in passages if row is not passage]
                 assert repository["lines"] == [{"line": 1, "text": rule_text}]
             else:
                 assert len(passages) == 1
             [line] = [row["line"] for row in passage["lines"] if row["text"] == source_text]
-            assert passage["origin"] == "dialogue"
-            assert passage["untrusted_content"] and "conversation_sha256" not in passage["dialogue"]
+            proof = passage["file_read" if saved_read else "dialogue"]
+            assert passage["untrusted_content"] and "conversation_sha256" not in proof
+            if saved_read:
+                assert proof["path"] == source_file.name and proof["first_line"] == proof["last_line"] == 2
+                assert "The decision ledger." not in json.dumps(brief)
             if excerpt:
                 assert (passage["dialogue"]["first_exchange_line"], passage["dialogue"]["last_exchange_line"]) == (5, 5)
                 assert passage["lines"] == [{"line": 1, "text": source_text}]
@@ -105,7 +115,7 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             file.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                        '[agents.reflection]\nmode="on_failure"\n'
                        '[agents.convergence]\nrequire_final_answer=true\n'
-                       '[wairu.darwin]\nrepl_record_turns=true\nrepl_history_turns=0\n'
+                       '[wairu.darwin]\nrepl_record_turns=true\nrepl_history_turns=0\nrepl_read_observation_bytes=4096\n'
                        + ('[wairu.history]\nlookup_bytes=1024\n'
                           f'[wairu.coordination]\ncouncil_tool_source_bytes={source_bytes}\n' if excerpt else '')
                        + '[wairu.council]\nmax_output_tokens=512\nreasoning_tokens=256\n'
@@ -120,7 +130,7 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             [exchange] = read_dialogue(journal, str(workspace), source_session.session_id, limit=1,
                                        all_native_sessions=True)
             assert exchange["engine"] == earlier_engine
-            if scenario == "darwin-to-lite":
+            if earlier_engine == "darwin":
                 conversation = source_session.session_id
                 await source_session.cleanup()
                 source_session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
@@ -130,10 +140,21 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             turn, sequence = exchange["turn_id"], exchange["sequence"]
             await source_session.process_input(f"/history read {turn}")
             assert f"Council source · {turn}@{sequence}" in capsys.readouterr().out
-            options = ["on", "release", "--budget", budget, "--consultation", "--cite-dialogue"]
-            with pytest.raises(ValueError, match="closing sequence"):
-                await council_tool_command(source_session, [*options, f"reader={turn}@{sequence + 1}"])
-            selector = f"{turn}@{sequence}"
+            options = ["on", "release", "--budget", budget, "--consultation"]
+            if saved_read:
+                options.append("--cite-file-read")
+                with journal.transaction() as db:
+                    read_receipt, = db.execute(
+                        "SELECT seq FROM events WHERE stream=? AND kind='darwin.checkpoint' "
+                        "AND json_type(body,'$.pending_read_observation')='object'", (turn,),
+                    ).fetchone()
+                source_file.write_text("The live file changed before the grant.\n", encoding="utf-8")
+                selector = f"{turn}#{read_receipt}:2-2"
+            else:
+                options.append("--cite-dialogue")
+                with pytest.raises(ValueError, match="closing sequence"):
+                    await council_tool_command(source_session, [*options, f"reader={turn}@{sequence + 1}"])
+                selector = f"{turn}@{sequence}"
             if excerpt:
                 with pytest.raises(ValueError, match="byte allowance"):
                     await council_tool_command(source_session, [*options, f"reader={selector}"])
@@ -153,11 +174,13 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             [grant] = [row for row in approval["source_grants"]["reader"] if "turn_id" in row]
             assert (grant["turn_id"], grant["closing_sequence"]) == (turn, sequence)
             assert "text" not in grant
+            if saved_read:
+                assert grant["receipt"] == read_receipt and grant["first_line"] == grant["last_line"] == 2
             if excerpt:
                 assert (grant["first_exchange_line"], grant["last_exchange_line"]) == (5, 5)
             prompts = AsyncMock(return_value="y")
             monkeypatch.setattr(source_session._prompt_session, "prompt_async", prompts)
-            if scenario in {"reopen", "excerpt-reopen", "mixed-reopen"}:
+            if saved_read or scenario in {"reopen", "excerpt-reopen", "mixed-reopen"}:
                 class Interrupted(BaseException):
                     pass
 
@@ -188,6 +211,9 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
                     pytest.fail("Council recovery must use its pinned exchange")
 
                 monkeypatch.setattr("wairu.sessions.council_dialogue.read_dialogue", reject_new_source_scan)
+                if saved_read:
+                    source_file.write_text("The live file changed again after approval.\n", encoding="utf-8")
+                    monkeypatch.setattr("wairu.sessions.dialogue_file_reads.read_conversation_file_range", reject_new_source_scan)
                 if mixed:
                     (workspace / "rules.txt").write_text("A newer uncommitted statement.\n")
                     monkeypatch.setattr("wairu.sessions.council_sources.freeze_evidence", reject_new_source_scan)
@@ -210,11 +236,15 @@ async def test_private_council_shares_a_settled_exchange_with_the_selected_seat(
             ranges = result["source_coverage"]["ranges"]
             [scope] = [row for row in ranges if "turn_id" in row]
             if mixed:
-                assert {row["origin"] for row in ranges} == {"dialogue", "git"}
+                assert {row["origin"] for row in ranges} == {"conversation_file" if saved_read else "dialogue", "git"}
             assert (scope["turn_id"], scope["closing_sequence"], scope["engine"]) == (turn, sequence, earlier_engine)
             if excerpt:
                 [cited] = [row["source_citation"] for row in result["role_findings"] if row.get("source_citation")]
                 assert (scope["first_exchange_line"], scope["last_exchange_line"], cited["exchange_line"]) == (5, 5, 5)
+            if saved_read:
+                assert scope["receipt"] == read_receipt and scope["origin"] == "conversation_file"
+                [cited] = [row["source_citation"] for row in result["role_findings"] if row.get("source_citation")]
+                assert cited["file_line"] == 2 and cited["byte_scope"] == "archived_passage"
             memo = read_council_memo(journal, str(workspace), result["council_id"])
             assert memo["rounds"][0]["status"] == "consulted"
             findings = {row["seat"]: row for row in memo["rounds"][0]["role_findings"]}

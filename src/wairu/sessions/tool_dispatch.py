@@ -3389,7 +3389,9 @@ class ToolDispatcher:
         reader, _ = self._resolve_tool(name, entries)
         return reader.handler.__self__.max_read_size
 
-    def dialogue_file_authority(self, workspace, entries):
+    def dialogue_file_authority(self, workspace, entries=None):
+        if entries is None:
+            entries = [(tool, None) for tool in self._tools]
         return partial(self._allows_live_source_read, entries, Path(workspace))
 
     def _allows_worktree_live_read(self, entries, checkout, name, path):

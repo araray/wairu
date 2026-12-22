@@ -137,6 +137,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
         f"[--cite-receipt SEAT=RECEIPT#RANK, {RESEARCH_SELECTOR}, {CONVERSATION_RESEARCH_SELECTOR}, "
         f"or {CONVERSATION_SWARM_RESEARCH_SELECTOR}] "
         "[--cite-dialogue SEAT=TURN@CLOSING_SEQUENCE[:FIRST-LAST]] "
+        "[--cite-file-read SEAT=TURN#RECEIPT[.BATCH]:FIRST-LAST] "
         "[--cite-draft SEAT=BATCH/MEMBER@GENERATION#RESULT] "
         "[--draft-path SEAT=PATH] [--repair-only] "
         "[--require-source-citations] [--parent-evidence-bytes N], or /council tool off. "
@@ -146,7 +147,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
         raise ValueError(usage)
     preview_proposal = arguments[0] == "proposal"
     flags, citations, reads, receipts, drafts, source_ref = set(), [], [], [], [], None
-    dialogue = []
+    dialogue, file_reads = [], []
     draft_paths = []
     parent_evidence_bytes = None
     archive_proposal = None
@@ -167,7 +168,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
                     or (not preview_proposal and not re.fullmatch(r"[a-f0-9]{64}", seal))):
                 raise ValueError("Review the archived read with /council tool proposal PRESET --budget ID.")
             archive_proposal = value
-        elif (option in {"--cite", "--cite-read", "--cite-receipt", "--cite-dialogue", "--cite-draft", "--draft-path"}
+        elif (option in {"--cite", "--cite-read", "--cite-receipt", "--cite-dialogue", "--cite-file-read", "--cite-draft", "--draft-path"}
               or (option == "--source-ref" and source_ref is None)):
             value = next(remaining, "")
             if not value or value.startswith("--"):
@@ -180,6 +181,8 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
                 receipts.append(value)
             elif option == "--cite-dialogue":
                 dialogue.append(value)
+            elif option == "--cite-file-read":
+                file_reads.append(value)
             elif option == "--cite-draft":
                 drafts.append(value)
             elif option == "--draft-path":
@@ -223,7 +226,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
 
         if engine == "lite" and not session._record_coding_turns:
             raise ValueError("Use a recorded conversation to review a proposed archived Council read.")
-        if (flags - {"--require-source-citations"} or citations or reads or receipts or dialogue or drafts
+        if (flags - {"--require-source-citations"} or citations or reads or receipts or dialogue or file_reads or drafts
                 or draft_paths or source_ref is not None or parent_evidence_bytes is not None):
             raise ValueError("An archived read proposal uses its own source scope and per-call approval.")
         reference = archive_proposal.partition("@")[0] if archive_proposal is not None else None
@@ -246,7 +249,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
         coordination = {**coordination, "council_tool_require_source_citations": True}
     if parent_evidence_bytes is not None:
         coordination = {**coordination, "council_tool_parent_evidence_bytes": parent_evidence_bytes}
-    if citations or reads or receipts or dialogue or drafts:
+    if citations or reads or receipts or dialogue or file_reads or drafts:
         coordination = {
             **coordination,
             "council_tool_citations": citations,
@@ -256,6 +259,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
             "council_tool_search_receipts": [spec for spec in receipts if not research_receipt(spec)],
             "council_tool_research_receipts": [spec for spec in receipts if research_receipt(spec)],
             "council_tool_dialogue_receipts": dialogue,
+            "council_tool_file_receipts": file_reads,
             "council_tool_draft_receipts": drafts,
             "council_tool_draft_paths": [],
             "council_tool_draft_repair_only": False,
@@ -281,7 +285,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
         if not (coordination.get("council_tool_citations") or coordination.get("council_tool_read_receipts")):
             raise ValueError("Choose passages with --cite or --cite-read before choosing a source ref.")
     limits = private_council_limits(coordination, snapshot)
-    if ((limits["council_tool_dialogue_receipts"] or limits["council_tool_read_receipts"])
+    if ((limits["council_tool_dialogue_receipts"] or limits["council_tool_read_receipts"] or limits["council_tool_file_receipts"])
             and engine == "lite" and not session._record_coding_turns):
         raise ValueError("Start Lite with --record-turns to use private Council conversation evidence.")
     max_calls = limits["council_tool_calls"]
@@ -291,6 +295,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
     selector = f"{preset.name}@{snapshot['sha256']}"
     packet = await freeze_private_council_sources(
         limits, preset.seats, session.config_path, conversation=source_session, client=client,
+        allow_file_read=dispatcher.dialogue_file_authority(workspace) if limits["council_tool_file_receipts"] else None,
     )
 
     async def run_options(question, options, consultation=None, *, recorded=False):
@@ -404,7 +409,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
             source_note = f" Archived Swarm reads pinned in packet {packet['sha256'][:12]}."
         elif limits["council_tool_read_receipts"]:
             source_note = f" Confirmed Swarm reads pinned in packet {packet['sha256'][:12]}."
-        elif limits["council_tool_dialogue_receipts"]:
+        elif limits["council_tool_dialogue_receipts"] or limits["council_tool_file_receipts"]:
             source_note = f" Conversation evidence pinned in packet {packet['sha256'][:12]}."
         elif packet["commit"]:
             source_note = f" Committed sources pinned at {packet['commit'][:12]}."

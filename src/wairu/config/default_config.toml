@@ -1031,6 +1031,7 @@ council_tool_search_receipts = []
 council_tool_research_receipts = []
 # Seat-scoped settled exchanges, in SEAT=TURN@CLOSING_SEQUENCE form.
 council_tool_dialogue_receipts = []
+council_tool_file_receipts = []  # SEAT=TURN#RECEIPT[.BATCH]:FIRST-LAST
 council_tool_draft_receipts = []
 # Optional exact patch paths for seats granted a draft, in SEAT=PATH form.
 council_tool_draft_paths = []

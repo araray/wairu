@@ -74,6 +74,22 @@ and the appropriate source scope. Use [the evidence table](swarm-and-council.md#
 for anonymous findings, required ranges and commit-pinned citations.
 Review each destination before sharing source with remote providers.
 
+### Give a private seat a saved file read
+
+In Classic or NEXT, open a numbered result with
+`/tools receipt SEQUENCE --turn TURN --output`. In that same recorded
+conversation, select an exact file line range for one seat.
+
+```text
+/council tool on PRESET --budget ID --consultation --cite-file-read reader=TURN#SEQUENCE:12-15
+```
+
+For a batch, put the original range number after the sequence, as in
+`reader=TURN#SEQUENCE.2:12-15`. At approval, check the recipient,
+historical revision and line bounds. The read can still be cited after
+the file changes. The Council receipt links findings to the original
+line and tool result.
+
 ## 3. Admit exactly the reviewed plan
 
 The following step **contacts providers**. Proceed only after reading the

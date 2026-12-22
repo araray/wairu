@@ -4,7 +4,7 @@ from collections import deque
 from pathlib import Path
 from uuid import UUID
 
-from wairu.plugins.line_reader import numbered_page_handoff
+from wairu.plugins.line_reader import complete_numbered_rows, numbered_page_handoff
 from wairu.sessions.darwin_dialogue import _read_dialogue_in
 from wairu.sessions.journal import contract_bytes
 from wairu.sessions.saved_commands import approval_evidence_allowed
@@ -116,6 +116,43 @@ def _verified_source(db, exchange):
                             (turn_id, closing)):
         _event_body(event, label="dialogue boundary")
     return {"turn_id": turn_id, "engine": exchange["engine"], "historical": True, "closing_sequence": closing}
+
+
+def read_conversation_file_range(journal, workspace, parent, turn_id, receipt, batch_index, first, last, *,
+                                 client, allowed, max_bytes):
+    """Read complete retained rows for an explicitly selected conversation receipt."""
+    turn_id = _turn_id(turn_id)
+    if allowed is None:
+        raise ValueError("A saved file grant requires current native file-read permission.")
+    if not 1 <= first <= last:
+        raise ValueError("Select an ordered file line range.")
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        rows = _read_dialogue_in(db, workspace, parent, limit=1, only_turn=turn_id,
+                                 all_native_sessions=True, source_addresses_only=True)
+        if not rows:
+            raise ValueError("Select a settled file read from this conversation and workspace.")
+        source = _verified_source(db, rows[0])
+        for sequence, tool, pages in _selected_reads(db, journal, workspace, parent, turn_id, source["engine"],
+                                                     source["closing_sequence"], {"receipt": receipt}, 1):
+            for index, page in pages:
+                if index != batch_index:
+                    continue
+                info = _visible_range(page, Path(workspace), tool, index, client, allowed)
+                if info is None:
+                    break
+                complete = complete_numbered_rows(page)
+                if complete is None or not complete[0] <= first <= last < complete[0] + len(complete[1]):
+                    raise ValueError("Select complete file lines from this saved range.")
+                offset = complete[0]
+                text = "".join(row.partition("|")[2] + "\n" for row in complete[1][first - offset:last - offset + 1])
+                if len(text.splitlines()) != last - first + 1 or not text.strip():
+                    raise ValueError("Select file lines with visible text for the Council.")
+                if len(text.encode("utf-8")) > max_bytes:
+                    raise ValueError("The selected file lines exceed the configured Council source byte allowance.")
+                return text, {**source, "receipt": sequence, "tool": tool, "batch_index": index,
+                              "path": info["path"], "revision": info["revision"], "first_line": first, "last_line": last}
+    raise ValueError("No accessible numbered file range at that receipt and batch index.")
 
 
 def lookup_file_reads(journal, workspace, parent, turn_id, selector, *, before_turn, lite_session, client, policy, allowed):

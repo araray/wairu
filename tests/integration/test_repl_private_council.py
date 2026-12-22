@@ -19,6 +19,169 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
+def test_council_seat_receives_only_approved_saved_file_lines(tmp_path, monkeypatch, launcher):
+    from wairu.sessions.council_memo import read_council_memo
+
+    classic = launcher == "wairu"
+    if not classic:
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = workspace / "review.txt"
+    selected = "Archived retention rule λ-17."
+    excluded = "Another line outside the grant."
+    source.write_text(f"Start of the policy.\n{selected}\n{excluded}\n", encoding="utf-8")
+    decoy = workspace / "decoy.txt"
+    decoy.write_text("A separate file in the batch.\n", encoding="utf-8")
+    parent = "council-file"
+    seats = ("council-analyst", "council-reviewer")
+    source_engine, target_engine = ("darwin", "lite") if classic else ("lite", "darwin")
+    source_prompt, source_answer = "Capture the policy text.", "The policy read is saved."
+    review_prompt, question = "Consult the Council on the saved policy.", "What does the archived policy establish?"
+    finding, final = "The saved rule can support a historical finding.", "The private Council checked the saved policy."
+    phase = "read"
+    briefs = []
+    provider = Script()
+
+    def answer(body):
+        messages = body["messages"]
+        context = json.dumps(messages, ensure_ascii=False)
+        if body["model"] in seats:
+            brief = json.loads(messages[-1]["content"])
+            assert question in context and review_prompt not in context and excluded not in context
+            citation = None
+            if body["model"] == seats[0]:
+                [passage] = brief["source_passages"]
+                assert passage["origin"] == "conversation_file" and passage["untrusted_content"]
+                assert passage["lines"] == [{"line": 1, "text": selected}]
+                assert passage["file_read"]["turn_id"] == source_turn
+                assert passage["file_read"]["receipt"] == source_receipt
+                assert passage["file_read"]["first_line"] == 2 and passage["file_read"]["historical"]
+                assert "conversation_sha256" not in passage["file_read"]
+                citation = {"entry_id": passage["entry_id"], "line": 1}
+            else:
+                assert brief["source_passages"] == [] and selected not in context and source.name not in context
+            briefs.append(body["model"])
+            return json.dumps({"findings": {"Check": {
+                "finding": finding if citation else "No passage was granted.", "objection": "The file may have changed.",
+                "uncertainty": "This is historical evidence.", "verification": "Read the current policy before editing.",
+                "brief_quote": "", "source_citation": citation,
+            }}})
+        if "strategic planning agent" in context:
+            return "1. Read the policy." if phase == "read" else "1. Consult the Council.\n2. Report the finding."
+        if phase == "read":
+            assert source_prompt in context
+            if not classic and (feedback := fixture.native_feedback(messages, "read-source")):
+                assert selected in json.dumps(json.loads(feedback[-1][1]), ensure_ascii=False)
+                return source_answer
+            if selected in context:
+                if "You are a reflective AI agent" in context:
+                    return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+                return f"Final Answer: {source_answer}" if classic else source_answer
+            if classic:
+                return "read-source", "read_file_lines", {"path": source.name, "limit": 3}
+            return "read-source", "read_file_ranges", {"ranges": [{"path": decoy.name}, {"path": source.name, "limit": 3}]}
+        assert review_prompt in context and selected not in context and "Changed on disk" not in context
+        if finding in context:
+            if "You are a reflective AI agent" in context:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return final if classic else f"Final Answer: {final}"
+        return "consult-file", "agent_council", {"question": question, "deliverables": ["Check"]}
+
+    provider.answer = answer
+    with fixture.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
+        cards = tmp_path / "cards"
+        (cards / "deepseek").mkdir(parents=True)
+        for model in seats:
+            (cards / "deepseek" / f"{model}.json").write_text(json.dumps({
+                "provider": "deepseek", "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
+        with profile.open("a") as settings:
+            settings.write(f'''repl_record_turns = true
+repl_read_observation_bytes = 4096
+[model_cards]
+user_cards_path = {json.dumps(str(cards))}
+[wairu.plugins.files]
+batch_reads = true
+[wairu.council]
+max_output_tokens = 512
+[wairu.council.presets.recovery]
+revision = 1
+order = "fixed"
+max_rounds = 1
+seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
+''')
+        command = [str(Path(sys.executable).with_name(launcher)), "--config", str(profile), "run",
+                   "--engine", source_engine, "--record-turns", "--session", parent]
+        if classic:
+            command.append("--no-tui")
+        with Peer(command, env, workspace, 95, tmp_path / "council-file.log", dimensions=(24, 80)) as peer:
+            def settled(expected):
+                while time.monotonic() < peer.deadline and peer.process.poll() is None:
+                    rows = read_dialogue(journal, str(workspace), parent, limit=1, all_native_sessions=True)
+                    if rows and rows[0]["response"] == expected:
+                        return rows[0]
+                    time.sleep(0.025)
+                pytest.fail("The visible response did not settle in the journal.")
+
+            peer.terminal(b"wairu [council-file]>" if classic else b"Enter sends")
+            peer.send(f"{source_prompt}\r".encode())
+            observed = peer.terminal(source_answer.encode(), b"HTTP 400", b"model stream did not finish")
+            assert observed == source_answer.encode(), provider.failures
+            source_turn = settled(source_answer)["turn_id"]
+            with journal.transaction() as db:
+                if classic:
+                    source_receipt, = db.execute(
+                        "SELECT seq FROM events WHERE stream=? AND kind='darwin.checkpoint' "
+                        "AND json_type(body,'$.pending_read_observation')='object'", (source_turn,),
+                    ).fetchone()
+                else:
+                    source_receipt, = db.execute(
+                        "SELECT seq FROM events WHERE stream=? AND kind='tool.result'", (source_turn,),
+                    ).fetchone()
+            source.write_text("Changed on disk.\n", encoding="utf-8")
+            peer.send(f"/engine {target_engine}\r".encode())
+            changed = f"Engine switched to '{target_engine}'.".encode()
+            if peer.terminal(changed, "Command kept · Enter runs it".encode()) != changed:
+                peer.send(b"\r")
+                peer.terminal(changed)
+            selector = f"{source_turn}#{source_receipt}" + ("" if classic else ".2")
+            grant = f"/council tool on recovery --budget {budget} --consultation --cite-file-read analyst={selector}"
+            peer.send(f"{grant}:9-9\r".encode())
+            peer.terminal(b"Select complete file lines")
+            peer.send(f"{grant}:2-2\r".encode())
+            peer.terminal(b"Private Council tool enabled")
+            phase = "review"
+            peer.send(f"{review_prompt}\r".encode())
+            approval = b"Approve agent_council?" if classic else b"/allow 1"
+            assert peer.terminal(approval, b"HTTP 400") == approval, provider.failures
+            assert not briefs
+            peer.send(b"y\r" if classic else b"/allow 1\r")
+            assert peer.terminal(final.encode(), b"HTTP 400") == final.encode(), provider.failures
+            assert settled(final)["engine"] == target_engine
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+        assert sorted(briefs) == sorted(seats) and not provider.failures
+        [council] = journal.streams(str(workspace), "council")
+        memo = read_council_memo(journal, str(workspace), council["id"])
+        outcomes = {row["seat"]: row for row in memo["rounds"][0]["role_findings"]}
+        proof = outcomes["analyst"]["source_citation"]
+        assert (proof["turn_id"], proof["receipt"], proof["file_line"], proof["engine"]) == (source_turn, source_receipt, 2, source_engine)
+        assert proof["batch_index"] == (None if classic else 2) and proof["byte_scope"] == "archived_passage"
+        assert outcomes["reviewer"].get("source_citation") is None
+
+
 def test_classic_auto_spends_one_council_grant_across_lite_and_darwin(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
