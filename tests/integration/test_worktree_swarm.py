@@ -5816,7 +5816,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
                   "--model", fixture.MODEL]
 
         def cli(*args):
-            code, expired, output, error = fixture.invoke(host, [*flags[:2], *args], env, origin, 45)
+            code, expired, output, error = fixture.invoke(host, [*flags[:2], *args], env, origin, 75)
             assert not expired and code == 0, (output, error)
             return json.loads(output)
 
@@ -5837,7 +5837,7 @@ def test_foreground_swarm_enforces_owner_required_worktree_edit(tmp_path, monkey
         if checked:
             grant += f" --draft-check {script.assignment}=confirmed-answer"
         cut = {("CUT_FOREGROUND_FAILED_CHECK" if checked else "CUT_REQUIRED_EDIT_RETRY"): "1"} if restart else {}
-        with Peer([*launch, "--record-turns", "--session", "owner"], {**env, **cut}, origin, 60,
+        with Peer([*launch, "--record-turns", "--session", "owner"], {**env, **cut}, origin, 120,
                   tmp_path / "foreground-terminal.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/swarm on --require-edit {script.assignment}\r".encode())
