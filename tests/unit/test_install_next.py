@@ -148,6 +148,22 @@ def test_editable_installer_names_the_stale_source(monkeypatch):
         check_runtime(Path(sys.executable))
 
 
+def test_launcher_probes_report_a_mismatched_next_entry_point(monkeypatch, tmp_path):
+    from wairu import preview_check
+
+    monkeypatch.setattr(preview_check.sysconfig, "get_path", lambda kind: str(tmp_path))
+
+    def invoke(command, **kwargs):
+        assert Path(command[0]).parent == tmp_path and command[1:] == ["--version"]
+        assert "PYTHONPATH" not in kwargs["env"]
+        version = "0.4.0" if Path(command[0]).stem == "wairu-next" else "0.5.1"
+        return subprocess.CompletedProcess(command, 0, f"wairu version {version}\n", "")
+
+    monkeypatch.setattr(subprocess, "run", invoke)
+    assert preview_check._installed_launcher("wairu", "0.5.1")
+    assert not preview_check._installed_launcher("wairu-next", "0.5.1")
+
+
 def test_editable_preview_excludes_provider_and_interface_extras(monkeypatch):
     from wairu import preview_check
 

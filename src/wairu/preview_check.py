@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import subprocess
+import sysconfig
 import tomllib
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, distribution
@@ -386,6 +389,18 @@ def _editable_metadata_issue(installed) -> dict[str, str] | None:
     return None
 
 
+def _installed_launcher(name: str, expected_version: str | None) -> bool:
+    if expected_version is None:
+        return False
+    script = Path(sysconfig.get_path("scripts")) / (f"{name}.exe" if os.name == "nt" else name)
+    env = os.environ.copy()
+    for key in ("PYTHONHOME", "PYTHONPATH", "FORCE_COLOR", "CLICOLOR_FORCE"):
+        env.pop(key, None)
+    env.update(NO_COLOR="1", TERM="dumb", PYTHONNOUSERSITE="1", PYTHONSAFEPATH="1")
+    reply = subprocess.run([str(script), "--version"], env=env, capture_output=True, text=True, timeout=15, check=True)
+    return f"wairu version {expected_version}" in reply.stdout.splitlines()
+
+
 def preview_report(*, editable: bool = False, index_evidence: bool = False, avui: bool = False) -> dict:
     packages = {}
     distributions = {}
@@ -413,6 +428,8 @@ def preview_report(*, editable: bool = False, index_evidence: bool = False, avui
         elif installed:
             conflicts[name] = list(installed)
     checks = {
+        "classic_launcher": lambda: _installed_launcher("wairu", packages["wairu"]),
+        "next_launcher": lambda: _installed_launcher("wairu-next", packages["wairu"]),
         "layered_config": _layered_config,
         "host_research": _host_research,
         "versioned_voter_role": _roles,

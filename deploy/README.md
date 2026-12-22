@@ -50,7 +50,9 @@ wairu-next
 
 Combine `--avui` with `--index-evidence` on both the requirements and check commands when using Semantiscan. The AVUI requirement names the exact commit and the Python subdirectory. Check `avui_workflow` and `avui_next_views` in the report. The second check compiles the registered themes and arranges a picker with Farol selected, ensuring the first row is visible. For a separate editable AVUI checkout, use [the branch installer](../docs/guides/getting-started.md#install-the-four-next-views).
 
-The preview reports a stale editable installation under
+The preview starts both installed launchers with `--version` and checks
+their reported version against the distribution metadata. It reports a
+stale editable installation under
 `editable_metadata_issues`. A source checkout can advance while Python
 still loads older distribution metadata. Reinstall the editable checkout
 with its current dependencies, then rerun the preview check.
