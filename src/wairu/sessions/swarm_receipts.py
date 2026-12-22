@@ -1143,8 +1143,11 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_CONTEXT_PREFLIGHT, "context_preflight": {
                 "at": turn.last_preflight_sequence, **preflight,
             }}
-        if accounting := turn.pending_openrouter_reply_in(db) or turn.pending_card_reply_in(db):
+        managed_reply = turn.pending_openrouter_reply_in(db)
+        card_reply = turn.pending_card_reply_in(db) if not managed_reply else None
+        if accounting := managed_reply or card_reply:
             return {"dispatch_state": SAVED_ACCOUNTING_REPLY,
+                    **({"saved_card_reply": True} if card_reply else {}),
                     **({"saved_reply_charge_settled": True} if accounting == "settled" else {})}
         if turn.recoverable_provider_attempt and not turn.cancelled and turn.has_stored_response(db):
             return {"dispatch_state": SAVED_OPENAI_RESPONSE}
@@ -1600,6 +1603,8 @@ def _mark_pending_guarded_replies(
             ):
                 member.pop("pending_guarded_reply", None)
                 member["dispatch_state"] = SAVED_ACCOUNTING_REPLY
+                if staged.get("card_native_reply"):
+                    member["saved_card_reply"] = True
                 if "settled" in staged.values():
                     member["saved_reply_charge_settled"] = True
             else:

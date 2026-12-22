@@ -19,6 +19,7 @@ from wairu.sessions.coding_receipts import history_receipt
 from wairu.sessions.goal_candidate_checks import CandidateChanged
 from wairu.sessions.goal_rounds import GoalDeadlineReached
 from wairu.sessions.journal import JournalConflict
+from wairu.sessions.reactive_compaction import recovered_handoff_event
 from wairu.sessions.recorded_answer import recorded_answer_attempt, saved_terminal_answer
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_completed_members import (
@@ -62,7 +63,7 @@ def _eligible_attempt(turn, parent_effect):
     worker = turn.worker
     if (worker.engine is not None or not worker.guarded
             or (worker.checkout and worker.owner_memory)
-            or turn.review_invalidation or turn.response_schema or turn.context_retry
+            or turn.review_invalidation or turn.response_schema
             or turn.effects.keys() - turn.results.keys()
             or (turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated")))):
         return None
@@ -70,6 +71,10 @@ def _eligible_attempt(turn, parent_effect):
         turn, category="swarm-turn", allow_closed=True, read_stall_step=turn.read_stall_finding_step,
     )
     if not attempt or not attempt["completion"].get("tool_stream") or not attempt["completion"].get("spend"):
+        return None
+    if (retry := turn.context_retry) and (
+        attempt["sequence"] <= retry["sequence"] or attempt.get("context_retry_sequence") != retry["sequence"]
+    ):
         return None
     if worker.checkout and not worker.draft_check and not _goal_checkpoint(attempt, parent_effect):
         return None
@@ -119,7 +124,8 @@ def _append_turn(receipt, db, turn, kind, key, body):
     turn.tail = sequence
 
 
-def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout, parent_effect, goal_checkpoint):
+def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout, parent_effect, goal_checkpoint,
+            *, handoff_event):
     lease = checkout.worktrees.coordinator.claim(wait_seconds=10) if checkout else nullcontext()
     with lease, receipt.journal.write_receipts() as db:
         batch = db.execute("SELECT tail FROM streams WHERE id=?", (receipt.id,)).fetchone()
@@ -202,6 +208,8 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
                 raise JournalConflict("The saved reply differs from the closed worker turn")
         else:
             _append_turn(receipt, db, turn, "turn.closed", "", close)
+        if handoff_event is not None:
+            receipt.journal.append_in_transaction(db, **handoff_event)
         tally = UsageTally()
         for iteration in turns:
             result.tools_used.extend(tool["tool_name"] for tool in iteration.executed_tool_results())
@@ -284,13 +292,13 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
             reply = await recover_bound_card_completion(
                 client, turn, binding, guard, pool=turn.pool, verify_reply=verified_spend,
                 adopt_if=lambda saved_reply: completed_answer(saved_reply) is not None,
-                settled_only=True,
             )
     terminal = completed_answer(reply)
     if terminal is None:
         return False
     answer, summary = terminal
     session = await confirm_saved_completion_session(client, worker.session, reply)
+    handoff_event = recovered_handoff_event(client, turn, session)
     spend = verified_spend(reply)
     usage = capture_model_usage(reply)
     fields = usage["fields"]
@@ -318,12 +326,13 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
             logger.debug("No closed worker history (%s)", type(exc).__name__)
     await receipt.journal.run_write(
         _retain, receipt, manifest, turns, reply, session, body, result, checkout, parent_effect, goal_checkpoint,
+        handoff_event=handoff_event,
     )
     return True
 
 
 async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_effect=None):
-    """Use only the pinned local session store and already settled charges."""
+    """Use the pinned session store and locally verifiable usage or accounting receipts."""
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 

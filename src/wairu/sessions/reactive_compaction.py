@@ -22,7 +22,7 @@ from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
 from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUSTED, measured_native_context_excess
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
-from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.journal import JournalConflict, contract_digest, drain_write
 from wairu.sessions.pool_input import MODEL_WINDOW_INPUT_LIMIT, native_input_limit_options
 from wairu.sessions.saved_commands import saved_commands_enabled
 from wairu.sessions.saved_text_reads import saved_text_prefix, saved_text_reads_enabled
@@ -422,25 +422,43 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
     )}
 
 
-async def publish_recovered_handoff(client, receipts):
+def recovered_handoff_event(client, receipts, session):
+    """Prepare the verified handoff append for the caller's settlement transaction."""
     from llmcore.context.history_handoff import resolve_history_handoff
 
     retry = receipts.context_retry_handoff
-    if not retry or retry["step"] not in receipts.steps:
-        return
+    if retry is None:
+        return None
     body = retry["handoff"]
     source = body["source_session"]
-    if body["storage"] != storage_binding(client):
+    if source != session.id or body["storage"] != storage_binding(client):
         raise UnsettledTurn("handoff_changed", "The recovered conversation store changed")
-    resolve_history_handoff(await client.get_session(source), _handoff(body))
+    resolve_history_handoff(session, _handoff(body))
     if retry.get("saved_text_reads"):
         # The published history can outlive this turn's tool-result grants.
         body = {**body, "text": saved_text_prefix(body["text"], {}), "estimate": {
             **body["estimate"], "handoff_tokens": retry["published_handoff_tokens"],
         }}
-    writer = JournalWriter(receipts.journal, receipts.workspace, receipts.parent, CATEGORY,
-                           handoff_stream(receipts.workspace, receipts.parent, source))
-    writer.tail = body["previous_sequence"]
+    def check_previous(db):
+        _, previous = _event(db, receipts.workspace, receipts.parent, source)
+        if (contract_digest(previous) if previous else None) != body["previous"]:
+            raise JournalConflict("The conversation handoff changed before recovery settled")
+
+    return {
+        "stream": handoff_stream(receipts.workspace, receipts.parent, source), "workspace": receipts.workspace,
+        "parent": receipts.parent, "category": CATEGORY, "expected_tail": body["previous_sequence"],
+        "command": f"handoff/{contract_digest(body)}", "kind": KIND, "body": body, "before_insert": check_previous,
+    }
+
+
+async def publish_recovered_handoff(client, receipts):
+    retry = receipts.context_retry_handoff
+    if not retry or retry["step"] not in receipts.steps:
+        return
+    session = await client.get_session(retry["handoff"]["source_session"])
+    event = recovered_handoff_event(client, receipts, session)
+    if event is None:
+        return
 
     def check(db):
         if receipts.stream_category == "swarm-turn":
@@ -450,8 +468,8 @@ async def publish_recovered_handoff(client, receipts):
                 raise JournalConflict("The recovered worker changed before handoff publication")
         elif pending_interactive_in(db, receipts.workspace, receipts.parent) != receipts.id:
             raise JournalConflict("The recovered turn changed before handoff publication")
-        _, previous = _event(db, receipts.workspace, receipts.parent, source)
-        if (contract_digest(previous) if previous else None) != body["previous"]:
-            raise JournalConflict("The conversation handoff changed before recovery settled")
+        event["before_insert"](db)
 
-    await writer.record(f"handoff/{contract_digest(body)}", KIND, body, before_insert=check)
+    _, cancelled = await drain_write(receipts.journal.append_event(**{**event, "before_insert": check}))
+    if cancelled:
+        raise cancelled

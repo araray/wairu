@@ -1216,6 +1216,9 @@ def test_responses_reports_wire_input_and_retained_output(tmp_path, provider, mo
     ) for scenario in ("ordinary", "resume", "second-rejection")),
     ("kimi", "kimi-k2.5", "budgeted-resume"),
     ("deepseek", "deepseek-v4-flash", "budgeted-resume"),
+    ("kimi", "kimi-k2.5", "budgeted-offline-unsettled"),
+    ("deepseek", "deepseek-v4-flash", "budgeted-offline-charged"),
+    ("deepseek", "deepseek-v4-flash", "budgeted-offline-proposal"),
 ])
 def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path, scenario, provider, model, launcher):
     from llmcore.context.native_input import RESPONSES_API, measure_native_input
@@ -1234,7 +1237,9 @@ def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path,
     (workspace / "archive.txt").write_text("Older evidence. " * 750 + "\n")
     (workspace / "current.txt").write_text("Current verified evidence.\n")
     assignment = "Check the archived evidence and give the current result."
-    budgeted = scenario == "budgeted-resume"
+    budgeted = scenario.startswith("budgeted-")
+    offline = scenario.startswith("budgeted-offline-")
+    proposal = scenario == "budgeted-offline-proposal"
     refusal = replacement.HttpFailure(400, {
         "type": "invalid_request_error", "code": "context_length_exceeded", "message": "Input context limit exceeded.",
     })
@@ -1263,6 +1268,8 @@ def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path,
         previous = script.requests[2]["body"]
         assert current == exchange(previous, "call_current")
         assert measure_native_input(body, api=RESPONSES_API)[1] < measure_native_input(previous, api=RESPONSES_API)[1]
+        if proposal:
+            return "call_again", "read_file_lines", {"path": "current.txt", "limit": 1}
         return refusal if scenario == "second-rejection" else "Current verified evidence. GOAL_COMPLETE"
 
     script.answer = answer
@@ -1271,6 +1278,7 @@ import os
 import sys
 from openai import _base_client
 from wairu.cli.main import main, next_main
+from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 transport = getattr(_base_client, 'httpx2', None) or _base_client.httpx
@@ -1291,6 +1299,29 @@ if sys.argv[2] == 'cut':
         if kind == 'context.retry.prepared':
             os._exit(74)
     RecordedWorkerTurn.add = exit_after_retry
+if sys.argv[2] == 'before-charge':
+    finish = BudgetGuard.finish
+    async def cut_before_charge(self, attempt, *, usage, model, **kwargs):
+        if usage is not None:
+            os._exit(73)
+        return await finish(self, attempt, usage=usage, model=model, **kwargs)
+    BudgetGuard.finish = cut_before_charge
+if sys.argv[2] == 'before-session':
+    from llmcore.sessions.manager import SessionManager
+    save = SessionManager.save_session_if_input
+    async def cut_before_session(self, conversation, pin):
+        if conversation.messages[-1].metadata.get('llmcore_saved_completion'):
+            os._exit(73)
+        return await save(self, conversation, pin)
+    SessionManager.save_session_if_input = cut_before_session
+if sys.argv[2] == 'offline':
+    from llmcore.providers.manager import ProviderManager
+    def unexpected_provider(*args, **kwargs):
+        raise AssertionError('Offline settlement tried to initialize a model provider')
+    async def unexpected_http(*args, **kwargs):
+        raise AssertionError('Offline settlement made an HTTP request')
+    ProviderManager._initialize_configured_provider = unexpected_provider
+    transport.AsyncHTTPTransport.handle_async_request = unexpected_http
 launcher = sys.argv[3]
 del sys.argv[1:5]
 (next_main if launcher == 'wairu-next' else main)()
@@ -1332,6 +1363,8 @@ del sys.argv[1:5]
             assert code == expected and not script.failures, (
                 output.decode(errors="replace"), error.decode(errors="replace"), script.failures,
             )
+            if expected == 2 and "--settle" in args:
+                assert b"unfinished results" in error
             return json.loads(output) if output else None
 
         outcome = cli("run", "--task", assignment, "--model", f"{provider}:{model}",
@@ -1342,8 +1375,10 @@ del sys.argv[1:5]
         [turn] = journal.streams(str(workspace), "swarm-turn")
         assert len(script.requests) == 3
         before = None
+        staged_balance = None
         if scenario != "ordinary":
-            member, = cli("watch", batch["id"], "--once", "--json")["members"]
+            roster = cli("watch", batch["id"], "--once", "--json")
+            member, = roster["members"]
             before = member["activity"]
             assert before["phase"] == "context_recovery" and before["context_api"] == RESPONSES_API
             assert before["context_retry_sequence"] > before["at"] and before["input_bytes"] > 0
@@ -1351,10 +1386,42 @@ del sys.argv[1:5]
             if budgeted:
                 before_charges = ledger.status(budget, attempts=True)["attempts"]
                 assert [record["state"] for record in before_charges] == ["settled", "settled", "unknown"]
+            if offline:
+                cli("resume", batch["id"], "--generation", "1", "--settle", "--at", str(roster["through_seq"]),
+                    mode="offline", expected=2)
+                assert len(script.requests) == 3 and ledger.status(budget, attempts=True)["attempts"] == before_charges
             profile.write_text(profile.read_text().replace("reactive=true", "reactive=false"))
-            outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1",
-                          mode="resume" if provider == "openai" else None,
-                          expected=1 if scenario == "second-rejection" else 0)
+            if offline:
+                cut = "before-session" if scenario == "budgeted-offline-charged" else "before-charge"
+                cli("resume", batch["id"], "--generation", "1", "--member", "1", mode=cut, expected=73)
+                staged_balance = ledger.status(budget, attempts=True)
+                staged = staged_balance["attempts"][-1]
+                assert staged_balance["attempts"][:-1] == before_charges
+                assert staged["completion_saved"] is True
+                assert staged["state"] == ("settled" if cut == "before-session" else "started")
+                assert len(script.requests) == 4
+                profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"\n', ""))
+                roster = cli("status", batch["id"])
+                assert roster["generation"] == 2
+                settle = ("resume", batch["id"], "--generation", str(roster["generation"]), "--settle",
+                          "--at", str(roster["through_seq"]))
+                recovery = cli("recovery", batch["id"])
+                outcome = cli(*settle, mode="offline", expected=2 if proposal else 0)
+                [offer] = [choice for choice in recovery["choices"] if choice["action"] == "check_saved_reply"]
+                assert offer["members"] == [1] and offer["retry_unknown"] is False
+                assert offer["command"].split()[2:] == list(settle)
+                if proposal:
+                    assert ledger.status(budget, attempts=True) == staged_balance
+                    assert cli("status", batch["id"]) == roster
+                    assert len(script.requests) == 4
+                    [pending] = roster["members"]
+                    assert pending["read_coverage"]["confirmed"] == 0 and pending["state"] == "started"
+                    return
+                assert cli(*settle, mode="offline") == outcome
+            else:
+                outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1",
+                              mode="resume" if provider == "openai" else None,
+                              expected=1 if scenario == "second-rejection" else 0)
             assert len(script.requests) == 4
         rows = journal.events(str(workspace), "swarm-turn", turn["id"])
         assert sum(row["kind"] == "tool.result" for row in rows) == 2
@@ -1384,6 +1451,10 @@ del sys.argv[1:5]
             assert all(charge["quote"]["output_limit"] == 64 for charge in charges)
             assert balance["held"] == charges[2]["ceiling"]
             assert balance["held"] + balance["settled"] + balance["available"] == balance["limit"]
+            if staged_balance is not None:
+                staged = staged_balance["attempts"][-1]
+                assert charges[-1]["id"] == staged["id"] and charges[-1]["quote"] == staged["quote"]
+                assert not charges[-1].get("completion_saved")
         (tmp_path / "scheduled-responses-grade.json").write_text(json.dumps({
             "scenario": scenario, "provider": provider, "launcher": launcher, "native_api": RESPONSES_API,
             "completion_requests": len(script.requests),
@@ -1392,6 +1463,8 @@ del sys.argv[1:5]
             "tool_results": 2, "confirmed_reads": after["read_coverage"]["confirmed"],
             "final_state": outcome["members"][0]["state"],
             **({"ledger_states": [charge["state"] for charge in charges]} if budgeted else {}),
+            **({"staged_charge_state": staged["state"], "offline_requests": len(script.requests) - 4}
+               if staged_balance is not None else {}),
         }, indent=2) + "\n")
 
 
