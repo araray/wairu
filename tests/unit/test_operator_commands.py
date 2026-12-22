@@ -531,6 +531,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     swarm = '/swarm launch --task "Inspect the tests"'
     assert [text for text, _ in complete(swarm + " --mo")] == [swarm + " --model"]
     assert [text for text, _ in complete(swarm + " --wor")] == [swarm + " --worktree"]
+    assert [text for text, _ in complete(swarm + " --require-edit-p")] == [swarm + " --require-edit-path"]
     assert [text for text, _ in complete(swarm + " --member-role 1=wairu/subagents/roles/rec")] == [
         swarm + " --member-role 1=wairu/subagents/roles/recovery",
     ]
@@ -545,6 +546,9 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert not complete(swarm + " --budget workspace --bu")
     assert not complete(continuation + " --code-in")
     assert not complete(continuation + " --bu")
+    follow = '/swarm follow worker "Add the regression" --require-edit-path "first file.py"'
+    assert [text for text, _ in complete(follow + " --require-edit-p")] == [follow + " --require-edit-path"]
+    assert not complete(follow + " --require-edit-path ")
     council = '/council run --question "Which route?"'
     assert [text for text, _ in complete(council + " --seat reviewer=openrouter:think")] == [
         f"{council} --seat reviewer=openrouter:{route}",

@@ -76,3 +76,35 @@ def test_next_progress_observes_an_external_worker_and_follows_the_cursor(tmp_pa
             visible=True,
             line_input=False,
         )
+
+
+def test_next_previews_required_writer_files_in_a_compact_draft(tmp_path):
+    pytest.importorskip("avui")
+    from benchmarks.replacement import configure
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env, flags = configure("wairu", tmp_path, "http://127.0.0.1:1")
+    env.update(TERM="xterm-256color", COLORTERM="truecolor")
+    env.pop("NO_COLOR")
+    launch = [str(Path(sys.executable).with_name("wairu-next")), *flags[:2], "run", "--session", "owner"]
+    run_terminal_case(
+        launch, env,
+        [
+            ("Enter sends", b'/swarm launch --draft --require-edit-path "1=regression check.py"\r'),
+            ("Launch review swarm", b"Add the regression coverage."),
+            ("Add the regression coverage.", b"\x1bOQ"),
+            ("F8 required edits", b"\x1b[19~"),
+            (("Required file edits", "regression check.py"), b"\x1bv"),
+            (("FAROL", "regression check.py"), b"\x1b"),
+            ("Review swarm workers", b"\x1b"),
+            ("Add the regression coverage.", b"\x1b"),
+            ("Enter sends", b"/quit\r"),
+        ],
+        cwd=workspace, dimensions=(24, 80), visible=True, line_input=False, shutdown_timeout=20,
+    )
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    assert not ProcessJobs(journal, workspace, "owner").list()

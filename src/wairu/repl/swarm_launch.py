@@ -37,6 +37,7 @@ from wairu.sessions.swarm_submissions import (
     read_manifest,
     read_submission,
     required_edit_options,
+    required_edit_path_options,
     role_options,
     validate_submission,
     validate_worker_generation_budget,
@@ -182,6 +183,10 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["member_draft_checks"] = draft_check_options(len(tasks), flags.draft_check)
     if flags.require_edit:
         args["member_required_edits"] = required_edit_options(flags.require_edit)
+    if flags.require_edit_path:
+        if continued:
+            raise ValueError("Use /swarm follow --require-edit-path for a saved writer.")
+        args["member_required_edit_paths"] = required_edit_path_options(len(tasks), flags.require_edit_path)
     if flags.opening_source:
         args["member_opening_sources"] = flags.opening_source
     if flags.opening_query:
@@ -261,10 +266,23 @@ def _request_id(value):
         raise ValueError("Use a UUID for --request-id.") from None
 
 
+FOLLOW_OPTIONS = {
+    "--verification": (1, False, "Continue from a saved verification"),
+    "--draft-check": (1, False, "Run a pinned verifier after edits"),
+    "--request-id": (1, False, "Use an explicit request ID"),
+    "--recheck": (0, False, "Repeat the selected verifier after edits"),
+    "--require-edit": (0, False, "Require a verified change in the saved worktree"),
+    "--require-edit-path": (1, True, "Require a verified change to this owned file"),
+    "--engine": (1, False, "Select lite or retain the original Darwin worker"),
+    "--member-timeout": (1, False, "Limit running time in seconds"),
+}
+
+
 def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
     from wairu.sessions.swarm_member_limits import parse_member_timeout
 
     usage = ('Use /swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
+             '[--require-edit-path PATH ...] '
              '[--draft-check NAME | --verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID].')
     fields = shlex.split(arguments)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
@@ -279,15 +297,23 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
         raise ValueError(usage)
     options = {}
     arguments = iter(fields[2:])
-    for option in arguments:
-        if option in options or option not in {
-            "--verification", "--draft-check", "--request-id", "--recheck", "--require-edit", "--engine", "--member-timeout",
-        }:
+    for token in arguments:
+        option, separator, value = token.partition("=")
+        if option not in FOLLOW_OPTIONS:
             raise ValueError(usage)
-        value = True if option in {"--recheck", "--require-edit"} else next(arguments, None)
-        if value is None or (isinstance(value, str) and value.startswith("--")):
+        arity, repeated, _ = FOLLOW_OPTIONS[option]
+        if (option in options and not repeated) or (separator and not arity):
             raise ValueError(usage)
-        options[option] = value
+        if not separator:
+            value = next(arguments, "") if arity else True
+            if isinstance(value, str) and value.startswith("--"):
+                raise ValueError(usage)
+        if not value:
+            raise ValueError(usage)
+        if repeated:
+            options.setdefault(option, []).append(value)
+        else:
+            options[option] = value
     request = _request_id(options.get("--request-id"))
     timeout = options.get("--member-timeout")
     return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path,
@@ -296,6 +322,7 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
                                              draft_check=options.get("--draft-check"),
                                              recheck=options.get("--recheck", False),
                                              require_edit=options.get("--require-edit", False),
+                                             required_paths=options.get("--require-edit-path", ()),
                                              engine=options.get("--engine"),
                                              member_timeout=parse_member_timeout(timeout) if timeout is not None else None))
 
@@ -381,6 +408,7 @@ LAUNCH_OPTIONS = {
     "--opening-symbol": (1, True, "Quote a declaration from the assigned Git base as POSITION=PATH#SYMBOL"),
     "--draft-check": (1, True, "Run a pinned verifier check for a fresh writer as POSITION=CHECK"),
     "--require-edit": (1, True, "Require a recorded edit and changed draft from this fresh writer position"),
+    "--require-edit-path": (1, True, "Require a verified native change to an owned file as POSITION=PATH"),
     "--check-base": (0, False, "Run each selected draft check before the fresh writer's first model request"),
     "--model": (1, True, "Choose a worker route"),
     "--continue-worker": (2, True, "Continue a saved worker with a new assignment"),
@@ -439,6 +467,12 @@ def _launch_flags(arguments):
         raise ValueError("Use --draft-check POSITION=CHECK with fresh writable assignments.")
     if flags.require_edit and not flags.worktree:
         raise ValueError("Use --require-edit POSITION with a fresh --worktree assignment.")
+    if flags.require_edit_path and (
+        manifest_selected or flags.changes is not None or flags.compare_models or flags.preset or flags.stream
+        or flags.required_ranges or (explicit and not flags.worktree)
+    ):
+        raise ValueError("Use --require-edit-path POSITION=PATH with a fresh worktree assignment or an AVUI draft. "
+                         "For a manifest, set member_required_edit_paths.")
     if flags.opening_source and (not flags.worktree or manifest_selected):
         raise ValueError("Use --opening-source with a fresh --worktree assignment, or member_opening_sources in a manifest.")
     if flags.opening_query and (not flags.worktree or manifest_selected):

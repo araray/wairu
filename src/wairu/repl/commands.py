@@ -2701,6 +2701,7 @@ class REPLCommandHandler:
             '/swarm launch --template "Review {{item}}" [--item ITEM ...] [--draft]\n'
             "In AVUI, omit the items to enter them in a draft. F2 then F8 previews the assigned prompt.\n"
             "Use --worktree POSITION=ASSIGNMENT_ID to give a fresh assignment its own managed checkout. Positions start at 1.\n"
+            "Repeat --require-edit-path POSITION=PATH to require a verified change to each named file in that checkout.\n"
             "A verifier profile can select a writer check by default. --draft-check POSITION=CHECK overrides it.\n"
             "Use --member-role POSITION=ROLE_ID or POSITION=persona:ID for individual workers. Coding roles require a managed worktree.\n"
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
@@ -2714,6 +2715,7 @@ class REPLCommandHandler:
             "The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow [--before CURSOR]    Browse saved reviewers\n'
             '/swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
+            '[--require-edit-path PATH ...] '
             '[--draft-check NAME | --verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--member N ...] [--at CURSOR] [--retry-unknown]\n"
             "    Use --restart or --restart-member N for selected background readers with buffered checkpoints.\n"

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import select
 import shlex
 import subprocess
 import sys
@@ -41,9 +42,9 @@ from wairu.sessions.swarm_submissions import (
 from wairu.sessions.tasks import ConversationTasks
 
 
-async def _wait_for_fixture_job(jobs: ProcessJobs, job_id: str) -> dict:
+async def _wait_for_fixture_job(jobs: ProcessJobs, job_id: str, *, waits=4) -> dict:
     # The receipt is the test boundary. Allow several ordinary waits for cold startup.
-    for _ in range(4):
+    for _ in range(waits):
         result = await wait_for_jobs(jobs, [job_id], MAX_JOB_WAIT_SECONDS)
         if not result["timed_out"]:
             break
@@ -730,7 +731,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
     from wairu.sessions.worktrees import Worktrees
 
     pytest.importorskip("avui")
-    entry = Path(sys.executable).with_name("wairu")
+    entry = Path(sys.executable).with_name("wairu-next" if create_in_picker else "wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -796,9 +797,9 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         jobs = ProcessJobs(journal, origin, "owner")
         command += ["run", "--engine", "lite", "--session", "owner", "--tui-backend", "avui",
                     "--provider", "deepseek", "--model", replacement.MODEL]
-        with Peer(command, env, origin, 90, tmp_path / "worktree-draft.log") as peer:
+        with Peer(command, env, origin, 240, tmp_path / "worktree-draft.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(b"/swarm launch\r")
+            peer.send(b"/swarm launch --require-edit-path 1=source.txt\r")
             peer.terminal(b"Launch review swarm")
             peer.send(b"\x1b[200~Edit your assigned source\n\nInspect the origin\x1b[201~")
             peer.terminal(b"Inspect the origin")
@@ -822,6 +823,12 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
                 peer.terminal(b"writer-checkout")
                 peer.send(b"\x1b[B\r")
             peer.terminal(b"Writer \xc2\xb7 writer-checkout")
+            peer.send(b"\x1b[19~")  # F8
+            peer.terminal(b"Required file edits")
+            peer.terminal(b"source.txt")
+            assert not jobs.list() and not script.requests
+            peer.send(b"\x1b")
+            peer.terminal(b"Review swarm workers")
             [created] = Worktrees(journal, origin).list()
             assignment = created["assignment"]
             assert (created["target"], created["base"], created["owned_paths"]) == (
@@ -843,14 +850,19 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             peer.send(b"\r")
             peer.terminal(b"Background swarm")
             [job] = jobs.list()
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 120
             while (finished := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
-                assert time.monotonic() < deadline
-                time.sleep(.025)
+                if time.monotonic() >= deadline:
+                    jobs.stop(job["id"])
+                    pytest.fail("The managed writer did not settle before the fixture deadline")
+                if select.select([peer.output], [], [], 0.1)[0]:
+                    peer.read("the managed writer to settle")
             assert finished["returncode"] == 0, jobs.read(job["id"], "stderr", 0, 4096)
             writer, reviewer = read_swarm(journal, jobs.workspace, job["swarm_batch"])["members"]
             assert writer["worktree"]["assignment"] == assignment and writer["state"] == "completed"
             assert writer["role"]["id"] == coder
+            assert writer["result"]["required_edits"]["status"] == "passed"
+            assert [edit["path"] for edit in writer["result"]["required_edits"]["edits"]] == ["source.txt"]
             assert "worktree" not in reviewer and reviewer["state"] == "completed"
             assert (checkout / "source.txt").read_text() == "after\n"
 
@@ -2578,6 +2590,79 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
         with pytest.raises(ValueError, match=error):
             launch_operator_swarm(f"{args} {extra}", owner="owner", config_path=None, inherited_budget=None)
     assert len(calls) == 2
+
+
+def test_classic_swarm_follow_rejects_a_completion_without_named_edits(tmp_path):
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("before\n")
+    replacement.git(origin, "init", "-q", "-b", "main")
+    replacement.git(origin, "add", ".")
+    replacement.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+
+    class NamedWriter(Script):
+        def answer(self, body):
+            messages = body["messages"]
+            if any("Add a regression and revise the source" in json.dumps(row["content"])
+                   for row in messages if row["role"] == "user"):
+                return "Both files are ready. GOAL_COMPLETE"
+            if replacement.native_feedback(messages, "edit"):
+                return "Changed the source. GOAL_COMPLETE"
+            if page := replacement.native_feedback(messages, "read"):
+                return "edit", "patch_file", {
+                    "path": "source.txt", "old_string": "before", "new_string": "after",
+                    "expected_revision": json.loads(page[-1][1])["revision"],
+                }
+            return "read", "read_file_lines", {"path": "source.txt"}
+
+    with replacement.serve(script := NamedWriter()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        text = profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
+        profile.write_text(text.replace('thinking="disabled"\n', "") + "\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+        command = [str(Path(sys.executable).with_name("wairu")), *flags[:2]]
+        result = subprocess.run(
+            [*command, "worktree", "create", str(checkout), "--target", "main",
+             "--owns", "source.txt", "--owns", "regression check.txt"],
+            cwd=origin, env=env, capture_output=True, check=True, timeout=45,
+        )
+        assignment = json.loads(result.stdout)["assignment"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        jobs = ProcessJobs(journal, origin, "owner")
+
+        def submit(draft, expected):
+            previous = {row["id"] for row in jobs.list()}
+            result = subprocess.run(
+                [*command, "run", "--engine", "lite", "--session", "owner", "--no-tui",
+                 "--provider", "deepseek", "--model", replacement.MODEL],
+                cwd=origin, env=env, text=True, input=f"{draft}\n/quit\n", capture_output=True, timeout=60,
+            )
+            assert result.returncode == 0 and "Background swarm" in result.stdout, (result.stdout, result.stderr)
+            [job] = [row for row in jobs.list() if row["id"] not in previous]
+            waited = asyncio.run(_wait_for_fixture_job(jobs, job["id"], waits=12))
+            if waited["timed_out"]:
+                jobs.stop(job["id"])
+            assert not waited["timed_out"], jobs.inspect(job["id"])
+            assert jobs.inspect(job["id"])["returncode"] == expected, jobs.read(job["id"], "stderr", 0, 4096)
+            return job["swarm_batch"], read_swarm(journal, jobs.workspace, job["swarm_batch"])["members"][0]
+
+        fresh = shlex.join([
+            "/swarm", "launch", "--task", "Change source.txt from before to after.", "--worktree", f"1={assignment}",
+            "--require-edit-path", "1=source.txt",
+        ])
+        _, initial = submit(fresh, 0)
+        assert initial["result"]["required_edits"]["status"] == "passed"
+        follow = shlex.join([
+            "/swarm", "follow", initial["agent_id"], "Add a regression and revise the source",
+            "--require-edit-path", "regression check.txt", "--require-edit-path=source.txt",
+        ])
+        batch, member = submit(follow, 1)
+        assert member["state"] == "failed" and member["result"]["worktree_writes"] == 0
+        paths = ["regression check.txt", "source.txt"]
+        assert member["result"]["required_edits"]["missing"] == paths
+        assert operator_manifest(journal, jobs.workspace, batch)["operator_submission"]["member_required_edit_paths"] == {"1": paths}
+        assert (checkout / "source.txt").read_text() == "after\n" and not (checkout / paths[0]).exists()
+        assert (origin / "source.txt").read_text() == "before\n" and not script.failures
 
 
 def test_background_retry_resumes_and_restarts_selected_members_at_one_cursor(tmp_path, monkeypatch):

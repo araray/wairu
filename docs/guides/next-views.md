@@ -166,6 +166,12 @@ Start with the [Swarm guide](swarm.md) to configure allowed work, routes and a b
 
 When the composer advertises **F2 workers**, press F2. To follow a recorded batch in this workspace, run `/swarm watch BATCH` with its full ID. The grid summarizes the batch above the original graph. Each title is followed by its latest observed activity. A small grid becomes a series of pages as the batch grows.
 
+To require a particular file in a fresh writer draft, use
+`/swarm launch --draft --require-edit-path "1=regression check.py"`.
+Write the assignment, open **F2**, and use **F4** to select a worktree
+that owns the file. **F8** shows the required files for the selected
+position before launch. Esc returns to the same worker and draft.
+
 ![A five-worker roster with a selected reviewer, a waiting worker and a queued task](next-views/roster.png)
 
 Read the example from the top. Generation 2 has **one settled out of five**. Two are working. One awaits a provider. One is still queued. The selected second worker appears in the grid, the graph and the bird column. The graph supplies detail and keeps the keyboard focus. Use the arrows to follow a worker, Enter for its detail and the on-screen commands for available results, messages, reads or retries. F2 in the open roster returns to the previous view. A read-only watcher has fewer actions than an owner.

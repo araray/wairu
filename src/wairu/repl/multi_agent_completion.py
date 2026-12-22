@@ -222,7 +222,19 @@ def multi_agent_completions(session, command, suffix):
         else:
             options = [("--before", "List batches older than this batch")] if not completed else []
     elif command == "swarm" and action == "follow":
-        options = [("--before", "List older saved reviewers"), *_saved_reviewer_options(session, fragment)] if not completed else []
+        if not completed:
+            options = [("--before", "List older saved reviewers"), *_saved_reviewer_options(session, fragment)]
+        elif len(completed) >= 2 and not completed[0].startswith("--"):
+            from wairu.repl.swarm_launch import FOLLOW_OPTIONS
+
+            parsed = _scan_options(completed[2:], FOLLOW_OPTIONS)
+            if parsed is None or parsed[1] is not None:
+                return []
+            used = parsed[0]
+            options = [(name, hint) for name, (_, repeated, hint) in sorted(FOLLOW_OPTIONS.items())
+                       if repeated or name not in used]
+        else:
+            options = []
     elif command == "swarm" and action == "on":
         if completed[-1:] == ["--route"]:
             options = _value_options(session, command, "--route", fragment)

@@ -313,6 +313,14 @@ wairu swarm run --task 'Fix the feed and add its regression' \
   --require-edit-path 1=tests/test_feed.py
 ```
 
+The classic and NEXT composers accept the same requirement on
+`/swarm launch`. Use `/swarm follow WORKER "Edit the regression" --require-edit-path tests/test_feed.py`
+for an existing writer. Quote worktree-relative paths that contain
+spaces. Repeat the option for each required file. The job records these
+paths with the assignment and requires a new confirmed edit during the
+follow-up, even if that writer already changed the same file in its
+previous assignment.
+
 If the worker is missing a file, `swarm recovery` can supply a follow-up
 command carrying the missing file requirement, such as
 `--require-edit-path tests/test_feed.py`.

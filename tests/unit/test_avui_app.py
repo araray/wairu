@@ -3529,7 +3529,8 @@ def _terminal_fixture_environment(env):
     return {**env, "PYTHONPATH": os.pathsep.join(dict.fromkeys(paths))}
 
 
-def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), line_input=True, visible=False):
+def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), line_input=True, visible=False,
+                      shutdown_timeout=5):
     """Drive a PTY using byte markers on the wire and string markers on screen."""
     import os
     import select
@@ -3600,7 +3601,7 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
             expect(marker)
             data.clear()
             os.write(master, (reply() if callable(reply) else reply) + (b"\r" if line_input else b""))
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + shutdown_timeout
         while process.poll() is None and time.monotonic() < deadline:
             if select.select([master], [], [], min(0.1, max(0, deadline - time.monotonic())))[0]:
                 read_frame()

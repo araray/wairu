@@ -17,7 +17,7 @@ from wairu.repl.startup_route import StartupRoute
 from wairu.repl.swarm_launch import ReviewedCheck
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_assignments import display_assignment_text
-from wairu.sessions.swarm_submissions import check_inline_template, comparison_routes
+from wairu.sessions.swarm_submissions import check_inline_template, comparison_routes, required_edit_path_options
 from wairu.tui.trace_browser import TraceEntryList
 
 
@@ -156,14 +156,19 @@ class SwarmLaunchView(Stack):
         if self.launch.flags.compare_models:
             return f"Enter launches · F3 add model · F2 review models{budget} · Esc cancels"
         workers = "F2 profiles · F5 reload" if self.launch.reviewed_preset else "F2 workers · F3 shared route"
-        saved = ("" if (self.launch.change_assignments or self.launch.reused is not None or self.launch.flags.stream
-                        or self.launch.flags.required_ranges)
-                 else " · F4 saved")
-        return f"Enter launches · {workers}{saved} · F6 presets{budget} · Esc cancels"
+        saved = " · F4 saved" if self._can_choose_saved_reviewers() else ""
+        presets = "" if self.launch.flags.require_edit_path else " · F6 presets"
+        return f"Enter launches · {workers}{saved}{presets}{budget} · Esc cancels"
+
+    def _can_choose_saved_reviewers(self):
+        flags = self.launch.flags
+        return not (self.launch.change_assignments or self.launch.reused is not None or flags.compare_models
+                    or flags.stream or flags.required_ranges or flags.require_edit_path)
 
     def _can_toggle_streaming(self):
         return self.launch.flags.stream or not (
             self.launch.budget or self.launch.continued or self.launch.flags.worktree or self.worktree_overrides
+            or self.launch.flags.require_edit_path
         )
 
     def _toggle_streaming(self):
@@ -316,6 +321,8 @@ class SwarmLaunchView(Stack):
             action += " · F8 expanded assignment"
         elif self.launch.flags.required_ranges and not self.launch.change_assignments:
             action += " · F8 required evidence"
+        elif self.launch.flags.require_edit_path:
+            action += " · F8 required edits"
         if not self.launch.flags.compare_models:
             action += " · Delete resets selection"
         hint = f"{action} · Esc assignments"
@@ -344,6 +351,14 @@ class SwarmLaunchView(Stack):
         if contract := self.launch.finding_contract:
             evidence.extend(("", "Required findings"))
             evidence.extend(f"{check['id']} · {check['question']}" for check in contract["checks"])
+        if options := self.launch.flags.require_edit_path:
+            try:
+                paths = required_edit_path_options(len(self.worker_tasks), options).get(str(index + 1))
+            except ValueError as exc:
+                self.roster_hint.set_text(str(exc))
+                return
+            if paths:
+                evidence.extend(("Required file edits", *paths))
         prompt = display_assignment_text("\n".join([*evidence, "", prompt]) if evidence else prompt)
         patch = TextView(WidgetConfig(f"{identifier}-text", focusable=True),
                          TextBuffer(TextBufferConfig(max_lines=prompt.count("\n") + 1, max_line_bytes=len(prompt.encode()))))
@@ -988,13 +1003,12 @@ class SwarmLaunchView(Stack):
             action = self._open_workers
         elif key == "F3" and not self.worker_tasks and self.launch.reviewed_preset is None and self.task is None:
             action = self._open_model_picker
-        elif (key == "F4" and not self.worker_tasks and self.task is None and not self.launch.change_assignments
-              and self.launch.reused is None
-              and not (self.launch.flags.compare_models or self.launch.flags.stream or self.launch.flags.required_ranges)):
+        elif key == "F4" and not self.worker_tasks and self.task is None and self._can_choose_saved_reviewers():
             action = self._open_saved_reviewers
         elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
             action = self._reload_preset
-        elif key == "F6" and not self.worker_tasks and self.task is None and not self.launch.flags.compare_models:
+        elif (key == "F6" and not self.worker_tasks and self.task is None
+              and not (self.launch.flags.compare_models or self.launch.flags.require_edit_path)):
             action = self._open_presets
         elif (key == "F7" and not self.worker_tasks and self.task is None
               and not (self.launch.continued or self.launch.flags.stream)):
@@ -1011,7 +1025,7 @@ class SwarmLaunchView(Stack):
                   and not (self.launch.flags.compare_models or self.launch.flags.stream or self.launch.flags.required_ranges)):
                 action = partial(self._open_worktrees, index)
             elif key == "F8" and (self.launch.change_assignments or self.launch.flags.template is not None
-                                  or self.launch.flags.required_ranges):
+                                  or self.launch.flags.required_ranges or self.launch.flags.require_edit_path):
                 action = partial(self._open_assignment_preview, index)
             elif key == "Delete":
                 action = partial(self._reset_worker, index)

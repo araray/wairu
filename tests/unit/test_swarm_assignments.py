@@ -103,6 +103,26 @@ def test_slash_launch_requires_an_explicit_read_only_scope_for_findings(argument
         _launch_flags(arguments)
 
 
+def test_slash_launch_binds_named_edits_to_their_fresh_worktree():
+    from uuid import uuid4
+
+    from wairu.repl.swarm_launch import _inline_submission, _launch_flags
+
+    assignment = uuid4().hex
+    flags = _launch_flags('--draft --require-edit-path "2=regression check.txt" --require-edit-path 2=src/core.py')
+    args = _inline_submission(flags, "deepseek:fixture", ("Review", "Fix"), {},
+                              member_worktrees=[None, assignment])
+    assert args["member_required_edits"] == [2]
+    assert args["member_required_edit_paths"] == {"2": ["regression check.txt", "src/core.py"]}
+    with pytest.raises(ValueError, match="existing writer positions"):
+        _inline_submission(flags, "deepseek:fixture", ("Fix",), {}, member_worktrees=[assignment])
+    with pytest.raises(ValueError, match="fresh managed worktree writers"):
+        _inline_submission(flags, "deepseek:fixture", ("Review", "Fix"), {},
+                           member_worktrees=[assignment, None])
+    with pytest.raises(ValueError, match="member_required_edit_paths"):
+        _launch_flags("--manifest batch.json --require-edit-path 2=src/core.py")
+
+
 def test_manifest_job_forwards_the_reviewed_worker_limits(tmp_path):
     from types import SimpleNamespace
     from uuid import uuid4
