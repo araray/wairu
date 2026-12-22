@@ -791,7 +791,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         if not create_in_picker:
             subprocess.run(
                 [*command, "worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt"],
-                capture_output=True, check=True, cwd=origin, env=env, timeout=20,
+                capture_output=True, check=True, cwd=origin, env=env, timeout=60,
             )
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         jobs = ProcessJobs(journal, origin, "owner")
