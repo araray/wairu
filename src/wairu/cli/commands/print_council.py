@@ -111,7 +111,7 @@ def restore_print_lite_council(llmcore, runtime, receipts, settings, *, capture=
         call["arguments"]
         for step, recorded in receipts.steps.items()
         for call in recorded["calls"]
-        if "private_council" in receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof", {})
+        if "private_council" in (receipts.effects.get(receipts.call_key(step, call["id"]), {}).get("proof") or {})
     ]
     return _restore_print_council(llmcore, runtime, receipts, receipts.opened, started, settings, capture)
 

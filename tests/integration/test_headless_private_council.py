@@ -101,6 +101,8 @@ def test_headless_lite_keeps_the_original_council_allowance_after_restart(tmp_pa
             else:
                 first_result.update(report)
         if not appeals:
+            if not fixture.native_feedback(messages, "inspect-notes"):
+                return "inspect-notes", "note_load", {}
             appeals.append("original")
             return "original-council", "agent_council", {"question": questions[0], "options": options}
         assert first_result
@@ -177,11 +179,13 @@ seats=["storage=deepseek:{models[0]}","verification=deepseek:{models[1]}"]
             return json.loads(output) if not expected else output
 
         run("-B", "-c", stop_after_result, *common, "-p", "Consult the Council about storage and verification.",
-            "--council-preset", "release", "--council-budget", budget, "--allowed-tools", "agent_council",
+            "--council-preset", "release", "--council-budget", budget, "--allowed-tools", "agent_council,note_load",
             "--max-tool-rounds", "6", launcher=sys.executable, expected=75)
         [parent] = journal.streams(str(project), "coding")
         before = journal.events(str(project), "coding", parent["id"])
         assert before[-1]["kind"] == "tool.result" and len(ballots) == 2
+        assert any(event["kind"] == "effect.started" and event["body"]["call_id"] == "inspect-notes"
+                   and event["body"]["proof"] is None for event in before)
         requests_before = ledger.status(budget, attempts=True)["attempts"]
         assert len(requests_before) == 2
         profile.write_text(profile.read_text().replace("revision=1", "revision=2").replace(
@@ -214,7 +218,7 @@ main()
         assert sorted(ballots) == sorted((question, model) for question in expected_questions for model in models)
         assert len(attempts) == len(ballots) and all(attempt in attempts for attempt in requests_before)
         assert all(attempt["state"] == "settled" for attempt in attempts)
-        council_effects = [event for event in events if "private_council" in event["body"].get("proof", {})]
+        council_effects = [event for event in events if "private_council" in (event["body"].get("proof") or {})]
         assert len(council_effects) == len(expected_questions)
         assert run(*args) == result and journal.events(str(project), "coding", parent["id"]) == events
 
