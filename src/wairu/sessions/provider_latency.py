@@ -77,7 +77,7 @@ class _LatencyProfile:
         self.coverage["retained_routes"] += routes
 
     def route(self, route, coordinate, *, first=False):
-        self.route_outcomes[route["outcome"]] += 1
+        self.route_outcomes[coordinate["route_outcome"]] += 1
         samples = self.samples
         timing = route.get("dispatch_timing", {})
         if first and "resolved_ns" in timing:
@@ -144,8 +144,8 @@ def _profile(observations, *, coordination):
         route_counts = Counter()
         for position, route in enumerate(routes, 1):
             key = route["instance"], route["model"]
-            coordinate = {**request, "route_position": position, "instance": key[0], "model": key[1],
-                          "route_outcome": route["outcome"]}
+            outcome = "schedule_denied" if checkpoint.get("dispatch_refusal") else route["outcome"]
+            coordinate = {**request, "route_position": position, "instance": key[0], "model": key[1], "route_outcome": outcome}
             total.route(route, coordinate, first=position == 1 and len(routes) == observed)
             if coordination:
                 groups[key].route(route, coordinate)

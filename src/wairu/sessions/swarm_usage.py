@@ -174,14 +174,14 @@ def _ledger_rows(db, receipt, manifest, starts):
         }
 
 
-def _dispatch_refusal_row(ordinal, stream, event, admission, worker, reason):
+def _dispatch_refusal_row(ordinal, stream, event, admission, worker, refusal):
     body = event["body"]
     streamed = body["completion"]["stream"] if worker.engine is not None else worker.native_stream
     row = {
         "member": ordinal, "generation": body["worker_generation"], "source": "stream_step" if streamed else "buffered_step",
         "turn_id": stream, "step": body["step"],
         "start_sequence": event["seq"], "batch_start_sequence": admission["sequence"], "state": "not_sent", "usage": None,
-        "reason": reason,
+        **refusal,
     }
     if worker.engine is not None:
         row["darwin_phase"] = body["darwin_input"]["operation"]
@@ -200,12 +200,12 @@ def _provider_usage(body):
     return None
 
 
-def _worker_request(observation, ordinal, start, stream, event):
+def _worker_request(observation, ordinal, start, stream, event, refusal=None):
     return {
         "member": ordinal, "generation": start["generation"], "batch_start_sequence": start["sequence"],
         "turn_id": stream, **(observation if observation is not None else {
             "attempt_sequence": event["seq"], "step": event["body"]["step"], "observed_routes": 0, "routes": [],
-        }),
+        }), **({"dispatch_refusal": refusal["reason"]} if refusal else {}),
     }
 
 
@@ -254,7 +254,7 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, worktree_members, pro
                         if observation is not None:
                             raise ValueError("Worker provider observation has no matching admission")
                     else:
-                        provider_requests.append(_worker_request(observation, ordinal, admission, stream, event))
+                        provider_requests.append(_worker_request(observation, ordinal, admission, stream, event, dispatch_refused))
             elif (
                 kind == "attempt.pool_input_refused"
                 or (kind == "attempt.context_rejected" and body.get("request_not_sent") is True
@@ -379,8 +379,9 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                         or type(step) is not int or step < 0):
                     raise ValueError("Model usage has no matching worker admission")
                 observation = observations.get(seq)
+                refusal = refusals.get((generation, seq))
                 if provider_requests is not None and (observation is not None or include_unobserved):
-                    provider_requests.append(_worker_request(observation, ordinal, start, stream, event))
+                    provider_requests.append(_worker_request(observation, ordinal, start, stream, event, refusal))
                 darwin_phase = body.get("darwin_input") if worker.engine is not None else None
                 streamed = body["completion"]["stream"] if darwin_phase else worker.native_stream
                 pending = {
@@ -392,8 +393,8 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 }
                 if darwin_phase:
                     pending["darwin_phase"] = darwin_phase["operation"]
-                if reason := refusals.get((generation, seq)):
-                    pending.update(state="not_sent", reason=reason)
+                if refusal:
+                    pending.update(state="not_sent", **refusal)
                 deadline = None
                 if body.get("capacity_queue") is True:
                     deadline = member_deadlines.get((ordinal, generation)) or generation_deadlines.get(generation)
@@ -403,6 +404,10 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 ):
                     raise ValueError("Model usage does not match its recorded worker attempt")
                 state = _BUFFERED_END[kind]
+                if pending.get("reason") in {"draft_check_changed", WORKER_RETRY_SOURCE_CHANGED}:
+                    if kind in {"attempt.settled", "attempt.reconciled"}:
+                        raise ValueError("A refused worker dispatch conflicts with its model reply receipt")
+                    state = "not_sent"
                 if kind in {"attempt.context_rejected", "context.retry.stopped"} and body.get("request_not_sent", body.get("not_sent")) is True:
                     state = "not_sent"
                     if kind == "attempt.context_rejected" and (
@@ -683,8 +688,9 @@ def valid_swarm_provider_requests(rows, member, generation, through_seq):
             and type(row["attempt_sequence"]) is int and row["attempt_sequence"] > 1
             and (member is None or row["member"] == member)
             and (generation is None or row["generation"] == generation)
+            and ("dispatch_refusal" not in row or row["dispatch_refusal"] in (WORKER_RETRY_SOURCE_CHANGED, "draft_check_changed"))
             and valid_provider_outcome(
-                {k: v for k, v in row.items() if k not in coordinates},
+                {k: v for k, v in row.items() if k not in coordinates and k != "dispatch_refusal"},
                 attempt_sequence=row["attempt_sequence"], step=row["step"],
             )
             for row in rows
@@ -1053,7 +1059,9 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
         if row.get("reason") == "draft_check_changed":
             label += " · checked draft could not be confirmed before dispatch"
         elif row.get("reason") == WORKER_RETRY_SOURCE_CHANGED:
-            label += " · worktree source changed before dispatch"
+            source = row.get("source_refusal")
+            label += (f" · source {source['path']!r} {source['state']} before dispatch" if source
+                      else " · worktree source changed before dispatch")
         if phase := row.get("darwin_phase"):
             label += f" · Darwin {phase.removeprefix('cognitive.')}"
             if row.get("phase_state") in {"not_sent", "unconfirmed"} and row["phase_state"] != row["state"]:
@@ -1086,11 +1094,20 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
             label += f" · estimated cost ${estimate:.6f} USD"
         lines.append(label)
     if requests:
+        sources = {(row["turn_id"], row["start_sequence"]): row["source_refusal"] for row in attempts if "source_refusal" in row}
         lines.append("Observed provider requests")
         for row in requests[:row_limit]:
             lines.append(f"  {_usage_member(row)} · turn {row['turn_id']} "
                          f"· step {row['step'] + 1} · request #{row['attempt_sequence']}")
-            lines.extend(f"    {line}" for line in provider_diagnostic_lines(provider_summary(row)))
+            lines.extend(f"    {line}" for line in provider_diagnostic_lines(
+                provider_summary(row), dispatch_refused="dispatch_refusal" in row,
+            ))
+            if refusal := row.get("dispatch_refusal"):
+                source = sources.get((row["turn_id"], row["attempt_sequence"]))
+                detail = f"source {source['path']!r} {source['state']}" if source else (
+                    "worktree source check" if refusal == WORKER_RETRY_SOURCE_CHANGED else "checked draft verification"
+                )
+                lines.append(f"    Request not sent · {detail}")
     tool_rows = len(tools["by_tool"]) if tools is not None else 0
     rejection_rows = len(rejected["by_tool"]) if rejected else 0
     section_sizes = (len(batches), len(members), len(routes), len(attempts), len(requests), len(upstreams), tool_rows,

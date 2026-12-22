@@ -135,7 +135,8 @@ def _ensure_scheduling(db: Connection) -> None:
         seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
         provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
         member INTEGER NOT NULL, state TEXT NOT NULL, queued_at REAL NOT NULL,
-        started_at REAL, ended_at REAL, request_start_seq INTEGER, request_stream TEXT, peer_budget_wait TEXT)""")
+        started_at REAL, ended_at REAL, request_start_seq INTEGER, request_stream TEXT, peer_budget_wait TEXT,
+        source_refusal TEXT)""")
     columns = _slot_columns(db)
     if "request_start_seq" not in columns:
         db.execute("ALTER TABLE swarm_slots ADD COLUMN request_start_seq INTEGER")
@@ -143,6 +144,8 @@ def _ensure_scheduling(db: Connection) -> None:
         db.execute("ALTER TABLE swarm_slots ADD COLUMN request_stream TEXT")
     if "peer_budget_wait" not in columns:
         db.execute("ALTER TABLE swarm_slots ADD COLUMN peer_budget_wait TEXT")
+    if "source_refusal" not in columns:
+        db.execute("ALTER TABLE swarm_slots ADD COLUMN source_refusal TEXT")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_route
         ON swarm_slots(workspace,provider,model,state,seq)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
@@ -199,19 +202,56 @@ def worker_request_waited_without_dispatch(db: Connection, workspace: str, batch
     return bool(row["waited"]) and row["admitted"] == 0
 
 
-def refused_worker_dispatches_in(db: Connection, workspace: str, batch: str, member: int, turn: str) -> dict[tuple[int, int], str]:
+def _recorded_source_refusal(row):
+    from wairu.sessions.live_native_sources import WORKTREE_RETRY_SOURCES
+    from wairu.sessions.summary_live_sources import _relative_path, _revision
+    from wairu.sessions.swarm_darwin_live_sources import LIVE_SOURCE_RECEIPT
+
+    try:
+        observation = json.loads(row["source_refusal"])
+        attempt = json.loads(row["attempt"])
+    except (TypeError, ValueError):
+        return None
+    if (not isinstance(observation, dict) or observation.keys() != {"path", "state"}
+            or not _relative_path(path := observation["path"]) or not path.isprintable()
+            or observation["state"] not in ("changed", "missing", "unavailable")
+            or not isinstance(attempt, dict) or attempt.get("worker_generation") != row["generation"]):
+        return None
+    samples = attempt.get(LIVE_SOURCE_RECEIPT if "darwin_input" in attempt else WORKTREE_RETRY_SOURCES)
+    revision = samples.get(path) if isinstance(samples, dict) else None
+    if isinstance(revision, dict) and "darwin_input" not in attempt:
+        revision = revision.get("revision")
+    if revision == "missing" or _revision(revision):
+        return {**observation, "expected_revision": revision}
+    return None
+
+
+def refused_worker_dispatches_in(db: Connection, workspace: str, batch: str, member: int, turn: str) -> dict[tuple[int, int], dict]:
     """Return the exact requests rejected by a local dispatch check before any route sent them."""
     from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
 
-    if "request_stream" not in _slot_columns(db):
+    columns = _slot_columns(db)
+    if "request_stream" not in columns:
         return {}
+    detail = "max(source_refusal)" if "source_refusal" in columns else "NULL"
     rows = db.execute(f"""
-        SELECT generation,request_start_seq,max(state=?) AS source_refused FROM swarm_slots
-        WHERE workspace=? AND batch=? AND member=? AND request_stream=? AND request_start_seq IS NOT NULL
-        GROUP BY generation,request_start_seq HAVING {_ADMISSION_COUNT}=0 AND sum(state IN (?,?))>0
-    """, (_SOURCE_REFUSED, workspace, batch, member, turn, _DISPATCH_REFUSED, _SOURCE_REFUSED))
-    return {(row["generation"], row["request_start_seq"]):
-            WORKER_RETRY_SOURCE_CHANGED if row["source_refused"] else "draft_check_changed" for row in rows}
+        WITH refusals AS (
+            SELECT generation,request_start_seq,max(state=?) AS source_refused,{detail} AS source_refusal
+            FROM swarm_slots WHERE workspace=? AND batch=? AND member=? AND request_stream=? AND request_start_seq IS NOT NULL
+            GROUP BY generation,request_start_seq HAVING {_ADMISSION_COUNT}=0 AND sum(state IN (?,?))>0
+        )
+        SELECT refusals.*,events.body AS attempt FROM refusals
+        LEFT JOIN events ON refusals.source_refusal IS NOT NULL AND events.stream=?
+                        AND events.seq=refusals.request_start_seq AND events.kind='attempt.started'
+    """, (_SOURCE_REFUSED, workspace, batch, member, turn, _DISPATCH_REFUSED, _SOURCE_REFUSED, turn))
+    refusals = {}
+    for row in rows:
+        reason = WORKER_RETRY_SOURCE_CHANGED if row["source_refused"] else "draft_check_changed"
+        refusal = {"reason": reason}
+        if row["source_refused"] and row["source_refusal"] and (source := _recorded_source_refusal(row)):
+            refusal["source_refusal"] = source
+        refusals[row["generation"], row["request_start_seq"]] = refusal
+    return refusals
 
 
 def worker_dispatch_refusal(error):
@@ -273,6 +313,7 @@ class _Release:
     hint: float | None
     share_cooldown: bool
     observed_at: float
+    source_refusal: dict | None
     context: Context
 
 
@@ -1033,7 +1074,7 @@ class RouteScheduler:
 
     async def settle(
         self, token: str, state: str, hint: float | None, *, share_cooldown: bool,
-        observed_at: float | None = None,
+        observed_at: float | None = None, source_refusal: dict | None = None,
     ) -> bool:
         """Wait for the ticket's terminal update to commit."""
         if observed_at is None:
@@ -1041,8 +1082,9 @@ class RouteScheduler:
         if self._releases.limit <= 1:
             return await _write(
                 self.journal, self.finish, token, state, hint, share_cooldown=share_cooldown, observed_at=observed_at,
+                **({"source_refusal": source_refusal} if source_refusal is not None else {}),
             )
-        request = _Release(token, state, hint, share_cooldown, observed_at, copy_context())
+        request = _Release(token, state, hint, share_cooldown, observed_at, source_refusal, copy_context())
         return await self._releases.submit(request, self._finish_group)
 
     def _finish_group(self, releases: list[_Release]) -> list[bool | Exception]:
@@ -1050,14 +1092,14 @@ class RouteScheduler:
             return [
                 release.context.run(
                     self._finish_in, db, wake, release.token, release.state, release.hint,
-                    release.share_cooldown, release.observed_at,
+                    release.share_cooldown, release.observed_at, release.source_refusal,
                 )
                 for release in releases
             ]
 
     def finish(
         self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True,
-        observed_at: float | None = None, timeout: float | None = None,
+        observed_at: float | None = None, timeout: float | None = None, source_refusal: dict | None = None,
     ) -> bool:
         """Retire a slot and report whether its ticket ended before admission."""
         if observed_at is None:
@@ -1066,11 +1108,11 @@ class RouteScheduler:
             self._capacity_wakes.publish_after_commit() as wake,
             self.journal.write_receipts(timeout=timeout) as db,
         ):
-            return self._finish_in(db, wake, token, state, hint, share_cooldown, observed_at)
+            return self._finish_in(db, wake, token, state, hint, share_cooldown, observed_at, source_refusal)
 
     def _finish_in(
         self, db: Connection, wake: set[_CapacityKey], token: str, state: str,
-        hint: float | None, share_cooldown: bool, observed_at: float,
+        hint: float | None, share_cooldown: bool, observed_at: float, source_refusal: dict | None,
     ) -> bool:
         now = self.clock()
         ticket = db.execute(
@@ -1082,7 +1124,9 @@ class RouteScheduler:
             # Cancellation can race delivery of a committed admission expiry.
             return ticket["started_at"] is None or ticket["state"] == "expired_before_dispatch"
         if state in _CHECK_ABORTS and ticket["state"] in {"active", "released", state}:
-            db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
+            detail = json.dumps(source_refusal) if state == _SOURCE_REFUSED and source_refusal is not None else None
+            db.execute("UPDATE swarm_slots SET state=?,ended_at=?,source_refusal=coalesce(source_refusal,?) WHERE id=?",
+                       (state, now, detail, token))
             wake.update(self._capacity_wakes.release_keys(db, self.workspace, ticket["provider"], ticket["model"]))
             return True
         if ticket["state"] not in {"active", "queued", "held"}:
@@ -1369,6 +1413,7 @@ class MemberSchedule:
     async def slot(self, provider: str, model: str):
         token = uuid.uuid4().hex
         state, hint = "failed", None
+        source_refusal = None
         share_cooldown = True
         observer = _wait_observer.get()
         waiting = False
@@ -1409,10 +1454,13 @@ class MemberSchedule:
                     raise
                 except Exception as exc:
                     from wairu.sessions.coding_receipts import UnsettledTurn
+                    from wairu.sessions.live_native_sources import WorktreeSourceChanged
                     from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
 
                     source_changed = isinstance(exc, UnsettledTurn) and exc.state == WORKER_RETRY_SOURCE_CHANGED
                     state = _SOURCE_REFUSED if source_changed else _DISPATCH_REFUSED
+                    if isinstance(exc, WorktreeSourceChanged):
+                        source_refusal = exc.refusal
                     raise
                 try:
                     await asyncio.to_thread(self._verify_dispatch_authority)
@@ -1470,11 +1518,14 @@ class MemberSchedule:
                 release = partial(self.scheduler.expire_before_dispatch, token, self, provider, model)
                 settle = partial(_write, self.scheduler.journal, release)
             else:
+                options = {"source_refusal": source_refusal} if source_refusal is not None else {}
                 release = partial(
                     self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown, observed_at=observed_at,
+                    **options,
                 )
                 settle = partial(
                     self.scheduler.settle, token, state, hint, share_cooldown=share_cooldown, observed_at=observed_at,
+                    **options,
                 )
             try:
                 already_retired = self.ended_before_admission or (

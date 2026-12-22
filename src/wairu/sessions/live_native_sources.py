@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.darwin_source_history import grep_source_cursors, project_grep_sources, saved_grep_payload
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.live_search_sources import LiveSearchUpdate, observe_live_search
@@ -372,14 +373,21 @@ def changed_worktree_retry_source(turn, sources, allowed):
 
 def require_current_worktree_sample(check, *args):
     if changed := check(*args):
-        from wairu.sessions.coding_receipts import UnsettledTurn
+        raise WorktreeSourceChanged(*changed)
+
+
+def format_worktree_source_refusal(refusal):
+    path, state = refusal["path"], refusal["state"]
+    target = "absence" if refusal.get("expected_revision") == "missing" else "revision"
+    return f"Source {path!r} was {state} before provider dispatch. Restore its recorded {target} in the worktree."
+
+
+class WorktreeSourceChanged(UnsettledTurn):
+    def __init__(self, path, state):
         from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
 
-        path, state = changed
-        raise UnsettledTurn(
-            WORKER_RETRY_SOURCE_CHANGED,
-            f"Source {path!r} was {state} before provider dispatch. Restore its recorded revision in the worktree.",
-        )
+        self.refusal = {"path": path, "state": state}
+        super().__init__(WORKER_RETRY_SOURCE_CHANGED, format_worktree_source_refusal(self.refusal))
 
 
 def valid_live_retirement(record, turn, step):

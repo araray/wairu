@@ -1788,14 +1788,14 @@ def provider_outcome_lines(observed):
             yield f"Stream activity · {activity}"
 
 
-def provider_diagnostic_lines(summary):
+def provider_diagnostic_lines(summary, *, dispatch_refused=False):
     if not valid_provider_summary(summary):
         return
     routes, total = summary["routes"], summary["observed_routes"]
     if total > len(routes):
         yield f"Showing the latest {len(routes)} of {total} observed routes."
     for route, label in _observed_route_labels(summary):
-        yield label
+        yield f"{route['instance']}:{route['model']} · scheduling denied" if dispatch_refused else label
         if route.get("phases"):
             yield f"  Provider phases · {_format_route_phases(route)}"
         if timing := format_client_timing(route):
@@ -1806,5 +1806,5 @@ def provider_diagnostic_lines(summary):
             yield "  " + format_wire(route["http"], transfers=route.get("http_transfers", ()))
         if activity := _format_route_stream_activity(route):
             yield f"  Stream activity · {activity}"
-    if failure := summary.get("failure"):
+    if not dispatch_refused and (failure := summary.get("failure")):
         yield f"Provider diagnosis · {format_provider_failure(failure)}"

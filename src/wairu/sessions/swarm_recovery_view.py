@@ -200,7 +200,13 @@ def _worker_action(roster, member, *, findings_required=False):
     changes = result.get("replay_changes") if result.get("recovery_state") == "provider_retry_changed" else None
     labels = replay_change_labels(changes)
     restart_reason = fresh_reader_reason(roster, member)
-    if result.get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED:
+    if source := member.get("source_refusal"):
+        from wairu.sessions.live_native_sources import format_worktree_source_refusal
+
+        action = "resume"
+        row["source_refusal"] = source
+        reason = format_worktree_source_refusal(source)
+    elif result.get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED:
         action = "resume"
         reason = (result.get("error") or "A verified source changed before resend.").removeprefix(
             f"{WORKER_RETRY_SOURCE_CHANGED}: "

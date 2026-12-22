@@ -120,6 +120,7 @@ trade-off to Council](council.md#2-preview-a-decision).
 | A good report missed one edge case | `swarm follow AGENT_ID 'Show what this would do to the exit code of an existing wrapper.'` | Compare its new evidence with the original report |
 | Member 2 stopped | `swarm recovery BATCH --text` | Read the generation, last settled step and offered actions |
 | A worker finished before the coordinator exited | Run the `swarm resume … --settle --at …` command offered by recovery | The saved result appears at its original generation without a worker request |
+| A sampled file changed while the worker waited for a provider | Inspect `/swarm recovery BATCH`, restore the reported file revision and use the offered resume command | `/swarm usage BATCH --attempts` records the earlier request as unsent |
 | Recovery permits a restart | `swarm resume BATCH --generation G --member 2` | Check the new generation. Keep member 1’s original report |
 | A request has no known outcome | Inspect the timeline and usage before considering `--retry-unknown` | A second request may incur a second charge |
 | Requirements changed | Launch a new batch | Keep the earlier batch ID with the earlier brief |
@@ -129,6 +130,13 @@ Use `agent_id` from the member record for a follow-up. A batch ID selects
 a group. A generation identifies a particular attempt within its history.
 A read ID identifies delivered material. Save all four when publishing
 a finding. Retained reads can describe an earlier file revision.
+
+The JSON from `wairu swarm recovery BATCH` and `wairu swarm usage BATCH
+--attempts` includes `source_refusal` when the scheduler saved the file
+observation. It gives the worktree-relative path, observed state and
+expected revision. An expected revision of `missing` is a recorded
+absence. Classic and NEXT show the same path even after the coordinator
+exits before it records the worker result.
 
 For a Swarm launched by a recorded turn, the settlement command publishes
 finished workers locally. Reopen the original turn to continue the parent.

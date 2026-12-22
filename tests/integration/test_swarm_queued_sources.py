@@ -71,12 +71,20 @@ def _inspect_source_stop_in_terminals(cli, args, env, origin, report, tmp_path, 
             else:
                 peer.terminal(b"Swarm recovery")
                 peer.terminal(b"limits.txt")
+            if report["workers"][0].get("source_refusal"):
+                peer.send(f'/swarm usage {report["batch_id"]} --attempts\r'.encode())
+                if next_ui:
+                    peer.visible("not sent", "limits.txt")
+                else:
+                    peer.terminal(b"Swarm usage")
+                    peer.terminal(b"not sent")
+                    peer.terminal(b"limits.txt")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 
 
 @pytest.mark.parametrize(("engine", "guarded", "cut_after_refusal"), [
-    ("lite", False, False), ("lite", True, True), ("darwin", True, False),
+    ("lite", False, False), ("lite", True, True), ("darwin", True, False), ("darwin", True, True),
 ])
 def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch, engine, guarded, cut_after_refusal):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
@@ -168,12 +176,19 @@ def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch,
         report = run("swarm", "recovery", batch["id"])
         [member] = report["workers"]
         assert member["action"] == "resume" and not member["retry_unknown"]
-        assert ("source" if cut_after_refusal else "limits.txt") in member["reason"].lower()
+        assert "limits.txt" in member["reason"]
+        refused_source = {"path": "limits.txt", "state": "changed", "expected_revision": byte_revision(old.encode())}
+        assert member["source_refusal"] == refused_source
         usage = run("swarm", "usage", batch["id"], "--attempts")
         [unsent] = [attempt for attempt in usage["attempts"] if attempt["state"] == "not_sent"]
         assert unsent["reason"] == "worker_retry_source_changed" and unsent["usage"] is None
+        assert unsent["source_refusal"] == refused_source
+        [observed_stop] = [request for request in usage["provider_requests"]
+                           if request["attempt_sequence"] == unsent["start_sequence"] and request["turn_id"] == unsent["turn_id"]]
+        assert observed_stop["dispatch_refusal"] == "worker_retry_source_changed"
+        assert "unconfirmed" not in usage["provider_latency"]["route_outcomes"]
         assert (checkout / "limits.txt").read_text() == changed
-        if not guarded:
+        if cut_after_refusal or not guarded:
             _inspect_source_stop_in_terminals(cli, flags[:2], env, origin, report, tmp_path, monkeypatch)
             assert run("swarm", "recovery", batch["id"]) == report
             assert len(worker.requests) == 1
@@ -181,6 +196,10 @@ def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch,
         (checkout / "limits.txt").write_text(old)
         roster = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         assert roster["members"][0]["state"] == "completed" and len(worker.requests) == 2
+        [recovered_stop] = [attempt for attempt in run("swarm", "usage", batch["id"], "--attempts")["attempts"]
+                            if attempt["state"] == "not_sent"]
+        assert recovered_stop["start_sequence"] == unsent["start_sequence"]
+        assert recovered_stop["source_refusal"] == refused_source and recovered_stop["usage"] is None
         if budget:
             assert [charge["state"] for charge in ledger.status(budget, attempts=True)["attempts"]] == ["settled", "settled"]
     assert (origin / "limits.txt").read_text() == old
@@ -269,9 +288,8 @@ main()
         holder = JournalWriter(journal, str(origin), "opening-source-fixture", "swarm")
         token = "opening-source-slot"
         with holder.claim(), ThreadPoolExecutor(max_workers=1) as executor:
-            deadline = time.monotonic() + 40
-
             def wait_for(predicate):
+                deadline = time.monotonic() + 40
                 while not predicate():
                     assert not pending.done() and time.monotonic() < deadline
                     time.sleep(.025)

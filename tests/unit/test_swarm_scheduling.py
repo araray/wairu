@@ -68,6 +68,42 @@ async def test_operator_controls_still_fence_a_granted_slot_during_a_dispatch_ch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_size", [1, 4])
+async def test_refused_slot_commits_source_evidence_bound_to_its_request(tmp_path, batch_size):
+    from wairu.sessions.live_native_sources import WORKTREE_RETRY_SOURCES, WorktreeSourceChanged
+    from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
+
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", release_batch_size=batch_size)
+    batch = JournalWriter(journal, "repo", "owner", "swarm")
+    turn = JournalWriter(journal, "repo", "owner", "swarm-turn")
+    journal.append(workspace="repo", parent="owner", category="swarm-turn", stream=turn.id, expected_tail=0,
+                   command="attempt", kind="attempt.started", body={"worker_generation": 1, WORKTREE_RETRY_SOURCES: {
+                       "limits.txt": {"tool": "read_file_lines", "revision": "missing", "result_sequence": 3},
+                   }})
+
+    def check():
+        raise WorktreeSourceChanged("limits.txt", "changed")
+
+    with batch.claim():
+        scheduler.start_generation(batch.id, 1)
+        attempt = scheduler.bind(batch.id, 1, 1, scheduler.clock() + 60).for_request(turn.id, 1, check_dispatch=check)
+        with pytest.raises(WorktreeSourceChanged):
+            async with attempt.slot("primary", "chat"):
+                pytest.fail("Transport entered after a changed worktree read")
+
+    generic = {"reason": WORKER_RETRY_SOURCE_CHANGED}
+    detail = {**generic, "source_refusal": {"path": "limits.txt", "state": "changed", "expected_revision": "missing"}}
+    with journal.transaction() as db:
+        assert refused_worker_dispatches_in(db, "repo", batch.id, 1, turn.id) == {(1, 1): detail}
+        assert not refused_worker_dispatches_in(db, "repo", batch.id, 2, turn.id)
+    with journal.write_receipts() as db:
+        db.execute("UPDATE swarm_slots SET source_refusal=? WHERE batch=?",
+                   ('{"path":"unrelated.txt","state":"changed"}', batch.id))
+        assert refused_worker_dispatches_in(db, "repo", batch.id, 1, turn.id) == {(1, 1): generic}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [1, 4])
 async def test_route_and_inbox_receipts_share_the_retained_writer(tmp_path, monkeypatch, batch_size):
     journal = SessionJournal(tmp_path)
     writer = JournalWriter(journal, "repo", "parent", "swarm")

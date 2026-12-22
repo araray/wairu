@@ -1080,9 +1080,11 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                 latest_start = db.execute("""SELECT json_extract(body,'$.worker_generation'),seq FROM events
                     WHERE stream=? AND kind='attempt.started' ORDER BY seq DESC LIMIT 1""", (turn.id,)).fetchone()
                 if latest_start is not None:
-                    reason = refused.get(tuple(latest_start))
+                    refusal = refused.get(tuple(latest_start), {})
+                    reason = refusal.get("reason")
                     if reason == WORKER_RETRY_SOURCE_CHANGED:
-                        return {"dispatch_state": SAVED_CAPACITY_REQUEST, "source_dispatch_refused": True}
+                        return {"dispatch_state": SAVED_CAPACITY_REQUEST, "source_dispatch_refused": True,
+                                **({"source_refusal": source} if (source := refusal.get("source_refusal")) else {})}
                     if worker.draft_check and reason == "draft_check_changed":
                         return {"dispatch_state": SAVED_CAPACITY_REQUEST, "draft_dispatch_refused": True}
         if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary
@@ -1348,6 +1350,7 @@ def _mark_saved_worker_requests(
                               or member["result"].get("recovery_state") in context_states
                               or member["result"].get("recovery_state") == "context_recovery_stopped"
                               or member["result"].get("recovery_state") == WORKER_DRAFT_SNAPSHOT_CHANGED
+                              or member["result"].get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED
                               or (member["result"].get("error") or "").startswith("context_recovery_stopped:")
                               or (member["result"].get("error") or "").startswith("draft_check_changed:")
                           ))
