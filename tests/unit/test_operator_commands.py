@@ -523,7 +523,12 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert not complete("/model openrouter:fixture-private-key --e")
 
     assert complete("/swarm on --ro") == [("/swarm on --route", "Grant a configured worker route")]
-    assert [text for text, _ in complete("/swarm on --requ")] == ["/swarm on --require-reads"]
+    assert [text for text, _ in complete("/swarm on --requ")] == [
+        "/swarm on --require-edit-path", "/swarm on --require-reads",
+    ]
+    assert not complete("/swarm on --require-edit-path ")
+    named_path = '/swarm on --require-edit-path "assignment=first file.py"'
+    assert [text for text, _ in complete(named_path + " --require-edit-p")] == [named_path + " --require-edit-path"]
     assert [text for text, _ in complete("/swarm on --route openrouter:think")] == [
         f"/swarm on --route openrouter:{route}",
     ]

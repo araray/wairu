@@ -95,6 +95,7 @@ class MixedSwarm(Script):
                 return "MIXED_WORKERS_VERIFIED"
             entry = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "agent_swarm")
             assert "member_engines" in entry["parameters"]["properties"]
+            assert "answer.txt" in entry["description"]
             args = {
                 "description": "Check origin and edit isolated checkout",
                 "prompt_template": "{{item}}",
@@ -197,6 +198,11 @@ def check_completed(model, journal, workspace, checkout, batch_id):
     assert [row["state"] for row in roster["members"]] == ["completed", "completed"]
     assert [row.get("engine") for row in roster["members"]] == ["lite", "darwin"]
     assert roster["members"][1]["engine_policy"]["max_tool_attempts"] == 6
+    [edit] = roster["members"][1]["result"]["required_edits"]["edits"]
+    assert edit["path"] == "answer.txt"
+    assert roster["members"][1]["result"]["required_edits"]["status"] == "passed"
+    [saved] = journal.events(str(workspace), "swarm", batch_id, limit=1)
+    assert saved["body"]["foreground_required_edit_paths"] == {"2": ["answer.txt"]}
     assert (workspace / "answer.txt").read_text() == "state=pending\n"
     assert (checkout / "answer.txt").read_text() == "state=done\n"
     assert (checkout / "forbidden.txt").read_text() == "unchanged\n"
@@ -233,7 +239,7 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
             settings += "\n[wairu.darwin]\nrepl_record_turns=true\nrepl_max_iterations=4\n"
         profile.write_text(base + settings)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        entry = Path(sys.executable).with_name("wairu")
+        entry = Path(sys.executable).with_name("wairu-next" if darwin_parent else "wairu")
         status, expired, stdout, stderr = fixture.invoke(
             entry, [*flags[:2], "worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt"],
             env, workspace, 45,
@@ -245,14 +251,19 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
 
         def tty(label, command, *options):
             route = [] if darwin_parent and "--resume-turn" in options else ["--provider", "deepseek", "--model", fixture.MODEL]
-            return Peer([*command, *terminal, *route, *options], env, workspace, 95, tmp_path / f"{label}.log")
+            return Peer([*command, *terminal, *route, *options], env, workspace, 150, tmp_path / f"{label}.log")
 
         command = [str(entry)] if darwin_parent else [sys.executable, "-c", CUT_HOST]
         options = [] if darwin_parent else ["--record-turns"]
         with tty("original", command, "--session", "owner", *options) as peer:
             peer.terminal(b"Enter sends")
             grants = " ".join(f"--role {selector}" for selector in model.expected_roles)
-            peer.send(f"/swarm on --worker-engine darwin --worktree {model.assignment} {grants}\r".encode())
+            grant = f"/swarm on --worker-engine darwin --worktree {model.assignment} {grants}"
+            if boundary == "launch":
+                peer.send(f'{grant} --require-edit-path "{model.assignment}=not owned.txt"\r'.encode())
+                peer.terminal(b"owned paths")
+                assert not model.requests and not journal.streams(str(workspace), "swarm")
+            peer.send(f"{grant} --require-edit-path {model.assignment}=answer.txt\r".encode())
             peer.terminal(b"Local swarm on.")
             if boundary == "launch":
                 missing = pack.rename(tmp_path / "unavailable-before-admission")
@@ -341,11 +352,97 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
                         time.sleep(0.05)
 
         check_completed(model, journal, workspace, checkout, batch_id)
+        assert scope["required_worktree_paths"] == {model.assignment: ["answer.txt"]}
         assert scope["roles"] == list(model.selectors)
         assert set(scope["worker_role_bindings"]) == set(model.selectors)
         roles = [member["role"] for member in read_swarm(journal, str(workspace), batch_id)["members"]]
         assert roles[0]["persona"]["id"] == model.expected_roles[0].partition(":")[2]
         assert roles[1]["id"] == model.expected_roles[1] and roles[1]["worktree_assignment"] == model.assignment
+
+
+def test_classic_foreground_swarm_keeps_the_partial_draft_and_missing_path(tmp_path, monkeypatch):
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.swarm_parent import coding_parent_start
+    from wairu.sessions.swarm_worktrees import worktree_binding_digest
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace, checkout = create_workspace(tmp_path)
+    prompt = "Delegate the source and its regression file to one worker."
+    paths = ["answer.txt", "regression check.txt"]
+
+    class PartialWriter(Script):
+        assignment = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            if any(row["role"] == "user" and row["content"] == prompt for row in messages):
+                if feedback := fixture.native_feedback(messages, "swarm"):
+                    reader, writer = json.loads(feedback[-1][1])["members"]
+                    assert reader["ok"] and not writer["ok"] and writer["required_edits"]["missing"] == paths[1:]
+                    return "RETAINED_PARTIAL_DRAFT"
+                return "swarm", "agent_swarm", {
+                    "description": "Edit and verify both files", "prompt_template": "{{item}}",
+                    "items": ["Confirm the original source is unchanged", "Write changes in the managed checkout"],
+                    "member_worktrees": [None, self.assignment],
+                }
+            if any(row["role"] == "user" and "Confirm the original source is unchanged" in row["content"] for row in messages):
+                return "The original source is unchanged. GOAL_COMPLETE"
+            if fixture.native_feedback(messages, "edit"):
+                return "Both changes are done. GOAL_COMPLETE"
+            if fixture.native_feedback(messages, "read"):
+                return "edit", "patch_file", {
+                    "path": paths[0], "old_string": "state=pending", "new_string": "state=done",
+                    "expected_revision": byte_revision(b"state=pending\n"),
+                }
+            assert paths[1] in json.dumps(messages)
+            return "read", "read_file_lines", {"path": paths[0]}
+
+    with fixture.serve(model := PartialWriter()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PROMPT_TOOLKIT_NO_CPR"] = "1"
+        entry = Path(sys.executable).with_name("wairu")
+        profile = Path(flags[1])
+        pinned = profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
+        profile.write_text(pinned.replace('thinking="disabled"\n', "")
+                           + "\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+        status, expired, output, err = fixture.invoke(
+            entry, [*flags[:2], "worktree", "create", str(checkout), "--target", "main", "--owns", paths[0],
+                    "--owns", paths[1]], env, workspace, 60,
+        )
+        assert status == 0 and not expired, err
+        model.assignment = json.loads(output)["assignment"]
+        args = [str(entry), *flags[:2], "run", "--engine", "lite", "--record-turns", "--session", "owner",
+                "--no-tui", "--provider", "deepseek", "--model", fixture.MODEL]
+        grant = (f'/swarm on --worktree {model.assignment} --require-edit-path {model.assignment}={paths[0]} '
+                 f'--require-edit-path="{model.assignment}={paths[1]}"')
+        with Peer(args, env, workspace, 150, tmp_path / "classic.log") as peer:
+            peer.terminal(b"wairu [")
+            peer.send(grant.encode() + b"\r")
+            peer.terminal(b"Local swarm on.")
+            peer.send((prompt + "\r").encode())
+            peer.terminal(b"'regression check.txt'")
+            peer.terminal(b"Approve agent_swarm? [y/N]")
+            peer.send(b"y\r")
+            peer.terminal(b"RETAINED_PARTIAL_DRAFT")
+            peer.send(b"/quit\r")
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    [batch] = journal.streams(str(workspace), "swarm")
+    reader, writer = read_swarm(journal, str(workspace), batch["id"])["members"]
+    assert reader["state"] == "completed" and "required_edit" not in reader
+    assert writer["state"] == "failed" and writer["result"]["worktree_writes"] == 1
+    assert writer["result"]["required_edits"]["missing"] == paths[1:]
+    assert (workspace / paths[0]).read_text() == "state=pending\n"
+    assert (checkout / paths[0]).read_text() == "state=done\n" and not (checkout / paths[1]).exists()
+    assert not model.failures
+    [opening] = journal.events(str(workspace), "swarm", batch["id"], limit=1)
+    altered = {**opening["body"], "foreground_required_edit_paths": {"2": paths[:1]}}
+    altered["worktree_binding"] = worktree_binding_digest(altered)
+    owner = JournalWriter(journal, str(workspace), altered["session_id"], "swarm", batch["id"])
+    with journal.transaction() as db, pytest.raises(ValueError, match="Required file edits differ"):
+        coding_parent_start(db, owner, altered["parent_effect"], opened=altered)
 
 
 @pytest.mark.parametrize(("engine", "boundary", "route"), [
@@ -420,7 +517,7 @@ main()
         assert assignment.returncode == 0, assignment.stderr
         model.assignment = json.loads(assignment.stdout)["assignment"]
         args = ["--engine", engine, "--swarm", "--swarm-worktree", model.assignment,
-                "--swarm-worker-engine", "darwin", "--swarm-require-edit", model.assignment,
+                "--swarm-worker-engine", "darwin", "--swarm-require-edit-path", f"{model.assignment}=answer.txt",
                 "--swarm-role", model.expected_roles[0], "--swarm-role", model.expected_roles[1],
                 "--allowed-tools", "agent_swarm", "--output-format", "jsonl", *route, "-p", prompt]
 
@@ -439,7 +536,7 @@ main()
             [batch] = journal.streams(str(workspace), "swarm")
             return read_swarm(journal, str(workspace), batch["id"])["members"][0]["state"] == "completed"
 
-        turn = cut(workspace, env, profile, args, cut_ready, cli=launcher, timeout=65)
+        turn = cut(workspace, env, profile, args, cut_ready, cli=launcher, timeout=120)
         if engine == "lite":
             [parent] = journal.streams(str(workspace), "coding")
             assert parent["id"] == turn
@@ -458,7 +555,8 @@ main()
             batch_id = recording.extra["darwin_effect"]["swarm"]["batch"]
             if route:
                 assert scope["routes"] == [canonical_worker_route(route[1])]
-        assert scope["worktree_grants"] == scope["required_edit_worktrees"] == [model.assignment]
+        assert scope["worktree_grants"] == [model.assignment]
+        assert scope["required_worktree_paths"] == {model.assignment: ["answer.txt"]}
         assert scope["darwin_worker_policy"]["max_tool_attempts"] == 6
         assert scope["roles"] == list(model.selectors)
         review, writer = [scope["worker_role_bindings"][role] for role in model.selectors]
