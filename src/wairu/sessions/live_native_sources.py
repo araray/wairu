@@ -60,7 +60,7 @@ def pins_worktree_retry_sources(turn):
 
 class LiveNativeSources:
     def __init__(self, turn, allowed, *, replay_revisions=None, checks=None, current_opening=None, correction_source=None,
-                 sample_sources=False):
+                 sample_sources=False, sample_prior=False):
         self.turn = turn
         self.root = Path(saved_text_root(turn))
         self.checks = checks if checks is not None else LiveSourceChecks(self.root, live_native_source_limits(turn.opened), allowed)
@@ -71,6 +71,7 @@ class LiveNativeSources:
         self.retired = {}
         self.retired_edges = {}
         self.sampled = {} if sample_sources else None
+        self.sample_prior = sample_prior
 
     def _replace(self, tool, path, revision, sequence):
         if not _revision(revision):
@@ -82,7 +83,10 @@ class LiveNativeSources:
         else:
             observed = self.checks.revision(tool, path)
             if self.sampled is not None and observed != "unavailable" and path.isprintable():
-                self.sampled.setdefault(path, {"tool": tool, "revision": observed, "result_sequence": sequence})
+                sample = {"tool": tool, "revision": observed, "result_sequence": sequence}
+                if self.sample_prior:
+                    sample.update(source_turn_id=self.turn.id, source_revision=revision)
+                self.sampled.setdefault(path, sample)
         if observed in (revision, "unavailable"):
             return None
         self.retired.setdefault(str(sequence), {})[path] = observed
@@ -335,9 +339,17 @@ def valid_worktree_retry_sources(record, turn, step, retirement):
     root = Path(saved_text_root(turn))
     for path, source in record.items():
         if (not _relative_path(path) or not path.isprintable() or not isinstance(source, dict)
-                or source.keys() != {"tool", "revision", "result_sequence"}
-                or type(sequence := source["result_sequence"]) is not int or sequence not in reads
-                or not (source["revision"] == "missing" or _revision(source["revision"]))):
+                or not isinstance(source.get("tool"), str)
+                or type(sequence := source.get("result_sequence")) is not int or sequence < 1
+                or not (source.get("revision") == "missing" or _revision(source.get("revision")))):
+            return False
+        fields = {"tool", "revision", "result_sequence"}
+        if source.keys() == fields | {"source_turn_id", "source_revision"}:
+            # The owning journal verifies lineage and the earlier result in its read snapshot.
+            if not isinstance(source["source_turn_id"], str) or not _revision(source["source_revision"]):
+                return False
+            continue
+        if source.keys() != fields or sequence not in reads:
             return False
         recorded = _source_read_revisions(reads[sequence], source["tool"], path, root)
         retired = retirement.get(str(sequence), {})

@@ -7087,7 +7087,10 @@ class ToolDispatcher:
                 pins_worktree_retry_sources,
                 require_current_worktree_sample,
             )
-            from wairu.sessions.prior_live_sources import admitted_prior_live_turn_limit
+            from wairu.sessions.prior_live_sources import (
+                admitted_prior_live_turn_limit,
+                prior_worktree_source_samples,
+            )
             from wairu.sessions.repair_focus import focused_correction_source
             from wairu.sessions.swarm_compaction import WORKTREE_LIVE_STAGED
 
@@ -7096,6 +7099,11 @@ class ToolDispatcher:
             worktree_retry_sources = None
             if worker_turn and pins_worktree_retry_sources(worker_turn):
                 worktree_retry_sources = previous[WORKTREE_RETRY_SOURCES] if owner_retry else {}
+                if owner_retry and (inherited := prior_worktree_source_samples(worktree_retry_sources)):
+                    # Earlier-turn projections are rebuilt from current reads. Identify changed
+                    # inherited files before their projection can invalidate the exact input pin.
+                    await asyncio.to_thread(require_current_worktree_sample, changed_worktree_retry_source,
+                                            worker_turn, inherited, live_source_allowed)
             if (step or prior_live) and live_source_allowed and live_native_source_limits(receipts.opened):
                 # Reconstruct the exact verified summary the owner authorized. A changed
                 # file still supersedes the verifier at close. Tool-bearing decisions
@@ -7140,8 +7148,6 @@ class ToolDispatcher:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
                 live_retirement = live.retired
                 live_edge_retirement = live.retired_edges
-                if live.sampled is not None:
-                    worktree_retry_sources = live.sampled
                 if prior_live:
                     from wairu.sessions.prior_live_sources import (
                         prior_handoff_projection,
@@ -7164,6 +7170,8 @@ class ToolDispatcher:
                                 if base and refreshed[key] != prepared_options[key]:
                                     prior_handoff_retirement[key] = prior_handoff_projection(base, refreshed[key])
                             prepared_options = refreshed
+                if live.sampled is not None:
+                    worktree_retry_sources = live.sampled
                 if (live_retirement or live_edge_retirement or prior_live_retirement) and (
                     completion is None or not self._supports_chat_field("tool_result_projections")
                     or (not worker_turn and not self._supports_chat_field("required_staged_tool_result_projections"))

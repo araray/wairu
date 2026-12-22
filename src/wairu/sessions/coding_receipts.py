@@ -4526,10 +4526,10 @@ class CodingReceipts(JournalWriter):
                 from wairu.sessions.summary_source_retirement import verify_summary_receipts
 
                 verify_summary_receipts(db, self, body.get("summary_source_retirement"), body.get("summary_source_snapshot"))
-            if kind == "attempt.started" and "prior_live_source_retirement" in body:
-                from wairu.sessions.prior_live_sources import verify_prior_source_retirement
+            if kind == "attempt.started" and ("prior_live_source_retirement" in body or body.get("worktree_retry_sources")):
+                from wairu.sessions.prior_live_sources import verify_prior_source_evidence
 
-                verify_prior_source_retirement(db, self, body["prior_live_source_retirement"])
+                verify_prior_source_evidence(db, self, body)
             if kind == "attempt.buffered_unsent_retry" and body.get("transport_scope") != self._unsent_scope_in(
                 db, self.provider_attempt or {}, certified=body.get("certified") is True,
             ):
@@ -4706,15 +4706,15 @@ class CodingReceipts(JournalWriter):
                 if check_admission is not None:
                     check_admission(db)
                 verify_summary_receipts(db, self, body.get("summary_source_retirement"), body.get("summary_source_snapshot"))
-        if kind == "attempt.started" and "prior_live_source_retirement" in body:
-            from wairu.sessions.prior_live_sources import verify_prior_source_retirement
+        if kind == "attempt.started" and ("prior_live_source_retirement" in body or body.get("worktree_retry_sources")):
+            from wairu.sessions.prior_live_sources import verify_prior_source_evidence
 
             check_sources = before_insert
 
             def before_insert(db):
                 if check_sources is not None:
                     check_sources(db)
-                verify_prior_source_retirement(db, self, body["prior_live_source_retirement"])
+                verify_prior_source_evidence(db, self, body)
 
         if self.category == "coding":
             if (kind == "turn.opened" and "pool_input_limit" in body

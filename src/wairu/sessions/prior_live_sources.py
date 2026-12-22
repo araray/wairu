@@ -2,9 +2,16 @@
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
+from pathlib import Path
 
-from wairu.sessions.live_native_sources import LiveNativeSources
+from wairu.sessions.live_native_sources import (
+    WORKTREE_RETRY_SOURCES,
+    LiveNativeSources,
+    _source_read_revisions,
+)
+from wairu.sessions.saved_text_reads import saved_text_root
+from wairu.sessions.summary_live_sources import _revision
 from wairu.sessions.swarm_feedback_reuse import handoff_projection_digest
 
 MAX_PRIOR_TURNS = 32
@@ -121,7 +128,8 @@ def refresh_prior_native_sources(turn, session, options, live, candidates, copie
 
     projected, retired, bounded_observations = dict(options), [], {}
     for origin, messages in origins:
-        source = LiveNativeSources(origin, live.checks.allowed, checks=live.checks, current_opening=turn.opened)
+        source = LiveNativeSources(origin, live.checks.allowed, checks=live.checks, current_opening=turn.opened,
+                                   sample_sources=live.sampled is not None, sample_prior=True)
         if projections := source.history(messages, projected):
             projected["tool_result_projections"] = projections
         for key, base in handoffs.items():
@@ -132,6 +140,9 @@ def refresh_prior_native_sources(turn, session, options, live, candidates, copie
                     bounded_observations[origin.id] = {"revisions": source.retired, "edges": source.retired_edges}
         if positions := sorted({int(key) for key in (*source.retired, *source.retired_edges)}):
             retired.append({"turn_id": origin.id, "read_results": positions})
+        if source.sampled:
+            for path, sample in source.sampled.items():
+                live.sampled.setdefault(path, sample)
     return projected, retired, bounded_observations
 
 
@@ -154,20 +165,46 @@ def valid_prior_source_retirement(rows):
     )
 
 
-def verify_prior_source_retirement(db, turn, rows):
-    if not (admitted_prior_live_turn_limit(turn.opened) and valid_prior_source_retirement(rows)):
+def prior_worktree_source_samples(record):
+    if not isinstance(record, dict):
+        return {}
+    return {path: sample for path, sample in record.items() if isinstance(sample, dict) and "source_turn_id" in sample}
+
+
+def verify_prior_source_evidence(db, turn, body):
+    rows = body.get("prior_live_source_retirement")
+    samples = prior_worktree_source_samples(body.get(WORKTREE_RETRY_SOURCES))
+    if rows is None and not samples:
+        return
+    if not admitted_prior_live_turn_limit(turn.opened) or (rows is not None and not valid_prior_source_retirement(rows)):
         raise ValueError("Invalid prior native source observations")
+    retired = {row["turn_id"]: set(row["read_results"]) for row in rows or ()}
+    claimed = {origin: set(sequences) for origin, sequences in retired.items()}
+    by_origin = defaultdict(list)
+    for path, source in samples.items():
+        origin, sequence = source["source_turn_id"], source.get("result_sequence")
+        if (not isinstance(origin, str) or not _TURN_ID.fullmatch(origin) or type(sequence) is not int or sequence <= 0
+                or not _revision(source.get("source_revision"))):
+            raise ValueError("Invalid prior worktree source sample")
+        claimed.setdefault(origin, set()).add(sequence)
+        by_origin[origin].append((path, source))
     origins = {row["id"]: row["through"] for row in _prior_turns(db, turn)}
-    for row in rows:
-        origin, results = row["turn_id"], row["read_results"]
+    root = Path(saved_text_root(turn))
+    for origin, results in claimed.items():
         if origin not in origins or max(results) >= origins[origin]:
             raise ValueError("Prior native sources must belong to a settled turn in the admitted conversation lineage")
-        reads = db.execute("""
-            SELECT body FROM events WHERE stream=? AND kind='tool.result'
+        reads = {row["seq"]: json.loads(row["body"]) for row in db.execute("""
+            SELECT seq,body FROM events WHERE stream=? AND kind='tool.result'
             AND seq IN (SELECT value FROM json_each(?))
-        """, (origin, json.dumps(results))).fetchall()
-        if len(reads) != len(results) or any(not _eligible_read(json.loads(read["body"])) for read in reads):
+        """, (origin, json.dumps(sorted(results))))}
+        if reads.keys() != results or any(not _eligible_read(read) for read in reads.values()):
             raise ValueError("Prior native sources must refer to executed source results")
+        for path, source in by_origin[origin]:
+            sequence = source["result_sequence"]
+            revisions = _source_read_revisions(reads[sequence]["result"], source.get("tool"), path, root)
+            if (source.get("source_revision") not in revisions
+                    or (source.get("revision") != source["source_revision"] and sequence not in retired.get(origin, ()))):
+                raise ValueError("The prior worktree source sample differs from its recorded read or projection")
 
 
 def _eligible_read(row):

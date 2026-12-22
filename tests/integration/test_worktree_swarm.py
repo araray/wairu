@@ -8294,8 +8294,9 @@ main()
     assert (origin / "source.txt").read_text() == original + tail
 
 
-@pytest.mark.parametrize("case", ["native", "literal", "twice", "recovered", "changed-ancestor"])
-def test_followed_writer_refreshes_source_in_copied_history(tmp_path, case):
+@pytest.mark.parametrize("case", ["native", "literal", "twice", "recovered", "changed-ancestor",
+                                  "queued-native", "queued-literal"])
+def test_followed_writer_refreshes_source_in_copied_history(tmp_path, monkeypatch, case):
     from benchmarks import replacement
     from wairu.plugins.text_edits import byte_revision
 
@@ -8307,7 +8308,7 @@ def test_followed_writer_refreshes_source_in_copied_history(tmp_path, case):
     replacement.git(origin, "init", "-qb", "main")
     replacement.git(origin, "add", ".")
     replacement.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
-    literal = case in ("literal", "recovered")
+    literal = case in ("literal", "recovered", "queued-literal")
     stage = 0
 
     def native_result(messages, call):
@@ -8397,13 +8398,91 @@ main()
                 assert (code, expired, len(peer.requests)) == (74, False, 3), (output, error, peer.failures)
                 [open_batch] = [item for item in run("swarm", "list") if item["id"] != batch["batch_id"]]
                 result = run("swarm", "resume", open_batch["id"], "--member", "1", "--generation", "1", "--retry-unknown")
+            elif case.startswith("queued-"):
+                from wairu.sessions.journal import JournalWriter, SessionJournal
+                from wairu.sessions.swarm_scheduling import RouteScheduler
+
+                journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+                scheduler = RouteScheduler(journal, str(origin))
+                scheduler.set_route_limit("deepseek", replacement.MODEL, 1)
+                holder = JournalWriter(journal, str(origin), "follow-source-fixture", "swarm")
+                token = "follow-source-slot"
+                file = checkout / "owned.txt"
+                edited = "FOLLOW-UP OWNER EDIT\n"
+                with holder.claim(), ThreadPoolExecutor(max_workers=1) as executor:
+                    scheduler.start_generation(holder.id, 1)
+                    ticket = scheduler.bind(holder.id, 1, 1, time.time() + 50)
+                    assert scheduler.poll(token, ticket, "deepseek", replacement.MODEL) == 0
+                    pending = executor.submit(replacement.invoke, cli, [*flags[:2], *follow], env, origin, 45)
+                    try:
+                        deadline = time.monotonic() + 25
+                        with journal.transaction() as db:
+                            while not db.execute("SELECT 1 FROM swarm_slots WHERE batch!=? AND state='queued'",
+                                                 (holder.id,)).fetchone():
+                                assert not pending.done() and time.monotonic() < deadline
+                                time.sleep(.025)
+                        file.write_text(edited)
+                    finally:
+                        scheduler.finish(token, "completed")
+                    code, expired, output, error = pending.result(timeout=50)
+                assert len(peer.requests) == 3, "A queued follow-up sent the stale prior source projection"
+                assert (code, expired, peer.failures) == (0, False, []), (output, error, peer.failures)
+                blocked = json.loads(output)
+                [member] = blocked["members"]
+                assert member["result"]["recovery_state"] == "worker_retry_source_changed"
+                assert file.read_text() == edited
+                resume = ("swarm", "resume", blocked["batch_id"], "--member", "1", "--generation")
+                code, expired, output, error = replacement.invoke(cli, [*flags[:2], *resume, "1"], env, origin, 45)
+                assert (code, expired, output) == (2, False, b"") and b"checkout changed" in error, error
+                assert len(peer.requests) == 3 and not peer.failures
+                report = run("swarm", "recovery", blocked["batch_id"])
+                assert "owned.txt" in report["workers"][0]["reason"]
+                assert not report["workers"][0]["retry_unknown"]
+                if case == "queued-native":
+                    from importlib.util import find_spec
+
+                    monkeypatch.syspath_prepend(str(Path(replacement.__file__).parent))
+                    from replacement_interactive import Peer as TerminalPeer
+
+                    terminal_env = {**env, "TERM": "xterm-256color", "PROMPT_TOOLKIT_NO_CPR": "1"}
+                    for launcher in (cli, cli.with_name("wairu-next")):
+                        next_ui = launcher.name == "wairu-next"
+                        if next_ui and (find_spec("avui") is None or not launcher.exists()):
+                            continue
+                        command = [str(launcher), *flags[:2], "run", "--session", report["session_id"]]
+                        with TerminalPeer(command, terminal_env, origin, 30, tmp_path / f"{launcher.name}.log",
+                                          screen=next_ui, dimensions=(24, 80)) as terminal:
+                            if next_ui:
+                                terminal.visible("Enter sends")
+                            else:
+                                terminal.terminal(b"wairu [")
+                            terminal.send(f'/swarm recovery {blocked["batch_id"]}\r'.encode())
+                            if next_ui:
+                                terminal.visible("Swarm recovery", "owned.txt")
+                            else:
+                                terminal.terminal(b"Swarm recovery")
+                                terminal.terminal(b"owned.txt")
+                            terminal.send(b"/quit\r")
+                            assert terminal.process.wait(timeout=15) == 0
+                    assert run("swarm", "recovery", blocked["batch_id"]) == report
+                    assert len(peer.requests) == 3
+                file.write_text(first + "\n")
+                result = run(*resume, str(report["generation"]))
+                followed_turn, source_turn = journal.streams(str(origin), "swarm-turn")
+                rows = list(journal.replay(str(origin), "swarm-turn", followed_turn["id"]))
+                samples = [row["body"]["worktree_retry_sources"] for row in rows
+                           if row["kind"] == "attempt.started" and row["body"]["step"] == 0]
+                assert len(samples) == 2 and samples[0] == samples[1]
+                assert samples[0]["owned.txt"]["source_turn_id"] == source_turn["id"]
+                assert samples[0]["owned.txt"]["source_revision"] == byte_revision((original + "\n").encode())
+                assert samples[0]["owned.txt"]["revision"] == byte_revision((first + "\n").encode())
             else:
                 result = run(*follow)
             [member] = result["members"]
             assert member["state"] == "completed" and member["agent_id"] == agent
             timeline = run("swarm", "timeline", result["batch_id"])["worker_events"]
             attempts = [item for item in timeline if item.get("step") == 0 and item["kind"] == "attempt.started"]
-            assert len(attempts) == (2 if case == "recovered" else 1)
+            assert len(attempts) == (2 if case == "recovered" or case.startswith("queued-") else 1)
             retired = attempts[0]["prior_live_source_retirement"]
             assert len(retired) == stage and all(len(row["read_results"]) == 1 for row in retired)
             assert all(attempt["prior_live_source_retirement"] == retired for attempt in attempts)

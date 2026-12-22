@@ -12798,6 +12798,13 @@ command from `swarm recovery BATCH` to queue the same input with its
 existing authorization. The same engine setting governs this check and
 the exact resend check.
 
+Lite includes verified reads inherited by `swarm follow` and from
+earlier rounds in the same check. This covers native tool history and
+literal handoffs, including a current revision carried in a reread
+instruction. `[wairu.swarm_compaction].worktree_prior_live_max_turns`
+bounds how many earlier turns the worker examines. Classic and NEXT
+both show the affected file in `/swarm recovery BATCH`.
+
 Both engines also recheck files in previously delivered built-in
 `grep` results. When a matched file changes or disappears, its old
 matches and the page's continuation are removed. The worker can keep
