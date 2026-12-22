@@ -453,6 +453,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     provider = AsyncMock(spec=BaseProvider)
     provider.get_name.return_value = "fixture"
     provider.default_model = "review-model"
+    # The local fixture has no native buffered transport to pin.
+    provider.buffered_chat_destination_for_model.return_value = None
     provider.get_max_context_length.return_value = 32000
     provider.get_supported_parameters.return_value = {}
     provider.count_tokens.side_effect = lambda text, model=None: len(text.split())
