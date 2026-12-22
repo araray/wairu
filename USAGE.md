@@ -12772,8 +12772,13 @@ Set `source_live_prefer_owned_paths = false` to use recency order for new
 workers. A resumed worker uses the order it started with.
 
 Lite writers with the worktree's literal history policy also recheck
-previously delivered numbered reads, including those in a rolling
-handoff. Set `worktree_live_max_bytes` and `worktree_live_max_paths`
+numbered reads in the next request, in earlier tool results and in a
+rolling handoff. When a completed read-only round resumes with a changed
+file, the worker can continue with a revision-bound reread instruction
+and keep the unaffected reads from that round. Removed files get a
+missing marker. Set `worktree_live_staged_sources = false` in
+`[wairu.swarm_compaction]` to use the earlier next-request behavior for
+new workers. Set `worktree_live_max_bytes` and `worktree_live_max_paths`
 under `[wairu.swarm_compaction]` to bound each check. Either value can be
 zero. `wairu swarm timeline` reports the Lite read receipts that were
 superseded and the file counts for Darwin's fresh and reused checks.

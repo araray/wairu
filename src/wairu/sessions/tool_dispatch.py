@@ -5391,6 +5391,7 @@ class ToolDispatcher:
                         previous_context = (
                             await read_live_context(self._llmcore, self._session_id) if measure_context else None
                         )
+                        staged_feedback_verifier = chat_options.pop("verify_staged_worktree_feedback", None)
                         response, recovered = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory, mcp_catalog_sha256=mcp_catalog_sha256,
@@ -5412,6 +5413,7 @@ class ToolDispatcher:
                             **({"text_reader": saved_reader} if saved_reader else {}),
                             mcp_reader=mcp_reader if any(tool.name == READ_MCP_OUTPUT for tool in llmcore_tools or ()) else None,
                             live_source_allowed=self._live_source_checker(receipts, tool_entries),
+                            verify_staged_worktree_feedback=staged_feedback_verifier,
                         )
                         if recovered is not None:
                             saved = recovered[1]
@@ -6284,27 +6286,22 @@ class ToolDispatcher:
             )
             if feedback_messages is not None and self._context_window is not None:
                 feedback_messages[0] = self._windowed_tool_request(feedback_messages[0], raw_response, response_text)
+            verify_staged_worktree_feedback = None
             if worker_turn and cached and not recovered and not historical_worktree_feedback:
-                if checkout := worker_turn.worker.checkout:
-                    await asyncio.to_thread(
-                        verify_resumed_worktree_feedback, worker_turn, _round, tool_calls, round_results,
-                    )
-                    from wairu.sessions.swarm_index import INDEX_READER
-                    from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
-                    from wairu.sessions.swarm_search_archive import READ_WORKER_SEARCH
-                    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
+                if worker_turn.worker.checkout:
+                    from wairu.sessions.swarm_compaction import WORKTREE_LIVE_STAGED
+                    from wairu.sessions.swarm_worktrees import WORKTREE_NUMBERED_READS
 
-                    recheck = {SAVED_TEXT_READ_TOOL, READ_WORKER_HISTORY, READ_WORKER_SEARCH}
-                    if not any(call["name"] in WORKTREE_EDITS | {PATCH_FILES} for call in tool_calls):
-                        recheck |= WORKTREE_SEARCHES | {INDEX_READER}
-                    reads = [(call, result) for call, result in zip(tool_calls, round_results, strict=True)
-                             if call["name"] in recheck]
-                    if reads:
-                        read_calls, read_results = zip(*reads)
-                        await self._verify_worker_read_feedback(
-                            worker_turn, _round, tool_entries, read_calls, read_results, guarded=guarded_worker,
-                            checkout=checkout,
-                        )
+                    verify_worktree = partial(
+                        self._verify_recovered_worktree_feedback, worker_turn, _round, tool_entries,
+                        tool_calls, round_results, guarded=guarded_worker,
+                    )
+                    if (feedback_messages and self._supports_required_feedback()
+                            and (worker_turn.opened.get("compaction") or {}).get(WORKTREE_LIVE_STAGED)
+                            and all(call["name"] in WORKTREE_NUMBERED_READS | {"grep"} for call in tool_calls)):
+                        verify_staged_worktree_feedback = verify_worktree
+                    else:
+                        await verify_worktree()
                 elif not worker_turn.worker.workflow_review_file:
                     await self._verify_worker_read_feedback(
                         worker_turn, _round, tool_entries, tool_calls, round_results, guarded=guarded_worker,
@@ -6437,6 +6434,8 @@ class ToolDispatcher:
                     request_options["required_tool_result_ids"] = tuple(
                         message.id for message in feedback_messages[1:]
                     )
+                    if verify_staged_worktree_feedback is not None:
+                        request_options["verify_staged_worktree_feedback"] = verify_staged_worktree_feedback
             else:
                 if receipts and _round + 1 in receipts.compact_feedback:
                     raise UnsettledTurn("contract_changed", "Saved compact feedback requires native tool roles")
@@ -6532,7 +6531,7 @@ class ToolDispatcher:
         mcp_catalog_names: list[str] | None = None,
         mcp_catalog_blocked_names: list[str] | None = None,
         review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False, verifier_cache=None,
-        live_source_allowed=None, check_summary_inputs: list[dict] | None = None,
+        live_source_allowed=None, check_summary_inputs: list[dict] | None = None, verify_staged_worktree_feedback=None,
     ) -> tuple[str | None, tuple[dict[str, Any], Any] | None]:
         """Return the live answer or the exact saved reply recovered after dispatch."""
         if receipts.saved_answer_only:
@@ -7069,6 +7068,7 @@ class ToolDispatcher:
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
             live_retirement = live_edge_retirement = live_handoff_retirement = None
+            staged_worktree_revisions = {}
             prior_live_retirement = None
             prior_handoff_retirement = {}
             bounded_prior_observations = {}
@@ -7088,8 +7088,10 @@ class ToolDispatcher:
             )
             from wairu.sessions.prior_live_sources import admitted_prior_live_turn_limit
             from wairu.sessions.repair_focus import focused_correction_source
+            from wairu.sessions.swarm_compaction import WORKTREE_LIVE_STAGED
 
             prior_live = admitted_prior_live_turn_limit(receipts.opened)
+            check_staged_sources = not worker_turn or (receipts.opened.get("compaction") or {}).get(WORKTREE_LIVE_STAGED)
             worktree_retry_sources = None
             if worker_turn and pins_worktree_retry_sources(worker_turn):
                 worktree_retry_sources = previous[WORKTREE_RETRY_SOURCES] if owner_retry else {}
@@ -7106,10 +7108,14 @@ class ToolDispatcher:
                     correction_source=focused_correction_source(receipts, step),
                     sample_sources=worktree_retry_sources is not None and not owner_retry,
                 )
-                if not worker_turn:
+                if check_staged_sources:
                     staged = await asyncio.to_thread(live.staged, step, prepared_options, self._session_id)
                     if staged:
+                        if not self._supports_chat_field("required_staged_tool_result_projections"):
+                            raise UnsettledTurn("contract_changed", "Live staged source checks require llmcore support")
                         prepared_options = {**prepared_options, "required_staged_tool_result_projections": staged}
+                        if worker_turn:
+                            staged_worktree_revisions = dict(live.retired)
                 history_tools = {"read_file", "read_file_lines", "read_file_ranges"}
                 if live_grep_enabled(receipts.opened):
                     history_tools.add("grep")
@@ -7240,6 +7246,8 @@ class ToolDispatcher:
                         WORKER_RETRY_SOURCE_CHANGED,
                         f"Source {path!r} was {state} before provider resend. Restore its recorded revision in the worktree.",
                     )
+            if verify_staged_worktree_feedback is not None:
+                await verify_staged_worktree_feedback(staged_worktree_revisions)
             buffered_route = None
             if (receipts.opened.get("coding_retry_unsent_once") and completion and replay_pin and not completion.get("stream")
                     and (owner_retry is None or previous.get("buffered_retry_route"))):
@@ -8338,6 +8346,32 @@ class ToolDispatcher:
     async def _history_digest(self) -> str:
         """Bind recovery to the exact messages that will prefix the next model request."""
         return (await saved_history(self._llmcore, self._session_id))["digest"]
+
+    async def _verify_recovered_worktree_feedback(self, turn, step, entries, calls, results, live_revisions=None,
+                                                  *, guarded):
+        from wairu.sessions.swarm_index import INDEX_READER
+        from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
+        from wairu.sessions.swarm_search_archive import READ_WORKER_SEARCH
+        from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
+
+        projected = {}
+        if live_revisions:
+            for call in calls:
+                key = turn.call_key(step, call["id"])
+                if current := live_revisions.get(str(turn.result_sequences.get(key))):
+                    projected[call["id"]] = current
+        await asyncio.to_thread(verify_resumed_worktree_feedback, turn, step, calls, results, read_revisions=projected)
+        recheck = {SAVED_TEXT_READ_TOOL, READ_WORKER_HISTORY, READ_WORKER_SEARCH}
+        if not any(call["name"] in WORKTREE_EDITS | {PATCH_FILES} for call in calls):
+            recheck |= WORKTREE_SEARCHES | {INDEX_READER}
+        # A projected grep result drops the stale continuation and asks for a new search.
+        reads = [(call, result) for call, result in zip(calls, results, strict=True)
+                 if call["name"] in recheck and call["id"] not in projected]
+        if reads:
+            read_calls, read_results = zip(*reads, strict=True)
+            await self._verify_worker_read_feedback(
+                turn, step, entries, read_calls, read_results, guarded=guarded, checkout=turn.worker.checkout,
+            )
 
     async def _verify_worker_read_feedback(self, turn, step, entries, calls, results, *, guarded, checkout=None):
         from wairu.plugins.builtin.files import FilesPlugin

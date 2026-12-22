@@ -218,7 +218,7 @@ def verify_buffered_feedback(worker, calls, results):
         raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {path!r}")
 
 
-def verify_resumed_worktree_feedback(turn, step, calls, results):
+def verify_resumed_worktree_feedback(turn, step, calls, results, *, read_revisions=None):
     """Recheck a partial patch's observation before sending the saved feedback."""
     from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
     from wairu.sessions.patch_undo import PatchUndo
@@ -240,10 +240,11 @@ def verify_resumed_worktree_feedback(turn, step, calls, results):
             if observed != result["result"]["files"]:
                 raise UnsettledTurn("worker_source_changed", "Recorded patch file states changed before feedback")
             return
-    verify_worktree_feedback(checkout, calls, results)
+    verify_worktree_feedback(checkout, calls, results, read_revisions=read_revisions)
 
 
-def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_read_revisions=False):
+def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_read_revisions=False,
+                             read_revisions=None):
     """Validate the last recorded file image per path before resending a round."""
     from wairu.plugins.builtin.files import READ_FILE_RANGES
     from wairu.plugins.patch_files import PATCH_FILES, inspect_patch_files
@@ -273,6 +274,7 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_
 
     for call, result in zip(calls, results, strict=True):
         name, page = call["name"], result.get("result")
+        projected = (read_revisions or {}).get(call["id"], {})
         if name == PATCH_FILES and result["success"]:
             try:
                 rows = page["files"]
@@ -312,7 +314,7 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_
                         raise ValueError
                     revisions[resolved] = revision
                 for path, revision in revisions.items():
-                    remember_numbered_read(path, revision)
+                    remember_numbered_read(path, projected.get(path.relative_to(checkout.root).as_posix(), revision))
                 continue
             if name == INDEX_READER:
                 if page.get("worktree") != checkout.binding["assignment"]:
@@ -336,7 +338,7 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_
                     if str(resolved) != path or (resolved != root and not resolved.is_relative_to(root)):
                         raise ValueError
                     if revision is not None or resolved not in latest:
-                        latest[resolved] = revision
+                        latest[resolved] = projected.get(resolved.relative_to(checkout.root).as_posix(), revision)
                 continue
             resolved = checkout.resolve(call["arguments"]["path"], [], write=name in WORKTREE_EDITS)
             if str(resolved) != page.get("path") or not page.get("revision"):
@@ -345,7 +347,8 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_
                 latest[resolved] = page["revision"]
                 latest_patches.pop(resolved, None)
             else:
-                remember_numbered_read(resolved, page["revision"])
+                remember_numbered_read(resolved, projected.get(resolved.relative_to(checkout.root).as_posix(),
+                                                               page["revision"]))
         except UnsettledTurn:
             raise
         except (KeyError, OSError, TypeError, ValueError) as exc:
@@ -357,7 +360,8 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_
             raise UnsettledTurn("worker_source_changed", "The latest patch file states changed before feedback")
     for path, revision in latest.items():
         try:
-            unchanged = path.is_file() if revision is None else file_revision(path) == revision
+            expected = "absent" if revision == "missing" else revision
+            unchanged = path.is_file() if expected is None else file_revision(path) == expected
             if unchanged:
                 continue
         except OSError:
