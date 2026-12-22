@@ -229,6 +229,12 @@ async def _native_fork_prefix(client, journal, workspace, cut, storage):
             if completed:
                 history = await _verify_child(client, inherited, allow_appended=True)
                 return parent, history[:inherited["messages"]]
+            from wairu.sessions.portable import validate_portable_session
+
+            if imported := await validate_portable_session(client, journal, workspace, parent):
+                saved = await client.get_session(parent)
+                history = [message for message in saved.messages if message.role != "system"]
+                return parent, history[:imported["archive"]["messages"]]
             return None, []
     turn = CodingReceipts(journal, workspace, turn_id)
     await asyncio.to_thread(turn.load)

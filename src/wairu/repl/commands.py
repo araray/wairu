@@ -1274,13 +1274,18 @@ class REPLCommandHandler:
                         raise ValueError("Supply one archive path")
                     path = quoted[0]
                 result = await export_archive(self.session._llmcore, self.session.llmcore_session_id,
-                                              Path.cwd().resolve(), Path(path).expanduser(), include_images=include_images)
+                                              Path.cwd().resolve(), Path(path).expanduser(),
+                                              include_images=include_images, parent=self.session.session_id)
             except LLMCoreError:
                 console.print("Could not read the conversation from the configured store")
             except (OSError, ValueError) as exc:
                 console.print(str(exc), markup=False)
             else:
-                console.print(f"Exported {result['messages']} messages to the private archive.")
+                if exchanges := result.get("dialogue_turns"):
+                    console.print(f"Exported {result['messages']} native messages and {exchanges} settled exchanges "
+                                  "to the private archive.")
+                else:
+                    console.print(f"Exported {result['messages']} messages to the private archive.")
             return True
         console.print(f"\n[bold]Current Session:[/bold] {self.session.session_id}")
         console.print(f"[dim]Conversation ID: {self.session.llmcore_session_id}[/dim]")

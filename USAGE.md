@@ -607,8 +607,16 @@ From another terminal, `wairu session export SESSION ./conversation.json`
 uses the conversation ID displayed by `/session`. Wairu writes a private
 archive at a new path with the text and complete native tool exchanges.
 
+If the conversation has settled Darwin replies, the archive also carries
+the settled Lite and Darwin dialogue through the current branch boundary.
+After import, either engine can use that history under the destination
+profile's context and disclosure settings. The imported dialogue has local
+history references. Pending work, approvals, and tool permissions stay
+with the original conversation. Settle or archive an in-flight turn before
+writing a private archive.
+
 Use `--include-images` on `session export` to transfer the original bytes
-of saved inline images too. In the REPL or AVUI, run
+of saved inline images from the native Lite history too. In the REPL or AVUI, run
 `/session export --include-images ./conversation.json`. Image archives
 are private and share the 16 MiB archive limit. Use a vision-capable model
 in the destination profile to continue working with the images.

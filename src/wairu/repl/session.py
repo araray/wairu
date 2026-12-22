@@ -6374,6 +6374,7 @@ class REPLSession:
             rebound()
         self._transcript = []
         chat_session = None
+        has_imported_dialogue = False
         if self._llmcore is not None:
             try:
                 native = await self._llmcore.get_session(self.llmcore_session_id)
@@ -6396,6 +6397,7 @@ class REPLSession:
                 else:
                     imported = getattr(self, "_portable_import", None) or getattr(self, "_legacy_import", None)
                     history = imported["history"] if imported and self.llmcore_session_id == self.session_id else ()
+                    has_imported_dialogue = bool(history and imported.get("dialogue"))
                     self._transcript = [*history, *(row for turn in turns for row in recorded_turn_rows(turn))]
         elif messages := (getattr(chat_session, "messages", None) or [])[:limit]:
             continuations = {bundled_runtime().render("wairu/turn/continuation_direct_answer").strip()}
@@ -6424,7 +6426,9 @@ class REPLSession:
                 logger.debug("Recorded Darwin display transcript unavailable (%s)", type(exc).__name__)
             else:
                 if prior_darwin:
-                    self._transcript.extend(recorded_darwin_rows(reversed(prior_darwin)))
+                    history = (row for row in reversed(prior_darwin)
+                               if not has_imported_dialogue or not row.get("imported"))
+                    self._transcript.extend(recorded_darwin_rows(history))
                     self._transcript.sort(key=lambda row: str(row.get("timestamp") or ""))
         if self._transcript:
             self._turn_count = count_prompts(self._transcript)

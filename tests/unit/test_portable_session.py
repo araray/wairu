@@ -2,14 +2,25 @@
 
 import json
 import stat
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from typer.testing import CliRunner
 
 from tests.unit.test_session_history import add_turn
 from wairu.cli.commands.session import app
-from wairu.sessions.journal import SessionJournal
-from wairu.sessions.portable import IMAGE_SCHEMA, REDACTED_SCHEMA, SCHEMA, _checksum, read_archive
+from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.portable import (
+    IMAGE_SCHEMA,
+    MIXED_SCHEMA,
+    REDACTED_SCHEMA,
+    SCHEMA,
+    _checksum,
+    export_archive,
+    read_archive,
+)
 
 
 def test_redacted_archive_exports_settled_display_text_offline(tmp_path, monkeypatch):
@@ -86,3 +97,56 @@ def test_archive_image_schema_rejects_external_or_mismatched_attachments(tmp_pat
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match=error):
         read_archive(path)
+
+
+def test_mixed_archive_accepts_darwin_dialogue_without_native_messages(tmp_path):
+    exchange = {"engine": "darwin", "prompt": "Which ferry can sail?", "response": "The morning ferry can sail.",
+                "asked_at": "2026-01-01T00:00:00+00:00", "answered_at": "2026-01-01T00:01:00+00:00"}
+    payload = {
+        "schema": MIXED_SCHEMA, "source": {"session": "fixture", "workspace_sha256": "a" * 64},
+        "chat": {"llmcore_export_version": "1.0", "messages": []}, "dialogue": [exchange],
+    }
+    path = tmp_path / "dialogue.json"
+
+    def write():
+        path.write_text(json.dumps({**payload, "sha256": _checksum(payload)}))
+
+    write()
+    assert read_archive(path)["dialogue"] == [exchange]
+    exchange["authority"] = {"execute": "always"}
+    write()
+    with pytest.raises(ValueError, match="Invalid settled exchange"):
+        read_archive(path)
+    exchange.pop("authority")
+    exchange["engine"] = "lite"
+    write()
+    with pytest.raises(ValueError, match="requires settled Darwin dialogue"):
+        read_archive(path)
+
+
+async def test_private_export_refuses_a_pending_turn_before_reading_native_history(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path / "journal")
+    pending = add_turn(journal, "pending", "Inspect the error.", workspace=str(tmp_path))
+    monkeypatch.setattr("wairu.sessions.portable.default_journal", lambda: journal)
+    client = SimpleNamespace(supports_portable_session_imports=True, export_session=AsyncMock())
+    target = tmp_path / "pending.json"
+    with pytest.raises(ValueError, match=f"pending turn {pending}"):
+        await export_archive(client, "pending", tmp_path, target)
+    client.export_session.assert_not_awaited()
+    assert not target.exists()
+
+
+async def test_private_export_stops_if_the_archive_continuation_changes(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr("wairu.sessions.portable.default_journal", lambda: journal)
+
+    async def export(*args, **kwargs):
+        turn = JournalWriter(journal, str(tmp_path), "original", "coding", uuid4().hex)
+        await turn.record("archive", "turn.archived", {"source_session": "original", "destination_session": "next"})
+        return {"llmcore_export_version": "1.0", "messages": []}
+
+    target = tmp_path / "stale.json"
+    client = SimpleNamespace(supports_portable_session_imports=True, export_session=export)
+    with pytest.raises(ValueError, match="moved to an archived continuation"):
+        await export_archive(client, "original", tmp_path, target)
+    assert not target.exists()

@@ -9,6 +9,7 @@ import os
 import re
 import stat
 from base64 import b64encode
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -24,6 +25,7 @@ from wairu.sessions.journal import (
 
 SCHEMA = "wairu.session.archive.v1"
 IMAGE_SCHEMA = "wairu.session.archive.v2"
+MIXED_SCHEMA = "wairu.session.archive.v3"
 REDACTED_SCHEMA = "wairu.session.archive.redacted.v1"
 ARCHIVE_CATEGORY = "session-import"
 ARCHIVE_IMPORTED = "archive.imported"
@@ -32,6 +34,7 @@ MAX_BYTES = 16 * 1024 * 1024
 MAX_MESSAGES = 10_000
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
+_DIALOGUE_FIELDS = {"engine", "prompt", "response", "asked_at", "answered_at"}
 
 
 def _encode(value: dict) -> bytes:
@@ -101,11 +104,12 @@ def _project_message(row: dict, *, include_images=False) -> dict:
     return projected
 
 
-def _validate_messages(rows, *, include_images=False):
+def _validate_messages(rows, *, include_images=False, allow_empty=False):
     from llmcore.context.messages import sanitize_tool_message_pairs
     from llmcore.models import Message
 
-    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_MESSAGES:
+    minimum = 0 if allow_empty else 1
+    if not isinstance(rows, list) or not minimum <= len(rows) <= MAX_MESSAGES:
         raise ValueError(f"Session archive must contain between 1 and {MAX_MESSAGES:,} messages")
     for row in rows:
         if _project_message(row, include_images=include_images) != row:
@@ -123,14 +127,37 @@ def _validate_messages(rows, *, include_images=False):
         raise ValueError("Session archive messages are out of order")
     if messages != sanitize_tool_message_pairs(messages):
         raise ValueError("Session archive contains an incomplete native tool exchange")
-    if messages[-1].role != "assistant" or messages[-1].tool_calls:
+    if messages and (messages[-1].role != "assistant" or messages[-1].tool_calls):
         raise ValueError("Session archive requires a settled assistant reply")
+
+
+def _dialogue_time(value):
+    if not isinstance(value, str):
+        raise ValueError("Invalid dialogue timestamp in session archive")
+    stamped = datetime.fromisoformat(value)
+    if stamped.tzinfo is None:
+        raise ValueError("Session archive dialogue timestamps require a UTC offset")
+    return stamped.astimezone(UTC).isoformat()
+
+
+def _validate_dialogue_rows(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_MESSAGES // 2:
+        raise ValueError("Invalid settled dialogue in mixed session archive")
+    for row in rows:
+        if (not _fields(row, _DIALOGUE_FIELDS) or row["engine"] not in ("lite", "darwin")
+                or any(not isinstance(row[key], str) or not row[key].strip() for key in ("prompt", "response"))
+                or any(_dialogue_time(row[key]) != row[key] for key in ("asked_at", "answered_at"))):
+            raise ValueError("Invalid settled exchange in mixed session archive")
+    if not any(row["engine"] == "darwin" for row in rows):
+        raise ValueError("A mixed session archive requires settled Darwin dialogue")
 
 
 def _validate(payload: dict) -> dict:
     schema = payload.get("schema") if isinstance(payload, dict) else None
     keys = {"schema", "chat", "sha256"}
-    if schema in (SCHEMA, IMAGE_SCHEMA) and _fields(payload, keys | {"source"}):
+    if schema in (SCHEMA, IMAGE_SCHEMA, MIXED_SCHEMA) and _fields(
+        payload, keys | {"source"} | ({"dialogue"} if schema == MIXED_SCHEMA else set())
+    ):
         source = payload["source"]
         if (not _fields(source, {"session", "workspace_sha256"})
                 or not isinstance(source["session"], str) or not _SESSION_ID.fullmatch(source["session"])
@@ -143,7 +170,12 @@ def _validate(payload: dict) -> dict:
         raise ValueError("Unsupported session archive chat payload")
     if payload["sha256"] != _checksum({key: value for key, value in payload.items() if key != "sha256"}):
         raise ValueError("Session archive checksum mismatch")
-    _validate_messages(chat["messages"], include_images=schema == IMAGE_SCHEMA)
+    _validate_messages(chat["messages"], include_images=schema in (IMAGE_SCHEMA, MIXED_SCHEMA),
+                       allow_empty=schema == MIXED_SCHEMA)
+    if schema == MIXED_SCHEMA:
+        _validate_dialogue_rows(payload["dialogue"])
+        if len(chat["messages"]) + 2 * len(payload["dialogue"]) > MAX_MESSAGES:
+            raise ValueError(f"Session archive must contain at most {MAX_MESSAGES:,} native and dialogue messages")
     if schema == IMAGE_SCHEMA and not any("metadata" in row for row in chat["messages"]):
         raise ValueError("An image archive requires at least one inline image")
     if schema == REDACTED_SCHEMA and any(
@@ -171,10 +203,13 @@ def read_archive(path: Path) -> dict:
 
 def describe_archive(payload: dict) -> dict:
     rows = payload["chat"]["messages"]
+    dialogue = payload.get("dialogue")
     return {"schema": payload["schema"], "sha256": payload["sha256"],
             **({"source": payload["source"]} if "source" in payload else {}),
             **({"inline_images": sum(len(row["metadata"]["inline_images"]) for row in rows if "metadata" in row)}
-               if payload["schema"] == IMAGE_SCHEMA else {}),
+               if payload["schema"] in (IMAGE_SCHEMA, MIXED_SCHEMA) else {}),
+            **({"dialogue_turns": len(dialogue), "dialogue_sha256": _checksum({"dialogue": dialogue})}
+               if dialogue is not None else {}),
             "messages": len(rows), "tool_results": sum(row["role"] == "tool" for row in rows)}
 
 
@@ -190,30 +225,73 @@ def _require_producer(client):
         raise ValueError("This llmcore build lacks portable session imports")
 
 
-async def export_archive(client, session_id: str, workspace: Path, output: Path, *, include_images=False) -> dict:
+async def export_archive(client, session_id: str, workspace: Path, output: Path, *, include_images=False,
+                         parent: str | None = None) -> dict:
+    from llmcore.exceptions import SessionNotFoundError
+
+    from wairu.sessions.coding_archive import verify_archive_binding
+    from wairu.sessions.coding_receipts import archived_binding
+    from wairu.sessions.darwin_dialogue import read_dialogue
+    from wairu.sessions.session_forks import validate_session_fork
+
     _require_producer(client)
-    if not _SESSION_ID.fullmatch(session_id):
+    parent = parent or session_id
+    if not _SESSION_ID.fullmatch(parent) or not _SESSION_ID.fullmatch(session_id):
         raise ValueError("Invalid source session ID")
-    chat = await client.export_session(session_id, format="dict", include_metadata=include_images, include_context_items=False)
-    return await asyncio.to_thread(_export_chat, chat, session_id, workspace, output, include_images=include_images)
+
+    journal, root = default_journal(), str(workspace)
+    if archive := await asyncio.to_thread(archived_binding, journal, root, parent, session_id, fallback=True):
+        await verify_archive_binding(client, archive)
+        session_id = archive["destination_session"]
+    await validate_session_fork(journal, root, parent, client)
+    await validate_portable_session(client, journal, root, parent)
+
+    async def snapshot():
+        return await asyncio.to_thread(read_dialogue, journal, root, parent, lite_session=session_id,
+                                       limit=MAX_MESSAGES // 2 + 1, include_forks=True, require_idle=True)
+
+    settled = await snapshot()
+    dialogue = _portable_dialogue(settled) if any(row["engine"] == "darwin" for row in settled) else None
+    try:
+        chat = await client.export_session(session_id, format="dict", include_metadata=include_images,
+                                           include_context_items=False)
+    except SessionNotFoundError:
+        if dialogue is None or any(row["engine"] == "lite" for row in dialogue):
+            raise
+        chat = {"llmcore_export_version": "1.0", "messages": []}
+    if await snapshot() != settled:
+        raise ValueError("The conversation changed during export. Retry once its turns settle.")
+    return await asyncio.to_thread(_export_chat, chat, parent, workspace, output, include_images=include_images,
+                                   dialogue=dialogue)
 
 
-def _export_chat(chat, session_id, workspace, output, *, include_images):
+def _portable_dialogue(settled):
+    return [
+        {**{key: row[key] for key in ("engine", "prompt", "response")},
+         **{key: _dialogue_time(row[key]) for key in ("asked_at", "answered_at")}}
+        for row in reversed(settled)
+    ]
+
+
+def _export_chat(chat, session_id, workspace, output, *, include_images, dialogue=None):
     rows = [_project_message(row, include_images=include_images) for row in chat["messages"] if row["role"] != "system"]
-    schema = IMAGE_SCHEMA if any("metadata" in row for row in rows) else SCHEMA
-    _validate_messages(rows, include_images=schema == IMAGE_SCHEMA)
+    schema = MIXED_SCHEMA if dialogue is not None else IMAGE_SCHEMA if any("metadata" in row for row in rows) else SCHEMA
     payload = {
         "schema": schema,
         "source": {"session": session_id, "workspace_sha256": contract_digest({"workspace": str(workspace)})},
         "chat": {"llmcore_export_version": chat["llmcore_export_version"], "messages": rows},
     }
+    if dialogue is not None:
+        payload["dialogue"] = dialogue
     payload["sha256"] = _checksum(payload)
+    _validate(payload)
     _write_archive(output, payload)
     return describe_archive(payload)
 
 
 def export_redacted_archive(journal, workspace: str, parent: str, output: Path, *, redact_file: Path | None = None) -> dict:
-    from wairu.repl.transcript import recorded_turn_rows
+    from wairu.repl.transcript import recorded_darwin_rows, recorded_turn_rows
+    from wairu.sessions.darwin_dialogue import read_dialogue
     from wairu.sessions.session_history import recorded_display_turns
     from wairu.sessions.session_redaction import transcript_redactor
 
@@ -222,14 +300,21 @@ def export_redacted_archive(journal, workspace: str, parent: str, output: Path, 
     clean = transcript_redactor(Path(workspace), redact_file)
     max_turns = MAX_MESSAGES // 2
     turns = recorded_display_turns(journal, workspace, parent, None, include_tool_texts=False, limit=max_turns + 1)
-    if not turns:
+    own = {turn["turn_id"] for turn in turns}
+    inherited = read_dialogue(journal, workspace, parent, limit=max_turns + 1, all_native_sessions=True,
+                              include_darwin_diagnostics=True, include_forks=True)
+    groups = [(turn["asked_at"], recorded_turn_rows(turn)) for turn in turns]
+    groups.extend((turn["asked_at"], recorded_darwin_rows((turn,))) for turn in reversed(inherited)
+                  if turn["turn_id"] not in own)
+    if not groups:
         raise ValueError("No settled recorded transcript for this conversation in the current workspace")
-    if len(turns) > max_turns:
+    if len(groups) > max_turns or len(inherited) > max_turns:
         raise ValueError(f"Session archive must contain at most {MAX_MESSAGES:,} messages")
+    groups.sort(key=lambda group: _dialogue_time(group[0]))
     rows = [
         {"role": row["role"], "content": clean(row["content"], assistant=row["role"] == "assistant"),
          "timestamp": _REDACTED_TIMESTAMP}
-        for turn in turns for row in recorded_turn_rows(turn)
+        for _, group in groups for row in group
     ]
     _validate_messages(rows)
     payload = {"schema": REDACTED_SCHEMA, "chat": {"llmcore_export_version": "1.0", "messages": rows}}
@@ -242,43 +327,63 @@ def _import_scope(client, journal, workspace):
     return {"workspace": str(workspace), "local_store": str(journal.path.resolve()), "llmcore_store": storage_binding(client)}
 
 
-def _verify_imported_prefix(session, archive):
+def _verify_imported_prefix(session, archive, dialogue=None):
     count = archive["messages"]
     prefix = [message for message in session.messages if message.role != "system"][:count]
-    rows = [_project_message(message.model_dump(mode="json"), include_images=archive["schema"] == IMAGE_SCHEMA)
+    rows = [_project_message(message.model_dump(mode="json"), include_images=archive["schema"] in (IMAGE_SCHEMA, MIXED_SCHEMA))
             for message in prefix]
     expected = {
         "schema": archive["schema"],
         "chat": {"llmcore_export_version": "1.0", "messages": rows},
         **({"source": archive["source"]} if "source" in archive else {}),
+        **({"dialogue": dialogue} if archive["schema"] == MIXED_SCHEMA else {}),
     }
     if session.metadata.get("wairu_imported_archive") != archive["sha256"] or _checksum(expected) != archive["sha256"]:
         raise ValueError("Reserved session no longer matches the imported history")
 
 
-def read_portable_import(journal, workspace, ident):
+def read_portable_import_in(db, workspace, ident, *, through=None):
     try:
         stream = UUID(ident).hex
     except (ValueError, TypeError, AttributeError):
         return None
-    try:
-        with journal.transaction() as db:
-            owner = db.execute("SELECT workspace,parent FROM streams WHERE id=? AND category=?",
-                               (stream, ARCHIVE_CATEGORY)).fetchone()
-            if owner is None:
-                return None
-            if owner["workspace"] != workspace or owner["parent"] != ident:
-                raise ValueError("Open this imported conversation from its recorded workspace")
-            events = list(journal.replay_in(db, workspace, ARCHIVE_CATEGORY, stream))
-    except (FileNotFoundError, UninitializedJournal):
+    owner = db.execute("SELECT workspace,parent FROM streams WHERE id=? AND category=?",
+                       (stream, ARCHIVE_CATEGORY)).fetchone()
+    if owner is None:
+        return None
+    if owner["workspace"] != workspace or owner["parent"] != ident:
+        raise ValueError("Open this imported conversation from its recorded workspace")
+    events = db.execute("SELECT kind,body FROM events WHERE stream=? AND (? IS NULL OR rowid<=?) LIMIT 2",
+                        (stream, through, through)).fetchall()
+    if not events and through is not None:
         return None
     if len(events) != 1 or events[0]["kind"] != ARCHIVE_IMPORTED:
         raise ValueError("Invalid portable conversation receipt")
-    receipt = events[0]["body"]
-    if (not _fields(receipt, {"session_id", "scope", "archive", "history", "title", "preview"})
-            or receipt["session_id"] != ident):
+    receipt = json.loads(events[0]["body"])
+    required = {"session_id", "scope", "archive", "history", "title", "preview"}
+    if not isinstance(receipt, dict) or not isinstance(archive := receipt.get("archive"), dict):
         raise ValueError("Invalid portable conversation receipt")
+    mixed = archive.get("schema") == MIXED_SCHEMA
+    if mixed:
+        required.add("dialogue")
+    if not _fields(receipt, required) or receipt["session_id"] != ident:
+        raise ValueError("Invalid portable conversation receipt")
+    if mixed:
+        dialogue = receipt["dialogue"]
+        _validate_dialogue_rows(dialogue)
+        if (archive.get("dialogue_turns") != len(dialogue)
+                or archive.get("dialogue_sha256") != _checksum({"dialogue": dialogue})):
+            raise ValueError("The imported dialogue differs from the portable archive receipt")
     return receipt
+
+
+def read_portable_import(journal, workspace, ident):
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            return read_portable_import_in(db, workspace, ident)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
 
 
 async def validate_portable_session(client, journal, workspace, ident):
@@ -293,7 +398,7 @@ async def validate_portable_session(client, journal, workspace, ident):
         session = await client.get_session(ident)
     except SessionNotFoundError as exc:
         raise ValueError("The imported history is missing from its original llmcore session store") from exc
-    await asyncio.to_thread(_verify_imported_prefix, session, receipt["archive"])
+    await asyncio.to_thread(_verify_imported_prefix, session, receipt["archive"], receipt.get("dialogue"))
     return receipt
 
 
@@ -301,6 +406,15 @@ def _import_display(payload):
     from wairu.repl.transcript import imported_history_rows
 
     history = imported_history_rows(payload["chat"]["messages"])
+    dialogue = payload.get("dialogue", ())
+    if dialogue:
+        for exchange in dialogue:
+            if exchange["engine"] == "darwin":
+                history.extend((
+                    {"role": "user", "content": exchange["prompt"], "timestamp": exchange["asked_at"]},
+                    {"role": "assistant", "content": exchange["response"], "timestamp": exchange["answered_at"]},
+                ))
+        history.sort(key=lambda row: _dialogue_time(row["timestamp"]))
     title = next((row["content"][:500] for row in history if row["role"] == "user" and row["content"].strip()),
                  "Imported Wairu conversation")
     preview = next((row["content"][:900] for row in reversed(history) if row["role"] == "assistant"), "")
@@ -331,10 +445,14 @@ async def import_archive(client, payload: dict, workspace: Path) -> dict:
             await client.import_session(payload["chat"], format="dict", destination_id=ident,
                                         destination_metadata=marker, new_name="Imported Wairu conversation")
             existing = await client.get_session(ident)
-        await asyncio.to_thread(_verify_imported_prefix, existing, archive)
+        dialogue = payload.get("dialogue")
+        await asyncio.to_thread(_verify_imported_prefix, existing, archive, dialogue)
         if receipt is None:
             display = await asyncio.to_thread(_import_display, payload)
-            await writer.record("import", ARCHIVE_IMPORTED, {"session_id": ident, "scope": scope, "archive": archive, **display})
-        elif receipt["scope"] != scope or receipt["archive"] != archive:
+            await writer.record("import", ARCHIVE_IMPORTED, {
+                "session_id": ident, "scope": scope, "archive": archive, **display,
+                **({"dialogue": dialogue} if dialogue is not None else {}),
+            })
+        elif receipt["scope"] != scope or receipt["archive"] != archive or receipt.get("dialogue") != dialogue:
             raise ValueError("The archive does not match its imported conversation receipt")
     return {"session_id": ident, "reused": reused, **archive}
