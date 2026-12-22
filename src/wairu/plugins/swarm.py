@@ -2768,12 +2768,15 @@ class LocalSwarm:
                     )
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
-                direct_window = (compaction or {}).get("policy", {}).get("direct_input_window_preflight") is True
-                if direct_window or nested_limit or "darwin" in engine_names or (guarded and checkout_mounts):
+                admitted_compaction = (compaction or {}).get("policy", {})
+                pin_recovery_destination = admitted_compaction.get("direct_input_window_preflight") is True or (
+                    guarded and admitted_compaction.get("reactive") is True
+                )
+                if pin_recovery_destination or nested_limit or "darwin" in engine_names or (guarded and checkout_mounts):
                     def pin_destination(index, route):
                         if not isinstance(route, MemberRoute) or route.destination_revision:
                             return route
-                        if not (direct_window or nested_limit or engine_names[index] == "darwin" or (
+                        if not (pin_recovery_destination or nested_limit or engine_names[index] == "darwin" or (
                             guarded and index >= len(sources) and index + 1 in checkout_mounts
                             and route.supports_guarded_tool_cutoff(self.dispatcher._llmcore)
                         )):

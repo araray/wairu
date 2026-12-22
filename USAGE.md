@@ -4596,6 +4596,13 @@ Responses request. `swarm watch` reports confirmed coverage after the
 worker settles its reply. A saved context retry can reuse the original
 read receipt across a restart.
 
+For a budgeted reviewer on the same route, use `--budget ID`. The model
+needs a pricing card for the configured provider. The budget supplies the
+per-request output ceiling. If reactive compaction is enabled, Wairu saves
+the native destination with the worker and uses it again on restart. Use
+`wairu budget show ID --attempts` alongside `swarm watch` to inspect the
+settled charges and any outstanding holds.
+
 Pair required source ranges with `swarm run --findings FILE` to check
 each answer's source line and exact quote. A findings contract can set
 `"allow_surrounding_prose": true` to accept a short preface before a

@@ -1209,16 +1209,19 @@ def test_responses_reports_wire_input_and_retained_output(tmp_path, provider, mo
     assert len(script.requests) == 1
 
 
-@pytest.mark.parametrize("scenario", ["ordinary", "resume", "second-rejection"])
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
-@pytest.mark.parametrize(("provider", "model"), [
-    ("openai", MODEL),
-    ("kimi", "kimi-k2.5"),
-    ("deepseek", "deepseek-v4-flash"),
+@pytest.mark.parametrize(("provider", "model", "scenario"), [
+    *((provider, model, scenario) for provider, model in (
+        ("openai", MODEL), ("kimi", "kimi-k2.5"), ("deepseek", "deepseek-v4-flash"),
+    ) for scenario in ("ordinary", "resume", "second-rejection")),
+    ("kimi", "kimi-k2.5", "budgeted-resume"),
+    ("deepseek", "deepseek-v4-flash", "budgeted-resume"),
 ])
 def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path, scenario, provider, model, launcher):
     from llmcore.context.native_input import RESPONSES_API, measure_native_input
     from llmcore.providers.kimi_provider import KimiProvider
+
+    from wairu.sessions.spending import BudgetLedger
 
     pytest.importorskip("openai")
     if provider != "openai" and not hasattr(KimiProvider, "supports_guarded_buffered_chat"):
@@ -1231,6 +1234,7 @@ def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path,
     (workspace / "archive.txt").write_text("Older evidence. " * 750 + "\n")
     (workspace / "current.txt").write_text("Current verified evidence.\n")
     assignment = "Check the archived evidence and give the current result."
+    budgeted = scenario == "budgeted-resume"
     refusal = replacement.HttpFailure(400, {
         "type": "invalid_request_error", "code": "context_length_exceeded", "message": "Input context limit exceeded.",
     })
@@ -1242,6 +1246,8 @@ def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path,
     def answer(body):
         step = len(script.requests)
         assert body["model"] == model and body["stream"] is True and body["store"] is False
+        if budgeted:
+            assert body["max_output_tokens"] == 64
         assert not body.get("previous_response_id") and assignment in json.dumps(body["input"])
         if step == 1:
             return "call_archive", "read_file_lines", {"path": "archive.txt", "limit": 1}
@@ -1296,6 +1302,20 @@ del sys.argv[1:5]
         settings = profile.read_text()
         if provider == "openai":
             settings = settings.replace(f'base_url="{endpoint}/v1"\n', "")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        budget_flags = []
+        if budgeted:
+            cards = tmp_path / "cards"
+            cards.mkdir()
+            (cards / "fixture.json").write_text(json.dumps({
+                "provider": provider, "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 32768, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+            settings += f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+            ledger = BudgetLedger(journal, str(workspace))
+            budget = ledger.create(1_000_000_000, 64)
+            budget_flags = ["--budget", budget]
         profile.write_text(settings + (
             '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\nthreshold=0.99\n'
             if scenario != "ordinary" else ""
@@ -1314,11 +1334,10 @@ del sys.argv[1:5]
             )
             return json.loads(output) if output else None
 
-        outcome = cli("run", "--task", assignment, "--model", f"{provider}:{model}", "--stream",
-                      "--require-workspace-read", "current.txt:1-1",
+        outcome = cli("run", "--task", assignment, "--model", f"{provider}:{model}",
+                      *(budget_flags or ["--stream"]), "--require-workspace-read", "current.txt:1-1",
                       mode=("run" if provider == "openai" else None) if scenario == "ordinary" else "cut",
                       expected=0 if scenario == "ordinary" else 74)
-        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
         [turn] = journal.streams(str(workspace), "swarm-turn")
         assert len(script.requests) == 3
@@ -1329,6 +1348,9 @@ del sys.argv[1:5]
             assert before["phase"] == "context_recovery" and before["context_api"] == RESPONSES_API
             assert before["context_retry_sequence"] > before["at"] and before["input_bytes"] > 0
             assert member["read_coverage"]["confirmed"] == 0
+            if budgeted:
+                before_charges = ledger.status(budget, attempts=True)["attempts"]
+                assert [record["state"] for record in before_charges] == ["settled", "settled", "unknown"]
             profile.write_text(profile.read_text().replace("reactive=true", "reactive=false"))
             outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1",
                           mode="resume" if provider == "openai" else None,
@@ -1354,6 +1376,14 @@ del sys.argv[1:5]
                 [handoff] = journal.streams(str(workspace), "coding-context")
                 [published] = journal.events(str(workspace), "coding-context", handoff["id"])
                 assert published["body"] == retry["body"]["handoff"]
+        if budgeted:
+            balance = ledger.status(budget, attempts=True)
+            charges = balance["attempts"]
+            assert len(charges) == 4 and charges[:-1] == before_charges
+            assert charges[-1]["state"] == "settled"
+            assert all(charge["quote"]["output_limit"] == 64 for charge in charges)
+            assert balance["held"] == charges[2]["ceiling"]
+            assert balance["held"] + balance["settled"] + balance["available"] == balance["limit"]
         (tmp_path / "scheduled-responses-grade.json").write_text(json.dumps({
             "scenario": scenario, "provider": provider, "launcher": launcher, "native_api": RESPONSES_API,
             "completion_requests": len(script.requests),
@@ -1361,6 +1391,7 @@ del sys.argv[1:5]
             "final_input_bytes": measure_native_input(script.requests[-1]["body"], api=RESPONSES_API)[1],
             "tool_results": 2, "confirmed_reads": after["read_coverage"]["confirmed"],
             "final_state": outcome["members"][0]["state"],
+            **({"ledger_states": [charge["state"] for charge in charges]} if budgeted else {}),
         }, indent=2) + "\n")
 
 
