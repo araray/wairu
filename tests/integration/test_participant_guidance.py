@@ -1,4 +1,4 @@
-"""Qualify owner-selected persona advice in a recorded AVUI Lite turn."""
+"""Qualify owner-selected persona advice in recorded Classic and NEXT turns."""
 
 import hashlib
 import json
@@ -177,6 +177,167 @@ main()
             projected = DarwinRecording(recording.writer)
             with pytest.raises(ValueError, match="Darwin participant read scope"):
                 projected._apply(1, "darwin.opened", {**recording.opening, **incompatible})
+
+
+@pytest.mark.parametrize("boundary", ["approve", "stale", "published"])
+def test_darwin_participant_patch_resumes_across_launchers(tmp_path, monkeypatch, boundary):
+    import subprocess
+
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.journal import JournalWriter
+
+    monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    selected, sibling = (workspace / name for name in ("selected file.txt", "other.txt"))
+    original = "reader = legacy\n"
+    selected.write_text(original)
+    sibling.write_text(original)
+    revision = byte_revision(original.encode())
+    advice = "Keep the legacy reader contract. An unselected edit is outside this review."
+    changed_after_review = boundary == "stale"
+    final = "The saved reader patch is stale." if changed_after_review else "The selected reader patch succeeded."
+    allowed = {"list_dir", "glob", "grep", "read_file_lines", "patch_files"}
+    script = Script()
+    proposed = []
+    resumed = []
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            assert advice in messages and "owner_patch_paths" in messages
+            return "1. Use patch_files to update the selected reader."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+        assert {tool["function"]["name"] for tool in body.get("tools", ())} == allowed
+        assert advice in messages and str(selected) in messages
+        assert ((len(proposed) == 1) == ("explicitly selected by the owner" in messages))
+        path = (sibling, selected)[len(proposed)]
+        proposed.append(path)
+        return f"patch-{len(proposed)}", "patch_files", {"files": [
+            {"path": path.name, "expected_revision": revision, "edits": [{"old": "legacy", "new": "compatible"}]},
+        ]}
+
+    def finish(body):
+        messages = json.dumps(body["messages"])
+        assert advice in messages and str(selected) in messages
+        resumed.append(messages)
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: yes\nPROGRESS: 1.0"
+        assert ("stale_target" if changed_after_review else "compatible") in messages
+        return f"Final Answer: {final}"
+
+    script.answer = answer
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as file:
+            file.write('\n[agents.reflection]\nmode="on_failure"\n[agents.convergence]\nrequire_final_answer=true\n'
+                       '[wairu.darwin]\nrepl_record_turns=true\nrepl_grouped_patches=true\n'
+                       'reviewed_edit_preview_bytes=4096\n')
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        host = ConversationParticipants(journal, str(workspace), "owner")
+        member = host.invite("reader", {"name": "Reader", "revision": 1}, Seat.from_spec(f"reader=deepseek:{fixture.MODEL}"),
+                             "fixture", "Advice.", {"max_members": 1, "ttl_seconds": 120, "calls": 1,
+                                                     "question_chars": 120, "response_chars": 300})
+        call = host.start(member, "How should we update the reader?")
+        reply = host.finish(member, call, {"status": "returned", "response": advice})
+        request = f"/participants use --edit '{selected.name}' {reply['request_id']} Update the selected reader.\r"
+        env.update(TERM="xterm-256color", COLORTERM="truecolor")
+        env.pop("NO_COLOR", None)
+        entry = Path(sys.executable).with_name("wairu")
+        launch = ["--config", str(profile), "run", "--engine", "darwin", "--session", "owner"]
+        classic_env = {**env, "PROMPT_TOOLKIT_NO_CPR": "1"}
+        with Peer([str(entry), *launch, "--no-tui"], classic_env, workspace, 35, tmp_path / "classic.log",
+                  dimensions=(24, 80)) as classic:
+            classic.terminal(b"wairu [owner]>")
+            classic.send(request.encode())
+            classic.terminal(b"Approve patch_files?")
+            [row] = journal.streams(str(workspace), INTERACTIVE_DARWIN_RECORDING)
+            turn = DarwinRecording(JournalWriter(journal, str(workspace), "owner", INTERACTIVE_DARWIN_RECORDING, row["id"]))
+            turn.load()
+            review = turn.extra["pending_approval"]
+            assert review["decision"] == "waiting" and not turn.native_effects
+            assert review["patch_images"][0]["path"] == str(selected)
+            assert "+reader = compatible" in review["reviewed_edit"]["diff"]
+            assert turn.status()["participant_patch_paths"] == [str(selected)]
+            assert proposed == [sibling, selected] and not script.failures
+            assert selected.read_text() == sibling.read_text() == original
+            classic.kill()
+
+        script.answer = finish
+        if changed_after_review:
+            selected.write_text("owner changed the selected file\n")
+        next_launcher = [str(entry.with_name("wairu-next"))]
+        if boundary == "published":
+            next_launcher = [sys.executable, "-B", "-c", """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+
+commit = DarwinEffectCheckpoint.commit_grouped_patch
+async def interrupt_after_publish(self, receipt, plan):
+    await commit(self, receipt, plan)
+    os.kill(os.getpid(), signal.SIGKILL)
+DarwinEffectCheckpoint.commit_grouped_patch = interrupt_after_publish
+next_main()
+"""]
+        with Peer([*next_launcher, *launch], env, workspace, 35, tmp_path / "next.log",
+                  screen=True, dimensions=(24, 80)) as next_ui:
+            next_ui.terminal(b"Enter sends")
+            next_ui.send(b"\x1bv")
+            next_ui.terminal(b"FAROL")
+            next_ui.send(b"/resume-turn\r")
+            if not changed_after_review:
+                next_ui.terminal("patch_files · /allow 1".encode())
+                assert not resumed and selected.read_text() == original
+                turn.load()
+                assert turn.extra["pending_approval"]["preview"] == review["preview"]
+                assert turn.extra["pending_approval"]["patch_images"] == review["patch_images"]
+                next_ui.send(b"\x1br")
+                next_ui.visible("Review approval 1", "reader = compatible")
+                next_ui.send(b"\x1b")
+                next_ui.visible("patch_files · /allow 1")
+                next_ui.send(b"\x1bv")
+                next_ui.visible("REVOADA", "patch_files · /allow 1")
+                next_ui.send(b"/allow 1\r")
+            if boundary == "published":
+                assert next_ui.process.wait(timeout=10) == -signal.SIGKILL
+            else:
+                next_ui.terminal(final.encode())
+                next_ui.send(b"/quit --after-turn\r")
+                assert next_ui.process.wait(timeout=10) == 0
+
+        if boundary == "published":
+            turn.load()
+            assert turn.extra["darwin_effect"]["state"] == "started" and not resumed
+            assert selected.read_text() == "reader = compatible\n"
+            done = subprocess.run([str(entry), *launch, "--no-tui"], cwd=workspace, env=env,
+                                  input="/resume-turn\n/quit\n", text=True, capture_output=True, timeout=25)
+            assert done.returncode == 0 and final in done.stdout, (done.stdout, done.stderr)
+            assert "Approve patch_files?" not in done.stdout
+
+        turn.load()
+        assert turn.completed["response"] == final and not script.failures
+        assert sibling.read_text() == original
+        if changed_after_review:
+            assert selected.read_text() == "owner changed the selected file\n"
+            assert not turn.native_effects and turn.extra["last_stale_file_review"]["previous_decision"] == "waiting"
+        else:
+            [effect] = turn.native_effects.values()
+            assert effect["tool"] == "patch_files" and effect["state"] == "succeeded"
+            if boundary == "published":
+                [receipt] = turn.extra["darwin_recovered_effects"]
+                assert effect["recovered"] is True
+            else:
+                receipt = turn.extra["darwin_effect"]
+            assert receipt["patch_files"]["files"] == review["patch_images"]
+            assert selected.read_text() == "reader = compatible\n"
 
 
 @pytest.mark.parametrize(("engine", "source_engine"), [("lite", "lite"), ("darwin", "lite"), ("lite", "darwin")])

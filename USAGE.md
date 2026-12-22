@@ -8697,7 +8697,7 @@ to make changes. Use `guidance_max_replies` and `guidance_max_bytes` under
 
 A Darwin review pins its available workspace readers and keeps the same
 evidence and tool scope through `/resume-turn`. Use recorded Lite for live
-advice, assistant-initiated consultations and advice-guided patch review.
+advice and assistant-initiated consultations.
 
 Use `--with-sources` when the selected advice cites earlier dialogue or
 came from a discussion with committed excerpts. Wairu attaches each
@@ -8734,12 +8734,17 @@ allowance. Turn status shows the exact commit and reply links.
 
 Repeat `--edit` for each file the assistant may propose changing. You can
 also use `--with-sources` before the reply IDs to attach source excerpts.
+This works in recorded Lite and in explicit recorded Darwin with grouped
+patches enabled. Recorded Auto uses Lite for participant advice.
 Wairu shows the native patch diff and asks for your approval. A standing
 `/permission workspace-edits` grant does not approve it. Readers still
 operate inside the workspace. Use the built-in patch tool for file changes.
-The guided turn keeps its selected files and any pending review on resume.
+Use `/resume-turn` in the same conversation from either Classic or NEXT
+to reopen the exact approval. If a file has changed, Wairu invalidates
+the old offer and reports the stale patch to the assistant.
 
-To accept advice while editing, select the files before starting the turn.
+To accept live advice while editing, use recorded Lite and select the
+files before starting the turn.
 
 ```text
 /participants use --edit 'src/old reader.py' --live --with-sources Update the reader while preserving compatibility.
@@ -8751,7 +8756,7 @@ approval. The next model request receives the new advice. An outstanding
 diff stays exactly as proposed, and you can allow or deny it separately.
 The selected paths, delivered replies and queued replies survive a restart.
 
-When a single scoped patch awaits approval in AVUI, you can ask a reviewer
+When a single scoped Lite patch awaits approval in AVUI, you can ask a reviewer
 to assess its exact diff.
 
 ```text

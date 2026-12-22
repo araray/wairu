@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from wairu.sessions.batch_patch import MAX_FILES, bound_patch
+from wairu.sessions.batch_patch import MAX_FILES, bound_patch, valid_patch_manifest
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.participant_dialogue import dialogue_source_reference, recorded_dialogue_packet, validate_dialogue_excerpts
 from wairu.sessions.session_plans import trusted_plan_read
@@ -310,8 +310,8 @@ def darwin_participant_readers(tools, allowed=None):
 
 def validate_darwin_participant_guidance(selection, readers, workspace, conversation):
     validate_participant_guidance(selection, workspace=workspace, conversation=conversation)
-    if set(selection) & {"live", "patch_paths", "consult"}:
-        raise ValueError("Use recorded Lite for live participant advice, scoped patches or consultations.")
+    if set(selection) & {"live", "consult"}:
+        raise ValueError("Use recorded Lite for live participant advice or consultations.")
     if len(render_participant_guidance(selection).encode()) > MAX_GUIDANCE_BYTES:
         raise ValueError("The participant advice exceeds the recorded Darwin guidance allowance.")
     if (not isinstance(readers, list) or any(not isinstance(name, str) or name not in _READERS for name in readers)
@@ -321,6 +321,11 @@ def validate_darwin_participant_guidance(selection, readers, workspace, conversa
 
 def participant_patch(definition, source, selection):
     return bool(selection.get("patch_paths") and source is None and definition.requires_approval and bound_patch(definition))
+
+
+def participant_patch_manifest_allowed(files, selection):
+    paths = selection.get("patch_paths", ())
+    return valid_patch_manifest(files) and all(file["path"] in paths for file in files)
 
 
 def participant_patch_error(arguments, workspace, paths):

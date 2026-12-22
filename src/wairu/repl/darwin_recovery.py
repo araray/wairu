@@ -321,6 +321,7 @@ async def start_recorded_darwin(
         darwin_config[name] = enabled
     cycle = cognitive_cycle_of(manager)
     participant_review = participant_guidance is not None
+    participant_patch_review = bool((participant_guidance or {}).get("patch_paths"))
     participant_scope = []
     if participant_review:
         from wairu.sessions.participant_guidance import darwin_participant_readers, validate_darwin_participant_guidance
@@ -430,7 +431,10 @@ async def start_recorded_darwin(
     if type(grouped) is not bool or (grouped and not observe_edits):
         raise ValueError("repl_grouped_patches requires a boolean and repl_observe_file_edits.")
     patch = (session._tool_dispatcher.darwin_patch(Path.cwd(), editor=editor)
-             if session._tool_dispatcher and (editor or grouped) and not (swarm_only_review or participant_review) else None)
+             if session._tool_dispatcher and (editor or grouped) and not swarm_only_review
+             and (not participant_review or participant_patch_review) else None)
+    if participant_patch_review and patch is None:
+        raise ValueError("Participant patch review requires Darwin grouped patches and a persona allowed to use patch_files.")
     editor_patch = editor and patch is not None
     if not editor and patch is not None:
         darwin_config["repl_grouped_patches"] = True
@@ -669,7 +673,9 @@ async def start_recorded_darwin(
             elif local_followup is not None:
                 session._recorded_notice(f"Running queued prompt {queued.turn_id[:8]}.")
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
-        if participant_review:
+        if participant_patch_review:
+            session._recorded_notice("Participant advice · Darwin patch review · each diff requires owner approval")
+        elif participant_review:
             session._recorded_notice("Participant advice · read-only Darwin review")
         return await _drive(session, manager, recording, route, verifier)
 
@@ -871,6 +877,7 @@ async def _drive(session, manager, recording, route, check) -> str:
     tools = session._plugin_registry.get_all_tools() if session._plugin_registry is not None else ()
     context = opening["context"]
     participant_scope = opening.get("participant_read_scope")
+    participant_tools = participant_scope
     limits = DarwinHeadlessLimits(opening["max_model_attempts"], None)
     attempts = JournalWriter(recording.writer.journal, str(Path.cwd().resolve()), session.session_id, DARWIN_ATTEMPTS)
     session._darwin_usage_turn = session._turn_count
@@ -972,6 +979,8 @@ async def _drive(session, manager, recording, route, check) -> str:
                 raise ValueError("Reconnect to this Darwin turn with the original grouped patch permissions and client.")
             admitted_tools.add(name)
             tools = (*tools, definition)
+            if participant_scope is not None:
+                participant_tools = [*participant_scope, name]
         if lookup := opening.get("dialogue_lookup"):
             from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL, dialogue_lookup_definition
 
@@ -1027,7 +1036,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 llmcore=session._llmcore, session_id=recording.session_id, prompt=opening["prompt"],
                 provider=route.provider, model=route.model, tools=tools, initial_context=context,
                 effort=opening["effort"], listed_effort=opening["listed_effort"], pin_route=True,
-                persona_tool_allow=(participant_scope if participant_scope is not None else
+                persona_tool_allow=(participant_tools if participant_tools is not None else
                                     session._darwin_tool_allow(manager, admitted_tools=admitted_tools)),
                 required_check=check, limits=limits, trace=trace, recording=recording,
                 response_contract=recording.response_contract, moderation=session._moderation_guard,

@@ -224,6 +224,14 @@ class DarwinApprovalRecorder:
             raise DarwinStop("approval_changed", "The current proposal does not match the saved review.")
 
     async def prepare(self, state, name, arguments, preview) -> str:
+        if preview is not None and (advice := self._recording.opening.get("participant_guidance")):
+            from wairu.sessions.batch_patch import PATCH_FILES
+            from wairu.sessions.participant_guidance import participant_patch_manifest_allowed
+
+            if name != PATCH_FILES or not participant_patch_manifest_allowed(getattr(preview, "files", None), advice):
+                if self.recoverable_file_review and self.matches(state, name, arguments, effective=True):
+                    raise StaleDarwinFileReview("The approved patch targets changed.")
+                raise PermissionError("Patch targets must be explicitly selected by the owner with --edit.")
         return await self._prepare(state, name, arguments, _preview_digest(preview), kind="file", preview=preview)
 
     async def prepare_coordination(self, state, name, arguments, review, scope, routes) -> str:

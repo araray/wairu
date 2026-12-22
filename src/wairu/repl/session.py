@@ -1148,8 +1148,8 @@ class REPLSession:
             return False
         if participant_guidance is not None:
             if self.active_engine == "darwin" and self.darwin_recording_enabled:
-                if set(participant_guidance) & {"live", "patch_paths", "consult"}:
-                    self._recorded_notice("Use recorded Lite for live participant advice, scoped patches or consultations.")
+                if set(participant_guidance) & {"live", "consult"}:
+                    self._recorded_notice("Use recorded Lite for live participant advice or consultations.")
                     return False
             elif not self._record_coding_turns:
                 self._recorded_notice("Use a recorded Lite or Darwin conversation to work with participant advice.")

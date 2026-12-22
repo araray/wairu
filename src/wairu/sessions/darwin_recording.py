@@ -309,6 +309,7 @@ class DarwinRecording:
         self.provider_resends: dict[int, int] = {}
         self.provider_retry_authorizations: dict[int, dict] = {}
         self.native_effects: dict[str, dict] = {}
+        self._participant_patch_proofs: dict[str, str] = {}
         self.shell_exits: dict[str, dict] = {}
         self.shell_owner_observations: dict[str, tuple[dict, dict]] = {}
         self.inflight_shell_action: dict | None = None
@@ -506,12 +507,15 @@ class DarwinRecording:
                 if (not interactive or not participant_fields <= body.keys() or body.get("verifier_arguments") is not None
                         or {"swarm_scope", "private_council_scope", "dialogue_lookup", "verify_after_edits", "darwin_findings",
                             "darwin_questions", "editor_buffer_guard", "terminal_images", "background_reply", "submission_id",
-                            "local_followup"} & body.keys()
-                        or body.get("darwin_config", {}).get("repl_grouped_patches")):
+                            "local_followup"} & body.keys()):
                     raise ValueError("Invalid recorded Darwin participant review.")
                 validate_darwin_participant_guidance(
                     body["participant_guidance"], body["participant_read_scope"], self.writer.workspace, self.writer.parent,
                 )
+                if bool(body["participant_guidance"].get("patch_paths")) != (
+                    body.get("darwin_config", {}).get("repl_grouped_patches") is True
+                ):
+                    raise ValueError("The recorded Darwin patch policy does not match the participant review scope.")
             elif participant_fields & body.keys():
                 raise ValueError("The Darwin opening has an invalid participant review version.")
             if bool(body["version"] & _DARWIN_READ_DECISION_OFFSET) != recover_read_decisions(body.get("darwin_config", {})):
@@ -873,6 +877,7 @@ class DarwinRecording:
             if kind == "darwin.checkpoint":
                 from wairu.sessions.darwin_swarm_reports import SWARM_REPORT_PAGE, validate_swarm_report_page
 
+                self._check_participant_review(body)
                 if SWARM_REPORT_PAGE in body:
                     validate_swarm_report_page(body, self.opening["darwin_config"], self.extra.get("iteration", 0))
                 if FOCUSED_DECLINE in body:
@@ -1293,9 +1298,36 @@ class DarwinRecording:
                 or effect.get("signature") != contract_digest({"tool": PATCH_FILES, "arguments": action["arguments"]})):
             raise ValueError("The grouped dispatch does not match its recorded workspace review.")
 
+    def _check_participant_review(self, body: dict) -> None:
+        if not (advice := self.opening.get("participant_guidance")):
+            return
+        from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_proof
+        from wairu.sessions.participant_guidance import participant_patch_manifest_allowed
+
+        if approval := body.get("pending_approval"):
+            if (approval.get("kind") != "file" or approval["act"]["action"]["name"] != PATCH_FILES
+                    or not participant_patch_manifest_allowed(approval.get("patch_images"), advice)):
+                raise ValueError("The saved Darwin patch review is outside the participant review scope.")
+        effect = body.get("darwin_effect")
+        archived = body.get("darwin_effect_history", ())
+        recovered = body.get("darwin_recovered_effects", ())
+        for receipt in (*([effect] if effect else []), *archived, *recovered):
+            proof = receipt.get("patch_files")
+            if (not self.repl_grouped_patches or receipt.get("tool") != PATCH_FILES or not valid_patch_proof(proof)
+                    or proof["token"] != receipt["id"] or not participant_patch_manifest_allowed(proof["files"], advice)):
+                raise ValueError("The Darwin effect is outside the participant patch review scope.")
+            if receipt is effect and receipt["state"] == "started":
+                self._require_grouped_patch_review(receipt, body)
+            elif self._participant_patch_proofs.get(receipt["id"]) != self._participant_patch_digest(receipt):
+                raise ValueError("The Darwin patch result does not match its recorded participant review.")
+
+    @staticmethod
+    def _participant_patch_digest(effect: dict) -> str:
+        return contract_digest({"patch": effect["patch_files"], "signature": effect["signature"]})
+
     def _project_effect(self, effect: dict, sequence: int, *, recovered: bool) -> None:
-        if "participant_guidance" in self.opening:
-            raise ValueError("A Darwin participant review permits read-only workspace tools.")
+        if "participant_guidance" in self.opening and effect["state"] == "started":
+            self._participant_patch_proofs[effect["id"]] = self._participant_patch_digest(effect)
         if effect.get("swarm") and effect["state"] == "started" and effect["id"] not in self.native_effects:
             from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT_MESSAGE
 
@@ -1585,6 +1617,7 @@ class DarwinRecording:
     async def checkpoint(self, *, session_id: str, extra: dict, tokens_used=0, cost_usd=0.0, before_insert=None):
         if session_id != self.session_id:
             raise ValueError("Darwin checkpoint belongs to another turn.")
+        self._check_participant_review(extra)
         if "pending_native_decision" in extra and extra["pending_native_decision"] is None and self.pending_question:
             from wairu.sessions.darwin_stream import DarwinStop
 

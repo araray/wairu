@@ -1964,12 +1964,26 @@ def build_darwin_tool_handler(
             arguments, read_paths = await asyncio.to_thread(correct_workspace_reads, name, arguments, resolver)
         recording = getattr(usage, "interactive_recording", None)
         if recording is not None and (readers := recording.opening.get("participant_read_scope")) is not None:
-            from wairu.sessions.participant_guidance import participant_read_error
+            from wairu.sessions.participant_guidance import (
+                participant_patch,
+                participant_patch_error,
+                participant_read_error,
+            )
 
-            if name not in readers or not idempotent:
+            workspace = recording.writer.workspace
+            advice = recording.opening["participant_guidance"]
+            if (batch is not None and batch.workspace_only and not idempotent and recording.repl_grouped_patches
+                    and participant_patch(tool_def, None, advice)):
+                issue = await asyncio.to_thread(participant_patch_error, arguments, workspace, advice["patch_paths"])
+            elif name in readers and idempotent:
+                issue = await asyncio.to_thread(participant_read_error, tool_def, None, arguments, workspace)
+            else:
                 _emit_outcome(on_outcome, name, False, False, denied=True)
-                raise PermissionError("A Darwin participant review permits only its saved workspace readers.")
-            if issue := await asyncio.to_thread(participant_read_error, tool_def, None, arguments, recording.writer.workspace):
+                raise PermissionError("The tool is outside the recorded Darwin participant review scope.")
+            if issue:
+                if restored_review and approvals.recoverable_file_review:
+                    await approvals.invalidate_file_review()
+                    return stale_review_result()
                 _emit_outcome(on_outcome, name, False, False, denied=True)
                 return _rejected_arguments(issue)
         check = usage.required_check if usage is not None else None
