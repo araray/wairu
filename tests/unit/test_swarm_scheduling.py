@@ -61,7 +61,7 @@ async def test_operator_controls_still_fence_a_granted_slot_during_a_dispatch_ch
                 pytest.fail("Transport entered after the owner revoked dispatch")
         with journal.transaction() as db:
             assert worker_request_waited_without_dispatch(db, "repo", batch.id, 1, 1, turn, 5)
-            assert refused_worker_dispatches_in(db, "repo", batch.id, 1, turn) == set()
+            assert not refused_worker_dispatches_in(db, "repo", batch.id, 1, turn)
             [slot] = db.execute("SELECT state FROM swarm_slots").fetchall()
             assert slot["state"] == "cancelled_before_dispatch"
 
