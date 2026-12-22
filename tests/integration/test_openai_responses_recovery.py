@@ -1405,7 +1405,10 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
                         raise
                 sleep(0.02)
             peer.send(b"/quit\r")
-            assert peer.process.wait(timeout=10) == 0
+            with pytest.raises(ValueError, match="Client closed"):
+                while True:
+                    peer.read("terminal shutdown")
+            assert peer.process.wait(timeout=5) == 0
         after = budget_cli("show", budget, "--attempts")["attempts"]
 
     assert not script.failures and script.checks == list(replacement.MAIN_STEPS)
