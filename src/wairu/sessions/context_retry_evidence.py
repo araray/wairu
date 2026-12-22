@@ -7,7 +7,7 @@ REQUEST_CHANGED = "The coding request changed after the context rejection"
 MANDATORY_INPUT_OVERFLOW = "The context retry still exceeded mandatory input"
 
 _NATIVE_APIS = {
-    "responses": (("openai",), "Responses API"),
+    "responses": (("openai", "kimi", "deepseek"), "Responses API"),
     "anthropic_messages": (("anthropic", "commandcode"), "Messages API"),
 }
 _LEGACY_CODES = {

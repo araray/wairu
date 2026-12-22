@@ -135,8 +135,21 @@ def _add_messages_fixture(monkeypatch, calls, *, stream):
     return MODEL
 
 
-def _add_buffered_responses_fixture(monkeypatch, calls):
+def _add_responses_fixture(monkeypatch, calls, *, stream=False, provider="openai"):
     import httpx
+
+    from llmcore.providers.manager import ProviderManager
+
+    from tests.integration.test_openai_responses_recovery import responses_completion
+
+    if provider != "openai":
+        register = ProviderManager._load_configured_providers
+
+        def register_responses(manager):
+            register(manager)
+            manager._providers[provider].responses_api = "always"
+
+        monkeypatch.setattr(ProviderManager, "_load_configured_providers", register_responses)
 
     transports = [httpx]
     if importlib.util.find_spec("httpx2") is not None:
@@ -145,15 +158,26 @@ def _add_buffered_responses_fixture(monkeypatch, calls):
 
     def route(original, response):
         async def handle(transport, request):
+            if provider == "kimi" and request.url.path == "/v1/tokenizers/estimate-token-count":
+                size = len(await request.aread())
+                return response(200, json={"data": {"total_tokens": (size + 3) // 4}})
             if request.url.path != "/v1/responses":
                 return await original(transport, request)
             body = json.loads(await request.aread())
-            assert body["stream"] is False
+            assert body["stream"] is stream
             calls.append((request.url.path, body))
             if calls.http_failure and (failure := calls.http_failure(body)):
                 status, code = failure
                 return response(status, json={"error": {"code": code, "message": "maximum context length"}})
             reply = await calls.scripted_reply(body, None)
+            if stream:
+                if tool_calls := reply.get("tool_calls"):
+                    [tool] = tool_calls
+                    answer = tool["id"], tool["function"]["name"], json.loads(tool["function"]["arguments"])
+                else:
+                    answer = reply["content"]
+                mime, payload = responses_completion(body, answer)
+                return response(200, content=payload, headers={"Content-Type": mime})
             output = [
                 {"type": "function_call", "call_id": call["id"], "id": "item_" + call["id"], **call["function"]}
                 for call in reply.get("tool_calls", ())
@@ -173,17 +197,19 @@ def _add_buffered_responses_fixture(monkeypatch, calls):
         monkeypatch.setattr(kind, "handle_async_request", route(kind.handle_async_request, module.Response))
 
 
-@pytest.mark.parametrize(("routes", "guarded", "provider", "responses", "messages_stream"), [
+@pytest.mark.parametrize(("routes", "guarded", "provider", "responses", "native_stream"), [
     ("unbudgeted", False, "deepseek", False, False),
     ("budgeted", True, "deepseek", False, False),
     ("unbudgeted", False, "openai", False, False),
     ("unbudgeted", False, "openai", True, False),
+    ("unbudgeted", False, "kimi", True, True),
+    ("unbudgeted", False, "deepseek", True, True),
     ("unbudgeted", False, "anthropic", False, False),
     ("unbudgeted", False, "anthropic", False, True),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verifier(
-    routes, monkeypatch, guarded, provider, responses, messages_stream,
+    routes, monkeypatch, guarded, provider, responses, native_stream,
 ):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
@@ -202,16 +228,19 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
 
         if not hasattr(AnthropicProvider, "supports_native_context_recovery"):
             pytest.skip("requires llmcore Messages context recovery")
-        model = _add_messages_fixture(monkeypatch, calls, stream=messages_stream)
+        model = _add_messages_fixture(monkeypatch, calls, stream=native_stream)
     else:
         model = _register_openai_fixture(monkeypatch, responses=responses) if provider == "openai" else f"{provider}-fixture"
     if responses:
-        _add_buffered_responses_fixture(monkeypatch, calls)
+        from llmcore.providers.kimi_provider import KimiProvider
+
+        if provider != "openai" and getattr(KimiProvider, "supports_native_context_recovery", False) is not True:
+            pytest.skip("requires llmcore native SDK Responses context recovery")
+        _add_responses_fixture(monkeypatch, calls, stream=native_stream, provider=provider)
     root = config.parent
     profile = config.read_text() + '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
-    if provider == "anthropic":
-        profile += f'\n[wairu.protocol]\nstream_tools={str(messages_stream).lower()}\n'
-    if messages_stream:
+    profile += f'\n[wairu.protocol]\nstream_tools={str(native_stream or guarded).lower()}\n'
+    if native_stream and provider == "anthropic":
         from wairu.sessions.tool_dispatch import ToolDispatcher
 
         original_init = ToolDispatcher.__init__
@@ -318,9 +347,13 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
     if responses:
         assert retry_path == followup_path == "/v1/responses"
         assert original["instructions"] == retry["instructions"]
-        assert [row for row in original["input"] if row.get("type") == "function_call"] == [
-            row for row in retry["input"] if row.get("type") == "function_call"
+        native_items = {"reasoning", "function_call"}
+        assert [row for row in original["input"] if row.get("type") in native_items] == [
+            row for row in retry["input"] if row.get("type") in native_items
         ]
+        if native_stream:
+            assert original["stream"] is retry["stream"] is followup["stream"] is True
+            assert any(row.get("type") == "reasoning" for row in retry["input"])
     elif provider == "anthropic":
         assert retry_path == followup_path == "/v1/messages"
         assert original["system"] == retry["system"] and original["tools"] == retry["tools"]
@@ -907,7 +940,7 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
         monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
         start = [*profile, "--record-turns", "--session", "owner", "--provider", "openai", "--model", model,
                  "--effort", "low"]
-        _add_buffered_responses_fixture(monkeypatch, calls)
+        _add_responses_fixture(monkeypatch, calls)
 
         async def reply(wire, _message):
             if any(result["tool_call_id"] == "response-image-read" for result in _tool_feedback(wire)):

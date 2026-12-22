@@ -1578,6 +1578,91 @@ def test_recorded_native_responses_approval_survives_switching_launchers(
             assert exchange["request"]["endpoint"] == "responses" and exchange["response"]["state"] == "eof"
 
 
+@pytest.mark.parametrize(("provider", "model", "launcher"), [
+    ("kimi", "kimi-k2.5", "wairu"),
+    ("deepseek", "deepseek-v4-flash", "wairu-next"),
+])
+def test_installed_responses_shortens_rejected_feedback_without_rerunning_the_tool(
+    tmp_path, monkeypatch, provider, model, launcher,
+):
+    from llmcore.context.native_input import RESPONSES_API, measure_native_input
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    if getattr(KimiProvider, "supports_native_context_recovery", False) is not True:
+        pytest.skip("requires llmcore native SDK Responses context recovery")
+    entry = Path(sys.executable).with_name(launcher)
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    if launcher == "wairu-next":
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    monkeypatch.setattr(replacement, "MODEL", model)
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\nwith Path("runs").open("a") as count: count.write("once\\n")\n'
+        'print("BEGIN\\n" + "fixture output " * 670 + "END")\n',
+    )
+    command = shlex.join([sys.executable, "verify.py"])
+    final = "The saved verifier result was checked."
+    attempts = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def feedback(body):
+        exchange_types = {"reasoning", "function_call", "function_call_output"}
+        return [item for item in body["input"] if item.get("type") in exchange_types]
+
+    def answer(body):
+        assert body["stream"] is True and body["store"] is False
+        if len(attempts.requests) == 1:
+            return "verify", "run_command", {"command": command}
+        if len(attempts.requests) == 2:
+            return replacement.HttpFailure(400, {
+                "code": "context_length_exceeded", "message": "Fixture native context limit exceeded.",
+            })
+        assert len(attempts.requests) == 3
+        rejected = attempts.requests[1]["body"]
+        original = feedback(rejected)
+        prepared = feedback(body)
+        assert [item["type"] for item in prepared] == ["reasoning", "function_call", "function_call_output"]
+        assert prepared[:2] == original[:2] and prepared[-1]["call_id"] == original[-1]["call_id"] == "verify"
+        assert len(prepared[-1]["output"].encode()) < len(original[-1]["output"].encode())
+        before = measure_native_input(rejected, api=RESPONSES_API)
+        after = measure_native_input(body, api=RESPONSES_API)
+        assert after[0] < before[0] and after[1] < before[1]
+        return final
+
+    attempts.answer = answer
+    with replacement.serve(attempts, responses=responses_completion, count_kimi=lambda _: 20) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True, provider=provider, model=model)
+        with profile.open("a") as settings:
+            settings.write('\n[wairu.compaction]\nauto="literal"\nreactive=true\n')
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        classic = launcher == "wairu"
+        flags = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
+                 "--provider", provider, "--model", model]
+        flags.extend(["--no-tui"] if classic else ["--tui-backend", "avui"])
+        with Peer(flags, env, workspace, 55, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"wairu [owner]>" if classic else b"Enter sends")
+            peer.send(b"Run the workspace verifier and report its result.\r")
+            peer.terminal(b"Approve run_command?" if classic else b"/allow 1")
+            [turn] = journal.streams(str(workspace), "coding")
+            peer.send(b"y\r" if classic else b"/allow 1\r")
+            assert peer.terminal(final.encode(), b"provider_outcome_unknown") == final.encode(), attempts.failures
+            while not any(event["kind"] == "turn.closed" for event in journal.events(str(workspace), "coding", turn["id"])):
+                assert peer.process.poll() is None and monotonic() < peer.deadline
+                sleep(0.02)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not attempts.failures and [request["path"] for request in attempts.requests] == ["/v1/responses"] * 3
+    assert (workspace / "runs").read_text().splitlines() == ["once"]
+    events = journal.events(str(workspace), "coding", turn["id"])
+    assert sum(event["kind"] == "context.retry.prepared" for event in events) == 1
+    assert sum(event["kind"] == "turn.closed" for event in events) == 1
+
+
 def test_incomplete_responses_edit_is_rejected_before_repair(tmp_path, monkeypatch):
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():

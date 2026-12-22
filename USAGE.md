@@ -1395,6 +1395,11 @@ explicit `responses_api = "never"` use Chat Completions. The native
 rejection must arrive before the reply starts. An in-stream failure
 keeps the unconfirmed attempt available for inspection.
 
+Direct Kimi and DeepSeek SDK profiles with `responses_api = "always"`
+also support this recovery for unbudgeted recorded turns. Both launchers
+show `Responses API` in `/context --recovery`. A prepared retry preserves
+the native tool call and its recorded result, including after a restart.
+
 Direct `anthropic` profiles on the SDK can also recover an unbudgeted
 recorded turn after Claude returns its Messages API prompt-length
 rejection. The retry stays on Messages and keeps signed thinking and
