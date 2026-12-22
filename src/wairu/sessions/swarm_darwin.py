@@ -91,7 +91,7 @@ _DESCRIPTOR_OPTIONS = (
     "reflection_mode", "reflect_initial_context", "require_final_answer", "compact_context", "history_limits",
     "max_proposal_repairs",
     "compact_observation_actions", "finalize_on_tool_limit", "allow_host_handoff",
-    "retry_history_iterations",
+    "retry_history_iterations", "retry_excerpt_keep_tail",
     "project_history_results", "project_history_context", "prepare_history_results",
 )
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
@@ -246,6 +246,10 @@ def read_darwin_binding(binding):
         ))
         or ("retry_history_iterations" in descriptor and (
             type(descriptor["retry_history_iterations"]) is not int or descriptor["retry_history_iterations"] < 1
+        ))
+        or ("retry_excerpt_keep_tail" in descriptor and (
+            descriptor["retry_excerpt_keep_tail"] is not True
+            or "retry_excerpt_chars" not in descriptor.get("history_limits", {})
         ))
         or ("max_phase_input_tokens" in binding and (
             type(binding["max_phase_input_tokens"]) is not int or binding["max_phase_input_tokens"] < 1
@@ -579,10 +583,18 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         raise ValueError("Set wairu.swarm_darwin.retry_history_iterations to a nonnegative integer")
     if "retry_excerpt_chars" in history_limits and not retry_history:
         raise ValueError("Set retry_history_iterations to enable Darwin retry excerpts")
+    if "retry_excerpt_keep_tail" in config and type(config["retry_excerpt_keep_tail"]) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.retry_excerpt_keep_tail to true or false")
     if retry_history:
-        if "retry_history_iterations" not in inspect.signature(client.describe_hosted_tool_engine).parameters:
+        supported = inspect.signature(describe).parameters
+        if "retry_history_iterations" not in supported:
             raise ValueError("Darwin context retries require llmcore's hosted history projection")
         policy["retry_history_iterations"] = retry_history
+        tail_supported = "retry_excerpt_keep_tail" in supported
+        if "retry_excerpt_chars" in history_limits and config.get("retry_excerpt_keep_tail", tail_supported):
+            if not tail_supported:
+                raise ValueError("Darwin retry tails require llmcore with hosted tail excerpts")
+            policy["retry_excerpt_keep_tail"] = True
     input_limit = config.get("max_phase_input_tokens", 0)
     if type(input_limit) is not int or input_limit < 0:
         raise ValueError("Set wairu.swarm_darwin.max_phase_input_tokens to a nonnegative integer")

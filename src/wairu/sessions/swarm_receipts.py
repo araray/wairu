@@ -1931,6 +1931,8 @@ def read_swarm(
                     **({"history_limits": descriptor["history_limits"]} if "history_limits" in descriptor else {}),
                     **({"retry_history_iterations": descriptor["retry_history_iterations"]}
                        if "retry_history_iterations" in descriptor else {}),
+                    **({"retry_excerpt_keep_tail": descriptor.get("retry_excerpt_keep_tail", False)}
+                       if "retry_excerpt_chars" in descriptor.get("history_limits", {}) else {}),
                     "post_edit_evidence_paths": engine.get("post_edit_evidence", {}).get("max_paths", 0),
                 }
             else:

@@ -13093,6 +13093,13 @@ retry keeps the latest complete iteration and rerenders the same task,
 instructions, tool catalog, and current evidence. The timeline links
 its smaller prompt to the original rejection. The default is zero.
 
+Set `retry_excerpt_chars = 512` in `[wairu.swarm_darwin.history_limits]`
+to bound result and observation excerpts on that retry. New workers
+keep both ends of prepared evidence when there is room and llmcore
+supports it. Set `retry_excerpt_keep_tail = false` in
+`[wairu.swarm_darwin]` to keep prefixes. `wairu swarm status BATCH_ID`
+reports the policy admitted for each worker.
+
 Wairu reserves and settles each hosted model phase before running its proposed
 tools. For a saved OpenRouter reply awaiting accounting,
 `wairu swarm recovery BATCH` shows the resume command for checking the original

@@ -1,5 +1,6 @@
 """Exercise mixed-engine operator Swarm and the original worktree effects."""
 
+import inspect
 import json
 import os
 import re
@@ -392,6 +393,10 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     cap_only = boundary == "context-local-only" or pool_exhausted
     context_stopped = cap_only or boundary == "context-exhausted"
     context_excerpt = boundary.startswith("context-excerpt")
+    excerpt_chars = 160
+    keep_retry_tail = boundary == "context-excerpt-cut" and (
+        "retry_excerpt_keep_tail" in inspect.signature(LLMCore.describe_hosted_tool_engine).parameters
+    )
     context_live = context_stopped or boundary in {"context-live", "context-local", "context-excerpt"}
     if pooled and not getattr(LLMCore, "supports_guarded_chat_pools", False):
         pytest.skip("requires llmcore guarded pools")
@@ -422,6 +427,10 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     verify_phase = 4 if skip_successful_reflection else 6
     final_phase = 5 if skip_successful_reflection else 8
     fallback_phase = verify_phase if interrupted_verification else patch_phase
+
+    def retry_source(text):
+        history, _ = json.JSONDecoder().raw_decode(text[text.index('{"recent_iterations":'):])
+        return history["recent_iterations"][-1]["tool_result"]
 
     class Model:
         def __init__(self):
@@ -484,10 +493,20 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                     assert "state=done" in text
                     self.context_rejected = text
                     return fixture.HttpFailure(400, {"code": "context_length_exceeded", "message": "fixture limit"})
-                assert "older_iterations_omitted" in text and "state=done" in text
+                assert "older_iterations_omitted" in text
                 if context_excerpt:
                     assert '"older_iterations_omitted":0' in text
                     assert '"truncated":true' in text
+                    original, reduced = retry_source(self.context_rejected), retry_source(text)
+                    assert original["tool_call_id"] == reduced["tool_call_id"]
+                    assert reduced["truncated"] is True and len(reduced["content"]) == excerpt_chars
+                    if keep_retry_tail:
+                        head, marker, tail = reduced["content"].partition("\n[... omitted ...]\n")
+                        assert marker and head and tail
+                        assert original["content"].startswith(head) and original["content"].endswith(tail)
+                    else:
+                        assert reduced["content"] == original["content"][:excerpt_chars]
+                    assert "state=done" in reduced["content"], reduced
                 if not context_limit:
                     assert len(text.encode()) < len(self.context_rejected.encode())
                 if boundary == "context-exhausted":
@@ -574,7 +593,11 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         if pool_input:
             evidence_context += "max_phase_input_tokens=12000\npool_input_fallback=true\n"
         if context_excerpt:
-            evidence_context += "[wairu.swarm_darwin.history_limits]\niterations=1\nretry_excerpt_chars=96\n"
+            if boundary == "context-excerpt":
+                evidence_context += "retry_excerpt_keep_tail=false\n"
+            evidence_context += (
+                f"[wairu.swarm_darwin.history_limits]\niterations=1\nretry_excerpt_chars={excerpt_chars}\n"
+            )
         if scoped:
             evidence_context += (
                 "scope_reserved_edit_decisions=true\nreserve_edit_tool_positions=5\nedit_correction_excerpt_chars=200\n"
@@ -628,6 +651,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 wrapper if cut else entry, ["--config", str(config), *args],
                 {**env, "DARWIN_CUT_BOUNDARY": cut_boundary}, workspace, 180,
             )
+            assert not model.failures, model.failures
             assert not expired and code == (-signal.SIGKILL if cut else expected), (stdout + stderr).decode(errors="replace")
             return None if cut else json.loads(stdout) if stdout else stderr.decode(errors="replace")
 
@@ -882,6 +906,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 assert len({row["id"] for row in attempt}) == 2
         assert reader["engine"] == "lite" and writer["engine"] == "darwin"
         assert writer["engine_policy"]["compact_context"] is skip_successful_reflection
+        if context_excerpt:
+            assert writer["engine_policy"]["retry_excerpt_keep_tail"] is keep_retry_tail
         assert writer["engine_policy"]["post_edit_evidence_paths"] == (8 if skip_successful_reflection else 0)
         assert writer["engine_policy"]["max_calls_per_reply"] == (4 if skip_successful_reflection else 1)
         if not guarded:
