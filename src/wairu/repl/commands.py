@@ -474,6 +474,8 @@ class REPLCommandHandler:
         parts = command_line.split(maxsplit=1)
         cmd = parts[0].lower()
         args = parts[1] if len(parts) > 1 else ""
+        if cmd == "dictate":
+            args = command_line[len(parts[0]):].lstrip(" \t")
         if cmd != "shell":
             args = args.rstrip()
 
@@ -2602,9 +2604,21 @@ class REPLCommandHandler:
         console.print("Use /quote PATH FIRST [LAST] in the owning AVUI terminal.")
         return True
 
-    @command("dictate", help="Transcribe a workspace recording into an unsent AVUI draft. /dictate PATH")
-    def _cmd_dictate(self, args: str) -> bool:
-        console.print("Use /dictate PATH in the owning AVUI terminal.")
+    @command("dictate", help="Transcribe a workspace recording into an unsent draft. /dictate PATH")
+    async def _cmd_dictate(self, args: str) -> bool:
+        from wairu.host.job_access import plain_output
+
+        if not self.session.can_edit_terminal_draft:
+            console.print("Use /dictate PATH in an interactive terminal.")
+            return True
+        try:
+            draft = await self.session.prepare_dictation(args)
+        except (OSError, ValueError) as exc:
+            self.session.stage_next_prompt(f"/dictate {args}".rstrip())
+            console.print(plain_output(str(exc)), markup=False, highlight=False)
+        else:
+            self.session.stage_next_prompt(draft)
+            console.print("Transcript added to draft. Press Enter to send.")
         return True
 
     @command("steer", help="Guide a recorded turn at its next model boundary. /steer TEXT or Ctrl+S in AVUI")

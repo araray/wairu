@@ -2183,19 +2183,12 @@ class WairuAvui:
         try:
             header, _, existing = draft.lstrip(" \t").partition("\n")
             _, *args = header.split(maxsplit=1)
-            path, extra = split_path_argument(args[0] if args else "")
-            if not path or extra or not path.isprintable():
-                raise ValueError("Use /dictate PATH. Quote a path containing spaces")
-            transcribe = getattr(self.session, "transcribe_draft_audio", None)
-            if not callable(transcribe):
+            prepare = getattr(self.session, "prepare_dictation", None)
+            if not callable(prepare):
                 raise ValueError("Dictation is unavailable in this session")
             progress = self.notices.waiting("Transcribing recording into the draft")
-            text = plain_output(await transcribe(Path(path))).strip()
-            if not text:
-                raise ValueError("The recording produced no transcript")
-            prepared = f"{existing}\n\n{text}" if existing else text
-            if prepared.lstrip().startswith("/"):
-                prepared = f"Transcript\n\n{prepared}"
+            arguments = f"{args[0] if args else ''}\n{existing}"
+            prepared = await prepare(arguments)
             self._replace_submitted_draft(draft, prepared)
         except (OSError, ValueError) as exc:
             message = plain_output(str(exc))

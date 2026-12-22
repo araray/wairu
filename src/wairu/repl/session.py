@@ -5199,6 +5199,23 @@ class REPLSession:
             raise ValueError("File roots must be a list of directories in the Wairu configuration")
         return tuple(roots)
 
+    async def prepare_dictation(self, arguments: str) -> str:
+        """Prepare an editable prompt from a workspace recording and existing text."""
+        from wairu.host.job_access import plain_output
+        from wairu.repl.command_input import split_path_argument
+
+        filename, _, existing = arguments.partition("\n")
+        path, extra = split_path_argument(filename)
+        if not path or extra or not path.isprintable():
+            raise ValueError("Use /dictate PATH. Quote a path containing spaces")
+        text = plain_output(await self.transcribe_draft_audio(Path(path))).strip()
+        if not text:
+            raise ValueError("The recording produced no transcript")
+        draft = f"{existing}\n\n{text}" if existing else text
+        if draft.lstrip().startswith(("/", "!", "@")):
+            return f"Transcript\n\n{draft}"
+        return draft
+
     async def transcribe_draft_audio(self, source: Path) -> str:
         from wairu.plugins.builtin.media import MediaPlugin
         from wairu.repl.source_quotes import resolve_draft_path

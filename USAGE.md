@@ -13892,17 +13892,22 @@ the provider returns. Recorded usage attributes the call and the available
 token counts to the speech instance. Budgeted turns require separate
 admission for media calls.
 
-### Turn a recording into an AVUI draft
+<a id="turn-a-recording-into-an-avui-draft"></a>
+
+### Turn a recording into a draft
 
 With an explicit `[wairu.plugins.media].transcription_route` configured,
-use `/dictate "meeting note.wav"` in the owning AVUI terminal. Choose a
+use `/dictate "meeting note.wav"` in the owning Classic or NEXT terminal. Choose a
 WAV, MP3, FLAC, Ogg, or M4A recording in the current workspace. The
 configured speech model must accept the format.
 
 To keep accompanying text, put it on the lines below the command before
 submitting. Wairu appends the transcript to that text and returns it to
-the composer. Review or edit it, then press Enter to send. Escape
-cancels an in-progress transcription and keeps the command draft.
+the prompt. Review or edit it, then press Enter to send. NEXT's Escape
+cancels an in-progress transcription and keeps the command draft. In
+Classic, a transcription error returns the command for editing. A draft
+starting with `/`, `!` or `@` receives a `Transcript` heading so the
+terminal treats it as chat text.
 
 Use `/usage recorded` to see speech requests for the current conversation,
 including after reopening it. Wairu shows the speech route, how many attempts

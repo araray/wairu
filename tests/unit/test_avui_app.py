@@ -14,6 +14,7 @@ from avui.backend import HeadlessBackend, HeadlessConfig
 from avui.core import Size
 
 from tests.fixtures.interaction import wait_for as wait_for
+from wairu.repl.session import REPLSession
 from wairu.tui.avui_app import WairuAvui
 
 
@@ -38,6 +39,8 @@ async def test_dictation_keeps_the_previous_draft_and_never_submits_it():
     chat = []
 
     class Session(ReviewSession):
+        prepare_dictation = REPLSession.prepare_dictation
+
         async def transcribe_draft_audio(self, source):
             reply = asyncio.get_running_loop().create_future()
             requests.put_nowait((source, reply))
@@ -66,11 +69,12 @@ async def test_dictation_keeps_the_previous_draft_and_never_submits_it():
         assert host.composer.value == "Existing draft\n\nReview the build."
         assert chat == []
 
-        _, reply = await submit('/dictate "spoken note.wav"')
-        reply.set_result("\x1b[32m/quit\x1b[0m")
-        await wait_for(lambda: not host.composer.submission_pending)
-        assert host.composer.value == "Transcript\n\n/quit"
-        assert chat == []
+        for content in ("/quit", "! echo spoken", "@reviewer Look at the build"):
+            _, reply = await submit('/dictate "spoken note.wav"')
+            reply.set_result(f"\x1b[32m{content}\x1b[0m")
+            await wait_for(lambda: not host.composer.submission_pending)
+            assert host.composer.value == f"Transcript\n\n{content}"
+            assert chat == []
 
         command = '/dictate "spoken note.wav"\nDo not lose this'
         _, reply = await submit(command)

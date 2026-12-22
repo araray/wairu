@@ -82,7 +82,7 @@ help refer to project milestones. They do not assign keys to these commands.
 | `/copy` | — | Copy the latest completed assistant reply to the clipboard. `/copy` |
 | `/cost` | — | Show token usage and estimated cost |
 | `/council` | — | Consult selected models and inspect recorded decisions. Use `/council` for options |
-| `/dictate` | — | Transcribe a workspace recording into an unsent AVUI draft. `/dictate` PATH |
+| `/dictate` | — | Transcribe a workspace recording into an unsent draft. `/dictate` PATH |
 | `/diff` | — | Review recorded edits or current Git changes |
 | `/findings` | — | Run and reopen a source-checked review in recorded Darwin |
 | `/editor` | — | Choose the editor launched by Ctrl+G in AVUI. `/editor` [COMMAND\|auto] |

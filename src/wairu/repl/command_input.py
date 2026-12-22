@@ -9,7 +9,7 @@ from prompt_toolkit.history import FileHistory
 from wairu.credentials import CredentialError, parse_auth_arguments
 
 CREDENTIAL_COMMANDS = frozenset({"auth", "login", "logout"})
-PRIVATE_HISTORY_COMMANDS = CREDENTIAL_COMMANDS | {"btw", "side"}
+PRIVATE_HISTORY_COMMANDS = CREDENTIAL_COMMANDS | {"btw", "dictate", "side"}
 
 
 def split_path_argument(arguments):

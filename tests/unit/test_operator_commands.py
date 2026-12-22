@@ -665,9 +665,35 @@ def test_file_history_ignores_potential_secret_input(tmp_path):
     history.append_string('/provider "credentials" lab accidental-entry')
     history.append_string("/btw private side question")
     history.append_string("/side another private question")
+    history.append_string('/dictate "unsubmitted recording.wav"\nAn unsent paragraph')
     history.append_string("/auth list")
     assert "accidental-entry" not in path.read_text()
+    assert "An unsent paragraph" not in path.read_text()
     assert list(history.load_history_strings()) == ["Review the tests"]
+
+
+async def test_classic_dictation_requires_an_explicit_path_on_the_command_line(capsys):
+    from pathlib import Path
+
+    from wairu.repl.session import REPLSession
+
+    class Session:
+        can_edit_terminal_draft = True
+        prepare_dictation = REPLSession.prepare_dictation
+        transcribe_draft_audio = AsyncMock(return_value="Review the build.")
+
+        def stage_next_prompt(self, draft):
+            self.draft = draft
+
+    session = Session()
+    handler = REPLCommandHandler(session)
+    assert await handler.handle("/dictate\nrecording.wav")
+    assert "Use /dictate PATH" in capsys.readouterr().out
+    session.transcribe_draft_audio.assert_not_awaited()
+
+    assert await handler.handle('/dictate "release notes.wav"\nExisting draft.')
+    session.transcribe_draft_audio.assert_awaited_once_with(Path("release notes.wav"))
+    assert session.draft == "Existing draft.\n\nReview the build."
 
 
 async def test_new_saves_old_session_and_keeps_pending_turn_address(tmp_path, monkeypatch, capsys):
