@@ -50,7 +50,7 @@ from wairu.sessions.pool_input import (
     worker_policy_profile_version,
 )
 from wairu.sessions.provider_failure import buffered_retry_failure
-from wairu.sessions.signals import NEEDS_CLARIFICATION, token_regex, worker_escalation
+from wairu.sessions.signals import NEEDS_CLARIFICATION, parse_control_signal, token_regex, worker_escalation
 from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in
 from wairu.sessions.swarm_darwin import (
@@ -852,13 +852,14 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("record_buffered_finish_reason") is not True
             ):
                 raise ValueError("A checked draft summary retry requires a direct Lite writer")
-            if "repair_failed_draft_after_cutoff" in body and (
-                body["repair_failed_draft_after_cutoff"] is not True
-                or body.get("host_tool_validation") not in FAILED_DRAFT_CUTOFF_REPAIR_POLICIES
-                or body.get("tool_limit_synthesis") != CONTINUABLE_WORKER_SYNTHESIS_POLICY
-                or self.worker.engine is not None or self.worker.checkout is None or self.worker.draft_check is None
-            ):
-                raise ValueError("A cutoff repair requires a checked Lite writer with another admitted iteration")
+            if "repair_failed_draft_after_cutoff" in body:
+                admitted = self.allows_draft_repair() if self.worker.engine is not None else (
+                    body.get("host_tool_validation") in FAILED_DRAFT_CUTOFF_REPAIR_POLICIES
+                    and body.get("tool_limit_synthesis") == CONTINUABLE_WORKER_SYNTHESIS_POLICY
+                )
+                if (body["repair_failed_draft_after_cutoff"] is not True or not admitted
+                        or self.worker.checkout is None or self.worker.draft_check is None):
+                    raise ValueError("A cutoff repair requires a checked worktree writer with another admitted iteration")
             if "repair_timed_out_draft" in body and (
                 body["repair_timed_out_draft"] is not True
                 or self.worker.checkout is None or self.worker.draft_check is None
@@ -1046,7 +1047,7 @@ class RecordedWorkerTurn(CodingReceipts):
                     or repair["edit_receipt"] not in self.result_sequences.values()
                     or not (self.allows_draft_repair() or legacy_darwin_failure)):
                 raise ValueError("Invalid draft repair receipt in the worker turn")
-            if body.get("output_truncated") and self.worker.engine is None and (
+            if body.get("output_truncated") and (
                 body.get("tool_stop") or not self.can_repair_output_cutoff()
             ):
                 raise ValueError("The draft repair lacks a verified cutoff and continuation policy")
@@ -1203,11 +1204,23 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def can_repair_output_cutoff(self) -> bool:
         last = self.steps.get(max(self.steps, default=-1), {})
-        return (self.opened.get("repair_failed_draft_after_cutoff") is True
-                and output_limited_answer(last)
-                and (not self.truncated_tool_stream or (
-                    self.guarded_tool_cutoff_scope and last.get("truncated_tool_stream") is True and "spend" in last
-                )))
+        if self.opened.get("repair_failed_draft_after_cutoff") is not True or not output_limited_answer(last):
+            return False
+        if self.worker.engine is not None:
+            signal = parse_control_signal(last["text"])
+            return (
+                self.allows_draft_repair()
+                and last["darwin_input"]["operation"] in {"cognitive.think", "cognitive.finalize"}
+                and self.inflight is None
+                and not (self.pending_provider_retry or self.cancelled or self.archive_request)
+                and self.effects.keys() <= self.results.keys()
+                and not (signal.needs_escalation or token_regex(NEEDS_CLARIFICATION).search(signal.signal_text))
+                and all(self.call_key(step, call["id"]) in self.results
+                        for step, reply in self.steps.items() for call in reply["calls"])
+            )
+        return not self.truncated_tool_stream or (
+            self.guarded_tool_cutoff_scope and last.get("truncated_tool_stream") is True and "spend" in last
+        )
 
     @property
     def final_redraft(self) -> tuple[int, str] | None:
@@ -2059,7 +2072,8 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens else {}),
             **({"checked_draft_summary_retry": True} if retry_checked_summary and self.can_retry_checked_summary() else {}),
             **({"repair_failed_draft_after_cutoff": True} if (
-                repair_failed_draft_after_cutoff and can_continue and self.worker.engine is None
+                repair_failed_draft_after_cutoff and can_continue
+                and (self.worker.engine is None or self.allows_draft_repair())
                 and self.worker.checkout is not None and self.worker.draft_check is not None
             ) else {}),
             **({"repair_timed_out_draft": True} if (
@@ -2258,7 +2272,7 @@ class RecordedWorkerTurn(CodingReceipts):
             ):
                 from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin
 
-                if body.get("output_truncated") and self.worker.engine is None and (
+                if body.get("output_truncated") and (
                     body.get("tool_stop") or not self.can_repair_output_cutoff()
                 ):
                     raise JournalConflict("The cutoff no longer authorizes a draft repair handoff")

@@ -1662,6 +1662,169 @@ main()
         assert "failed_draft" in member["result"]
 
 
+@pytest.mark.parametrize("case", ["phase", "handoff", "stale", "disabled", "escalated", "exhausted"])
+def test_guarded_darwin_repairs_a_failed_draft_after_output_cutoff(tmp_path, monkeypatch, case):
+    from llmcore import LLMCore
+
+    from wairu.sessions.spending import BudgetLedger
+
+    clipped_tool = case == "phase"
+    if clipped_tool and not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
+        pytest.skip("Installed llmcore predates guarded DeepSeek tool cutoff receipts")
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
+    profile, ran = tmp_path / "checks.toml", tmp_path / "verifier-runs.txt"
+    check = ("from pathlib import Path\ntext = Path('source.txt').read_text().strip()\n"
+             f"with Path({str(ran)!r}).open('a') as log: print(text, file=log)\n"
+             "if text != 'verified':\n    print('source.txt:1: expected verified')\n    raise SystemExit(9)")
+    profile.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=20\n'
+                       'diagnostic_source_bytes=512\nargv=' + json.dumps([sys.executable, "-B", "-c", check]) + "\n")
+
+    clipped_text = "Final Answer: This clipped report is evidence only. GOAL_COMPLETE"
+    if case == "escalated":
+        clipped_text += "\n\nNEEDS_ESCALATION: The expected answer requires an owner decision."
+    original_completion = fixture.completion
+
+    def completion(wire, answer):
+        proposal = isinstance(answer, tuple) and answer[0] == "clipped-edit"
+        mime, payload = original_completion(wire, answer, fragment_tools=proposal)
+        if answer == clipped_text:
+            assert mime == "text/event-stream" and '"finish_reason": "stop"' in payload
+            payload = payload.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+        if proposal:
+            first, rest, terminal = payload.split("\n\n", 2)
+            assert mime == "text/event-stream" and '"arguments"' in rest and '"finish_reason": "tool_calls"' in terminal
+            payload = first + "\n\n" + terminal.replace('"finish_reason": "tool_calls"', '"finish_reason": "length"')
+        return mime, payload
+
+    monkeypatch.setattr(fixture, "completion", completion)
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            if phase == 1:
+                return "source", "read_file_lines", {"path": "source.txt"}
+            if phase == 2:
+                return "draft", "patch_file", {"path": "source.txt", "old_string": "original", "new_string": "incomplete",
+                                               "expected_revision": byte_revision(b"original\n")}
+            input_text = "\n".join(row["content"] or "" for row in wire["messages"])
+            if phase == 3:
+                assert "expected verified" in input_text and bool(wire.get("tools")) is clipped_tool
+                if clipped_tool:
+                    return "clipped-edit", "patch_file", {"path": "source.txt", "old_string": "incomplete",
+                                                          "new_string": "discarded", "expected_revision": byte_revision(b"incomplete\n")}
+                return clipped_text
+            assert "This clipped report is evidence only" not in input_text and "clipped-edit" not in input_text
+            if phase == 4:
+                assert "still fails on the latest edited draft" in input_text and "expected verified" in input_text
+                assert byte_revision(b"incomplete\n") in input_text and "1|incomplete" in input_text
+                return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
+                                                "new_string": "another failed draft" if case == "exhausted" else "verified",
+                                                "expected_revision": byte_revision(b"incomplete\n")}
+            assert phase == 5
+            if case == "exhausted":
+                return clipped_text
+            assert "passed" in input_text
+            return "Final Answer: The corrected draft passes the named check. GOAL_COMPLETE"
+
+    script = Writer()
+    cut = '''
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def after_save(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    boundary = os.environ['CUT_BOUNDARY']
+    if (boundary == 'phase' and kind == 'attempt.settled' and body.get('stream_finish_reason') == 'length') or (
+            boundary == 'handoff' and kind == 'turn.closed' and body.get('output_truncated') and body.get('draft_repair')):
+        os._exit(74)
+
+RecordedWorkerTurn.add = after_save
+main()
+'''
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        enabled = 'false' if case == 'disabled' else 'true'
+        config.write_text(config.read_text().replace('tool_loop="coding"',
+                                                     f'tool_loop="coding"\nrepair_failed_draft_after_cutoff={enabled}')
+                          + f'\n[wairu.plugins.files]\nallowed_dirs={json.dumps([str(tmp_path)])}\n'
+                          + '\n[wairu.subagents]\nmax_iterations_per_child=2\n'
+                          + '\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
+                          + f'max_tool_attempts={3 if clipped_tool else 2}\nmax_draft_repair_turns=1\n'
+                          + 'finalize_on_tool_limit=true\nskip_failed_draft_synthesis=false\nturn_history_bytes=6000\n')
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*command, expected=0):
+            code, expired, out, err = fixture.invoke(cli, [*flags[:2], *command], env, origin, 140)
+            assert not expired and code == expected and not script.failures, (script.failures, out, err)
+            return json.loads(out)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
+                         "--verifier-profile", str(profile))["assignment"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(origin))
+        budget = ledger.create(50_000_000_000, 256)
+        launch = ("swarm", "run", "--task", "Deliver the verified source", "--model", f"deepseek:{fixture.MODEL}",
+                  "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--budget", budget,
+                  "--require-edit-path", "1=source.txt", "--draft-check", "1=candidate")
+        if case in {"phase", "handoff", "stale"}:
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", cut, *flags[:2], *launch],
+                {**env, "CUT_BOUNDARY": "phase" if clipped_tool else "handoff"}, origin, 140,
+            )
+            assert not expired and code == 74 and not script.failures, (script.failures, out, err)
+            assert len(script.requests) == 3 and ran.read_text().splitlines() == ["incomplete"]
+            assert (checkout / "source.txt").read_text() == "incomplete\n"
+            before = ledger.status(budget, attempts=True)["attempts"]
+            assert len(before) == 3 and all(row["state"] == "settled" for row in before)
+            [batch] = run("swarm", "list")
+            [recovery] = run("swarm", "recovery", batch["id"])["workers"]
+            assert recovery["action"] == "resume" and not recovery["retry_unknown"]
+            if not clipped_tool:
+                assert "next admitted repair iteration" in recovery["reason"]
+            config.write_text(config.read_text().replace("repair_failed_draft_after_cutoff=true", "repair_failed_draft_after_cutoff=false"))
+            if case == "stale":
+                (checkout / "source.txt").write_text("owner change\n")
+            report = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1",
+                         expected=1 if case == "stale" else 0)
+            after = {row["id"]: row for row in ledger.status(budget, attempts=True)["attempts"]}
+            assert all(after[row["id"]] == row for row in before)
+        else:
+            report = run(*launch)
+        [member] = report["members"]
+        result = member["result"]
+        repaired = case in {"phase", "handoff"}
+        changed_again = repaired or case == "exhausted"
+        assert (member["state"] == "completed") is repaired
+        assert len(script.requests) == (5 if changed_again else 3)
+        assert ran.read_text().splitlines() == ["incomplete"] + (
+            ["verified" if repaired else "another failed draft"] if changed_again else [])
+        assert (checkout / "source.txt").read_text() == (
+            "verified\n" if repaired else "another failed draft\n" if changed_again else "owner change\n" if case == "stale" else "incomplete\n")
+        charges = ledger.status(budget, attempts=True)["attempts"]
+        assert len(charges) == len(script.requests) and all(row["state"] == "settled" for row in charges)
+        if case == "stale":
+            assert "draft_check_changed" in result["error"]
+        timeline = run("swarm", "timeline", report["batch_id"])
+        handoffs = [row for row in timeline["worker_events"] if row.get("draft_repair")]
+        assert len(handoffs) == int(repaired or case in {"stale", "exhausted"})
+        if handoffs:
+            assert handoffs[0]["output_truncated"] is True and handoffs[0]["draft_repair"]["state"] == "failed"
+        if repaired:
+            assert result["verified_draft"]["state"] == "passed" and result["worktree_writes"] == 2
+
+
 @pytest.mark.parametrize("boundary", ["rejected-reply", "closed-turn", "legacy-stop", "disabled", "exhausted",
                                       "focused-opening", "unproven-source", "focused-promise", "focused-blocker",
                                       "focused-repeat", "focused-no-correction", "focused-steered"])

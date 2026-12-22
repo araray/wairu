@@ -1899,7 +1899,7 @@ def validate_darwin_close(receipts, body):
     if body.get("output_truncated") or cutoff:
         if (not cutoff or body.get("output_truncated") is not True
                 or receipts.inflight is not None or body["response"] != latest["text"]
-                or body.keys() & {"tool_stop", "draft_repair", "darwin_host_handoff", "darwin_limit_reason",
+                or body.keys() & {"tool_stop", "darwin_host_handoff", "darwin_limit_reason",
                                   "verified_draft_completion"}):
             raise ValueError("Darwin output cutoff closure differs from its settled model phase")
         return

@@ -450,7 +450,7 @@ def _public_rows(worker, iterations, prefix=(), *, start=0, turn_openings=None):
 
     with worker.journal.transaction() as db:
         db.execute("BEGIN")
-        host_repair = None
+        pending_repair = None
         for iteration in range(start, iterations):
             turn = worker.turn(iteration)
             turn.load_in(db)
@@ -471,8 +471,8 @@ def _public_rows(worker, iterations, prefix=(), *, start=0, turn_openings=None):
                 raise ValueError("Darwin worker instruction changed between turns")
             if turn_openings is not None:
                 turn_openings.append(len(rows))
-            row("user", turn.opened["prompt"], **({"metadata": {"draft_repair": host_repair}} if host_repair else {}))
-            host_repair = None
+            row("user", turn.opened["prompt"], **({"metadata": {"draft_repair": pending_repair}} if pending_repair else {}))
+            pending_repair = None
             for step, reply in turn.steps.items():
                 if steering := turn._step_inputs.get(step):
                     actual, instructions = turn._read_input(db, step, steering)
@@ -496,8 +496,9 @@ def _public_rows(worker, iterations, prefix=(), *, start=0, turn_openings=None):
                     canonical = json.loads(json.dumps(saved, sort_keys=True, allow_nan=False))
                     row("tool", format_tool_result_content(canonical, include_error_code=True),
                         tool_call_id=call_id, metadata={"result_sequence": turn.result_sequences[key]})
-            if turn.closed.get("darwin_host_handoff"):
-                host_repair = turn.closed["draft_repair"]
+            repair = turn.closed.get("draft_repair")
+            if repair and (turn.closed.get("darwin_host_handoff") or turn.closed.get("output_truncated")):
+                pending_repair = repair
                 continue
             final = turn.steps[len(turn.steps) - 1]["worker_usage"]
             row("assistant", turn.closed["response"], metadata={
