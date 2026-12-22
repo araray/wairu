@@ -142,16 +142,21 @@ class ResponsesCodingScript(replacement.CodingScript):
         return answer
 
 
-def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
+def configure_responses(root, endpoint, *, stream=False, transport="sdk", provider="openai", model=MODEL):
     env, _ = replacement.configure("wairu", root, endpoint)
     env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", OPENAI_API_KEY=replacement.KEY,
                TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
     profile = root / "wairu.toml"
-    profile.write_text(profile.read_text().replace(
+    settings = profile.read_text()
+    route = 'responses_api="always"\nthinking="disabled"'
+    if provider == "openai":
+        settings = settings.replace(f'api_key="{replacement.KEY}"\n', "")
+        route = f'responses_api="auto"\ntransport="{transport}"\nparam_policy="adapt"'
+    profile.write_text(settings.replace(
         'default_provider="deepseek"', 'default_provider="unavailable-startup"',
-    ).replace('[providers.deepseek]', '[providers.openai]').replace(
-        f'api_key="{replacement.KEY}"\n', "",
-    ).replace('thinking="disabled"', f'responses_api="auto"\ntransport="{transport}"\nparam_policy="adapt"').replace(
+    ).replace('[providers.deepseek]', f'[providers.{provider}]').replace(
+        f'default_model="{replacement.MODEL}"', f'default_model="{model}"',
+    ).replace('thinking="disabled"', route).replace(
         "[wairu.protocol]\n", f"[wairu.protocol]\nstream_tools={str(stream).lower()}\n",
     ) + (
         '\n[wairu.interactive]\nrecord_turns=true\ntui=true\ntui_backend="avui"\n'
@@ -1133,22 +1138,36 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
     assert executions.read_text().splitlines() == ["verified"]
 
 
-@pytest.mark.parametrize("transport", ["sdk", "httpx"])
-@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
-def test_responses_reports_wire_input_and_retained_output(tmp_path, transport, stream):
+@pytest.mark.parametrize(("provider", "model", "transport", "stream"), [
+    pytest.param("openai", MODEL, "sdk", False, id="openai-sdk-json"),
+    pytest.param("openai", MODEL, "sdk", True, id="openai-sdk-sse"),
+    pytest.param("openai", MODEL, "httpx", False, id="openai-httpx-json"),
+    pytest.param("openai", MODEL, "httpx", True, id="openai-httpx-sse"),
+    pytest.param("kimi", "moonshot-v1-8k", "sdk", False, id="kimi-sdk-json"),
+    pytest.param("deepseek", "deepseek-v4-flash", "sdk", False, id="deepseek-sdk-json"),
+])
+def test_responses_reports_wire_input_and_retained_output(tmp_path, provider, model, transport, stream):
+    from llmcore.providers.base import BaseProvider
+
     pytest.importorskip("openai")
+    if not stream and (provider != "openai" or transport == "httpx"):
+        if not hasattr(BaseProvider, "buffered_chat_destination_for_model"):
+            pytest.skip("requires the llmcore Responses observation and buffered routing updates")
     entry = Path(sys.executable).with_name("wairu")
-    if not entry.is_file():
-        pytest.skip("Requires the installed Wairu entry point")
+    next_entry = entry.with_name("wairu-next")
+    if not entry.is_file() or not next_entry.is_file():
+        pytest.skip("Requires both installed Wairu entry points")
     capture = tmp_path / "responses.jsonl"
     prompt = "Check the résumé fixture."
     script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=lambda body: "Checked.")
-    with replacement.serve(script, responses=responses_completion) as endpoint:
-        env, profile = configure_responses(tmp_path, endpoint, transport=transport, stream=stream)
-        command = ["--config", str(profile), "--provider", "openai", "--model", MODEL, "--record-turn",
+    with replacement.serve(script, responses=responses_completion, count_kimi=lambda _: 20) as endpoint:
+        env, profile = configure_responses(
+            tmp_path, endpoint, transport=transport, stream=stream, provider=provider, model=model,
+        )
+        command = ["--config", str(profile), "--provider", provider, "--model", model, "--record-turn",
                    "--trace-file", str(capture), "--trace-http-bodies", "5", "--output-format",
                    "jsonl" if stream else "json", "-p", prompt]
-        code, expired, output, error = replacement.invoke(entry, command, env, tmp_path, 40)
+        code, expired, output, error = replacement.invoke(next_entry if stream else entry, command, env, tmp_path, 40)
         assert code == 0 and not expired and not script.failures, error.decode(errors="replace")
         turn_id = json.loads(output.splitlines()[-1] if stream else output)["turn_id"]
         code, expired, output, error = replacement.invoke(entry, ["turn", "usage", turn_id, "--json"], env, tmp_path, 20)
@@ -1170,10 +1189,14 @@ def test_responses_reports_wire_input_and_retained_output(tmp_path, transport, s
     assert {key: usage["native_input"]["latest"][key] for key in estimate} == estimate
     assert "Prepared wire input" in {row["metric"] for row in usage["rows"]}
     assert prompt not in capture.read_text()
-    code, expired, output, error = replacement.invoke(
-        entry, ["trace", "wire-response", str(capture), "1.1"], env, tmp_path, 20,
-    )
-    assert code == 0 and not expired, error.decode(errors="replace")
+    receipts = []
+    for launcher in (entry, next_entry):
+        code, expired, output, error = replacement.invoke(
+            launcher, ["trace", "wire-response", str(capture), "1.1"], env, tmp_path, 20,
+        )
+        assert code == 0 and not expired, error.decode(errors="replace")
+        receipts.append(output)
+    assert receipts[0] == receipts[1]
     observed = json.loads(output)
     assert observed["state"] == "readable" and observed["response_status"] == "completed"
     assert observed["format"] == ("responses_sse" if stream else "responses_json")

@@ -420,7 +420,7 @@ class HeldStream:
 
 @contextlib.contextmanager
 def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None, count_responses=None,
-          fragment_tools=False, hold_reply=None):
+          count_kimi=None, fragment_tools=False, hold_reply=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -460,6 +460,9 @@ def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None,
                 body = json.loads(self.rfile.read(size))
                 if count_responses is not None and self.path == "/v1/responses/input_tokens":
                     self.send(200, "application/json", json.dumps(count_responses(body)))
+                    return
+                if count_kimi is not None and self.path == "/v1/tokenizers/estimate-token-count":
+                    self.send(200, "application/json", json.dumps({"data": {"total_tokens": count_kimi(body)}}))
                     return
                 if tokenize is not None and self.path == "/tokenize":
                     result = tokenize(body)
