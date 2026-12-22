@@ -175,7 +175,8 @@ from wairu.sessions.swarm_submissions import (
     worker_generation_budget_from_config,
 )
 from wairu.sessions.swarm_required_paths import (
-    HOSTED_REQUIRED_PATH_PROGRESS, admitted_required_paths, partial_writer_edits, require_owned_edit_paths,
+    HOSTED_REQUIRED_PATH_PROGRESS, admitted_required_paths, admitted_retained_path_edits, partial_writer_edits,
+    require_owned_edit_paths,
     validate_required_worktree_paths, worktree_paths_by_member,
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
@@ -1773,7 +1774,7 @@ class LocalSwarm:
         return resolved, authority
 
     async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, verifications=None,
-                             operator=False):
+                             operator=False, partial_draft=None):
         from wairu.sessions.swarm_darwin import member_engine
 
         sources, routes, items, packets = [], [], [], []
@@ -1830,9 +1831,15 @@ class LocalSwarm:
                 if roster.get("budget_id") != budget_id or bool(roster.get("worker_transport")) != self.guarded_streams:
                     raise ValueError("Continue a writer under its original transport and budget")
                 draft = (verifications or {}).get(str(position), {}).get("draft_failure")
-                retained_edits = None if operator else partial_writer_edits(
-                    manifest, ordinal, result, self.required_worktree_paths.get(binding["assignment"], ()),
-                )
+                retained_edits = None
+                if partial_draft is not None:
+                    retained_edits = partial_writer_edits(manifest, ordinal, result, partial_draft["paths"])
+                    if retained_edits != partial_draft["edits"]:
+                        raise ValueError("The writer's verified partial draft changed after approval")
+                elif not operator and "operator_submission" not in manifest:
+                    retained_edits = partial_writer_edits(
+                        manifest, ordinal, result, self.required_worktree_paths.get(binding["assignment"], ()),
+                    )
                 checkpoint = worker_settlement(
                     binding, result, draft_failure=draft, allow_incomplete=operator or retained_edits is not None,
                     edit_baseline=required_edit_baseline(manifest, ordinal, binding)
@@ -1931,7 +1938,7 @@ class LocalSwarm:
         }
         retained = {str(position): writer.retained_edits for position, writer in writers.items()
                     if writer.retained_edits is not None}
-        if retained:
+        if retained and foreground_required_paths:
             manifest["foreground_retained_path_edits"] = retained
         manifest["worktree_binding"] = worktree_binding_digest(manifest)
         return checkouts, worktree_scope, manifest
@@ -2359,6 +2366,7 @@ class LocalSwarm:
                         sources, prior_routes, prior_items, packets, writers = await self._continuations(
                             receipt, requests, policy, budget_id, scoped,
                             verifications=verifications, operator=_operator_submission is not None,
+                            partial_draft=_operator_submission.partial_draft if _operator_submission else None,
                         )
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return {"ok": False, "error": str(exc)}
@@ -3076,7 +3084,7 @@ class LocalSwarm:
                     continued_draft_checks=continued_draft_checks,
                     required_edits=required_edits,
                     required_paths=required_paths,
-                    retained_path_edits=worktree_manifest.get("foreground_retained_path_edits"),
+                    retained_path_edits=admitted_retained_path_edits({**worktree_manifest, **submission}),
                     required_edit_retry_turns=edit_retries,
                     required_edit_read_limit_turns=read_limit_turns,
                     required_edit_count_uncapped_turns=count_uncapped_turns,
@@ -3638,7 +3646,7 @@ class LocalSwarm:
                     continued_draft_checks=manifest.get("continued_draft_checks"),
                     required_edits=required_edit_members(manifest),
                     required_paths=admitted_required_paths(manifest),
-                    retained_path_edits=manifest.get("foreground_retained_path_edits"),
+                    retained_path_edits=admitted_retained_path_edits(manifest),
                     required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0),
                     required_edit_read_limit_turns=manifest.get("required_edit_read_limit_turns", 0),
                     required_edit_count_uncapped_turns=manifest.get("required_edit_count_uncapped_turns", False),

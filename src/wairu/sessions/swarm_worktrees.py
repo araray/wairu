@@ -31,7 +31,7 @@ from wairu.sessions.swarm_required_paths import (
     MISSING_REQUIRED_PATH_EDITS,
     assigned_required_paths,
     partial_writer_edits,
-    retained_path_edits,
+    admitted_retained_path_edits, retained_path_edits,
     valid_path_edit_receipts,
     validate_required_path_grants,
     validate_required_path_progress,
@@ -425,16 +425,18 @@ def reserve_worktrees(db, batch, bindings, sources, opened, *, goal_handoff=None
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_worktree_owners (
         assignment TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL
     )""")
+    retained = admitted_retained_path_edits(opened)
     for member, binding in enumerate(bindings, 1):
         if binding:
             require_active_assignment(db, binding["assignment"])
         if binding and "checkpoint" in binding:
             source = goal_handoff if goal_handoff is not None else sources[member - 1]
             draft = (verifications or {}).get(str(member), {}).get("draft_failure")
-            continued_paths = (assigned_required_paths(opened, member), retained_path_edits(opened, member))
+            edits = retained.get(str(member))
+            continued_paths = (assigned_required_paths(opened, member), edits) if edits is not None else None
             _transfer_worktree(
                 db, batch, member, binding, source, fresh=goal_handoff is not None, draft_failure=draft, operator=operator,
-                continued_paths=continued_paths if str(member) in opened.get("foreground_retained_path_edits", {}) else None,
+                continued_paths=continued_paths,
             )
         elif binding and not db.execute(
             "INSERT INTO swarm_worktree_owners VALUES (?,?,?) ON CONFLICT DO NOTHING",
@@ -448,7 +450,7 @@ def reserve_worktrees(db, batch, bindings, sources, opened, *, goal_handoff=None
         BEGIN SELECT RAISE(ABORT,'This batch requires its original worktree binding'); END""")
 
 
-def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False, continued_paths=None):
+def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False, continued_paths=None, exact_paths=False):
     prior_batch, prior_member = member_ref(source["source_id"])
     opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (prior_batch,)).fetchone()
     settled = db.execute(
@@ -465,7 +467,8 @@ def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False,
     result = json.loads(settled["body"])["result"]
     if continued_paths is not None:
         required, retained = continued_paths
-        if partial_writer_edits(manifest, prior_member, result, required) != retained:
+        if ((exact_paths and assigned_required_paths(manifest, prior_member) != required)
+                or partial_writer_edits(manifest, prior_member, result, required) != retained):
             raise ValueError("Retained file edits differ from the exact source writer's result")
         allow_incomplete = True
     checkpoint = worker_settlement(
@@ -497,6 +500,7 @@ def _transfer_worktree(db, batch, member, binding, source, *, fresh=False, draft
     prior_batch, prior_member = member_ref(source["source_id"])
     previous, checkpoint, _, incomplete = _settled_worktree(
         db, source, draft_failure=draft_failure, allow_incomplete=operator and not fresh, continued_paths=continued_paths,
+        exact_paths=operator,
     )
     if {k: v for k, v in previous.items() if k != "checkpoint"} != {k: v for k, v in binding.items() if k != "checkpoint"}:
         raise ValueError("The continued writer's worktree assignment changed")

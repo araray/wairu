@@ -273,6 +273,7 @@ FOLLOW_OPTIONS = {
     "--recheck": (0, False, "Repeat the selected verifier after edits"),
     "--require-edit": (0, False, "Require a verified change in the saved worktree"),
     "--require-edit-path": (1, True, "Require a verified change to this owned file"),
+    "--finish-partial": (0, False, "Preserve verified edits and complete the saved writer's required files"),
     "--engine": (1, False, "Select lite or retain the original Darwin worker"),
     "--member-timeout": (1, False, "Limit running time in seconds"),
 }
@@ -282,7 +283,7 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
     from wairu.sessions.swarm_member_limits import parse_member_timeout
 
     usage = ('Use /swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
-             '[--require-edit-path PATH ...] '
+             '[--require-edit-path PATH ...] [--finish-partial] '
              '[--draft-check NAME | --verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID].')
     fields = shlex.split(arguments)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
@@ -323,6 +324,7 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
                                              recheck=options.get("--recheck", False),
                                              require_edit=options.get("--require-edit", False),
                                              required_paths=options.get("--require-edit-path", ()),
+                                             finish_partial=options.get("--finish-partial", False),
                                              engine=options.get("--engine"),
                                              member_timeout=parse_member_timeout(timeout) if timeout is not None else None))
 

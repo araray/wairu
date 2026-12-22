@@ -163,7 +163,7 @@ def stable_worker_chain(db, workspace: str, parent: str, worker: str) -> list[Wo
 
 
 def claim_sources(db, destination: str, workspace: str, parent: str, sources: list[dict], *, effect=None,
-                  engines=None) -> None:
+                  engines=None, keep_engine=False) -> None:
     """Run inside the new batch's journal append. Any failed claim rolls back the entire batch."""
     from wairu.sessions.swarm_darwin import member_engine
 
@@ -201,7 +201,7 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
         if inherited != (source["authority"] == "inherited"):
             raise JournalConflict("The original worker route authority changed")
         binding = engines[position - 1] if engines else None
-        original = member_engine(manifest, member) if binding is not None or (effect or {}).get("turn") else None
+        original = member_engine(manifest, member) if binding is not None or keep_engine or (effect or {}).get("turn") else None
         if binding is None and original is not None:
             raise JournalConflict("A recorded Darwin continuation must keep its original worker engine")
         if binding is not None:

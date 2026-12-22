@@ -209,6 +209,7 @@ class SwarmReceipts(JournalWriter):
                 sources=body["continuations"],
                 effect=body.get("parent_effect"),
                 engines=body.get("member_engines"),
+                keep_engine="partial_draft" in body.get("operator_submission", {}),
             )
 
         def admit(db):

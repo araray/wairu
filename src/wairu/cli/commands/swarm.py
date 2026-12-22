@@ -303,6 +303,7 @@ def _submit_operator(
         args.pop("resume_engines", None)
         args.pop("check_base", None)
         args.pop("require_edit", None)
+        args.pop("finish_partial", None)
         args.pop("member_required_edits", None)
         args.pop("member_required_edit_paths", None)
         args.pop("worker_generation_budget", None)
@@ -604,6 +605,9 @@ def follow_worker(
         help="Run this check from the original profile after edits, or use @all for every check.",
     ),
     require_edit: bool = typer.Option(False, "--require-edit", help="Require a recorded edit and a changed writer checkout."),
+    finish_partial: bool = typer.Option(
+        False, "--finish-partial", help="Preserve verified edits and complete the saved writer's required files.",
+    ),
     require_edit_path: list[str] = typer.Option(
         [], "--require-edit-path", metavar="PATH", help="Require a settled native change to this owned file. Repeat for more files.",
     ),
@@ -619,7 +623,7 @@ def follow_worker(
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         args = follow_arguments(worker, instruction, require_edit=require_edit, engine=engine, member_timeout=member_timeout,
-                                draft_check=draft_check, required_paths=require_edit_path)
+                                draft_check=draft_check, required_paths=require_edit_path, finish_partial=finish_partial)
         budget, submission = bind_operator_follow(
             journal, workspace, args, request_id, verification=verification, recheck=recheck,
         )

@@ -46,7 +46,7 @@ _FIELDS = {
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
     "member_engines", "resume_engines",
-    "member_timeout_seconds", "require_edit", "member_required_edits", "member_required_edit_paths",
+    "member_timeout_seconds", "require_edit", "member_required_edits", "member_required_edit_paths", "finish_partial",
     "compare_models", "expected_destinations", "expected_pool_reviews", "member_required_reads",
     "member_required_findings", "review_commits", "stream",
     "worker_generation_budget", "member_opening_sources", "member_opening_queries", "member_opening_symbols",
@@ -317,6 +317,10 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         args["member_models"] = comparison_routes(args.get("member_models"))
     if "resume_agent_ids" in args:
         args["resume_agent_ids"] = instructions
+    if "finish_partial" in args and (args["finish_partial"] is not True or len(instructions) != 1 or args.keys() - {
+        "finish_partial", "description", "resume_agent_ids", "member_timeout_seconds",
+    }):
+        raise ValueError("Finish one saved partial writer using its original engine, edits and checks")
     if "resume_verifications" in args:
         checks = args["resume_verifications"]
         if (not isinstance(checks, dict) or not checks or checks.keys() - instructions.keys()
@@ -498,6 +502,7 @@ class OperatorSubmission:
     require_edit: bool = False
     member_required_edits: tuple[int, ...] = ()
     member_required_edit_paths: dict | None = None
+    partial_draft: dict | None = None
     member_engines: list[str | None] | None = None
     resume_engines: dict[str, str] | None = None
     worker_generation_budget: dict | None = None
@@ -514,7 +519,7 @@ class OperatorSubmission:
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
              continued_worktrees=(), verification=None, recheck=False, draft_failure=None, member_verifications=None,
-             spec_board=None):
+             spec_board=None, partial_draft=None):
         key = uuid.UUID(request_id).hex if request_id is not None else uuid.uuid4().hex
         batch = contract_digest({"parent": operator_parent(workspace), "request_id": key})[:32]
         ordered = {**args}
@@ -534,6 +539,10 @@ class OperatorSubmission:
             if len(worktrees) != len(set(worktrees)) or readers is not None or "preset" in args:
                 raise ValueError("Use distinct managed assignments and explicit routes for a writable swarm")
             request["worktrees"] = worktrees
+        if partial_draft is not None:
+            if args.get("finish_partial") is not True or len(source_pins or ()) != 1 or len(worktrees) != 1:
+                raise ValueError("A partial draft needs one admitted writer and its original worktree")
+            request["partial_draft"] = partial_draft
         stream = args.get("stream") is True
         if stream and (budget or worktrees or readers is not None or args.get("resume_agent_ids")):
             raise ValueError("--stream requires fresh read-only operator assignments without a workspace budget")
@@ -568,10 +577,13 @@ class OperatorSubmission:
                    legacy_review_sha256=legacy_review_sha256, member_draft_checks=args.get("member_draft_checks"),
                    resume_draft_check=args.get("resume_draft_check"),
                    check_base=args.get("check_base") is True, spec_board=spec_board,
-                   require_edit=args.get("require_edit") is True, member_engines=args.get("member_engines"),
-                   resume_engines=args.get("resume_engines"),
+                   require_edit=args.get("require_edit") is True or partial_draft is not None,
+                   member_engines=args.get("member_engines"),
+                   resume_engines=({source_pins[0]["agent_id"]: "darwin"}
+                                   if partial_draft and partial_draft["engine"] == "darwin" else args.get("resume_engines")),
                    member_required_edits=tuple(args.get("member_required_edits", ())),
-                   member_required_edit_paths=args.get("member_required_edit_paths"),
+                   member_required_edit_paths={"1": partial_draft["paths"]} if partial_draft else args.get("member_required_edit_paths"),
+                   partial_draft=partial_draft,
                    worker_generation_budget=args.get("worker_generation_budget"),
                    evidence_retry_turns=args.get("required_evidence_retry_turns"),
                    member_tool_schema_eager=args.get("member_tool_schema_eager"),
@@ -599,6 +611,8 @@ class OperatorSubmission:
             options["member_required_edits"] = list(self.member_required_edits)
         if self.member_required_edit_paths is not None:
             options["member_required_edit_paths"] = self.member_required_edit_paths
+        if self.partial_draft is not None:
+            options["partial_draft"] = self.partial_draft
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
                     **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
@@ -792,7 +806,7 @@ def operator_admission(body, workspace):
             or marker.keys() - {"source_pins", "key_destination", "requires_reads", "requires_findings", "verification",
                                 "recheck", "draft_failure",
                                 "member_verifications", "spec_board", "require_edit", "member_required_edits",
-                                "member_required_edit_paths",
+                                "member_required_edit_paths", "partial_draft",
                                 "resume_draft_check"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
@@ -871,6 +885,19 @@ def operator_admission(body, workspace):
 
         required = (1,) if marker.get("require_edit") else marker.get("member_required_edits", ())
         validate_required_path_grants(marker["member_required_edit_paths"], member_worktrees(body), required)
+    if "partial_draft" in marker:
+        from wairu.sessions.swarm_darwin import member_engine
+        from wairu.sessions.swarm_required_paths import valid_path_edit_receipts
+
+        draft = marker["partial_draft"]
+        paths = marker.get("member_required_edit_paths", {}).get("1", [])
+        if (not isinstance(draft, dict) or draft.keys() != {"paths", "edits", "engine"}
+                or marker.get("require_edit") is not True or not marker.get("source_pins")
+                or not paths or draft["paths"] != paths or not valid_path_edit_receipts(draft["edits"], paths)
+                or len(draft["edits"]) >= len(paths)
+                or draft["engine"] != ("darwin" if member_engine(body, 1) else "lite")
+                or marker.keys() & {"verification", "recheck", "resume_draft_check", "member_verifications"}):
+            raise ValueError("The operator partial draft differs from its admitted writer scope")
     if "member_required_edits" in marker or body.keys() & {"required_edit_baselines", "required_edit_guidance"}:
         if marker["version"] != 4 or "require_edit" in marker or continuation_records(body):
             raise ValueError("Required edit positions need fresh managed worktree writers")

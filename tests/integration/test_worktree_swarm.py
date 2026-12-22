@@ -6709,10 +6709,22 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert len(script.council_packets) == 2
 
 
-@pytest.mark.parametrize(("retry", "checked"), [(True, False), (False, True), (False, False)],
-                         ids=["same-writer-iteration", "checked-follow-up", "unchecked-follow-up"])
-def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, retry, checked):
+@pytest.mark.parametrize(("retry", "checked", "surface"), [
+    (True, False, "cli"), (False, True, "cli"), (False, False, "cli"),
+    (False, False, "classic"), (False, False, "next"),
+], ids=["same-writer-iteration", "checked-follow-up", "unchecked-follow-up", "classic-follow-up", "next-follow-up"])
+def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, monkeypatch, retry, checked, surface):
+    import asyncio
+
     from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.journal import SessionJournal
+    from tests.integration.test_background_operator_swarm import _wait_for_fixture_job
+    from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_worktrees import _settled_worktree
+
+    darwin = surface == "next"
 
     origin = tmp_path / "origin"
     origin.mkdir()
@@ -6729,9 +6741,38 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
         def __init__(self):
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
+            self.phases = {False: 0, True: 0}
+
+        def darwin_answer(self, messages):
+            raw = json.dumps(messages)
+            continuing = self.phases[False] == 5
+            self.phases[continuing] += 1
+            phase = self.phases[continuing]
+            if phase == 1:
+                if continuing:
+                    assert "Verified edits from your partial draft" in raw and "previous assignment" in raw
+                return "Plan:\n1. Read the source.\n2. Make the assigned change.\nReasoning:\nKeep the workspace isolated."
+            if phase == 2:
+                return "source-read", "read_file_lines", {"path": "source.txt"}
+            if phase == 3:
+                if continuing:
+                    assert "verified" in raw
+                    return "regression", "patch_file", {
+                        "path": test_path, "old_string": "", "new_string": "regression proof\n", "expected_revision": "absent",
+                    }
+                return "source-edit", "patch_file", {
+                    "path": "source.txt", "old_string": "original", "new_string": "verified",
+                    "expected_revision": byte_revision(b"original\n"),
+                }
+            if phase == 4:
+                return "verify", "read_file_lines", {"path": test_path if continuing else "source.txt"}
+            assert phase == 5 and ("regression proof" if continuing else "verified") in raw, (continuing, phase)
+            return "Final Answer: Verified the assigned file. GOAL_COMPLETE"
 
         def answer(self, body):
             messages = body["messages"]
+            if darwin:
+                return self.darwin_answer(messages)
             if fixture.native_feedback(messages, "regression"):
                 return "Verified both required files. GOAL_COMPLETE"
             remaining = next((message["content"] for message in messages if isinstance(message.get("content"), str) and (
@@ -6741,6 +6782,15 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
             if remaining is not None:
                 if retry:
                     assert f"no settled net edit for {json.dumps([test_path])}" in remaining
+                else:
+                    assert "Verified edits from your partial draft" in remaining
+                    if blocked := fixture.native_feedback(messages, "rewrite"):
+                        assert "preserves the file edit" in blocked[-1][1]
+                    else:
+                        return "rewrite", "patch_file", {
+                            "path": "source.txt", "old_string": "verified", "new_string": "original",
+                            "expected_revision": byte_revision(b"verified\n"),
+                        }
                 return "regression", "patch_file", {
                     "path": test_path, "old_string": "", "new_string": "regression proof\n", "expected_revision": "absent",
                 }
@@ -6758,10 +6808,17 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        if darwin:
+            config_path = Path(flags[1])
+            configured = config_path.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
+            config_path.write_text(configured.replace('thinking="disabled"\n', ""))
         with Path(flags[1]).open("a") as config:
             config.write(f"\n[wairu.plugins.files]\nallowed_dirs={json.dumps([str(tmp_path)])}\n"
                          f"\n[wairu.subagents]\nmax_iterations_per_child={2 if retry else 1}\n"
                          "required_edit_retry_turns=1\n")
+            if darwin:
+                config.write('\n[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
+                             "observe_source_reads=true\nmax_tool_attempts=6\n")
 
         def run(*args):
             code, expired, out, err = fixture.invoke(cli, [*flags[:2], *args], env, origin, 90)
@@ -6773,7 +6830,9 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
                          "--owns", test_path, *(("--verifier-profile", str(profile)) if checked else ()))
         launch = ("swarm", "run", "--task", "Update the source and add the regression.",
                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}")
-        if not retry and not checked:
+        if darwin:
+            launch += ("--member-engine", "1=darwin")
+        if not retry and not checked and surface == "cli":
             _, expired, out, err = fixture.invoke(
                 cli, [*flags[:2], *launch, "--require-edit-path", "1=forbidden.txt"], env, origin, 90,
             )
@@ -6795,15 +6854,84 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
             else:
                 assert member["result"]["worktree_checkpoint"]["head"] == assignment["base"]
             recovery = run("swarm", "recovery", first["batch_id"])
-            assert any("--require-edit-path 'regression test.txt'" in choice["command"] for choice in recovery["choices"])
-            followed = run("swarm", "follow", member["agent_id"], "Finish the requested regression.",
-                           "--require-edit-path", test_path)
+            assert any("--finish-partial" in choice["command"] for choice in recovery["choices"])
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            request = uuid.uuid4().hex
+            follow = ["swarm", "follow", member["agent_id"], "Finish the requested regression.", "--finish-partial",
+                      "--request-id", request]
+            if surface == "cli" and checked:
+                followed = run(*follow)
+                replay = run(*follow)
+                assert replay["batch_id"] == followed["batch_id"] and replay["submission_reused"]
+            elif surface == "cli":
+                cut = f"""
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+
+async def cut_after_file_effect(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if kind == 'tool.result':
+        result = body['result']
+        if (result['tool_name'] == 'patch_file' and result['success']
+                and result['result']['path'] == {str(writer / test_path)!r}):
+            os.killpg(os.getpid(), signal.SIGKILL)
+
+RecordedWorkerTurn.add = cut_after_file_effect
+main()
+"""
+                status, expired, out, err = fixture.invoke(sys.executable, ["-c", cut, *flags[:2], *follow], env, origin, 90)
+                assert not expired and status == -signal.SIGKILL, (out, err, script.failures)
+                [successor] = [row["id"] for row in journal.streams(str(origin), "swarm") if row["id"] != first["batch_id"]]
+                assert (writer / test_path).read_text() == "regression proof\n"
+                followed = run("swarm", "resume", successor, "--generation", "1", "--member", "1")
+            else:
+                import shlex
+
+                monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+                from replacement_interactive import Peer
+
+                if surface == "next":
+                    pytest.importorskip("avui")
+                env["PROMPT_TOOLKIT_NO_CPR"] = "1"
+                launcher = cli if surface == "classic" else cli.with_name("wairu-next")
+                command = [str(launcher), *flags[:2], "run", "--session", "owner", "--engine", "lite",
+                           "--provider", "deepseek", "--model", fixture.MODEL]
+                if surface == "classic":
+                    command.append("--no-tui")
+                with Peer(command, env, origin, 120, tmp_path / "follow-terminal.log") as peer:
+                    peer.terminal(b"Enter sends" if surface == "next" else b"wairu [")
+                    peer.send(("/" + shlex.join(follow) + "\r").encode())
+                    peer.terminal(b"Background swarm")
+                    peer.send(b"/quit\r")
+                jobs = ProcessJobs(journal, origin, "owner")
+                [job] = jobs.list()
+                waited = asyncio.run(_wait_for_fixture_job(jobs, job["id"], waits=12))
+                if waited["timed_out"]:
+                    jobs.stop(job["id"])
+                assert not waited["timed_out"] and jobs.inspect(job["id"])["returncode"] == 0, (
+                    jobs.read(job["id"], "stderr", 0, 4096), script.failures,
+                )
+                followed = read_swarm(journal, str(origin), job["swarm_batch"])
             [continued] = followed["members"]
-            assert continued["state"] == "completed"
+            assert continued["state"] == "completed" and continued["agent_id"] == member["agent_id"]
             assert [edit["path"] for edit in continued["result"]["required_edits"]["edits"]] == [test_path]
+            assert continued["result"]["required_edits"]["retained"] == report["edits"]
+            assert continued["result"]["worktree_writes"] == 1
+            [opening] = journal.events(str(origin), "swarm", followed["batch_id"], limit=1)
+            [source] = opening["body"]["continuations"]
+            with journal.transaction() as db, pytest.raises(ValueError, match="Retained file edits differ"):
+                _settled_worktree(db, source, continued_paths=(["source.txt", test_path], []), exact_paths=True)
+            with journal.transaction() as db, pytest.raises(ValueError, match="Retained file edits differ"):
+                _settled_worktree(db, source, continued_paths=([test_path], report["edits"]), exact_paths=True)
+            if darwin:
+                assert continued["engine"] == member["engine"] == "darwin"
         assert (writer / "source.txt").read_text() == "verified\n"
         assert (writer / test_path).read_text() == "regression proof\n"
-        assert len(script.requests) == 5
+        assert len(script.requests) == (10 if darwin else 5 if retry else 6)
 
 
 @pytest.mark.parametrize("case", ["progress", "restart", "exhausted"])

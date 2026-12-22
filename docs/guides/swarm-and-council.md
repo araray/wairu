@@ -449,6 +449,15 @@ Wairu continues it with its original engine and route. Set
 `follow_history_bytes` in `[wairu.swarm_darwin]` to control how much
 verified history the new assignment receives.
 
+For a worker started through `/swarm launch` or `wairu swarm run`, use
+`/swarm follow WORKER "Finish the remaining required edits" --finish-partial`
+in either REPL. The CLI equivalent is `wairu swarm follow` with the same
+arguments. Find the worker and the missing files with `/swarm recovery
+BATCH`. Wairu keeps the original engine and check, protects the verified
+files, and requires a new native edit for each missing file. The command
+opens the exact saved checkout. If the checkout has changed, inspect it
+before deciding how to proceed.
+
 ## 3. Hand swarm evidence to the council
 
 Preview first. Nothing is sent to a model:

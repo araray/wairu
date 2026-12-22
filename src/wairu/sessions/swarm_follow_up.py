@@ -111,13 +111,16 @@ class ScopedFollowUp:
 
 
 def follow_arguments(worker, instruction, *, require_edit=False, engine=None, member_timeout=None, draft_check=None,
-                     required_paths=()):
+                     required_paths=(), finish_partial=False):
+    if finish_partial and engine is not None:
+        raise ValueError("--finish-partial keeps the saved writer's engine")
     return validate_submission({
         "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
         **({"require_edit": True} if require_edit else {}),
         **({"member_required_edit_paths": {"1": list(required_paths)}} if required_paths else {}),
         **({"resume_engines": {worker: engine}} if engine is not None else {}),
         **({"resume_draft_check": draft_check} if draft_check is not None else {}),
+        **({"finish_partial": True} if finish_partial else {}),
     }, member_timeout=member_timeout)
 
 
@@ -134,6 +137,9 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
     if recheck and verification is None:
         raise ValueError("--recheck requires --verification RUN_ID")
     draft_check = args.get("resume_draft_check")
+    finishing = args.get("finish_partial") is True
+    if finishing and verification is not None:
+        raise ValueError("--finish-partial keeps the saved writer's check")
     if draft_check is not None and verification is not None:
         raise ValueError("Choose --draft-check or --verification for a follow-up")
     selections = args.get("resume_verifications", {})
@@ -143,9 +149,12 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
         batch = OperatorSubmission.bind(workspace, request_id, args, None).batch
         if replay := operator_manifest(journal, workspace, batch):
             marker = replay["operator_submission"]
-            if marker.get("require_edit", False) != args.get("require_edit", False):
+            partial = marker.get("partial_draft")
+            if finishing != (partial is not None):
+                raise ValueError("This request ID has a different --finish-partial value")
+            if not finishing and marker.get("require_edit", False) != args.get("require_edit", False):
                 raise ValueError("This request ID has a different --require-edit value")
-            if marker.get("member_required_edit_paths") != args.get("member_required_edit_paths"):
+            if not finishing and marker.get("member_required_edit_paths") != args.get("member_required_edit_paths"):
                 raise ValueError("This request ID has different required file paths")
             if marker.get("resume_draft_check") != draft_check:
                 raise ValueError("This request ID has a different --draft-check value")
@@ -175,10 +184,11 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
                 workspace, request_id, args, saved_budget, readers=marker.get("readers"),
                 destinations=marker.get("destinations"), source_pins=marker.get("source_pins"),
                 continued_worktrees=worktrees[:len(worktrees) - fresh_count], verification=saved_verification,
-                recheck=recheck, draft_failure=draft_failure, member_verifications=member_checks,
+                recheck=recheck, draft_failure=draft_failure, member_verifications=member_checks, partial_draft=partial,
             )
     reviewers = [_settled_reviewer(journal, workspace, agent, allow_failed_draft=verification is not None or agent in selections)
                  for agent in args["resume_agent_ids"]]
+    partial = _operator_partial_draft(reviewers[0]) if finishing else None
     for agent, (_, _, row, _) in zip(args["resume_agent_ids"], reviewers, strict=True):
         if agent in args.get("resume_engines", {}) and (row.get("engine") != "darwin" or not row.get("worktree")):
             raise ValueError("A Darwin follow-up needs a saved Darwin worktree result")
@@ -206,8 +216,23 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
     worktrees = [row[2]["worktree"]["assignment"] for row in reviewers if row[2].get("worktree")]
     return budget, OperatorSubmission.bind(
         workspace, request_id, args, budget, source_pins=pins, continued_worktrees=worktrees,
-        member_verifications=member_checks or None, **legacy_check,
+        member_verifications=member_checks or None,
+        partial_draft=partial, **legacy_check,
     )
+
+
+def _operator_partial_draft(reviewer):
+    from wairu.sessions.swarm_required_paths import assigned_required_paths, partial_writer_edits
+
+    marker, _, row, pin = reviewer
+    _, ordinal = member_ref(pin["source_id"])
+    opened = {"operator_submission": marker}
+    paths = assigned_required_paths(opened, ordinal)
+    result = row["result"]
+    edits = partial_writer_edits(opened, ordinal, result, paths)
+    if edits is None or not (result.get("worktree_checkpoint") or result.get("incomplete_draft")):
+        raise ValueError("--finish-partial needs a saved writable draft with missing required files")
+    return {"paths": paths, "edits": edits, "engine": row.get("engine", "lite")}
 
 
 def _source_draft_check(journal, workspace, pin):

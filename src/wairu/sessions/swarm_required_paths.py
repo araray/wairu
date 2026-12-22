@@ -73,12 +73,19 @@ def assigned_required_paths(opened, ordinal):
 
 
 def retained_path_edits(opened, ordinal):
-    return opened.get("foreground_retained_path_edits", {}).get(str(ordinal), ())
+    return admitted_retained_path_edits(opened).get(str(ordinal), ())
+
+
+def admitted_retained_path_edits(opened):
+    finishing = opened.get("operator_submission", {}).get("partial_draft")
+    if finishing is not None:
+        return {"1": finishing["edits"]}
+    return opened.get("foreground_retained_path_edits", {})
 
 
 def partial_writer_edits(opened, ordinal, result, required_paths):
-    """Keep verified deliveries only when continuing this foreground assignment."""
-    original = opened.get("foreground_required_edit_paths", {}).get(str(ordinal))
+    """Keep exact verified deliveries when continuing a saved partial assignment."""
+    original = assigned_required_paths(opened, ordinal)
     if not original or result.get("error") != MISSING_REQUIRED_PATH_EDITS:
         return None
     if not set(original) <= set(required_paths):

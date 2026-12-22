@@ -111,7 +111,7 @@ def _worker_action(roster, member, *, findings_required=False):
 
         if member.get("agent_id") and can_follow_review(member, allow_failed_draft=True):
             if missing_paths:
-                reason = "The saved writer still owes required file edits. Continue with those paths."
+                reason = "Finish the missing required file edits on the saved writer and preserve its verified changes."
             elif missing:
                 reason = "The worker settled without the required edit. Give its saved conversation a new instruction."
             elif seal:
@@ -122,7 +122,7 @@ def _worker_action(roster, member, *, findings_required=False):
                 reason = "The worker stopped after a rejected tool proposal. Follow its saved conversation with a new instruction."
             return {**row, "action": "follow", "worker_id": member["agent_id"],
                     "require_edit": bool(missing or missing_paths or seal or incomplete or member.get("required_edit")),
-                    **({"required_edit_paths": missing_paths} if missing_paths else {}),
+                    **({"required_edit_paths": missing_paths, "finish_partial": True} if missing_paths else {}),
                     **({"verification_run": seal["failure"]["run"]} if seal else {}),
                     "reason": reason}
     if (missing_paths and not roster.get("submission")
@@ -624,10 +624,10 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                                 "command": command_for(members, [], True)})
             elif worker["action"] == "follow":
                 command = f"wairu swarm follow {shlex.quote(worker['worker_id'])} <instruction>"
-                if worker["require_edit"]:
+                if worker.get("finish_partial"):
+                    command += " --finish-partial"
+                elif worker["require_edit"]:
                     command += " --require-edit"
-                for path in worker.get("required_edit_paths", ()):
-                    command += " --require-edit-path " + shlex.quote(path)
                 if run := worker.get("verification_run"):
                     command += f" --verification {shlex.quote(run)} --recheck"
                 choices.append({"action": "follow", "members": [worker["ordinal"]], "retry_unknown": False,

@@ -2715,7 +2715,7 @@ class REPLCommandHandler:
             "The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow [--before CURSOR]    Browse saved reviewers\n'
             '/swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
-            '[--require-edit-path PATH ...] '
+            '[--require-edit-path PATH ...] [--finish-partial] '
             '[--draft-check NAME | --verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--member N ...] [--at CURSOR] [--retry-unknown]\n"
             "    Use --restart or --restart-member N for selected background readers with buffered checkpoints.\n"

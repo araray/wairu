@@ -553,6 +553,8 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert not complete(continuation + " --bu")
     follow = '/swarm follow worker "Add the regression" --require-edit-path "first file.py"'
     assert [text for text, _ in complete(follow + " --require-edit-p")] == [follow + " --require-edit-path"]
+    follow_partial = '/swarm follow worker "Add the regression"'
+    assert [text for text, _ in complete(follow_partial + " --finish-p")] == [follow_partial + " --finish-partial"]
     assert not complete(follow + " --require-edit-path ")
     council = '/council run --question "Which route?"'
     assert [text for text, _ in complete(council + " --seat reviewer=openrouter:think")] == [
