@@ -169,7 +169,8 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk", provid
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
 @pytest.mark.parametrize("first", ["kimi", "deepseek"])
-def test_council_recovers_a_guarded_responses_ballot_without_the_original_provider(tmp_path, launcher, first):
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_council_recovers_a_guarded_responses_ballot_without_the_original_provider(tmp_path, launcher, first, stream):
     from wairu.sessions.spending import BudgetLedger
 
     pytest.importorskip("openai")
@@ -187,7 +188,7 @@ def test_council_recovers_a_guarded_responses_ballot_without_the_original_provid
     def answer(body):
         position = len(script.requests) - 1
         assert position < 2 and body["model"] == models[(first, second)[position]]
-        assert body["max_output_tokens"] == 64 and body["stream"] is True and body["store"] is False
+        assert body["max_output_tokens"] == 64 and body["stream"] is stream and body["store"] is False
         assert not body.get("tools") and "messages" not in body
         if structured:
             schema = body["text"]["format"]
@@ -221,7 +222,7 @@ BudgetLedger.finish = stop
 (next_main if launcher == 'wairu-next' else main)()
 """
     with replacement.serve(script, responses=respond) as endpoint:
-        env, profile = configure_responses(tmp_path, endpoint, provider=first, model=models[first], stream=True)
+        env, profile = configure_responses(tmp_path, endpoint, provider=first, model=models[first], stream=stream)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         cards = tmp_path / "cards"
@@ -257,7 +258,7 @@ BudgetLedger.finish = stop
                    "--seat", f"lead={first}:{models[first]}", "--seat", f"peer={second}:{models[second]}",
                    "--record", "--structured-ballots" if structured else "--prompt-ballots",
                    "--max-output-tokens", "64", "--order", "fixed", "--max-parallel", "1",
-                   "--budget", budget, "--guarded-stream")
+                   "--budget", budget, *(("--guarded-stream",) if stream else ()))
         preview = invoke(*options, "--preview-roster")["roster_preview"]
         assert all(seat.get("destination_revision") for seat in preview["seats"])
         invoke(*options, "--expect-roster", preview["sha256"], cut=True, code=73)
@@ -284,7 +285,7 @@ BudgetLedger.finish = stop
             "launcher": launcher, "resume_launcher": resume_launcher,
             "recovered_provider": first, "pending_provider": second,
             "state_at_cut": held["state"], "lead_requests": 1, "peer_requests": 1,
-            "structured": structured, "votes": memo["votes"], "reasoning_tokens": 4,
+            "structured": structured, "streamed": stream, "votes": memo["votes"], "reasoning_tokens": 4,
             "cached_input_tokens": 14, "remaining_hold": final["held"],
         }, indent=2) + "\n")
 

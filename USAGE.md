@@ -8980,10 +8980,11 @@ resume the same ID to collect the outstanding ballots. AVUI shows the
 deferred seats in the incomplete memo.
 
 For a budgeted recorded Lite Council, pinned OpenAI, Kimi and DeepSeek
-Responses SDK routes can retain a verified streamed ballot in the local
-workspace journal. Use `--guarded-stream --preview-roster` and admit the
-reported revision with `--guarded-stream --expect-roster`. If the process
-stops after saving the reply, run
+Responses SDK routes can retain a verified ballot in the local workspace
+journal. Use `--preview-roster` and admit the reported revision with
+`--expect-roster`. Buffered requests are the default. To use scheduled
+streams, include `--guarded-stream` in both commands. If the process stops
+after saving the reply, run
 `council resume ID` with either launcher. Wairu validates the saved ballot
 and settles or confirms its original charge. The original provider can be
 unavailable during this recovery. The setting
