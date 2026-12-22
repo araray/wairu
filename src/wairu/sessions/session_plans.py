@@ -201,7 +201,8 @@ def read_plan(journal, workspace, session, *, diff=False, execution=False):
                 view["execution"] = _execution_pin(db, workspace, session, view)
             if diff and (revision := view.get("revision")):
                 previous = db.execute(
-                    """SELECT body FROM events WHERE stream=? AND seq<? AND kind IN ('plan.proposed', 'plan.entered')
+                    """SELECT body FROM events WHERE stream=? AND seq<?
+                       AND kind IN ('plan.proposed', 'plan.entered', 'plan.discarded')
                        ORDER BY seq DESC LIMIT 1""",
                     (view["id"], revision),
                 ).fetchone()
@@ -306,6 +307,15 @@ def change_plan(journal, workspace, session, action, *, revision=None, digest=No
                 return view
             _protect_plan_mode(db)
             _append(journal, db, workspace, session, view, "plan.entered", {"state": "drafting"})
+        elif action == "off":
+            if view["state"] == "inactive":
+                return view
+            if not plan_pin(view):
+                raise JournalConflict("This plan was already accepted. Use /plan show to review it.")
+            discarded = {key: view[key] for key in ("at", "state", "revision", "digest") if key in view}
+            _append(journal, db, workspace, session, view, "plan.discarded", {
+                "state": "inactive", "discarded": discarded,
+            })
         elif action in {"accept", "revise"}:
             same = view.get("revision") == revision and view.get("digest") == digest
             state = "accepted" if action == "accept" else "changes_requested"
@@ -408,7 +418,7 @@ async def plan_command(journal, workspace, session, arguments):
     action, *parts = (arguments.strip() or "show").split(maxsplit=3)
     if action == "show" and not parts:
         return await asyncio.to_thread(read_plan, journal, workspace, session, diff=True)
-    if action == "on" and not parts:
+    if action in {"on", "off"} and not parts:
         return await asyncio.to_thread(change_plan, journal, workspace, session, action)
     if (action, len(parts)) in {("accept", 2), ("revise", 3)}:
         revision, digest = parts[:2]
@@ -417,7 +427,7 @@ async def plan_command(journal, workspace, session, arguments):
                 change_plan, journal, workspace, session, action,
                 revision=int(revision), digest=digest, feedback=parts[2] if len(parts) == 3 else None,
             )
-    raise ValueError("Use /plan show, /plan on, /plan accept REVISION DIGEST or /plan revise REVISION DIGEST FEEDBACK")
+    raise ValueError("Use /plan show, /plan on, /plan off, /plan accept REVISION DIGEST or /plan revise REVISION DIGEST FEEDBACK")
 
 
 def format_plan(view):
@@ -427,6 +437,11 @@ def format_plan(view):
         "changes_requested": "Changes recorded. Send a prompt to continue revising the plan.",
     }
     lines = [labels[view["state"]]]
+    if discarded := view.get("discarded"):
+        if revision := discarded.get("revision"):
+            lines.append(f"Discarded plan revision {revision} · {discarded['digest']}")
+        else:
+            lines.append("Left plan mode before a proposal was saved.")
     if revision := view.get("revision"):
         digest = view["digest"]
         lines.append(f"Plan revision {revision} · {digest}")
@@ -442,4 +457,5 @@ def format_plan(view):
 
 
 def plan_address(view):
-    return {key: view[key] for key in ("id", "at", "state", "revision", "digest", "criteria", "council") if key in view}
+    fields = ("id", "at", "state", "revision", "digest", "criteria", "council", "discarded")
+    return {key: view[key] for key in fields if key in view}

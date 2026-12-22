@@ -124,7 +124,7 @@ _COMMANDS = {
     "question": "Review a background question by its displayed address",
     "answer": "Answer a recorded Wairu question",
     "cancel": "Stop the recorded turn at its pending question",
-    "plan": "Enter read-only planning or review an exact plan revision",
+    "plan": "Enter, review or leave read-only planning",
     "goal": "Track, run and verify an accepted worktree plan",
     "todos": "Inspect recorded tasks and linked criterion evidence",
     "jobs": "List, read, stop, or detach local jobs",

@@ -677,6 +677,11 @@ its revision and digest. Copy the displayed accept command to approve that
 revision. To request changes, copy the revise command and replace `FEEDBACK`
 with your feedback. Then send a prompt asking the model to revise the plan.
 
+Use `/plan off` to leave an unaccepted plan and return to ordinary chat. The
+proposal stays in the conversation journal. `/plan show` identifies the
+discarded revision after reopening the conversation. Settle or archive a
+pending turn through `/recovery` before leaving plan mode.
+
 The plan and its review survive reopening the same recorded session. Once you
 accept, send a new prompt to begin implementation. The first execution turn
 receives the accepted plan, and tools that require approval still ask for it.

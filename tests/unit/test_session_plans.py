@@ -117,6 +117,12 @@ async def test_council_plan_requires_an_explicit_choice_and_current_replacement_
     await record_plan_proposal(turn, 0, revised_call)
     assert read_plan(journal, workspace, session)["council"] == replacement["council"]
 
+    await turn.add("turn.closed", "", response="Ready", turn_id=turn.id, session_id=session)
+    left = change_plan(journal, workspace, session, "off")
+    fresh = council_plan(journal, workspace, session, council, option="proceed", at=at)
+    assert fresh["revision"] > left["at"] and fresh["state"] == "review"
+    assert "diff" not in read_plan(journal, workspace, session, diff=True)
+
 
 async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(tmp_path):
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
@@ -176,6 +182,8 @@ async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(
     assert accepted["state"] == "accepted"
     assert accepted["markdown"] == call["arguments"]["markdown"]
     assert change_plan(journal, workspace, session, "accept", **address) == accepted
+    with pytest.raises(JournalConflict, match="already accepted"):
+        change_plan(journal, workspace, session, "off")
     action = CodingReceipts(journal, workspace, parent=session)
     execution = read_plan(journal, workspace, session, execution=True)["execution"]
     with pytest.raises(JournalConflict, match="Plan mode changed"):
@@ -188,6 +196,39 @@ async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(
     inspected.load()
     assert inspected.status()["accepted_plan"] == execution
     assert read_plan(journal, workspace, session, execution=True)["execution"] is None
+
+
+async def test_leaving_a_plan_releases_the_fence_and_preserves_the_review(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, session = str(tmp_path), "owner"
+    first = change_plan(journal, workspace, session, "on")
+    left = change_plan(journal, workspace, session, "off")
+    assert left["state"] == "inactive" and left["discarded"] == {"at": first["at"], "state": "drafting"}
+    assert change_plan(journal, workspace, session, "off") == left
+
+    current = change_plan(journal, workspace, session, "on")
+    assert "discarded" not in current
+    turn = CodingReceipts(journal, workspace, parent=session)
+    await turn.open_interactive(llmcore_session_id=session, plan_policy=plan_pin(current))
+    call = {"id": "plan", "name": "submit_plan", "arguments": {"markdown": "# Exact plan\nInspect the result."}}
+    address = (await record_plan_proposal(turn, 0, call))["result"]
+    with pytest.raises(JournalConflict, match=f"Resume recorded turn {turn.id}"):
+        change_plan(journal, workspace, session, "off")
+    await turn.add("turn.closed", "", response="Ready", turn_id=turn.id, session_id=session)
+    changed = change_plan(journal, workspace, session, "revise", **address, feedback="Check the exact result.")
+    inactive = change_plan(journal, workspace, session, "off")
+    assert inactive["discarded"] == {"at": changed["at"], "state": "changes_requested", **address}
+    assert not plan_pin(inactive) and "revision" not in inactive
+    with pytest.raises(JournalConflict, match="requires the current revision and digest"):
+        change_plan(journal, workspace, session, "accept", **address)
+    assert read_plan(journal, workspace, session, execution=True)["execution"] is None
+
+    saved = journal.events(workspace, "session-plan", changed["id"], after=address["revision"] - 1)
+    assert [row["kind"] for row in saved] == ["plan.proposed", "plan.reviewed", "plan.discarded"]
+    assert saved[0]["body"]["markdown"] == call["arguments"]["markdown"]
+    subsequent = CodingReceipts(journal, workspace, parent=session)
+    await subsequent.open_interactive(llmcore_session_id=session)
+    assert not subsequent.planning and "accepted_plan" not in subsequent.opened
 
 
 async def test_plan_cannot_start_during_a_pending_darwin_turn(tmp_path):

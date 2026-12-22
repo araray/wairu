@@ -327,6 +327,11 @@ async def test_planning_checks_native_feedback_before_recording_a_turn(plan_host
         retried = await _prompt(connection, session_id, "Try the planning route again.")
         assert retried.field_meta["wairu.dev/plan"]["state"] == "drafting"
         assert retried.field_meta["wairu.dev/turnId"]
+        answered = len(model.requests)
+        left = await _prompt(connection, session_id, "/plan off")
+        plan = left.field_meta["wairu.dev/plan"]
+        assert plan["state"] == "inactive" and plan["discarded"]["state"] == "drafting"
+        assert len(model.requests) == answered
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX terminal")
@@ -526,3 +531,107 @@ def test_recorded_auto_reviews_and_executes_an_exact_plan(tmp_path, monkeypatch,
         receipts = CodingReceipts(journal, str(workspace), execution["id"])
         receipts.load()
         assert receipts.status()["accepted_plan"] == accepted["execution"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX terminal")
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
+def test_leaving_a_plan_restores_auto_routing_in_either_terminal(tmp_path, monkeypatch, launcher):
+    pytest.importorskip("avui")
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_dialogue import read_dialogue
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "answer.py"
+    target.write_text("value = 1\n")
+    planning = "Plan an update to the current answer."
+    proposed = "The plan draft is ready to review."
+    prompt = "Analyze answer.py and create a comprehensive report with recommendations. Read its current value."
+    final = "The current value remains 1."
+    phase = "draft"
+    provider = Script()
+
+    def answer(body):
+        messages = body["messages"]
+        names = {tool["function"]["name"] for tool in body.get("tools", [])}
+        wire = json.dumps(messages)
+        assert "Accepted plan revision" not in wire
+        if phase == "draft":
+            assert "submit_plan" in names and "patch_file" not in names
+            if replacement.native_feedback(messages, "draft"):
+                return proposed
+            return "draft", "submit_plan", {"markdown": DRAFT}
+        assert "submit_plan" not in names
+        if "strategic planning agent" in wire:
+            return "1. Read answer.py and report its value."
+        if "value = 1" in wire:
+            return f"Final Answer: {final}"
+        return "observe", "read_file_lines", {"path": target.name}
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("\n[wairu.interactive]\nnext_motion = false\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        parent = "discard-fixture"
+
+        def terminal(name, log):
+            flags = [str(Path(sys.executable).with_name(name)), "--config", str(profile), "run", "--session", parent,
+                     "--engine", "auto", "--record-turns"]
+            if name == "wairu":
+                flags.append("--no-tui")
+            return Peer(flags, env, workspace, 70, tmp_path / f"{log}.log", dimensions=(24, 80))
+
+        markers = {"wairu": b"wairu [discard-fixture]>", "wairu-next": b"Enter sends"}
+        initial = "wairu-next" if launcher == "wairu" else "wairu"
+        with terminal(initial, "draft") as peer:
+            peer.terminal(markers[initial])
+            peer.send(b"/plan on\r")
+            peer.terminal(b"Plan mode is active")
+            peer.send(f"{planning}\r".encode())
+            peer.terminal(proposed.encode())
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=20) == 0
+
+        review = read_plan(journal, str(workspace), parent)
+        assert review["state"] == "review" and target.read_text() == "value = 1\n"
+        with terminal(launcher, "discard") as peer:
+            peer.terminal(markers[launcher])
+            calls = len(provider.requests)
+            peer.send(b"/plan off")
+            if launcher == "wairu-next":
+                peer.send(b"\x1bv")
+                peer.terminal(b"FAROL")
+            peer.send(b"\r")
+            peer.terminal(b"Planning is off")
+            peer.terminal(f"Discarded plan revision {review['revision']}".encode())
+            peer.send(f"/plan accept {review['revision']} {review['digest']}\r".encode())
+            peer.terminal(b"requires the current revision and digest")
+            assert len(provider.requests) == calls
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=20) == 0
+
+        with terminal(initial, "ordinary") as peer:
+            peer.terminal(markers[initial])
+            peer.send(b"/plan show\r")
+            peer.terminal(b"Planning is off")
+            peer.terminal(f"Discarded plan revision {review['revision']}".encode())
+            phase = "work"
+            peer.send(f"{prompt}\r".encode())
+            peer.terminal(b"The current value remains")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=20) == 0
+
+        assert not provider.failures and target.read_text() == "value = 1\n"
+        rows = read_dialogue(journal, str(workspace), parent, limit=3, lite_session=parent)
+        assert [(row["engine"], row["response"]) for row in rows] == [("darwin", final), ("lite", proposed)]
+        state = read_plan(journal, str(workspace), parent, execution=True)
+        assert state["state"] == "inactive" and state["execution"] is None
+        assert state["discarded"]["digest"] == review["digest"]

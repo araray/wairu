@@ -2483,7 +2483,16 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("plan", help="Review a recorded session plan with /plan on, show, accept or revise")
+    @command(
+        "plan", options=("accept", "off", "on", "revise", "show"),
+        help=(
+            "Start, review or leave a recorded session plan\n"
+            "/plan on | /plan show | /plan off\n"
+            "/plan accept REVISION DIGEST\n"
+            "/plan revise REVISION DIGEST FEEDBACK\n"
+            "Use /plan off to leave an unaccepted plan."
+        ),
+    )
     async def _cmd_plan(self, args: str) -> bool:
         try:
             message = await self.session.review_session_plan(args)

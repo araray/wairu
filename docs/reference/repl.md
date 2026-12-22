@@ -50,6 +50,7 @@ help refer to project milestones. They do not assign keys to these commands.
 | See which model will answer | `/status` → `/model` → `/effort` |
 | See what a prompt will include | `/context Explain the parser` → `/tools` |
 | Review before changing a file | `/permission ask` → `/plan on` → submit the task → `/plan show` |
+| Leave an unaccepted plan | `/plan off` |
 | Require a passing check | `/verify python -m unittest -q` → `/verify reserve` → submit the task → `/verify off` |
 | Change a run in progress | `/steer Preserve the existing public API` |
 | Save a separate task for later | `/queue add Review the resulting diff` → `/queue list` |
