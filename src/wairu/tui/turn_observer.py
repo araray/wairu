@@ -522,6 +522,8 @@ class TurnObserver:
         approvals = "conversation.approvals" in methods
         live = client.hello.get("darwin_live") == 1 and "session.live" in methods
         hint = self.approval_hint
+        if "goal.queue.read" in methods:
+            hint = f"/goal · {hint}"
         if self.receipt_available:
             hint = f"/tools receipt POSITION · {hint}"
         if approvals:
@@ -745,6 +747,8 @@ class TurnObserver:
                 if receipt_command and self.receipt_available:
                     allowed.add("/tools")
                 if peer is not None:
+                    if "goal.queue.read" in peer.hello["capabilities"] and (not rest or rest[0] in {"status", "next"}):
+                        allowed.add("/goal")
                     if darwin_jobs:
                         allowed.add("/jobs")
                     if peer.hello.get("question_conversation_mixed") == 1:

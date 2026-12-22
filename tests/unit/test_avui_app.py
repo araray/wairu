@@ -1185,6 +1185,9 @@ async def test_busy_goal_journal_keeps_the_goal_armed_and_followups_moving(tmp_p
 
     class Session(ReviewSession):
         conversation_goal_armed = armed
+        _record_coding_turns = True
+        response_schema = None
+        _can_run_conversation_goals = REPLSession._can_run_conversation_goals
         next_conversation_goal_round = REPLSession.next_conversation_goal_round
 
         def _conversation_goal(self):
