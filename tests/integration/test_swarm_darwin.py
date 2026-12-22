@@ -1693,12 +1693,14 @@ main()
                 resume = ("swarm", "resume", saved["id"], "--generation", "1")
                 settle = (*resume, "--settle", "--at", str(recovery["through_seq"]))
 
-                def refuse_settlement(**options):
+                def refuse_settlement(reason, **options):
                     code, expired, out, err = fixture.invoke(
                         launcher[0], [*launcher[1:], *flags[:2], *settle],
                         {**env, "FIXTURE_SESSIONS_ONLY": "1", **options}, origin, command_timeout,
                     )
                     assert not expired and code == 2, (out + err).decode(errors="replace")
+                    diagnostic = " ".join(err.decode().replace("│", " ").split())
+                    assert "Member 1" in diagnostic and reason in diagnostic
                     status = command("swarm", "status", saved["id"])
                     assert status["through_seq"] == recovery["through_seq"]
                     return status
@@ -1713,12 +1715,12 @@ main()
                     feedback = next(message for message in data["messages"] if message["role"] == "tool")
                     feedback["content"] += "\nUnrelated transcript change."
                     source_session.write_text(json.dumps(data))
-                    refuse_settlement()
+                    refuse_settlement("The saved transcript could not be verified.")
                     source_session.write_bytes(original)
                 if engine == "darwin" and marked:
                     path = checkout / "assigned.txt"
                     original = path.read_bytes()
-                    status = refuse_settlement(FIXTURE_MOVE_CHECKED_DRAFT=str(path))
+                    status = refuse_settlement("Restore the verified revision.", FIXTURE_MOVE_CHECKED_DRAFT=str(path))
                     assert status["members"][0]["retained_completion"] is True
                     assert path.read_text() == "state=changed before publication\n"
                     path.write_bytes(original)
@@ -1751,7 +1753,7 @@ main()
                     original = archive.read_bytes()
                     data["messages"][-1]["content"] = "A different report."
                     archive.write_text(json.dumps(data))
-                    refuse_settlement()
+                    refuse_settlement("The saved transcript could not be verified.")
                     archive.write_bytes(original)
                 result = command(*(resume if host_cutoff else settle), sessions_only=True)
                 assert result["generation"] == 1 and command(*settle, sessions_only=True) == result

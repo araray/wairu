@@ -48,20 +48,28 @@ from wairu.sessions.swarm_submissions import (
 
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
     if action == "settle":
+        from wairu.sessions.swarm_recovery_view import parse_swarm_recovery_members
         from wairu.sessions.tasks import ConversationTasks
 
+        usage = "Use /swarm settle BATCH --generation G --at SEQ [--member N ...]."
         fields = arguments.split()
-        if (len(fields) != 5 or fields[1::2] != ["--generation", "--at"]
+        if (len(fields) < 5 or fields[1:5:2] != ["--generation", "--at"]
                 or not all(value.isascii() and value.isdecimal() and len(value) <= 19 and int(value) > 0
-                           for value in fields[2::2])):
-            raise ValueError("Use /swarm settle BATCH --generation G --at SEQ from /tasks.")
+                           for value in fields[2:5:2])):
+            raise ValueError(usage)
+        try:
+            selection = parse_swarm_recovery_members(" ".join(fields[5:]))
+        except ValueError:
+            raise ValueError(usage) from None
         try:
             batch = UUID(fields[0]).hex
         except ValueError:
-            raise ValueError("Use the batch ID shown in /tasks.") from None
+            raise ValueError("Use the complete Swarm batch ID.") from None
         store = ConversationTasks.for_session(session)
-        roster = await store.settle_background_swarm(batch, int(fields[2]), int(fields[4]))
-        return f"Swarm settled · generation {roster['generation']} · {roster['state']} · {batch}"
+        roster = await store.settle_swarm(batch, int(fields[2]), int(fields[4]), selection=selection)
+        title = "Saved results published" if roster["state"] == "open" else "Swarm settled"
+        members = f" · members {', '.join(str(ordinal) for ordinal in sorted(selection))}" if selection else ""
+        return f"{title} · generation {roster['generation']} · {roster['state']}{members} · {batch}"
     if action == "research-findings":
         from wairu.sessions.swarm_timeline import swarm_research_findings_command
 

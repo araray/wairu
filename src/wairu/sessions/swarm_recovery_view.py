@@ -535,6 +535,13 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     blockers.append("parent_inactive")
     if resume_after_parent_result:
         operation = "/swarm resume"
+    settlement_conversation = operator_conversation
+    if parent_turn and not headless_parent and conversation:
+        from wairu.sessions.conversation_index import conversation_parent
+
+        with journal.transaction() as db:
+            if conversation_parent(db, workspace, parent_turn, include_darwin=darwin is not None) == conversation:
+                settlement_conversation = conversation
     if operation is None and not any(code in blockers for code in {"tower", "delegated", "workflow", "goal"}):
         blockers.append("owner_unavailable")
     choices, alternate_drafts, withdrawals = [], [], []
@@ -595,8 +602,12 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                            if (submission == "operator" or parent_turn) and roster["state"] == "open"
                            and member["state"] == "started" and member.get("generation", 1) == generation
                            and "stop_requested_at" not in member and member.get("saved_checked_draft")}
-        if not selected and (offline or (submission == "operator" and checked_members)):
-            recover_members = sorted(set((offline or {}).get("recover_members", ())) | checked_members)
+        retained_members = {member["ordinal"] for member in positions if member.get("retained_completion")}
+        offered = set((offline or {}).get("recover_members", ())) | checked_members
+        if selected:
+            offered &= retained_members | checked_members
+        if submission == "operator" and (offered or (not selected and offline)):
+            recover_members = sorted(offered)
             for worker in workers:
                 if worker["ordinal"] in recover_members:
                     member = roster["members"][worker["ordinal"] - 1]
@@ -609,9 +620,12 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     worker.update(action="settle", reason=reason)
             choices.insert(0, {
                 "action": "settle", "members": recover_members, "retry_unknown": False,
-                "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
+                "command": operator_settlement_command(
+                    batch, generation, cursor, repl=settlement_conversation is not None,
+                    selection=recover_members if selected else (),
+                ),
             })
-        elif (not selected and not resume_after_parent_result and (submission == "operator" or parent_turn)
+        elif (not resume_after_parent_result and (submission == "operator" or parent_turn)
               and roster["state"] == "open"):
             saved_replies = [
                 member["ordinal"] for member in positions
@@ -628,10 +642,14 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                         worker.update(action="settle", retry_unknown=False,
                                       reason="The checked draft is saved. Publish it offline before resuming the parent.")
             if saved_replies or saved:
+                recover_members = sorted(set(saved_replies) | saved)
                 choices.insert(0, {
                     "action": "check_saved_reply" if saved_replies else "settle_parent",
-                    "members": sorted(set(saved_replies) | saved), "retry_unknown": False,
-                    "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
+                    "members": recover_members, "retry_unknown": False,
+                    "command": operator_settlement_command(
+                        batch, generation, cursor, repl=settlement_conversation is not None,
+                        selection=recover_members if selected else (),
+                    ),
                 })
 
         def command_for(ordinals, fresh, unknown, *, retry_unknown_members=(), checkout_sha256=None):
@@ -734,6 +752,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         **({"parent_turn": parent_turn} if parent_turn else {}),
         **({"parent_surface": "headless"} if headless_parent else {}),
         **({"operator_conversation": operator_conversation} if operator_conversation else {}),
+        **({"settlement_conversation": settlement_conversation} if settlement_conversation else {}),
         **({"workflow": roster["workflow"]} if "workflow" in roster else {}),
         **({"delegated_by": roster["delegated_by"]} if "delegated_by" in roster else {}),
         **({"goal": roster["goal"]} if "goal" in roster else {}),
@@ -815,7 +834,7 @@ def format_swarm_recovery(report: dict) -> str:
         elif choice["action"] == "resume_admission":
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "settle":
-            lines.append("Close this generation from its saved results without starting a model client.")
+            lines.append("Publish the saved results in this generation without starting a model client.")
         elif choice["action"] == "check_saved_reply":
             lines.append("Verify saved replies and publish completed results when their charges can be checked offline.")
         elif choice["action"] == "settle_parent":
@@ -841,7 +860,8 @@ def format_swarm_recovery(report: dict) -> str:
     if report["choices"] and report.get("parent_surface") == "headless":
         lines.append("Use the original configuration and allowed tools when resuming.")
     if any(choice["command"].startswith("/") for choice in report["choices"]):
-        lines.append(f"Run the slash command in conversation {report.get('operator_conversation', report['session_id'])}.")
+        conversation = report.get("settlement_conversation") or report.get("operator_conversation") or report["session_id"]
+        lines.append(f"Run the slash command in conversation {conversation}.")
         if report.get("resume_after_parent_result"):
             lines.append("Enable the original Swarm grant with /swarm on in that conversation.")
         elif (turn := report.get("parent_turn")) and report["choices"][0]["action"] != "resume_admission":

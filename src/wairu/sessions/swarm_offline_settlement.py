@@ -134,10 +134,15 @@ def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=No
                     if worktrees is None or not (check := admitted_draft_check(manifest, ordinal)):
                         raise JournalConflict("The checked writer's admission changed before delivery")
                     checkout = WorkerCheckout(worktrees, member_worktrees(manifest)[ordinal - 1])
-                    checkpoint, verdict = verified_checkpoint_in(db, checkout, receipt, ordinal,
-                                                                  member["stream_origin"], check)
+                    reason = f"Member {ordinal} · The checked checkout or verifier receipt changed. Restore the verified revision."
+                    try:
+                        checkpoint, verdict = verified_checkpoint_in(
+                            db, checkout, receipt, ordinal, member["stream_origin"], check,
+                        )
+                    except (ValueError, OSError) as exc:
+                        raise JournalConflict(reason) from exc
                     if (checkpoint, verdict) != (body["result"]["worktree_checkpoint"], body["result"]["verified_draft"]):
-                        raise JournalConflict("The checked writer's draft changed before delivery")
+                        raise JournalConflict(reason)
             else:
                 body = _stopped_member_result(db, receipt, manifest, starts, member)
             validate_member_result_in(db, receipt, manifest, body)

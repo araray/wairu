@@ -1343,6 +1343,118 @@ def test_recorded_swarm_follows_a_stalled_worker_from_its_verified_reads(tmp_pat
         assert len(script.requests) == 7
 
 
+def test_settle_one_checked_writer_when_its_sibling_checkout_changed(tmp_path):
+    from benchmarks import replacement as fixture
+
+    origin = tmp_path / "work"
+    origin.mkdir()
+    (origin / "result.txt").write_text("value=old\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    verifier = tmp_path / "check.toml"
+    command = [sys.executable, "-B", "-c", "from pathlib import Path; assert Path('result.txt').read_text() == 'value=new\\n'"]
+    verifier.write_text(f'version=1\n[[checks]]\nname="result"\ntimeout_seconds=10\nargv={json.dumps(command)}\n')
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            if feedback := fixture.native_feedback(body["messages"], "edit"):
+                assert json.loads(feedback[-1][1])["draft_check"]["state"] == "passed"
+                return "Checked the assigned file. GOAL_COMPLETE"
+            return "edit", "patch_file", {
+                "path": "result.txt", "old_string": "old", "new_string": "new",
+            }
+
+    host = """
+import os
+from llmcore.api import LLMCore
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+if os.getenv("HOLD_FIXTURE_RESULTS"):
+    record = SwarmReceipts.record
+
+    async def hold(self, command, kind, body, **kwargs):
+        if kind == "member.result":
+            raise ValueError("fixture result publication unavailable")
+        return await record(self, command, kind, body, **kwargs)
+
+    SwarmReceipts.record = hold
+else:
+    async def no_client(*args, **kwargs):
+        raise AssertionError("Retained results require no session store or model client")
+
+    LLMCore.create = no_client
+main()
+"""
+    model = Writer()
+    entry = Path(sys.executable).with_name("wairu")
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as saved:
+            saved.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
+
+        def run(*args, inject=False, expected=0):
+            executable = entry
+            launch = [*flags[:2], *args]
+            if inject or args[:2] == ("swarm", "resume"):
+                executable = sys.executable
+                launch = ["-B", "-c", host, *launch]
+            proc_env = {**env, **({"HOLD_FIXTURE_RESULTS": "1"} if inject else {})}
+            code, expired, out, err = fixture.invoke(executable, launch, proc_env, origin, 65)
+            assert code == expected and not expired, (out, err, model.failures)
+            return json.loads(out) if not expected else " ".join(err.decode().replace("│", " ").split())
+
+        first, second = (tmp_path / name for name in ("first", "second"))
+        assignments = [
+            run("worktree", "create", str(path), "--target", "main", "--owns", "result.txt",
+                "--verifier-profile", str(verifier))["assignment"]
+            for path in (first, second)
+        ]
+        run_args = ["swarm", "run", "--task", "Update result.txt in the first worktree.",
+                    "--task", "Update result.txt in the second worktree.", "--model", f"deepseek:{fixture.MODEL}"]
+        for ordinal, assignment in enumerate(assignments, 1):
+            run_args.extend(("--worktree", f"{ordinal}={assignment}", "--draft-check", f"{ordinal}=result",
+                             "--require-edit", str(ordinal), "--require-edit-path", f"{ordinal}=result.txt"))
+        before = run(*run_args, inject=True)
+        assert before["state"] == "open" and all(member.get("retained_completion") for member in before["members"])
+        assert len(model.requests) == 4 and not model.failures
+        assert (first / "result.txt").read_text() == (second / "result.txt").read_text() == "value=new\n"
+        profile.write_text(profile.read_text().replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
+        batch = before["batch_id"]
+        (second / "result.txt").write_text("value=owner\n")
+        settle_at = ("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(before["through_seq"]))
+
+        refusal = run(*settle_at, expected=2)
+        assert "Member 2" in refusal and "Restore the verified revision." in refusal
+        assert run("swarm", "status", batch)["through_seq"] == before["through_seq"]
+        recovery = run("swarm", "recovery", batch, "--member", "1")
+        [choice] = [choice for choice in recovery["choices"] if choice["action"] == "settle"]
+        assert choice["members"] == [1] and choice["command"].endswith("--member 1")
+        one = run(*settle_at, "--member", "1")
+        assert one["state"] == "open" and one["through_seq"] == before["through_seq"] + 1
+        assert one["members"][0]["state"] == "completed" and one["members"][1]["retained_completion"]
+        assert run(*settle_at, "--member", "1") == one
+        assert "reviewed roster has changed" in run(*settle_at, "--member", "2", expected=2).lower()
+        assert (second / "result.txt").read_text() == "value=owner\n"
+
+        (second / "result.txt").write_text("value=new\n")
+        finish = (*settle_at[:-1], str(one["through_seq"]), "--member", "2")
+        assert "at most once" in run(*finish, "--member", "2", expected=2)
+        done = run(*finish)
+        assert done["state"] == "completed" and done["generation"] == 1
+        assert done["members"][0] == one["members"][0]
+        assert all(member["result"]["verified_draft"]["state"] == "passed" for member in done["members"])
+        assert run(*finish) == done
+        assert "reviewed roster has changed" in run(*finish[:-1], "1", expected=2).lower()
+        assert len(model.requests) == 4 and not model.failures
+
+
 @pytest.mark.parametrize("when", ["before", "after", "contention", "deadline"])
 def test_member_result_settlement_failure_preserves_running_sibling(tmp_path, when):
     import wairu

@@ -36,7 +36,7 @@ from wairu.sessions.swarm_control import (
 )
 from wairu.sessions.swarm_draft_checks import verified_checkpoint, verified_checkpoint_in
 from wairu.sessions.swarm_findings import finding_completion, finding_summary, findings_pass
-from wairu.sessions.swarm_history import review_transcript
+from wairu.sessions.swarm_history import WorkerTranscriptUnavailable, review_transcript
 from wairu.sessions.swarm_inbox import close_idle_inbox_in
 from wairu.sessions.swarm_job_notices import notice_tip
 from wairu.sessions.swarm_offline_settlement import tally_saved_worker_turn
@@ -103,10 +103,11 @@ def _closed_checked_draft(turn):
     return None
 
 
-def saved_worker_candidates(receipt, roster, parent_effect):
+def saved_worker_candidates(receipt, roster, parent_effect, *, selection=()):
     """Find attempts that may have a saved answer, without adopting it."""
     pending = {member["ordinal"]: member["stream_origin"] for member in roster["members"]
                if member["state"] == "started" and member.get("generation", 1) == receipt.generation
+               and (not selection or member["ordinal"] in selection)
                and "stop_requested_at" not in member and not member.get("retained_completion")}
     if not pending:
         return None, []
@@ -289,30 +290,38 @@ async def _retain_checked_candidate(client, receipt, manifest, turns, parent_eff
     turn = turns[-1]
     worker = turn.worker
     if storage_binding(client) != store:
-        raise _UnfinishedReply("The saved worker belongs to a different session store")
+        raise _UnfinishedReply("The saved worker belongs to a different transcript store. Use its original profile.")
     worktrees = await asyncio.to_thread(Worktrees, receipt.journal, Path(worker.workspace))
     checkout = WorkerCheckout(worktrees, worker.checkout.binding)
-    await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
+    try:
+        await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
+    except (ValueError, OSError) as exc:
+        raise _UnfinishedReply("The checked checkout or verifier receipt changed. Restore the verified revision.") from exc
     result = SubagentResult(
         ok=True, summary=summary, iterations=len(turns), last_service=service,
         lite_verified_draft_cutoff=bool(turn.closed.get("lite_verified_draft_cutoff")),
         darwin_verified_draft_stop=bool(turn.closed.get("darwin_verified_draft_stop")),
     )
-    if result.lite_verified_draft_cutoff:
-        result.session_id = await publish_lite_cutoff_transcript(client, worker, result)
-        output_pin = None
-    elif worker.engine is None:
-        result.session_id = worker.session
-        output_pin = turn.closed["output_pin"]
-    else:
-        from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
+    try:
+        if result.lite_verified_draft_cutoff:
+            result.session_id = await publish_lite_cutoff_transcript(client, worker, result)
+            output_pin = None
+        elif worker.engine is None:
+            result.session_id = worker.session
+            output_pin = turn.closed["output_pin"]
+        else:
+            from wairu.sessions.swarm_darwin_archive import publish_darwin_transcript
 
-        sources = continuation_records(manifest)
-        source = sources[worker.member - 1]["history"] if worker.member <= len(sources) else None
-        result.session_id, output_pin = await publish_darwin_transcript(
-            client, worker, result, source=source, include_output_pin=True,
-        )
-    result.transcript = await review_transcript(client, result.to_dict(), output_pin=output_pin)
+            sources = continuation_records(manifest)
+            source = sources[worker.member - 1]["history"] if worker.member <= len(sources) else None
+            result.session_id, output_pin = await publish_darwin_transcript(
+                client, worker, result, source=source, include_output_pin=True,
+            )
+        result.transcript = await review_transcript(client, result.to_dict(), output_pin=output_pin)
+    except WorkerTranscriptUnavailable as exc:
+        raise _UnfinishedReply("The saved transcript store is unavailable. Retry when it returns.") from exc
+    except ValueError as exc:
+        raise _UnfinishedReply("The saved transcript could not be verified. Restore the original transcript.") from exc
     await receipt.journal.run_write(_retain_checked_draft, receipt, manifest, turns, result, checkout, parent_effect)
     return True
 
@@ -426,7 +435,7 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
     return True
 
 
-async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_effect=None):
+async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_effect=None, selection=(), refusals=None):
     """Use the pinned session store and locally verifiable usage or accounting receipts."""
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
@@ -435,13 +444,14 @@ async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_
             or getattr(LLMCore, "supports_optional_default_provider", False) is not True
             or getattr(LLMCore, "supports_scoped_provider_startup", False) is not True):
         return False
-    manifest, candidates = await asyncio.to_thread(saved_worker_candidates, receipt, roster, parent_effect)
+    manifest, candidates = await asyncio.to_thread(saved_worker_candidates, receipt, roster, parent_effect, selection=selection)
     if not candidates:
         return False
     retained = False
     try:
         async with open_sessions() as sessions:
             for turns in candidates:
+                ordinal = turns[-1].worker.member
                 try:
                     with turns[-1].claim():
                         if ((parent_effect is None or is_foreground_swarm_effect(parent_effect))
@@ -453,6 +463,14 @@ async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_
                     raise
                 except (OSError, ValueError, sqlite3.Error, StopBeforeDispatch) as exc:
                     logger.debug("Saved worker reply remains pending (%s)", type(exc).__name__)
+                    if refusals is not None:
+                        refusals[ordinal] = (
+                            str(exc) if isinstance(exc, _UnfinishedReply)
+                            else "The saved reply or its recorded evidence could not be verified."
+                        )
     except (LLMCoreError, OSError) as exc:
         logger.debug("Cannot open the saved worker sessions (%s)", type(exc).__name__)
+        if refusals is not None:
+            for turns in candidates:
+                refusals.setdefault(turns[-1].worker.member, "Could not open the original transcript store.")
     return retained

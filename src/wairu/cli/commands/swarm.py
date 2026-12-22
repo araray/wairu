@@ -639,7 +639,7 @@ def resume_swarm(
     ctx: typer.Context,
     batch_id: str,
     generation: int = typer.Option(..., "--generation", min=1, help="Generation inspected in swarm status."),
-    member: list[int] | None = typer.Option(None, "--member", help="Repeat to select unfinished members."),
+    member: list[int] | None = typer.Option(None, "--member", help="Repeat to select members. With --settle, select saved results."),
     failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
     settle: bool = typer.Option(False, "--settle", help="Publish saved results without starting workers."),
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
@@ -689,11 +689,12 @@ def resume_swarm(
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         batch = uuid.UUID(batch_id).hex
         if settle:
-            if any((member, failed, retry_unknown, retry_unknown_member, retry_read_timeout, restart, restart_member,
+            if any((failed, retry_unknown, retry_unknown_member, retry_read_timeout, restart, restart_member,
                     checkout_sha256 is not None, key_from_dotenv, trace_dir, trace_http_bodies)):
-                raise ValueError("Use --settle without worker selections, retry options, credentials or tracing")
+                raise ValueError("Use --settle without retry options, credentials or tracing")
             report = asyncio.run(settle_saved_swarm(
                 journal, workspace, batch, generation, reviewed_at, config_path=(ctx.obj or {}).get("config_path"),
+                selection=member or (),
             ))
             typer.echo(json.dumps(report))
             return

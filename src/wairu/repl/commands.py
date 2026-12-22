@@ -2873,7 +2873,7 @@ class REPLCommandHandler:
             "/swarm recover BATCH --generation G [--member N] [--at CURSOR] [--retry-unknown]\n"
             "    For either command, use --restart for every selected reader or --restart-member N for specific selections.\n"
             "/swarm recovery BATCH [--member N ...]    Inspect recovery options and exact commands\n"
-            "/swarm settle BATCH --generation G --at SEQ    Close your background swarm from its saved results\n"
+            "/swarm settle BATCH --generation G --at SEQ [--member N ...]    Publish saved results offline\n"
             "/swarm assignment BATCH MEMBER [--page N] [--sha256 DIGEST]\n"
             "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION] [--read-bytes N]    Prepare a synthesis draft\n"
             "/swarm find QUERY [--batch BATCH] [--before CURSOR]    Search saved worker findings\n"

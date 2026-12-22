@@ -2357,6 +2357,14 @@ Add `--text` for the terminal view. In the conversation that submitted a
 background Swarm, the report gives `/swarm retry` and `/swarm settle` commands
 you can run there. Inspect the report again after recovery advances the roster.
 
+If one saved result needs repair, inspect just the finished siblings with
+`/swarm recovery BATCH_ID --member N`. Run the offered settlement in
+Classic or NEXT, or use `wairu swarm resume BATCH_ID --generation G --at SEQ
+--settle --member N`. Repeat `--member` to publish several selected results
+together. Settlement preserves their generation and leaves other workers
+available for recovery. A refusal identifies the member whose saved
+transcript or verified checkout needs attention.
+
 If a managed writer stops before saving its file-tool result, recovery can
 show each affected path's current state once the coordinator has exited.
 It identifies verified installed images, files that match the original

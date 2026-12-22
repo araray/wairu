@@ -6478,7 +6478,8 @@ LLMCore.create = classmethod(create)
         assert settled_observer["state"] == "completed"
         assert original["state"] == "open" and waiting["saved_checked_draft"] and waiting["state"] == "started"
         assert waiting.get("saved_lite_cutoff", False) is cutoff
-        recovery = cli("swarm", "recovery", batch)
+        selection = () if cutoff else ("--member", "2")
+        recovery = cli("swarm", "recovery", batch, *selection)
         [choice] = [choice for choice in recovery["choices"] if choice["action"] in {"settle_parent", "check_saved_reply"}]
         assert choice["members"] == [2] and not choice["retry_unknown"]
         requests = len(script.requests)
@@ -6489,7 +6490,32 @@ LLMCore.create = classmethod(create)
 
         saved_profile = config.read_text()
         config.write_text(saved_profile.replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
-        settle = ("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(original["through_seq"]))
+        settle = ("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(original["through_seq"]), *selection)
+        if not cutoff:
+            classic = Path(sys.executable).with_name("wairu")
+            inspect = f"/swarm recovery {batch} --member 2"
+            publish = f"/swarm settle {batch} --generation 1 --at {original['through_seq']} --member 2"
+            next_ui = classic.with_name("wairu-next")
+            path = writer / "answer.txt"
+            path.write_text("owner update\n")
+            with Peer([str(next_ui), *launch, "--session", "owner", "--record-turns"], env, origin, 45,
+                      tmp_path / "selected-next.log", screen=True, dimensions=(24, 80)) as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(publish.encode() + b"\r")
+                peer.visible("Member 2 · The checked checkout", "verified revision.")
+                assert path.read_text() == "owner update\n"
+                path.write_text("new\n")
+                peer.send(publish.encode())
+                peer.send(b"\x1bv")
+                peer.terminal(b"FAROL")
+                peer.send(b"\r")
+                peer.terminal(b"Saved results published")
+                peer.send(b"/quit --after-turn\r")
+                assert peer.process.wait(timeout=10) == 0
+            closed = subprocess.run([str(classic), *launch, "--session", "owner", "--no-tui", "--record-turns"],
+                                    env={**env, "COLUMNS": "80"}, cwd=origin,
+                                    input=f"{inspect}\n{publish}\n/quit\n", text=True, capture_output=True, timeout=35)
+            assert closed.returncode == 0 and "Saved results published" in closed.stdout, (closed.stdout, closed.stderr)
         offline = cli(*settle, session_only=True)
         assert offline["state"] == "open" and offline["generation"] == 1
         assert offline["members"][0] == settled_observer and offline["members"][1]["state"] == "completed"

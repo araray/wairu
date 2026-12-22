@@ -588,7 +588,7 @@ class SwarmReceipts(JournalWriter):
         except CoordinatorBusy:
             return None
 
-    async def publish_parent_completions(self, effect, roster, *, open_sessions=None):
+    async def publish_parent_completions(self, effect, roster, *, open_sessions=None, selection=(), refusals=None):
         """Publish saved worker results while holding the original batch lease."""
         from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
         from wairu.sessions.swarm_saved_answers import retain_saved_worker_answers
@@ -597,9 +597,11 @@ class SwarmReceipts(JournalWriter):
         if open_sessions is not None and (
             is_foreground_swarm_effect(effect) or {"workflow", "goal", "root_batch"}.intersection(effect)
         ):
-            if await retain_saved_worker_answers(self, roster, open_sessions=open_sessions, parent_effect=effect):
+            if await retain_saved_worker_answers(
+                self, roster, open_sessions=open_sessions, parent_effect=effect, selection=selection, refusals=refusals,
+            ):
                 roster = await asyncio.to_thread(read_swarm, self.journal, self.workspace, self.id, reconcile_stops=True)
-        members = [member for member in roster["members"] if member.get("retained_completion")]
+        members = _retained_for_settlement(roster, selection, refusals)
         if not members:
             return roster
         published = await self.journal.run_write(
@@ -797,24 +799,56 @@ def operator_settlement_offer(roster: dict) -> dict | None:
     return None
 
 
-def operator_settlement_command(batch, generation, cursor, *, repl=False):
+def operator_settlement_command(batch, generation, cursor, *, repl=False, selection=()):
+    selected = "".join(f" --member {ordinal}" for ordinal in selection)
     if repl:
-        return f"/swarm settle {batch} --generation {generation} --at {cursor}"
-    return f"wairu swarm resume {batch} --generation {generation} --settle --at {cursor}"
+        return f"/swarm settle {batch} --generation {generation} --at {cursor}{selected}"
+    return f"wairu swarm resume {batch} --generation {generation} --settle --at {cursor}{selected}"
 
 
-async def _replayed_member_publication(journal, workspace, batch, roster, reviewed_at):
+def _settlement_refusal(refusals, fallback):
+    if refusals:
+        return "\n".join(f"Member {ordinal} · {reason}" for ordinal, reason in sorted(refusals.items()))
+    return fallback
+
+
+def _settlement_selection(roster, selection):
+    if (any(type(ordinal) is not int or not 1 <= ordinal <= len(roster["members"]) for ordinal in selection)
+            or len(set(selection)) != len(selection)):
+        raise ValueError("Select each existing Swarm member at most once.")
+    return tuple(sorted(selection))
+
+
+def _retained_for_settlement(roster, selection, refusals):
+    members = [member for member in roster["members"] if member.get("retained_completion")
+               and (not selection or member["ordinal"] in selection)]
+    if missing := set(selection) - {member["ordinal"] for member in members}:
+        pending = {ordinal: (refusals or {}).get(ordinal, "This member has no saved result ready to publish.")
+                   for ordinal in missing}
+        raise ValueError(_settlement_refusal(pending, "Select workers with saved results."))
+    return members
+
+
+async def _replayed_member_publication(journal, workspace, batch, roster, reviewed_at, *, selection=()):
     cursor = roster["through_seq"]
-    if not 0 < reviewed_at < cursor or roster["state"] != "open":
+    if not 0 < reviewed_at < cursor or (not selection and roster["state"] != "open"):
         return False
-    later = await asyncio.to_thread(journal.events, workspace, "swarm", batch, after=reviewed_at, limit=len(roster["members"]))
-    return bool(later and later[-1]["seq"] == cursor and all(
+    later = await asyncio.to_thread(
+        journal.events, workspace, "swarm", batch, after=reviewed_at, limit=len(roster["members"]) + 1,
+    )
+    if not later or later[-1]["seq"] != cursor:
+        return False
+    if selection and later[-1]["kind"] == "batch.closed":
+        if later[-1]["body"].get("settled_from") != reviewed_at:
+            return False
+        later = later[:-1]
+    return bool(later and all(
         row["kind"] == "member.result" and row["body"].get("retained_completion", {}).get("settled_from") == reviewed_at
         for row in later
-    ))
+    ) and (not selection or tuple(sorted(row["body"]["ordinal"] for row in later)) == selection))
 
 
-async def settle_saved_swarm(journal, workspace, batch, generation, reviewed_at, *, config_path=None):
+async def settle_saved_swarm(journal, workspace, batch, generation, reviewed_at, *, config_path=None, selection=()):
     """Publish saved worker outcomes without starting a provider."""
     from wairu.sessions.coding_archive import session_store_client
 
@@ -822,26 +856,32 @@ async def settle_saved_swarm(journal, workspace, batch, generation, reviewed_at,
     opening = events[0]["body"] if events and events[0]["kind"] == "batch.opened" else {}
     effect = opening.get("parent_effect")
     if not (is_foreground_swarm_effect(effect) and keeps_member_completions(opening)):
-        return await settle_operator_swarm(journal, workspace, batch, generation, reviewed_at, config_path=config_path)
+        return await settle_operator_swarm(
+            journal, workspace, batch, generation, reviewed_at, config_path=config_path, selection=selection,
+        )
 
     receipt = SwarmReceipts(journal, workspace, opening["session_id"], batch)
     with receipt.claim():
         roster = await asyncio.to_thread(read_swarm, journal, workspace, batch, reconcile_stops=True)
         if roster["generation"] != generation:
             raise JournalConflict(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
+        selection = _settlement_selection(roster, selection)
         if reviewed_at is not None and reviewed_at != roster["through_seq"]:
-            if await _replayed_member_publication(journal, workspace, batch, roster, reviewed_at):
+            if await _replayed_member_publication(journal, workspace, batch, roster, reviewed_at, selection=selection):
                 return roster
             raise JournalConflict("The reviewed roster has changed")
+        refusals = {}
         settled = await receipt.publish_parent_completions(
-            effect, roster, open_sessions=partial(session_store_client, config_path),
+            effect, roster, open_sessions=partial(session_store_client, config_path), selection=selection, refusals=refusals,
         )
         if settled is roster:
-            raise ValueError("This recorded Swarm has no saved worker results to publish. Inspect swarm recovery.")
+            raise ValueError(_settlement_refusal(
+                refusals, "This recorded Swarm has no saved worker results to publish. Inspect swarm recovery.",
+            ))
         return settled
 
 
-async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at, *, config_path=None):
+async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at, *, config_path=None, selection=()):
     """Publish saved results and close a finished batch without starting workers."""
     from wairu.sessions.coding_archive import session_store_client
     from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
@@ -856,26 +896,36 @@ async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_
         roster = await asyncio.to_thread(read_swarm, journal, workspace, batch)
         if roster["generation"] != generation:
             raise JournalConflict(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
+        selection = _settlement_selection(roster, selection)
         cursor = roster["through_seq"]
         state = operator_settlement_state(roster)
-        if state is not None and roster["state"] == state:
+        if not selection and state is not None and roster["state"] == state:
             if reviewed_at in {None, cursor, cursor - 1}:
                 return roster  # The final append may have committed before the caller saw it.
             [last] = await asyncio.to_thread(journal.events, workspace, "swarm", batch, after=cursor - 1, limit=1)
             if last["kind"] == "batch.closed" and last["body"].get("settled_from") == reviewed_at:
                 return roster
         if reviewed_at is not None and reviewed_at != cursor:
-            if await _replayed_member_publication(journal, workspace, batch, roster, reviewed_at):
+            if await _replayed_member_publication(journal, workspace, batch, roster, reviewed_at, selection=selection):
                 return roster
             raise JournalConflict("The reviewed roster has changed")
         receipt.generation, receipt.tail = generation, cursor
-        if await retain_saved_worker_answers(receipt, roster, open_sessions=partial(session_store_client, config_path)):
+        refusals = {}
+        if await retain_saved_worker_answers(
+            receipt, roster, open_sessions=partial(session_store_client, config_path), selection=selection, refusals=refusals,
+        ):
             roster = await asyncio.to_thread(read_swarm, journal, workspace, batch)
         if (offer := operator_settlement_offer(roster)) is None:
-            raise ValueError("Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.")
+            raise ValueError(_settlement_refusal(
+                refusals, "Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.",
+            ))
         recover = set(offer.get("recover_members", []))
-        members = [member for member in roster["members"] if member["ordinal"] in recover]
-        await journal.run_write(commit_offline_swarm_settlement, receipt, offer["state"], members)
+        if selection:
+            members = _retained_for_settlement(roster, selection, refusals)
+        else:
+            members = [member for member in roster["members"] if member["ordinal"] in recover]
+        state = "open" if selection and set(selection) != recover else offer["state"]
+        await journal.run_write(commit_offline_swarm_settlement, receipt, state, members)
         return await asyncio.to_thread(read_swarm, journal, workspace, batch)
 
 

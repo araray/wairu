@@ -29,6 +29,7 @@ from wairu.sessions.swarm_receipts import (
     operator_settlement_offer,
     read_swarm,
     settle_operator_swarm,
+    settle_saved_swarm,
 )
 from wairu.sessions.swarm_retry import request_retry
 from wairu.sessions.swarm_submissions import operator_manifest, operator_parent
@@ -364,6 +365,12 @@ class ConversationTasks:
             raise ValueError("No matching background swarm in this conversation")
         return await settle_operator_swarm(
             self.journal, self.workspace, batch, generation, cursor, config_path=self.config_path,
+        )
+
+    async def settle_swarm(self, batch, generation, cursor, *, selection=()):
+        await asyncio.to_thread(self._batch_parent, batch)
+        return await settle_saved_swarm(
+            self.journal, self.workspace, batch, generation, cursor, config_path=self.config_path, selection=selection,
         )
 
     def reviewer_at(self, ref: WorkerResultRef):
