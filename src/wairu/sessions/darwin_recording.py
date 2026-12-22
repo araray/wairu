@@ -136,6 +136,7 @@ _DARWIN_BUFFERED_SOURCE_OFFSET = 68719476736
 _DARWIN_STREAM_SOURCE_OFFSET = 137438953472
 _DARWIN_TERMINAL_RETRY_OFFSET = 274877906944
 _DARWIN_TERMINAL_IMAGES_OFFSET = 549755813888
+_DARWIN_PARTICIPANT_REVIEW_OFFSET = 1 << 40
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -157,7 +158,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET | _DARWIN_FINDINGS_OFFSET
     | _DARWIN_BUFFERED_RETRY_OFFSET | _DARWIN_BUFFERED_SOURCE_OFFSET | _DARWIN_STREAM_SOURCE_OFFSET
     | _DARWIN_TERMINAL_RETRY_OFFSET
-    | _DARWIN_TERMINAL_IMAGES_OFFSET
+    | _DARWIN_TERMINAL_IMAGES_OFFSET | _DARWIN_PARTICIPANT_REVIEW_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -498,6 +499,21 @@ class DarwinRecording:
                 scope = body["headless_tool_scope"]
                 if interactive or not scope or not valid_tool_names(scope) or scope != sorted(scope):
                     raise ValueError("Invalid tool scope for the recorded headless Darwin turn.")
+            participant_fields = {"participant_guidance", "participant_read_scope"}
+            if body["version"] & _DARWIN_PARTICIPANT_REVIEW_OFFSET:
+                from wairu.sessions.participant_guidance import validate_darwin_participant_guidance
+
+                if (not interactive or not participant_fields <= body.keys() or body.get("verifier_arguments") is not None
+                        or {"swarm_scope", "private_council_scope", "dialogue_lookup", "verify_after_edits", "darwin_findings",
+                            "darwin_questions", "editor_buffer_guard", "terminal_images", "background_reply", "submission_id",
+                            "local_followup"} & body.keys()
+                        or body.get("darwin_config", {}).get("repl_grouped_patches")):
+                    raise ValueError("Invalid recorded Darwin participant review.")
+                validate_darwin_participant_guidance(
+                    body["participant_guidance"], body["participant_read_scope"], self.writer.workspace, self.writer.parent,
+                )
+            elif participant_fields & body.keys():
+                raise ValueError("The Darwin opening has an invalid participant review version.")
             if bool(body["version"] & _DARWIN_READ_DECISION_OFFSET) != recover_read_decisions(body.get("darwin_config", {})):
                 raise ValueError("The Darwin opening has an invalid read-decision recovery policy.")
             hook_scope = body.get("darwin_config", {}).get("read_post_hook_scope")
@@ -1278,6 +1294,8 @@ class DarwinRecording:
             raise ValueError("The grouped dispatch does not match its recorded workspace review.")
 
     def _project_effect(self, effect: dict, sequence: int, *, recovered: bool) -> None:
+        if "participant_guidance" in self.opening:
+            raise ValueError("A Darwin participant review permits read-only workspace tools.")
         if effect.get("swarm") and effect["state"] == "started" and effect["id"] not in self.native_effects:
             from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT_MESSAGE
 
@@ -1461,6 +1479,11 @@ class DarwinRecording:
 
             require_idle_recorded_conversation(db, self.writer.workspace, self.writer.parent)
             require_plan_pin(db, self.writer.workspace, self.writer.parent, None, None)
+            if advice := body.get("participant_guidance"):
+                from wairu.sessions.participant_guidance import require_saved_participant_guidance
+
+                writer = self.writer
+                require_saved_participant_guidance(db, writer.journal, writer.workspace, writer.parent, advice)
             if dialogue_scope is not None:
                 require_current_dialogue(db, self.writer.workspace, self.writer.parent, *dialogue_scope)
             bind_submission(
@@ -1525,6 +1548,8 @@ class DarwinRecording:
             version += _DARWIN_HEADLESS_EDIT_GATE_OFFSET
         if "headless_tool_scope" in body:
             version += _DARWIN_HEADLESS_TOOL_SCOPE_OFFSET
+        if "participant_guidance" in body:
+            version += _DARWIN_PARTICIPANT_REVIEW_OFFSET
         from wairu.sessions.darwin_findings import DARWIN_FINDINGS
         from wairu.sessions.darwin_swarm_reports import SWARM_COVERAGE_LIMIT, SWARM_REPORT_CARRY, swarm_report_context_limit
 
@@ -1973,6 +1998,7 @@ class DarwinRecording:
             SWARM_REPORT_COVERAGE,
             SWARM_REPORT_PAGE,
         )
+        from wairu.sessions.participant_guidance import participant_guidance_status
 
         route = FlyDarwinRoute.from_extra(self.opening)
         effect = self.extra.get("darwin_effect")
@@ -2010,6 +2036,8 @@ class DarwinRecording:
             **parent_pool_operator_status(self),
             **({"native_decision_stream_bytes": stream_bytes} if stream_bytes else {}),
             **({"headless_tool_scope": self.opening["headless_tool_scope"]} if "headless_tool_scope" in self.opening else {}),
+            **participant_guidance_status(self.opening.get("participant_guidance"),
+                                          read_scope=self.opening.get("participant_read_scope")),
             **({"swarm_readers": readers} if (readers := worker_scope.get("review_readers")) else {}),
             **({"swarm_require_reads": True} if worker_scope.get("require_reads") else {}),
             **({"swarm_batches": used} if (used := self.swarm_batch_usage()) else {}),

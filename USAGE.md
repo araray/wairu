@@ -8678,8 +8678,10 @@ first to send the resulting advice to the active turn. The reply history
 shows the granted addresses. `guidance_max_replies` and
 `guidance_max_bytes` bound the number and size of the dialogue excerpts.
 
-To bring saved advice into the main assistant's next recorded Lite turn,
-select one or more reply IDs from `/participants history`.
+To bring saved advice into a recorded Lite or Darwin terminal turn, select
+one or more reply IDs from `/participants history`. Recorded Auto uses Lite
+for participant advice. Select `/engine darwin` in a recorded conversation
+to use Darwin for the review.
 
 ```text
 /participants use REPLY_ID,ANOTHER_REPLY_ID Compare the two recommendations and verify the risky assumption.
@@ -8692,6 +8694,10 @@ receipts with that turn and supplies their text only while preparing its
 model requests. Enter a separate ordinary request when you want the assistant
 to make changes. Use `guidance_max_replies` and `guidance_max_bytes` under
 `[wairu.coordination.participants]` to adjust selection size.
+
+A Darwin review pins its available workspace readers and keeps the same
+evidence and tool scope through `/resume-turn`. Use recorded Lite for live
+advice, assistant-initiated consultations and advice-guided patch review.
 
 Use `--with-sources` when the selected advice cites earlier dialogue or
 came from a discussion with committed excerpts. Wairu attaches each

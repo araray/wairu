@@ -6758,10 +6758,8 @@ class CodingReceipts(JournalWriter):
 
     def status(self) -> dict[str, Any]:
         from wairu.sessions.darwin_dialogue import dialogue_metadata
-        from wairu.sessions.participant_guidance import participant_source_status
+        from wairu.sessions.participant_guidance import participant_guidance_status
 
-        participant_guidance = self.opened.get("participant_guidance", {})
-        participant_sources = participant_guidance.get("sources") or self.participant_sources_before()
         recall = self.opened.get("memory_recall")
         recall_status = None
         if self.opened.get("headless_prompt_version") in HEADLESS_RECALL_PROMPT_VERSIONS:
@@ -6872,15 +6870,8 @@ class CodingReceipts(JournalWriter):
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
             **({"tool_schema_eager": self.opened["tool_schema_eager"]} if "tool_schema_eager" in self.opened else {}),
             **({"tool_search_exact_names": True} if self.opened.get("tool_search_exact_names") else {}),
-            **({"participant_guidance": [
-                {key: row[key] for key in ("request_id", "alias", "membership_id", "sha256", "source_evidence_sha256")
-                 if key in row}
-                for row in self.opened["participant_guidance"]["replies"]
-            ]} if "participant_guidance" in self.opened else {}),
-            **({"participant_patch_paths": paths} if (paths := participant_guidance.get("patch_paths")) else {}),
-            **({"participant_sources": [
-                participant_source_status(digest, packet) for digest, packet in participant_sources.items()
-            ]} if participant_sources else {}),
+            **participant_guidance_status(self.opened.get("participant_guidance"),
+                                          live_sources=self.participant_sources_before()),
             **({"program_capability": {
                 "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",
                 "bindings": self.program_profile["bindings"] if self.program_profile else [],

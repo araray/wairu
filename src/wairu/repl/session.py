@@ -1146,15 +1146,20 @@ class REPLSession:
         ):
             self._recorded_notice("Start a recorded Lite session with wairu run --engine lite --record-turns to use a spec verifier.")
             return False
-        if participant_guidance is not None and not self._record_coding_turns:
-            self._recorded_notice("Open this conversation with --engine lite --record-turns to use participant advice.")
-            return False
         if participant_guidance is not None:
-            from wairu.sessions.tool_dispatch import supports_request_guidance
-
-            if not supports_request_guidance(self._llmcore):
-                self._recorded_notice("Participant advice requires a model client with request-local guidance.")
+            if self.active_engine == "darwin" and self.darwin_recording_enabled:
+                if set(participant_guidance) & {"live", "patch_paths", "consult"}:
+                    self._recorded_notice("Use recorded Lite for live participant advice, scoped patches or consultations.")
+                    return False
+            elif not self._record_coding_turns:
+                self._recorded_notice("Use a recorded Lite or Darwin conversation to work with participant advice.")
                 return False
+            else:
+                from wairu.sessions.tool_dispatch import supports_request_guidance
+
+                if not supports_request_guidance(self._llmcore):
+                    self._recorded_notice("Participant advice requires a model client with request-local guidance.")
+                    return False
         if pending := await self._pending_recorded_turn():
             self._recorded_notice(f"Turn {pending} is pending. Use /recovery to inspect it or /resume-turn to continue.")
             return False
@@ -3791,6 +3796,7 @@ class REPLSession:
                     **({"attached_submission": darwin_submission} if darwin_submission else {}),
                     **({"local_followup": darwin_followup} if darwin_followup else {}),
                     **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
+                    **({"participant_guidance": participant_guidance} if participant_guidance is not None else {}),
                 )
         if darwin_response is not None:
             if structured_darwin or isinstance(darwin_response, _UnavailableReply):
@@ -3808,6 +3814,8 @@ class REPLSession:
             return _UnavailableReply("Could not prepare the recorded Darwin image turn. Check the selected vision route.")
         if darwin_findings is not None:
             return _UnavailableReply("Could not prepare the recorded Darwin findings turn.")
+        if participant_guidance is not None and not self._record_coding_turns:
+            return _UnavailableReply("Could not prepare the recorded Darwin participant review.")
         if self.guarded_darwin:
             return _UnavailableReply("Could not prepare the guarded Darwin turn. Check the configured provider and budget.")
         if getattr(self._ui, "requires_recorded_darwin", False) is True:
@@ -4754,6 +4762,7 @@ class REPLSession:
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
         darwin_findings: dict | None = None, staged_images=(), local_followup: Followup | None = None,
+        participant_guidance: dict | None = None,
     ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
@@ -4806,6 +4815,7 @@ class REPLSession:
             **({"attached_submission": attached_submission} if attached_submission else {}),
             **({"local_followup": local_followup} if local_followup else {}),
             **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
+            **({"participant_guidance": participant_guidance} if participant_guidance is not None else {}),
         )
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
@@ -4974,6 +4984,7 @@ class REPLSession:
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
         darwin_findings: dict | None = None, staged_images=(), local_followup: Followup | None = None,
+        participant_guidance: dict | None = None,
     ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
@@ -5026,6 +5037,8 @@ class REPLSession:
                        or getattr(self._ui, "requires_recorded_darwin", False) is True)
         if darwin_findings is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to run a findings review.")
+        if participant_guidance is not None and not record_turn:
+            return _UnavailableReply("Enable recorded Darwin turns to use saved participant advice.")
         if background_reply is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to admit the queued answer.")
         if attached_submission is not None and not record_turn:
@@ -5043,7 +5056,7 @@ class REPLSession:
         context = self._darwin_initial_context(request_guidance)
         tool_allow = self._darwin_tool_allow(manager)
         verifier = receipts = None
-        if command := self.required_check:
+        if (command := self.required_check) and participant_guidance is None:
             from wairu.sessions.darwin_check import DarwinCompletionCheck
             from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 
@@ -5078,6 +5091,7 @@ class REPLSession:
                     **({"attached_submission": attached_submission} if attached_submission else {}),
                     **({"local_followup": local_followup} if local_followup else {}),
                     **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
+                    **({"participant_guidance": participant_guidance} if participant_guidance is not None else {}),
                 )
             except (StaleFollowup, UnsettledTurn):
                 raise

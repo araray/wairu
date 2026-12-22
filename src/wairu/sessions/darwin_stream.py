@@ -1962,6 +1962,16 @@ def build_darwin_tool_handler(
         read_paths = []
         if usage is not None and usage.correct_read_prefixes and (resolver := workspace_read_resolver(tool_def)):
             arguments, read_paths = await asyncio.to_thread(correct_workspace_reads, name, arguments, resolver)
+        recording = getattr(usage, "interactive_recording", None)
+        if recording is not None and (readers := recording.opening.get("participant_read_scope")) is not None:
+            from wairu.sessions.participant_guidance import participant_read_error
+
+            if name not in readers or not idempotent:
+                _emit_outcome(on_outcome, name, False, False, denied=True)
+                raise PermissionError("A Darwin participant review permits only its saved workspace readers.")
+            if issue := await asyncio.to_thread(participant_read_error, tool_def, None, arguments, recording.writer.workspace):
+                _emit_outcome(on_outcome, name, False, False, denied=True)
+                return _rejected_arguments(issue)
         check = usage.required_check if usage is not None else None
         if check is not None:
             try:

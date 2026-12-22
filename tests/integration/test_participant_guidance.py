@@ -61,6 +61,124 @@ def _use_fixture_memory_principal(monkeypatch, env):
     monkeypatch.setattr("wairu.sessions.participant_memory.local_memory_principal", lambda: principal)
 
 
+def test_participant_dialogue_drives_a_recorded_darwin_review_across_restart(tmp_path):
+    import subprocess
+
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_dialogue import read_dialogue
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.journal import JournalWriter
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "manifest.txt").write_text("WORKSPACE_COMPATIBILITY_FLAG\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE_REVIEW_SCOPE\n")
+    hook_log = tmp_path / "read-guard.log"
+    hook = tmp_path / "read_guard.py"
+    hook.write_text(f"import os\nwith open({str(hook_log)!r}, 'a') as f:\n    print(os.environ['WAIRU_TOOL_NAME'], file=f)\n")
+    old_prompt = "Record the previous release condition."
+    excerpt = "The original release required preservation of archived exchanges."
+    advice = "Check the compatibility flag against the preservation condition."
+    task = "Review the manifest and report whether the prior condition can be checked."
+    final = "The compatibility flag supports the prior condition."
+    script = Script()
+    attempts = []
+    restricted = {"list_dir", "glob", "grep", "read_file_lines"}
+
+    def prepare(body):
+        messages = body["messages"]
+        if messages[-1]["content"] == old_prompt:
+            return excerpt
+        context = json.dumps(messages)
+        assert "OUTSIDE_REVIEW_SCOPE" not in context
+        if "strategic planning agent" in context:
+            assert excerpt in context and advice in context
+            return "1. Read the manifest under the saved review scope."
+        advertised = {tool["function"]["name"] for tool in body.get("tools", ())}
+        if not advertised and "reflect" in messages[0]["content"].lower():
+            return "The read scope is clear. Read the manifest."
+        assert advertised == restricted and excerpt in context and advice in context
+        if not attempts:
+            attempts.append("outside")
+            return "outside", "read_file_lines", {"path": str(outside), "limit": 1}
+        attempts.append("inside")
+        return "inside", "read_file_lines", {"path": "manifest.txt", "limit": 1}
+
+    script.answer = prepare
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        _configured_review_personas(tmp_path, profile, ["reader"])
+        with profile.open("a") as file:
+            file.write('\n[agents.reflection]\nmode="on_failure"\n[agents.convergence]\nrequire_final_answer=true\n'
+                       '[wairu.darwin]\nrepl_record_turns=true\nrepl_history_turns=0\nrepl_read_observation_bytes=4096\n'
+                       f'\n[wairu.hooks]\npre_tool={json.dumps([sys.executable, "-B", str(hook)])}\nrequire_pre_tool=true\n')
+        entry = Path(sys.executable).with_name("wairu")
+        launch = ["--config", str(profile), "run", "--session", "owner"]
+        prior = subprocess.run([str(entry), *launch, "--engine", "lite", "--record-turns", "--no-tui"],
+                               cwd=workspace, env=env, input=f"{old_prompt}\n/quit\n", text=True, capture_output=True, timeout=25)
+        assert prior.returncode == 0 and excerpt in prior.stdout
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [earlier] = read_dialogue(journal, str(workspace), "owner", limit=1, all_native_sessions=True)
+        host = ConversationParticipants(journal, str(workspace), "owner")
+        member = host.invite("reader", {"name": "Reader", "revision": 1}, Seat.from_spec(f"reader=deepseek:{fixture.MODEL}"),
+                             "scripted", "Advice.", {"max_members": 1, "ttl_seconds": 120, "calls": 2,
+                                                      "question_chars": 120, "response_chars": 300})
+        address = f"{earlier['turn_id']}@{earlier['sequence']}:5-5"
+        call = host.start(member, "What matters for the review?", dialogue=[address])
+        reply = host.finish(member, call, {"status": "returned", "response": advice})
+        command = f"/participants use --with-sources {reply['request_id']} {task}"
+        cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.darwin_read_observation import READ_OBSERVATION
+from wairu.sessions.darwin_recording import DarwinRecording
+
+checkpoint = DarwinRecording.checkpoint
+async def cut_after_read(self, *, extra, **options):
+    await checkpoint(self, extra=extra, **options)
+    if READ_OBSERVATION in extra:
+        os.kill(os.getpid(), signal.SIGKILL)
+DarwinRecording.checkpoint = cut_after_read
+main()
+"""
+        stopped = subprocess.run([sys.executable, "-B", "-c", cut, *launch, "--engine", "darwin", "--no-tui"],
+                                 cwd=workspace, env=env, input=f"{command}\n/quit\n", text=True, capture_output=True, timeout=35)
+        assert stopped.returncode == -signal.SIGKILL, (stopped.stdout, stopped.stderr, script.failures)
+        [stream] = journal.streams(str(workspace), INTERACTIVE_DARWIN_RECORDING)
+        recording = DarwinRecording(JournalWriter(journal, str(workspace), "owner", INTERACTIVE_DARWIN_RECORDING, stream["id"]))
+        recording.load()
+        status = recording.status()
+        assert status["participant_read_scope"] == sorted(restricted)
+        assert status["participant_sources"][0]["addresses"] == [address] and status["pending_read_observation"]
+        assert attempts == ["outside", "inside"] and hook_log.read_text().splitlines() == ["read_file_lines"]
+
+        def resume(body):
+            context = json.dumps(body["messages"])
+            assert excerpt in context and advice in context and "WORKSPACE_COMPATIBILITY_FLAG" in context
+            assert "OUTSIDE_REVIEW_SCOPE" not in context
+            return f"Final Answer: {final}"
+
+        script.answer = resume
+        prior_calls = len(script.requests)
+        terminal_env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+        terminal_env.pop("NO_COLOR", None)
+        run_terminal_case([str(entry.with_name("wairu-next")), *launch, "--engine", "darwin"], terminal_env,
+                          [("Enter sends", b"\x1bv"), ("FAROL", b"/resume-turn\r"), (final, b"/quit\r")],
+                          cwd=workspace, dimensions=(24, 80), visible=True, line_input=False)
+        recording.load()
+        assert recording.completed["response"] == final and not recording.native_effects
+        assert recording.status()["participant_sources"] == status["participant_sources"]
+        assert len(script.requests) == prior_calls + 1 and not script.failures
+        assert hook_log.read_text().splitlines() == ["read_file_lines"]
+        for incompatible in ({"participant_read_scope": ["run_command"]}, {"participant_read_scope": None}):
+            projected = DarwinRecording(recording.writer)
+            with pytest.raises(ValueError, match="Darwin participant read scope"):
+                projected._apply(1, "darwin.opened", {**recording.opening, **incompatible})
+
+
 @pytest.mark.parametrize(("engine", "source_engine"), [("lite", "lite"), ("darwin", "lite"), ("lite", "darwin")])
 def test_participant_receives_only_the_owner_selected_exchange_lines(tmp_path, engine, source_engine):
     import subprocess

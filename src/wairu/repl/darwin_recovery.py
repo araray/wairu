@@ -261,6 +261,7 @@ async def start_recorded_darwin(
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
     display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
     darwin_findings: dict | None = None, staged_images=(), local_followup: Followup | None = None,
+    participant_guidance: dict | None = None,
 ) -> str:
     from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
 
@@ -319,6 +320,22 @@ async def start_recorded_darwin(
             raise ValueError(f"[wairu.darwin].{name} must be a boolean.")
         darwin_config[name] = enabled
     cycle = cognitive_cycle_of(manager)
+    participant_review = participant_guidance is not None
+    participant_scope = []
+    if participant_review:
+        from wairu.sessions.participant_guidance import darwin_participant_readers, validate_darwin_participant_guidance
+
+        if editor or inline_images or verifier is not None or darwin_findings is not None or (
+            attached_submission or background_reply or local_followup
+        ):
+            raise ValueError("Saved participant advice requires a recorded Darwin terminal text review.")
+        registry = getattr(manager, "_tool_manager", None)
+        if not callable(getattr(registry, "restrict_tool_catalog", None)):
+            raise ValueError("The installed llmcore cannot restrict Darwin to the review's readers.")
+        tools = session._plugin_registry.get_all_tools() if session._plugin_registry is not None else ()
+        participant_scope = darwin_participant_readers(tools, session._darwin_tool_allow(manager))
+        validate_darwin_participant_guidance(participant_guidance, participant_scope, str(Path.cwd().resolve()),
+                                            session.session_id)
     swarm_only_review = darwin_findings is not None and darwin_findings.get("swarm_only") is True
     question_policy = None
     protocol = session._wairu_config_section("protocol")
@@ -326,7 +343,7 @@ async def start_recorded_darwin(
     background_questions = cfg.get("repl_background_questions", protocol.get("background_questions", False))
     if type(questions) is not bool or type(background_questions) is not bool:
         raise ValueError("[wairu.darwin].repl_questions and repl_background_questions must be booleans.")
-    if questions or background_questions:
+    if (questions or background_questions) and not participant_review:
         if not all(getattr(cycle, flag, False) is True for flag in ("supports_act_resume", "supports_native_decision_resume")):
             raise ValueError("The installed llmcore cannot reopen a recorded Darwin question.")
         exact_feedback = cfg.get("repl_exact_question_feedback", True)
@@ -362,7 +379,8 @@ async def start_recorded_darwin(
     grouped = isinstance(jobs, dict) and jobs.get("council_archive_proposals", True) is True
     readers = SWARM_ARCHIVE_READERS if grouped else {READ_SWARM_RESULT}
     allowed = getattr(session._active_persona, "tool_allow", None)
-    if (swarm_bytes := swarm_result_observation_limit(cfg)) and (allowed is None or readers.intersection(allowed)):
+    if (not participant_review and (swarm_bytes := swarm_result_observation_limit(cfg))
+            and (allowed is None or readers.intersection(allowed))):
         if getattr(cycle, "supports_observe_resume", False) is not True:
             raise ValueError("The installed llmcore cannot recover recorded Darwin Swarm result reads.")
         darwin_config["repl_swarm_result_observation_bytes"] = swarm_bytes
@@ -412,7 +430,7 @@ async def start_recorded_darwin(
     if type(grouped) is not bool or (grouped and not observe_edits):
         raise ValueError("repl_grouped_patches requires a boolean and repl_observe_file_edits.")
     patch = (session._tool_dispatcher.darwin_patch(Path.cwd(), editor=editor)
-             if session._tool_dispatcher and (editor or grouped) and not swarm_only_review else None)
+             if session._tool_dispatcher and (editor or grouped) and not (swarm_only_review or participant_review) else None)
     editor_patch = editor and patch is not None
     if not editor and patch is not None:
         darwin_config["repl_grouped_patches"] = True
@@ -424,7 +442,7 @@ async def start_recorded_darwin(
     if type(prefix_bytes) is not int or not 0 <= prefix_bytes <= MAX_COMPILER_PREFIX_BYTES:
         raise ValueError(f"[wairu.darwin].repl_diagnostic_prefix_bytes must be an integer from 0 to {MAX_COMPILER_PREFIX_BYTES}.")
     darwin_config["repl_diagnostic_prefix_bytes"] = prefix_bytes
-    paths = [] if swarm_only_review else cfg.get("repl_finish_on_verified_edits", [])
+    paths = [] if swarm_only_review or participant_review else cfg.get("repl_finish_on_verified_edits", [])
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         raise ValueError("[wairu.darwin].repl_finish_on_verified_edits must be a list of workspace file paths.")
     if paths:
@@ -444,7 +462,7 @@ async def start_recorded_darwin(
         raise ValueError("The installed llmcore cannot record interactive Darwin model attempts.")
     if share_reviews and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
         raise ValueError("The installed llmcore cannot restore shared Darwin approvals.")
-    if ((context or verifier is not None or response_contract is not None)
+    if ((context or verifier is not None or response_contract is not None or participant_review)
             and getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False) is not True):
         raise ValueError("The installed llmcore cannot carry saved workspace guidance into Darwin decisions.")
     if inline_images:
@@ -517,20 +535,20 @@ async def start_recorded_darwin(
         if dialogue is not None:
             context, dialogue = bind_dialogue(context, dialogue)
         lookup = None
-        if history_turns and history_bytes:
+        if history_turns and history_bytes and not participant_review:
             from wairu.sessions.dialogue_lookup import lookup_admission
 
             lookup = await asyncio.to_thread(
                 lookup_admission, writer.journal, writer.workspace, writer.parent,
                 session.llmcore_session_id, session._wairu_config_section("history"),
             )
-        source = _live_council(session)
+        source = None if participant_review else _live_council(session)
         council_scope = None
         if source is not None:
             from wairu.repl.council_tool import admit_private_council_scope
 
             council_scope = await asyncio.to_thread(admit_private_council_scope, session, source)
-        swarm = getattr(session, "_swarm", None)
+        swarm = None if participant_review else getattr(session, "_swarm", None)
         swarm_scope = (await asyncio.to_thread(swarm.admit_recorded_scope)
                        if swarm is not None and not session._swarm_needs_lite() else None)
         if darwin_findings and darwin_findings.get("from_swarm"):
@@ -610,6 +628,8 @@ async def start_recorded_darwin(
             **({"private_council_scope": council_scope} if council_scope else {}),
             **({"swarm_scope": swarm_scope, "swarm_session_id": swarm.dispatcher.session_id} if swarm_scope else {}),
             **({DARWIN_FINDINGS: darwin_findings} if darwin_findings is not None else {}),
+            **({"participant_guidance": participant_guidance, "participant_read_scope": participant_scope}
+               if participant_review else {}),
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
             **steering,
@@ -649,6 +669,8 @@ async def start_recorded_darwin(
             elif local_followup is not None:
                 session._recorded_notice(f"Running queued prompt {queued.turn_id[:8]}.")
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
+        if participant_review:
+            session._recorded_notice("Participant advice · read-only Darwin review")
         return await _drive(session, manager, recording, route, verifier)
 
 
@@ -847,6 +869,8 @@ async def _drive(session, manager, recording, route, check) -> str:
         started(recording)
     validate_dialogue(opening.get("prior_dialogue"), opening["context"])
     tools = session._plugin_registry.get_all_tools() if session._plugin_registry is not None else ()
+    context = opening["context"]
+    participant_scope = opening.get("participant_read_scope")
     limits = DarwinHeadlessLimits(opening["max_model_attempts"], None)
     attempts = JournalWriter(recording.writer.journal, str(Path.cwd().resolve()), session.session_id, DARWIN_ATTEMPTS)
     session._darwin_usage_turn = session._turn_count
@@ -860,6 +884,18 @@ async def _drive(session, manager, recording, route, check) -> str:
         return (monitor is not None and monitor.claim_interrupt()) or _claim_operator_interrupt(session)
 
     try:
+        if advice := opening.get("participant_guidance"):
+            from wairu.sessions.participant_guidance import darwin_participant_readers, render_participant_guidance
+
+            registry = getattr(manager, "_tool_manager", None)
+            if (not callable(getattr(registry, "restrict_tool_catalog", None))
+                    or not getattr(cognitive_cycle_of(manager), "supports_initial_context_in_decisions", False)):
+                raise ValueError("The installed llmcore cannot continue the recorded participant review.")
+            available = set(darwin_participant_readers(tools, session._darwin_tool_allow(manager))) & set(registry.get_tool_names())
+            if missing := set(participant_scope) - available:
+                raise ValueError("Restore the recorded Darwin review readers: " + ", ".join(sorted(missing)))
+            tools = tuple(tool for tool in tools if tool.name in participant_scope)
+            context = "\n\n".join(filter(None, (context, render_participant_guidance(advice))))
         trace = await session._open_darwin_trace(turn_id=recording.writer.id)
         parent_spend = None
         if PARENT_SPEND in opening:
@@ -989,9 +1025,10 @@ async def _drive(session, manager, recording, route, check) -> str:
         with session._provider_attempts.tracking():
             result = await run_headless_darwin_turn(
                 llmcore=session._llmcore, session_id=recording.session_id, prompt=opening["prompt"],
-                provider=route.provider, model=route.model, tools=tools, initial_context=opening["context"],
+                provider=route.provider, model=route.model, tools=tools, initial_context=context,
                 effort=opening["effort"], listed_effort=opening["listed_effort"], pin_route=True,
-                persona_tool_allow=session._darwin_tool_allow(manager, admitted_tools=admitted_tools),
+                persona_tool_allow=(participant_scope if participant_scope is not None else
+                                    session._darwin_tool_allow(manager, admitted_tools=admitted_tools)),
                 required_check=check, limits=limits, trace=trace, recording=recording,
                 response_contract=recording.response_contract, moderation=session._moderation_guard,
                 inline_images=images,

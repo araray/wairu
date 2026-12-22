@@ -160,6 +160,22 @@ def participant_source_status(digest, packet):
     return {"sha256": digest, "commit": packet["commit"], "addresses": [row["address"] for row in packet["passages"]]}
 
 
+def participant_guidance_status(selection, *, live_sources=None, read_scope=None):
+    if selection is None:
+        return {}
+    status = {"participant_guidance": [
+        {key: row[key] for key in ("request_id", "alias", "membership_id", "sha256", "source_evidence_sha256") if key in row}
+        for row in selection["replies"]
+    ]}
+    if paths := selection.get("patch_paths"):
+        status["participant_patch_paths"] = paths
+    if sources := selection.get("sources") or live_sources:
+        status["participant_sources"] = [participant_source_status(digest, packet) for digest, packet in sources.items()]
+    if read_scope is not None:
+        status["participant_read_scope"] = read_scope
+    return status
+
+
 def validate_reply_inputs(replies, *, sources=None):
     if not isinstance(replies, list):
         raise ValueError("Invalid recorded participant reply selection.")
@@ -184,7 +200,7 @@ def validate_reply_inputs(replies, *, sources=None):
         raise ValueError("Recorded participant source evidence must belong to a selected reply.")
 
 
-def bind_participant_guidance(db, journal, workspace, conversation, selection):
+def require_saved_participant_guidance(db, journal, workspace, conversation, selection):
     from wairu.sessions.participants import ConversationParticipants
 
     host = ConversationParticipants(journal, workspace, conversation)
@@ -196,6 +212,11 @@ def bind_participant_guidance(db, journal, workspace, conversation, selection):
     if {key: value for key, value in selection.items() if key not in {"live", "patch_paths", "consult"}} != saved:
         raise ValueError("The selected participant replies or source evidence changed. Select them again.")
     validate_participant_guidance(selection, workspace=workspace, conversation=conversation)
+    return host, state
+
+
+def bind_participant_guidance(db, journal, workspace, conversation, selection):
+    host, state = require_saved_participant_guidance(db, journal, workspace, conversation, selection)
     if scope := selection.get("consult"):
         now = host.clock()
         for alias, identity in scope["members"].items():
@@ -280,6 +301,22 @@ def render_participant_guidance(selection):
 
 def participant_reader(definition, source):
     return source is None and definition.name in _READERS and trusted_plan_read(definition)
+
+
+def darwin_participant_readers(tools, allowed=None):
+    return sorted({tool.name for tool in tools if (allowed is None or tool.name in allowed)
+                   and tool.idempotent is True and participant_reader(tool, None)})
+
+
+def validate_darwin_participant_guidance(selection, readers, workspace, conversation):
+    validate_participant_guidance(selection, workspace=workspace, conversation=conversation)
+    if set(selection) & {"live", "patch_paths", "consult"}:
+        raise ValueError("Use recorded Lite for live participant advice, scoped patches or consultations.")
+    if len(render_participant_guidance(selection).encode()) > MAX_GUIDANCE_BYTES:
+        raise ValueError("The participant advice exceeds the recorded Darwin guidance allowance.")
+    if (not isinstance(readers, list) or any(not isinstance(name, str) or name not in _READERS for name in readers)
+            or readers != sorted(set(readers))):
+        raise ValueError("Invalid recorded Darwin participant read scope.")
 
 
 def participant_patch(definition, source, selection):
