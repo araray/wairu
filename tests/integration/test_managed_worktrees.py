@@ -518,7 +518,7 @@ def test_cancel_releases_a_reservation_and_journal_fences_do_not_assume_a_new_cl
         worktrees.retire(assignment, record["through_seq"], record["head"])
     append(job, "worktree-handoff", "handoff.disposition", {"state": "cancelled"}, parent=assignment, tail=1)
     append(batch, "swarm", "batch.opened", admitted,
-           before_insert=lambda db: reserve_worktrees(db, batch, [None, binding], []))
+           before_insert=lambda db: reserve_worktrees(db, batch, [None, binding], [], admitted))
     with pytest.raises(ValueError, match="swarm batch is still open"):
         worktrees.retirement_candidate(assignment)
     with pytest.raises(ValueError, match="swarm batch is still open"):
