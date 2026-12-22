@@ -2563,7 +2563,7 @@ class REPLCommandHandler:
                 raise ValueError("Use /queue manage in AVUI.")
             queue = self.session.recorded_followup_queue()
             if queue is None:
-                raise ValueError("Reopen this conversation in recorded Lite to run saved follow-ups.")
+                raise ValueError("Use Darwin or recorded Lite to run saved follow-ups.")
             if action == "edit" and value is None:
                 raise ValueError("Use /queue edit ID TEXT here, or open the editor in AVUI.")
             if action == "add":

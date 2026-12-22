@@ -813,6 +813,12 @@ class DarwinRecording:
                 from wairu.sessions.darwin_editor_images import validate_recorded_images
 
                 validate_recorded_images(body["terminal_images"], terminal=True)
+            if "local_followup" in body and (
+                body["local_followup"] is not True or not interactive or editor
+                or any(field in body for field in ("submission_id", "background_reply"))
+                or body.get("display_prompt") != body["prompt"]
+            ):
+                raise ValueError("Invalid queued follow-up in a Darwin recording.")
             if version == schema_version or (
                 (editor or version in (*_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION,
                                        *_GUARDED_VERSIONS))
@@ -1420,7 +1426,7 @@ class DarwinRecording:
 
     async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1,
                    dialogue_scope: tuple[str, str] | None = None, inline_images=(), background_reply=None,
-                   attached_submission=None):
+                   attached_submission=None, local_followup=None):
         command = attached_submission.command_id if attached_submission is not None else None
         if ("submission_id" in body) != (attached_submission is not None) or body.get("submission_id") != command:
             raise ValueError("Invalid companion submission in the Darwin opening.")
@@ -1429,6 +1435,12 @@ class DarwinRecording:
             or background_reply is not None or "background_reply" in body or body.get("prompt") != body.get("display_prompt")
         ):
             raise ValueError("Invalid companion submission in the Darwin opening.")
+        if ("local_followup" in body) != (local_followup is not None) or (local_followup and (
+            self.writer.category != INTERACTIVE_DARWIN_RECORDING or body.get("editor_buffer_guard")
+            or attached_submission or background_reply or body["local_followup"] is not True
+            or body.get("display_prompt") != local_followup.text or body.get("prompt") != local_followup.text
+        )):
+            raise ValueError("Invalid queued follow-up in the Darwin opening.")
         blobs = ()
         if inline_images:
             from wairu.sessions.darwin_editor_images import prepare_recorded_images
@@ -1453,6 +1465,11 @@ class DarwinRecording:
                 db, self.writer.workspace, self.writer.parent, self.writer.id, body.get("display_prompt"), attached_submission,
                 response_schema=(body.get("response_contract") or {}).get("schema"),
             )
+            if local_followup is not None:
+                from wairu.sessions.followups import bind_followup
+
+                bind_followup(db, self.writer.workspace, self.writer.parent, self.writer.id,
+                              body["display_prompt"], local_followup, inline_images)
             if blobs:
                 from wairu.sessions.darwin_editor_images import insert_recorded_images
 
@@ -1969,6 +1986,7 @@ class DarwinRecording:
         return {
             "turn_id": self.writer.id, "engine": "darwin",
             "state": "abandoned" if self.abandoned else "open" if self.pending else "completed",
+            **({"local_followup": True} if self.opening.get("local_followup") else {}),
             **({"last_operator_interrupt": self.operator_interrupts[-1]} if self.operator_interrupts else {}),
             **({"paused": self.paused} if self.paused and self.pending else {}),
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,

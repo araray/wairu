@@ -127,7 +127,7 @@ help refer to project milestones. They do not assign keys to these commands.
 | `/persona` | — | Show, switch, or clear the active persona |
 | `/plan` | — | Review a recorded session plan with `/plan` on, show, accept or revise |
 | `/provider` | `/providers` | Choose a provider, with key setup for missing credentials |
-| `/queue` | — | Manage waiting follow-ups. `/queue` [list\|manage\|add TEXT\|pause\|resume\|remove ID\|move ID POSITION\|edit ID [TEXT]]. In AVUI, `/queue` manage opens the queue and `/queue` edit ID opens the editor |
+| `/queue` | — | Manage waiting follow-ups. `/queue` [list\|manage\|add TEXT\|pause\|resume\|remove ID\|move ID POSITION\|edit ID [TEXT]]. Darwin and recorded Lite save the queue with the conversation. In AVUI, `/queue manage` opens the queue and `/queue edit ID` opens the editor |
 | `/quit` | `/exit`, `/q` | Exit Wairu. `/quit` --after-turn waits for the current turn in AVUI |
 | `/quote` | — | Stage numbered workspace lines in an unsent AVUI draft. `/quote` PATH FIRST [LAST] |
 | `/recovery` | — | Inspect the pending turn and spending holds. `/recovery` pick opens actions. `/recovery` route reviews a model change for a restorable first prompt. `/recovery` draft TURN_ID restores the archived prompt and any saved images. `/recovery` skip-hook CURSOR [--resume] keeps an interrupted hook outcome unknown |

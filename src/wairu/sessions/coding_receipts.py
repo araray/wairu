@@ -537,10 +537,12 @@ def pending_interactive_in(db, workspace, parent):
     return row["id"] if row else None
 
 
-def pending_interactive(journal, workspace, parent):
+def pending_interactive(journal, workspace, parent, *, include_darwin=False):
     try:
         with journal.transaction() as db:
-            return pending_interactive_in(db, workspace, parent)
+            return pending_interactive_in(db, workspace, parent) or (
+                pending_interactive_darwin_in(db, workspace, parent) if include_darwin else None
+            )
     except (FileNotFoundError, UninitializedJournal):
         return None
 

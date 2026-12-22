@@ -1727,6 +1727,8 @@ class WairuAvui:
             done(True, "")
 
     async def _queue_prompt(self, draft):
+        if queue := getattr(self.session, "recorded_followup_queue", None):
+            await self.followups.select_store(queue())
         images = self._staged_images()
         if self.followup_attempt is None or self.followup_attempt[:2] != (draft, images):
             self.followup_attempt = draft, images, uuid4().hex
@@ -2009,6 +2011,10 @@ class WairuAvui:
     @property
     def has_waiting_followups(self):
         return bool(self.followups.entries) or self._queue_busy()
+
+    @property
+    def has_live_waiting_followups(self):
+        return self.followups.store is None and self.has_waiting_followups
 
     async def _pause_followups_after_error(self):
         if self._ready_followup() is None and not self._queue_busy():
@@ -5643,6 +5649,9 @@ class WairuAvui:
                 output = Text.from_ansi(capture.get()).plain.strip()
                 if output:
                     self._append(TranscriptRole.SYSTEM, output)
+                if fields[0].casefold() == "/engine" and (queue := getattr(self.session, "recorded_followup_queue", None)):
+                    await self.followups.select_store(queue())
+                    self._show_followups()
                 if not keep_running:
                     self.app.stop(reason="operator quit")
             else:
@@ -5819,6 +5828,11 @@ class WairuAvui:
             await asyncio.sleep(0.25)
 
     async def _send_followup(self, request):
+        if self.followups.store is None and (queue := getattr(self.session, "recorded_followup_queue", None)):
+            await self.followups.select_store(queue())
+            if self.followups.store is not None:
+                self._show_followups()
+                return None  # Re-read the durable head before sending.
         if self.followups.store is None:
             images = self.followups.live_images(request)
             if images:
@@ -5845,6 +5859,9 @@ class WairuAvui:
             raise
         finally:
             self._opening_followup = None
+            if self._darwin_turn is not None and self._darwin_turn[0] is asyncio.current_task():
+                self._darwin_turn = None
+                self._darwin_interrupt = None
             self._settle_stream(TranscriptStatus.COMPLETE)
             await self.followups.update("list")
             self._show_followups()

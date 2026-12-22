@@ -77,6 +77,13 @@ def _submission(text, images):
     return {"text": text, **({"images": list(images)} if images else {})}
 
 
+def _prepare_submission(turn_id, text, images):
+    turn_id = UUID(turn_id).hex
+    validate_followup_prompt(text)
+    validate_draft_images(images)
+    return turn_id, text, images, contract_digest(_submission(text, images))
+
+
 def _install(db):
     db.execute("""CREATE TABLE IF NOT EXISTS coding_followups (
         position INTEGER PRIMARY KEY, workspace TEXT NOT NULL, parent TEXT NOT NULL,
@@ -208,35 +215,51 @@ class ConversationFollowups:
             return FollowupSnapshot()
 
     def add(self, turn_id, text, images=()):
-        turn_id = UUID(turn_id).hex
-        validate_followup_prompt(text)
-        validate_draft_images(images)
-        digest = contract_digest(_submission(text, images))
+        prepared = _prepare_submission(turn_id, text, images)
         with self.journal.transaction(write=True) as db:
             _install(db)
-            prior = db.execute(
-                "SELECT workspace,parent,digest FROM coding_followups WHERE turn_id=?", (turn_id,),
-            ).fetchone()
-            if prior is not None:
-                if (*self.scope, digest) != tuple(prior):
-                    raise JournalConflict("Follow-up ID is already bound to a different submission")
-            else:
-                entries = _entries(db, *self.scope)
-                if len(entries) >= MAX_FOLLOWUPS:
-                    raise ValueError(f"The queue holds at most {MAX_FOLLOWUPS} follow-ups")
-                state = entries[0].state if entries else ("paused" if _held(db, *self.scope) else "queued")
-                db.execute(
-                    "INSERT INTO coding_followups(workspace,parent,turn_id,digest,text,state) VALUES (?,?,?,?,?,?)",
-                    (*self.scope, turn_id, digest, text, state),
-                )
-                if images:
-                    db.execute("""CREATE TABLE IF NOT EXISTS coding_followup_images (
-                        turn_id TEXT PRIMARY KEY REFERENCES coding_followups(turn_id),
-                        count INTEGER NOT NULL, body BLOB NOT NULL
-                    ) WITHOUT ROWID""")
-                    db.execute("INSERT INTO coding_followup_images VALUES (?,?,?)",
-                               (turn_id, len(images), contract_bytes({"images": list(images)})))
+            self._add(db, *prepared)
             return _entries(db, *self.scope)
+
+    def adopt_live(self, snapshot, images):
+        """Save an already submitted live FIFO before changing its owner."""
+        prepared = []
+        for entry in snapshot.entries:
+            selection = images.get(entry.turn_id, ())
+            if len(selection) != entry.image_count:
+                raise JournalConflict("The live follow-up is missing its staged images")
+            prepared.append(_prepare_submission(entry.turn_id, entry.text, selection))
+        with self.journal.transaction(write=True) as db:
+            _install(db)
+            for submission in prepared:
+                self._add(db, *submission)
+            if snapshot.paused:
+                pause_followups(db, *self.scope, hold=snapshot.held)
+            return _entries(db, *self.scope)
+
+    def _add(self, db, turn_id, text, images, digest):
+        prior = db.execute(
+            "SELECT workspace,parent,digest FROM coding_followups WHERE turn_id=?", (turn_id,),
+        ).fetchone()
+        if prior is not None:
+            if (*self.scope, digest) != tuple(prior):
+                raise JournalConflict("Follow-up ID is already bound to a different submission")
+            return
+        entries = _entries(db, *self.scope)
+        if len(entries) >= MAX_FOLLOWUPS:
+            raise ValueError(f"The queue holds at most {MAX_FOLLOWUPS} follow-ups")
+        state = entries[0].state if entries else ("paused" if _held(db, *self.scope) else "queued")
+        db.execute(
+            "INSERT INTO coding_followups(workspace,parent,turn_id,digest,text,state) VALUES (?,?,?,?,?,?)",
+            (*self.scope, turn_id, digest, text, state),
+        )
+        if images:
+            db.execute("""CREATE TABLE IF NOT EXISTS coding_followup_images (
+                turn_id TEXT PRIMARY KEY REFERENCES coding_followups(turn_id),
+                count INTEGER NOT NULL, body BLOB NOT NULL
+            ) WITHOUT ROWID""")
+            db.execute("INSERT INTO coding_followup_images VALUES (?,?,?)",
+                       (turn_id, len(images), contract_bytes({"images": list(images)})))
 
     def images_for(self, selected):
         with self.journal.transaction() as db:

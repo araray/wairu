@@ -12,6 +12,7 @@ from wairu.sessions.followups import (
     select_followup,
     validate_followup_prompt,
 )
+from wairu.sessions.journal import drain_write
 
 
 class TerminalFollowups:
@@ -34,6 +35,25 @@ class TerminalFollowups:
     def admitted(self, turn_id):
         self._admitted = turn_id
         self._refresh(self.entries)
+
+    async def select_store(self, store):
+        async with self._lock:
+            if self.store is None and store is not None:
+                if self.opening_image is not None:
+                    return
+                snapshot = FollowupSnapshot(tuple(self.entries), self._held)
+                if snapshot.entries or snapshot.held:
+                    entries, cancelled = await drain_write(asyncio.to_thread(store.adopt_live, snapshot, self._live_images))
+                else:
+                    entries, cancelled = await asyncio.to_thread(store.entries), None
+                self.store = store
+                self._refresh(entries)
+                self._live_images.clear()
+                self._held = False
+                if cancelled is not None:
+                    raise cancelled
+            elif store is None and not self.entries:
+                self.store = None
 
     async def add(self, turn_id, text, images=()):
         validate_followup_prompt(text)

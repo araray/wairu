@@ -54,7 +54,7 @@ from wairu.sessions import signals as _signals
 from wairu.sessions.batch_patch import revisioned_line_patches_from_config
 from wairu.sessions.coding_archive import storage_binding, verify_archive_binding
 from wairu.sessions.coding_pool import CodingPool, bind_coding_pool, prepare_coding_pool
-from wairu.sessions.followups import StaleFollowup
+from wairu.sessions.followups import Followup, StaleFollowup
 from wairu.sessions.coding_receipts import (
     GRIMOIRE_SKILLDOC_PROFILE,
     RECORDED_PROJECT_BINDINGS,
@@ -690,11 +690,11 @@ class REPLSession:
         attempted_local = None
         retained_draft = draft
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
-        queue = self.recorded_followup_queue() if interactive else None
         while self._running:
             try:
+                queue = self.recorded_followup_queue() if interactive else None
                 if (queue is not None and not retained_draft and not self.staged_images
-                        and not self.needs_model_selection and self._tool_dispatcher is not None):
+                        and not self.needs_model_selection and self.can_admit_local_followups):
                     try:
                         entries = await asyncio.to_thread(queue.entries)
                         if (entries and entries[0].state == "queued" and entries[0] != attempted_local
@@ -1180,16 +1180,11 @@ class REPLSession:
 
     async def _pending_recorded_turn(self):
         pending = await asyncio.to_thread(
-            pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
+            pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id, include_darwin=True,
         )
         cfg = self._wairu_config_section("darwin")
         recording = cfg.get("repl_record_verifier") is True or cfg.get("repl_record_turns") is True
         if pending is None and (self._requested_session or recording or self.guarded_darwin):
-            from wairu.sessions.darwin_recording import latest_interactive_darwin
-
-            turn = await asyncio.to_thread(latest_interactive_darwin, self.session_id, prefer_pending=True)
-            if turn is not None and turn.pending:
-                return turn.writer.id
             receipts = await self._darwin_verifier_receipts()
             if receipts.pending:
                 return receipts.opening["turn_id"]
@@ -1228,7 +1223,9 @@ class REPLSession:
     def check_conversation_switch(self) -> None:
         if self._pending_attachments:
             raise ValueError("Clear staged images with /image clear before switching conversations.")
-        if not self._record_coding_turns and getattr(self._ui, "has_waiting_followups", False) is True:
+        if (not self._record_coding_turns
+                and getattr(self._ui, "has_live_waiting_followups",
+                            getattr(self._ui, "has_waiting_followups", False)) is True):
             raise ValueError("Unrecorded queued prompts belong to this terminal. Use /queue to send or remove them.")
 
     def select_conversation(self, selection: "SessionSelection", *, preserve_swarm: bool = False) -> None:
@@ -1573,17 +1570,25 @@ class REPLSession:
                     and not self._darwin_unavailable and not self.needs_model_selection)
         return self.active_engine == "lite" and self._record_coding_turns and self._tool_dispatcher is not None
 
+    @property
+    def can_admit_local_followups(self) -> bool:
+        if self.active_engine == "darwin":
+            return (not self._record_coding_turns and self.darwin_available
+                    and getattr(self._ui, "requires_recorded_darwin", False) is not True)
+        return self.active_engine == "lite" and self._record_coding_turns and self._tool_dispatcher is not None
+
     def recorded_followup_queue(self):
         from wairu.sessions.followups import ConversationFollowups
 
-        if self._record_coding_turns:
+        if self._record_coding_turns or (self.active_engine == "darwin"
+                                       and getattr(self._ui, "requires_recorded_darwin", False) is not True):
             return ConversationFollowups(default_journal(), str(Path.cwd().resolve()), self.session_id)
         return None
 
     async def run_recorded_followup(self, request) -> bool:
         queue = self.recorded_followup_queue()
-        if queue is None or self.active_engine != "lite" or self._tool_dispatcher is None:
-            self._recorded_notice("Reopen this queue in recorded Lite mode")
+        if queue is None or not self.can_admit_local_followups:
+            self._recorded_notice("Use Darwin or recorded Lite to run saved follow-ups.")
             return False
         images = await asyncio.to_thread(queue.images_for, request)
         return await self._chat(request.text, submission=request, draft_images=images)
@@ -3512,6 +3517,7 @@ class REPLSession:
 
         darwin_reply = submission if getattr(submission, "engine", None) == "darwin" else None
         darwin_submission = submission if isinstance(submission, TurnSubmission) and self.active_engine == "darwin" else None
+        darwin_followup = submission if isinstance(submission, Followup) and self.active_engine == "darwin" else None
         if darwin_reply is None and not self.recorded_pool_name and (released := released_provider_needs_key(
             self._llmcore, route.provider if route is not None else self.provider,
         )):
@@ -3542,7 +3548,7 @@ class REPLSession:
         structured_darwin = self.active_engine == "darwin" and (
             self.response_schema is not None or getattr(darwin_submission, "response_schema", None) is not None
         )
-        if structured_darwin and (not (image_darwin or self.can_admit_response_schema("darwin"))
+        if structured_darwin and (not (image_darwin or darwin_followup or self.can_admit_response_schema("darwin"))
                                   or spec_workflow_scope is not None):
             return _UnavailableReply("A Darwin response schema requires a recorded turn.")
         if draft_images:
@@ -3572,6 +3578,7 @@ class REPLSession:
                     **({"staged_images": draft_images} if classic_images else {}),
                     **({"background_reply": darwin_reply} if darwin_reply else {}),
                     **({"attached_submission": darwin_submission} if darwin_submission else {}),
+                    **({"local_followup": darwin_followup} if darwin_followup else {}),
                     **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
                 )
         if darwin_response is not None:
@@ -3582,6 +3589,8 @@ class REPLSession:
             return _UnavailableReply("Restore the recorded Darwin profile to admit the queued answer.")
         if darwin_submission:
             return _UnavailableReply("Restore a recorded Darwin route to admit the queued prompt.")
+        if darwin_followup:
+            return _UnavailableReply("Could not admit the queued prompt on Darwin. Check the selected route.")
         if structured_darwin:
             return _UnavailableReply("Could not prepare the recorded Darwin turn with its response schema.")
         if image_darwin:
@@ -4473,7 +4482,7 @@ class REPLSession:
     async def _maybe_run_darwin_turn(
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
-        darwin_findings: dict | None = None, staged_images=(),
+        darwin_findings: dict | None = None, staged_images=(), local_followup: Followup | None = None,
     ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
@@ -4521,7 +4530,8 @@ class REPLSession:
         # disabled ([wairu.moderation] default OFF) is a no-op.
         blocked = await self._moderate_darwin_input(message)
         if blocked is not None:
-            return f"Blocked by moderation: {blocked}"
+            notice = f"Blocked by moderation: {blocked}"
+            return _UnavailableReply(notice) if local_followup or inline_images else notice
 
         manager = await self._ensure_repl_darwin_manager()
         if manager is None:
@@ -4533,6 +4543,7 @@ class REPLSession:
             **({"staged_images": staged_images} if staged_images else {}),
             **({"background_reply": background_reply} if background_reply else {}),
             **({"attached_submission": attached_submission} if attached_submission else {}),
+            **({"local_followup": local_followup} if local_followup else {}),
             **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
         )
 
@@ -4685,7 +4696,7 @@ class REPLSession:
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
-        darwin_findings: dict | None = None, staged_images=(),
+        darwin_findings: dict | None = None, staged_images=(), local_followup: Followup | None = None,
     ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
@@ -4735,7 +4746,7 @@ class REPLSession:
             input_limit = phase_input_limit(section)
         except ValueError as exc:
             return _UnavailableReply(str(exc))
-        record_turn = (record_turn or self.guarded_darwin or bool(inline_images)
+        record_turn = (record_turn or self.guarded_darwin or bool(inline_images) or local_followup is not None
                        or getattr(self._ui, "requires_recorded_darwin", False) is True)
         if darwin_findings is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to run a findings review.")
@@ -4799,9 +4810,10 @@ class REPLSession:
                     **({"staged_images": staged_images} if staged_images else {}),
                     **({"background_reply": background_reply} if background_reply else {}),
                     **({"attached_submission": attached_submission} if attached_submission else {}),
+                    **({"local_followup": local_followup} if local_followup else {}),
                     **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
                 )
-            except UnsettledTurn:
+            except (StaleFollowup, UnsettledTurn):
                 raise
             except ValueError as exc:
                 return _UnavailableReply(str(exc))

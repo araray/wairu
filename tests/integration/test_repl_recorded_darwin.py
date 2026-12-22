@@ -44,6 +44,18 @@ def _recorded_darwin_status(workspace, env, profile):
     return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
 
 
+def _vision_profile(root, endpoint):
+    env, profile = profile_for(root, endpoint)
+    env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+    profile.write_text(profile.read_text() + f'''
+[providers.openai]
+base_url = "{endpoint}/v1"
+api_key = "loopback-vision-fixture"
+default_model = "gpt-4o-mini"
+''')
+    return env, profile
+
+
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
 def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkeypatch, launcher):
     if launcher == "wairu-next":
@@ -80,14 +92,7 @@ def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkey
     entry = Path(sys.executable).with_name(launcher)
     assert entry.is_file()
     with replacement.serve(provider) as endpoint:
-        env, profile = profile_for(tmp_path, endpoint)
-        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
-        profile.write_text(profile.read_text() + f'''
-[providers.openai]
-base_url = "{endpoint}/v1"
-api_key = "loopback-vision-fixture"
-default_model = "gpt-4o-mini"
-''')
+        env, profile = _vision_profile(tmp_path, endpoint)
         command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--session", "vision-fixture",
                    "--provider", "openai", "--model", "gpt-4o-mini"]
         classic = launcher == "wairu"
@@ -132,6 +137,108 @@ default_model = "gpt-4o-mini"
             assert caption in json.dumps(parts)
         for log in tmp_path.glob("*.log"):
             assert all(data.encode() not in log.read_bytes() for data in expected)
+
+
+@pytest.mark.parametrize("queue_in_next", [False, True], ids=["classic-to-next", "next-to-classic"])
+def test_darwin_queued_image_survives_two_terminal_exits(tmp_path, monkeypatch, queue_in_next):
+    pytest.importorskip("avui")
+    from wairu.sessions.followups import ConversationFollowups
+    from wairu.sessions.journal import SessionJournal
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "sample.png"
+    image = b"\x89PNG\r\n\x1a\nqueued terminal image"
+    source.write_bytes(image)
+    original = "Explain the queued screenshot."
+    caption = "Explain the screenshot and summarize."
+    captured, release = Event(), Event()
+    provider = Script()
+
+    def hold():
+        captured.set()
+        release.wait(30)
+
+    def answer(body):
+        if len(provider.requests) == 1:
+            return hold
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Review the screenshot."
+        return "Final Answer: The queued image survived."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = _vision_profile(tmp_path, endpoint)
+        parent = "durable-vision"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        queue = ConversationFollowups(journal, str(workspace), parent)
+
+        def peer(next_ui, name, engine="darwin"):
+            entry = Path(sys.executable).with_name("wairu-next" if next_ui else "wairu")
+            command = [str(entry), "--config", str(profile), "run", "--engine", engine, "--session", parent,
+                       "--provider", "openai", "--model", "gpt-4o-mini", "--no-record-turns"]
+            if not next_ui:
+                command.append("--no-tui")
+            return Peer(command, env, workspace, 45, tmp_path / f"{name}.log", dimensions=(24, 80))
+
+        def ready(host, next_ui):
+            host.terminal(b"Enter sends" if next_ui else b"wairu [durable-vision]>")
+
+        with peer(queue_in_next, "queue", "lite" if queue_in_next else "darwin") as host:
+            ready(host, queue_in_next)
+            host.send(b"/queue pause\r")
+            host.terminal(b"queue is empty")
+            host.send(b"/image sample.png\r")
+            host.terminal(b"1 staged image" if queue_in_next else b"Attached sample.png")
+            host.send(f"/queue add {original}\r".encode())
+            host.terminal(b"Follow-ups")
+            if queue_in_next:
+                assert not queue.entries()
+                host.send(b"/engine darwin\r")
+                host.terminal(b"Engine switched to 'darwin'")
+                host.send(b"/queue list\r")
+                host.terminal(b"Follow-ups")
+            [waiting] = queue.entries()
+            assert waiting.text == original and waiting.state == "paused" and waiting.image_count == 1
+            assert not provider.requests
+            host.kill()
+
+        source.unlink()
+        try:
+            with peer(not queue_in_next, "admit") as host:
+                ready(host, not queue_in_next)
+                host.send(f"/queue edit {waiting.turn_id[:8]} {caption}\r".encode())
+                host.terminal(b"Follow-ups")
+                [edited] = queue.entries()
+                assert edited.text == caption and edited.turn_id == waiting.turn_id and edited.image_count == 1
+                assert not provider.requests
+                host.send(b"/queue resume\r")
+                assert captured.wait(18)
+                assert not queue.entries()
+                host.kill()
+        finally:
+            release.set()
+
+        status = _recorded_darwin_status(workspace, env, profile)
+        assert status["turn_id"] == waiting.turn_id and status["state"] == "open" and status["local_followup"]
+        assert status["terminal_images"] == {"count": 1, "bytes": len(image)}
+        with peer(not queue_in_next, "recover") as host:
+            ready(host, not queue_in_next)
+            host.send(b"/resume-turn\r")
+            host.terminal(b"Darwin model attempt 1 is unconfirmed")
+            assert len(provider.requests) == 1
+            host.send(b"/resume-turn --retry-provider-at 1\r")
+            host.terminal(b"The queued image survived.")
+
+        assert not provider.failures and not queue.entries()
+        assert _recorded_darwin_status(workspace, env, profile)["state"] == "completed"
+        assert provider.requests[0] == provider.requests[1]
+        messages = json.dumps(provider.requests[0]["body"]["messages"])
+        assert f"data:image/png;base64,{b64encode(image).decode()}" in messages
+        assert caption in messages and original not in messages
 
 
 @pytest.mark.parametrize("boundary", ["settled-direct", "supervisor-exit"])

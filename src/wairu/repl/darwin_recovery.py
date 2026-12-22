@@ -9,6 +9,7 @@ from pathlib import Path
 
 from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, MAX_COMPILER_PREFIX_BYTES
 from wairu.sessions.darwin_check import DarwinCompletionCheck
+from wairu.sessions.followups import Followup
 from wairu.sessions.darwin_dialogue import (
     DialogueRecall,
     bind_dialogue,
@@ -259,7 +260,7 @@ async def start_recorded_darwin(
     session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
     display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
-    darwin_findings: dict | None = None, staged_images=(),
+    darwin_findings: dict | None = None, staged_images=(), local_followup: Followup | None = None,
 ) -> str:
     from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
 
@@ -268,6 +269,11 @@ async def start_recorded_darwin(
         if (background_reply is not None or not attached_submission.include_darwin
                 or prompt != attached_submission.text or display_prompt not in (None, prompt)):
             raise ValueError("The Darwin prompt differs from its queued companion submission.")
+        display_prompt = prompt
+    if local_followup is not None:
+        if (attached_submission or background_reply or prompt != local_followup.text
+                or display_prompt not in (None, prompt)):
+            raise ValueError("The Darwin prompt differs from its queued follow-up.")
         display_prompt = prompt
     requested = attached_submission.response_schema if attached_submission is not None else None
     schema = ResponseSchema.from_record(requested) if requested is not None else session.response_schema
@@ -447,7 +453,7 @@ async def start_recorded_darwin(
         if budget is not None:
             raise ValueError("Select a Darwin vision route without a parent budget to send images.")
         model = require_vision_model(session._llmcore, provider, model)
-    reserved = attached_submission or background_reply
+    reserved = attached_submission or background_reply or local_followup
     recording = DarwinRecording.create(interactive_parent=session.session_id, turn_id=reserved.turn_id if reserved else None)
     writer = recording.writer
     authority = _authority(session)
@@ -596,6 +602,7 @@ async def start_recorded_darwin(
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
             **({"background_reply": background_reply.provenance} if background_reply else {}),
             **({"submission_id": attached_submission.command_id} if attached_submission else {}),
+            **({"local_followup": True} if local_followup is not None else {}),
             **({"verify_after_edits": paths} if paths else {}),
             **({"prior_dialogue": dialogue} if dialogue is not None else {}),
             **({"dialogue_lookup": lookup} if lookup is not None else {}),
@@ -618,7 +625,7 @@ async def start_recorded_darwin(
         try:
             await recording.open(opening, route, limits.timeout_seconds if limits else None, version=version,
                                  dialogue_scope=dialogue_scope, inline_images=inline_images, background_reply=background_reply,
-                                 attached_submission=attached_submission)
+                                 attached_submission=attached_submission, local_followup=local_followup)
         except asyncio.CancelledError:
             if not _claim_operator_interrupt(session) or not writer.tail:
                 raise
@@ -634,10 +641,12 @@ async def start_recorded_darwin(
             session._record_turn("user", shown, kind="background_answer")
             if session._ui is not None and (notify := getattr(session._ui, "attached_prompt", None)) is not None:
                 notify(shown)
-        elif attached_submission:
-            session._record_turn("user", attached_submission.text)
+        elif queued := attached_submission or local_followup:
+            session._record_turn("user", queued.text)
             if notify := getattr(session._ui, "attached_prompt", None):
-                notify(attached_submission.text)
+                notify(queued.text)
+            elif local_followup is not None:
+                session._recorded_notice(f"Running queued prompt {queued.turn_id[:8]}.")
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
 
