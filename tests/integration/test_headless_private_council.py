@@ -3,8 +3,10 @@
 import json
 import os
 import re
+import shlex
 import signal
 import stat
+import subprocess
 import sys
 import threading
 from copy import deepcopy
@@ -418,7 +420,9 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             if memory:
                 from wairu.sessions.trace import inspect_trace
                 from wairu.sessions.trace_council_inputs import COUNCIL_MEMORY_INPUT, inspect_local_council_inputs
+                from wairu.sessions.trace_council_wire import PREPARED_MEMORY
                 from wairu.sessions.trace_export import export_shareable_trace
+                from tests.unit.test_avui_app import run_terminal_case
 
                 captured = inspect_trace(capture, include_context=True)
                 assert len(captured["provider_attempts"]) == 2 * rounds
@@ -429,20 +433,40 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     report = inspect_local_council_inputs(
                         captured, attempt["provider_attempt"], journal=journal, workspace=project,
                     )
-                    assert report["private_memory"] == {"selected_count": 1, "at_adapter": "confirmed"}
+                    assert report["private_memory"] == {
+                        "selected_count": 1, "at_adapter": "confirmed",
+                        "adapter_lessons": {"state": "observed", "prepared_count": 1, "unadmitted_count": 0,
+                                            "positions": [], "lessons": [{"status": "matched", "position": 1}]},
+                    }
+                    assert report["local_sources"]["memory_lessons"] == [{"ordinal": 1, "id": taught.id, "revision": 1}]
                     assert report["adapter_slots"]["query"]["status"] == "matched"
                     assert "context_manifest" not in attempt and "wire_exchanges" not in report
                     assert not any(row["kind"] == "provider.transport"
                                    and row.get("provider_attempt") == attempt["provider_attempt"] for row in rows)
                 assert all(secret not in capture.read_text()
                            for secret in (affected, revised, space, taught.id, taught.sha256))
+                attempt_id = trained[0]["provider_attempt"]
+                inspected = invoke(cli, [*flags[:2], "trace", "inputs", str(capture), attempt_id, "--sources"])
+                assert inspected["private_memory"]["adapter_lessons"]["lessons"] == [{"status": "matched", "position": 1}]
+                inspect = f"/trace inputs {shlex.quote(str(capture))} {attempt_id}"
+                classic = subprocess.run([str(cli), *flags[:2]], cwd=project, env=env, text=True,
+                                         input=f"{inspect}\n/quit\n", capture_output=True, timeout=30)
+                assert classic.returncode == 0 and "Lesson 1 · matched · prepared position 1" in classic.stdout
+                run_terminal_case(
+                    [str(cli.with_name("wairu-next")), *flags[:2]],
+                    {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
+                    [("Enter sends", f"{inspect}\r".encode()), ("Lesson 1 · matched", b"/quit\r")],
+                    cwd=project, dimensions=(24, 80), visible=True, line_input=False, shutdown_timeout=15,
+                )
+                trained[0].pop(PREPARED_MEMORY)
                 trained[0][COUNCIL_MEMORY_INPUT] = {"selected_count": 2}
                 with pytest.raises(ValueError, match="memory count differs"):
                     inspect_local_council_inputs(captured, trained[0]["provider_attempt"], journal=journal, workspace=project)
                 shareable = tmp_path / "shareable.jsonl"
                 export_shareable_trace(capture, shareable)
                 assert all(secret not in shareable.read_text()
-                           for secret in (COUNCIL_MEMORY_INPUT, affected, revised, space, taught.id, taught.sha256))
+                           for secret in (COUNCIL_MEMORY_INPUT, PREPARED_MEMORY, affected, revised,
+                                          space, taught.id, taught.sha256))
             assert rows[-1]["kind"] == "run.closed" and rows[-1]["exit_code"] == 0
             timeline = invoke(cli, [*flags[:2], "council", "timeline", child, "--recorded-captures"])
             [indexed] = timeline["captures"]

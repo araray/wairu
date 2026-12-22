@@ -56,6 +56,7 @@ from wairu.sessions.trace_council_wire import (
     MAX_WIRE_REQUEST,
     PREPARED_BALLOTS,
     PREPARED_FINDINGS,
+    PREPARED_MEMORY,
     PREPARED_PASSAGES,
     PREPARED_VOTER_BALLOTS,
     WIRE_BALLOTS,
@@ -63,6 +64,7 @@ from wairu.sessions.trace_council_wire import (
     WIRE_FINDINGS,
     WIRE_VOTER_BALLOTS,
     make_brief_probe,
+    make_prepared_memory_probe,
     make_wire_probe,
     prepared_evidence,
     prepared_passages,
@@ -640,6 +642,9 @@ class TraceRecorder:
         prepared = {}
 
         def observe_query(attempt_id, text):
+            if memory_probe is not None:
+                prepared[attempt_id] = {PREPARED_MEMORY: memory_probe(text)}
+                return
             evidence = brief_probe(text)
             fields = {PREPARED_PASSAGES: prepared_passages(evidence)}
             if WIRE_FINDINGS in evidence:
@@ -686,7 +691,7 @@ class TraceRecorder:
                     fields[WIRE_VOTER_BALLOTS] = fields.pop(WIRE_BALLOTS)
             return self._event(HTTP_KIND, **context, **fields)
 
-        policy = probe = None
+        policy = probe = memory_probe = None
         worker_input = self._worker_input_probe if council_memory is None else None
         feedback_count = len(worker_input.feedback) if worker_input is not None else None
         foreground = self._feedback_probe if not private_input else None
@@ -754,8 +759,16 @@ class TraceRecorder:
                             query=prepared_text_identity(self._context_key, brief) if brief is not None else None,
                         )
                         options["text_probe"] = probe
-                        if brief_probe is not None and "prepared_query_observer" in supported:
-                            options["prepared_query_observer"] = observe_query
+                        if "prepared_query_observer" in supported:
+                            if council_memory is not None and probe.query is not None:
+                                try:
+                                    memory_probe = make_prepared_memory_probe(
+                                        self._context_key, brief, council_memory["selected_count"],
+                                    )
+                                except (KeyError, TypeError, ValueError, RecursionError):
+                                    pass  # Preserve legacy whole-query confirmation.
+                            if brief_probe is not None or memory_probe is not None:
+                                options["prepared_query_observer"] = observe_query
                 if feedback and "feedback_probes" in supported:
                     from wairu.sessions.trace_feedback import prepared_feedback_probes
 
@@ -1212,7 +1225,7 @@ class TraceProjection:
             input_fields = {"council_input_basis", "council_input_matches",
                             "facilitator_input_basis", "facilitator_input_matches", PREPARED_PASSAGES, PREPARED_BALLOTS,
                             CODE_SEARCH_RANKS, COUNCIL_MEMORY_INPUT, VOTER_PRIOR_BALLOTS,
-                            PREPARED_VOTER_BALLOTS, PREPARED_FINDINGS}
+                            PREPARED_VOTER_BALLOTS, PREPARED_FINDINGS, PREPARED_MEMORY}
             if (input_fields & row.keys()) and (
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):

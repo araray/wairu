@@ -6857,6 +6857,13 @@ set. The section is available with `--trace-context` alone on a compatible
 llmcore. These observations describe the input at adapter entry. Use HTTP
 capture to see what serialization ultimately sent.
 
+For a trained Lite seat, **Adapter lessons** shows which selected private
+lessons matched, changed, disappeared, or appeared more than once in the
+prepared brief. Positions follow the adapter's lesson list. Add `--sources`
+in the original workspace to map the sampled ordinals to the lesson IDs
+and revisions pinned when the seat started. The report exposes these
+references without opening the stored lesson text.
+
 For a blind Swarm review, **Adapter · blind findings** shows the same four
 outcomes for up to 24 admitted findings, in the order they were granted to
 that voter or facilitator. Matches and changes show their one-based positions.

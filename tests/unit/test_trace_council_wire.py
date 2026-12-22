@@ -23,32 +23,87 @@ def wire_probe(brief, passage_count, *, finding_count=None):
     return make_wire_probe(compare, finding_count=finding_count)
 
 
-def test_private_council_seat_uses_only_prepared_text_observation_even_with_body_retention(tmp_path):
-    from wairu.sessions.trace import TraceRecorder
-    from wairu.sessions.trace_council_inputs import council_input_basis, council_memory_brief_matches
+def test_private_council_seat_retains_only_lesson_dispositions(tmp_path):
+    from llmcore.models import ContextPreparationDetails, ContextPreparationEvidence, Message
+    from llmcore.routing.observations import ObservationRequest
+
+    from wairu.sessions.trace import TraceRecorder, inspect_trace
+    from wairu.sessions.trace_council_inputs import (
+        council_input_basis,
+        council_memory_brief_matches,
+        inspect_council_inputs,
+    )
+    from wairu.sessions.trace_council_wire import PREPARED_MEMORY
+    from wairu.sessions.trace_export import export_shareable_trace
 
     def chat(*, attempt_observer, attempt_context):
         raise AssertionError("The observer fixture never sends a provider request")
 
-    memory = {"private_owner_taught_lessons": [{"id": "private-id", "revision": 3, "text": "private lesson"}]}
-    assert council_memory_brief_matches(memory, [{"id": "private-id", "revision": 3}])
-    assert not council_memory_brief_matches(memory, [{"id": "private-id", "revision": 2}])
-    brief = json.dumps({"question": "Proceed?", **memory})
+    lessons = [{"id": f"private-id-{index}", "revision": 3, "text": f"private lesson {index}"} for index in range(4)]
+    field = "private_owner_taught_lessons"
+    material = {"question": "Proceed?", "options": ["yes", "no"], field: lessons}
+    pins = [{key: row[key] for key in ("id", "revision")} for row in lessons]
+    assert council_memory_brief_matches(material, pins)
+    assert not council_memory_brief_matches(material, [{**pins[0], "revision": 2}, *pins[1:]])
+    brief = json.dumps(material)
     path = tmp_path / "council.jsonl"
     recorder = TraceRecorder(path, council_id="a" * 32, provider_attempts=True, trace_context=True,
                              trace_http=True, trace_http_bodies=1, body_workspace=tmp_path)
     try:
         options = recorder.provider_options(
             chat, council_inputs=(council_input_basis(4, False, None, None, []), "Review independently.", brief),
-            council_memory_count=1, participant="seat", seat=1, round=1, brief_revision=1, attempt=1,
+            council_memory_count=4, participant="seat", seat=1, round=1, brief_revision=1, attempt=1,
         )
         policy = options["attempt_context"]
         assert policy.text_probe.query is not None
         assert policy.http_observer is None and policy.http_body_observer is None
-        assert policy.prepared_query_observer is None and not policy.capture_native_input
+        assert policy.prepared_query_observer is not None and not policy.capture_native_input
+        altered = [lessons[0], {**lessons[1], "revision": 4}, lessons[3], lessons[3],
+                   {"id": "new-unadmitted-id", "revision": 1, "text": "new private text"}]
+        context = [Message(role="system", content="Review independently."),
+                   Message(role="user", content=json.dumps({**material, field: altered}))]
+        details = ContextPreparationDetails(prepared_messages=context)
+        evidence = ContextPreparationEvidence(sources=("system", "query"), changes=())
+        evidence._message_objects = tuple(details.prepared_messages)
+        details.preparation_evidence = evidence
+        call = ObservationRequest(options["attempt_observer"], None, policy)
+        first = call.begin("provider", "primary", "model", streaming=False)
+        first.enter_adapter(details.prepared_messages, None, details)
+        first.emit("finished", outcome="failed")
+        fallback = call.begin("provider", "secondary", "model", streaming=False)
+        fallback.emit("finished", outcome="failed")
     finally:
         recorder.close(0)
-    assert "private lesson" not in path.read_text() and "private-id" not in path.read_text()
+    capture = inspect_trace(path, include_context=True)
+    report = inspect_council_inputs(capture, "1")
+    assert report["adapter_slots"]["query"]["status"] == "changed"
+    assert report["private_memory"] == {
+        "selected_count": 4, "at_adapter": "partially_confirmed",
+        "adapter_lessons": {"state": "observed", "prepared_count": 5, "unadmitted_count": 1, "positions": [5],
+                            "lessons": [{"status": "matched", "position": 1}, {"status": "changed", "position": 2},
+                                        {"status": "absent"}, {"status": "ambiguous"}]},
+    }
+    assert inspect_council_inputs(capture, "2")["private_memory"] == {"selected_count": 4, "at_adapter": "unconfirmed"}
+    assert "context_manifest" not in capture["provider_attempts"][0]
+    assert all(secret not in path.read_text() for secret in ("private lesson", "private-id", "new-unadmitted-id"))
+    public = tmp_path / "public.jsonl"
+    export_shareable_trace(path, public)
+    assert PREPARED_MEMORY not in public.read_text()
+
+
+def test_private_memory_probe_requires_the_original_brief_and_counts_unselected_lessons():
+    from wairu.sessions.trace_council_wire import (
+        make_prepared_memory_probe,
+        validate_prepared_memory,
+    )
+
+    brief = {"question": "Proceed?", "options": ["yes", "no"]}
+    compare = make_prepared_memory_probe(b"fixture-context-key", json.dumps(brief), 0)
+    assert compare(json.dumps({**brief, "question": "Different decision?"})) == {"state": "unrecognized_brief"}
+    assert compare('{"question":"Proceed?","question":"Proceed?","options":[]}') == {"state": "unsupported_brief"}
+    assert validate_prepared_memory(compare(json.dumps({**brief, "private_owner_taught_lessons": [{"id": "intruder"}]}))) == {
+        "state": "observed", "prepared_count": 1, "unadmitted_count": 1, "positions": [1], "lessons": [],
+    }
 
 
 @pytest.mark.parametrize(("count", "status", "expected"), [
@@ -58,7 +113,11 @@ def test_private_council_seat_uses_only_prepared_text_observation_even_with_body
     (2, None, "unconfirmed"),
 ])
 def test_private_council_memory_confirmation_requires_a_matching_prepared_query(count, status, expected):
-    from wairu.sessions.trace_council_inputs import COUNCIL_MEMORY_INPUT, council_input_basis, inspect_council_inputs
+    from wairu.sessions.trace_council_inputs import (
+        COUNCIL_MEMORY_INPUT,
+        council_input_basis,
+        inspect_council_inputs,
+    )
 
     attempt = {
         "provider_attempt": "b" * 32, "participant": "seat", "seat": 1, "round": 1, "brief_revision": 1,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+from functools import partial
 
 from wairu.sessions.evidence_probe import evidence_probe, unique_json_object
 from wairu.sessions.trace_council_inputs import MAX_BALLOTS, MAX_FINDINGS, MAX_PASSAGES
@@ -17,6 +18,8 @@ PREPARED_PASSAGES = "council_prepared_passages"
 PREPARED_FINDINGS = "council_prepared_findings"
 PREPARED_BALLOTS = "council_prepared_ballots"
 PREPARED_VOTER_BALLOTS = "council_prepared_voter_ballots"
+PREPARED_MEMORY = "council_prepared_memory"
+MAX_MEMORY_ROWS = 24
 WIRE_FIELDS = frozenset({WIRE_PASSAGES, WIRE_GRANT_SCOPE, WIRE_FINDINGS, WIRE_BALLOTS, WIRE_VOTER_BALLOTS})
 MAX_WIRE_REQUEST = 1024 * 1024
 _UNAVAILABLE = ("unsupported_request", "unrecognized_brief", "incomplete_body")
@@ -99,12 +102,14 @@ def unavailable_evidence(state, *, finding_count=None, ballot_count=None):
     return fields
 
 
+def _brief_digest(key, value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hmac.digest(key, encoded, "sha256")
+
+
 def make_brief_probe(key, brief, admitted_count, *, finding_count=None, ballot_count=None):
     """Retain keyed expectations instead of admitted IDs or text."""
-    def digest(value):
-        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-        return hmac.digest(key, encoded, "sha256")
-
+    digest = partial(_brief_digest, key)
     material = json.loads(brief, object_pairs_hook=unique_json_object)
     scope = digest(_brief_identity(material))
     passages = _evidence_probe(digest, material.get("source_passages", []), admitted_count, "entry_id", MAX_PASSAGES)
@@ -147,6 +152,27 @@ def make_brief_probe(key, brief, admitted_count, *, finding_count=None, ballot_c
             except (TypeError, ValueError, RecursionError):
                 fields[WIRE_BALLOTS] = {"state": "unsupported_request"}
         return fields
+
+    return compare
+
+
+def make_prepared_memory_probe(key, brief, selected_count):
+    """Observe only private lesson delivery at adapter entry, keeping keyed expectations in memory."""
+    digest = partial(_brief_digest, key)
+    material = json.loads(brief, object_pairs_hook=unique_json_object)
+    scope = digest(_brief_identity(material))
+    field = "private_owner_taught_lessons"
+    lessons = _evidence_probe(digest, material.get(field, []), selected_count, "id", MAX_MEMORY_ROWS)
+
+    def compare(text):
+        try:
+            actual = json.loads(text, object_pairs_hook=unique_json_object)
+            if not hmac.compare_digest(digest(_brief_identity(actual)), scope):
+                return {"state": "unrecognized_brief"}
+            rows, coverage = lessons(actual.get(field, []))
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return {"state": "unsupported_brief"}
+        return prepared_evidence({"state": "observed", "lessons": rows, **coverage})
 
     return compare
 
@@ -195,7 +221,11 @@ def validate_prepared_findings(value):
     return _validate_prepared_scope(value, "findings", MAX_FINDINGS)
 
 
-def _validate_prepared_scope(value, field, limit):
+def validate_prepared_memory(value):
+    return _validate_prepared_scope(value, "lessons", MAX_MEMORY_ROWS, allow_empty=True)
+
+
+def _validate_prepared_scope(value, field, limit, *, allow_empty=False):
     if isinstance(value, dict) and value.keys() == {"state"} and value["state"] in (
         "unsupported_brief", "unrecognized_brief",
     ):
@@ -204,10 +234,15 @@ def _validate_prepared_scope(value, field, limit):
         "state", "prepared_count", field, "unadmitted_count", "positions",
     }:
         raise ValueError(f"Invalid prepared Council {field} observation")
-    _validate_scoped_sample({
+    sample = {
         "wire_count": value["prepared_count"],
         **{key: item for key, item in value.items() if key != "prepared_count"},
-    }, field, limit)
+    }
+    if allow_empty and value[field] == [] and value["state"] == "observed":
+        scope = {key: sample[key] for key in ("wire_count", "unadmitted_count", "positions")}
+        _validate_wire_scope(scope, None, field, limit)
+    else:
+        _validate_scoped_sample(sample, field, limit)
     return value
 
 

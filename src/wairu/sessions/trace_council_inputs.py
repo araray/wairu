@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from wairu.sessions.council_blind import (
@@ -326,10 +327,39 @@ def _finding_observation(observation, admission, *, adapter_matches=None):
     ]}
 
 
+def _memory_report(memory, prepared, matches):
+    from wairu.sessions.trace_council_wire import MAX_MEMORY_ROWS, validate_prepared_memory
+
+    count = validate_council_memory_input(memory)["selected_count"]
+    whole_query_matched = bool(matches and matches["query"]["status"] == "matched")
+    state = "none_selected" if not count else "confirmed" if whole_query_matched else "unconfirmed"
+    if prepared is not None and validate_prepared_memory(prepared)["state"] == "observed":
+        rows = prepared["lessons"]
+        total, outside = prepared["prepared_count"], prepared["unadmitted_count"]
+        if len(rows) != min(count, MAX_MEMORY_ROWS):
+            raise ValueError("Prepared lessons differ from the recorded memory selection")
+        if (len(rows) == count and all(row["status"] != "ambiguous" for row in rows)
+                and sum("position" in row for row in rows) + outside != total):
+            raise ValueError("Prepared memory coverage leaves unaccounted lessons")
+        if whole_query_matched and (total != count or outside or any(
+            row != {"status": "matched", "position": ordinal} for ordinal, row in enumerate(rows, 1)
+        )):
+            raise ValueError("Prepared lessons conflict with the verified brief")
+        if count and not whole_query_matched:
+            matched = sum(row["status"] == "matched" for row in rows)
+            if matched == count and total == count:
+                state = "confirmed"
+            elif matched:
+                state = "partially_confirmed"
+    return {"selected_count": count, "at_adapter": state,
+            **({"adapter_lessons": prepared} if prepared is not None else {})}
+
+
 def inspect_council_inputs(trace, selector: str) -> dict:
     from wairu.sessions.trace_council_wire import (
         PREPARED_BALLOTS,
         PREPARED_FINDINGS,
+        PREPARED_MEMORY,
         PREPARED_PASSAGES,
         PREPARED_VOTER_BALLOTS,
         WIRE_BALLOTS,
@@ -416,10 +446,7 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         wire.append({"exchange": exchange["exchange"], **evidence})
     memory = attempt.get(COUNCIL_MEMORY_INPUT)
     if memory is not None:
-        memory = {**validate_council_memory_input(memory),
-                  "at_adapter": ("none_selected" if memory["selected_count"] == 0
-                                 else "confirmed" if matches and matches["query"]["status"] == "matched"
-                                 else "unconfirmed")}
+        memory = _memory_report(memory, attempt.get(PREPARED_MEMORY), matches)
     return {
         "provider_attempt_number": number,
         **{key: attempt[key] for key in ("round", "brief_revision", "attempt", "route_ordinal")},
@@ -503,13 +530,21 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
     if packet is not None and packet.get("sha256") != contract_digest({k: v for k, v in packet.items() if k != "sha256"}):
         raise ValueError("The recorded council source packet changed")
     opening, admission = events[0]["body"], events[-1]["body"]
-    code_ranks = []
+    code_ranks, lesson_refs = [], []
     if role == "seat":
         name = admission["seat"]
         memory = report.get("private_memory")
         if "memory_selection" in admission:
-            if memory is None or memory["selected_count"] != len(admission["memory_selection"]):
+            from wairu.sessions.trace_council_wire import MAX_MEMORY_ROWS
+
+            pins = admission["memory_selection"]
+            if memory is None or not isinstance(pins, list) or memory["selected_count"] != len(pins):
                 raise ValueError("The trace memory count differs from the recorded seat selection")
+            for ordinal, pin in enumerate(pins[:MAX_MEMORY_ROWS], 1):
+                if (not isinstance(pin, dict) or not isinstance(lesson := pin.get("id"), str)
+                        or re.fullmatch(r"[a-f0-9]{32}", lesson) is None or not _count(pin.get("revision"), 1)):
+                    raise ValueError("Invalid private lesson coordinate in the recorded seat selection")
+                lesson_refs.append({"ordinal": ordinal, "id": lesson, "revision": pin["revision"]})
         elif memory is not None:
             raise ValueError("The recorded seat has no private memory selection")
         grants = packet["seats"][name] if packet else []
@@ -573,6 +608,7 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
             for index, key in enumerate(grants[:MAX_PASSAGES], 1)
         ],
         **({"blind_findings": findings} if findings else {}),
+        **({"memory_lessons": lesson_refs} if lesson_refs else {}),
         **({CODE_SEARCH_RANKS: code_ranks} if code_ranks else {}),
     }}
 
@@ -610,12 +646,26 @@ def format_council_inputs(report: dict) -> str:
             row = slots[slot]
             position = f" · message {row['position']}" if row['position'] is not None else ""
             lines.append(f"{slot.capitalize()} at adapter input · {row['status']}{position}")
+    local = report.get("local_sources")
     if memory := report.get("private_memory"):
         if memory["selected_count"]:
-            lines.append(f"Private memory · {memory['selected_count']} selected · {memory['at_adapter']} at adapter input")
+            state = memory["at_adapter"].replace("_", " ")
+            lines.append(f"Private memory · {memory['selected_count']} selected · {state} at adapter input")
         else:
             lines.append("Private memory · no lessons selected")
-    local = report.get("local_sources")
+        refs = {row["ordinal"]: row for row in (local or {}).get("memory_lessons", ())}
+        if prepared := memory.get("adapter_lessons"):
+            state = prepared["state"].replace("_", " ")
+            lines.append(f"Adapter lessons · {state}")
+            if prepared["state"] == "observed":
+                outside = prepared["unadmitted_count"]
+                lines.append(f"  {prepared['prepared_count']} lessons · {outside} outside the selection")
+                for ordinal, row in enumerate(prepared["lessons"], 1):
+                    position = f" · prepared position {row['position']}" if "position" in row else ""
+                    source = f" · {refs[ordinal]['id']}@{refs[ordinal]['revision']}" if ordinal in refs else ""
+                    lines.append(f"  Lesson {ordinal} · {row['status']}{position}{source}")
+                if omitted := memory["selected_count"] - len(prepared["lessons"]):
+                    lines.append(f"  {omitted} more selected lessons")
     local_grants = {row["ordinal"]: row for row in local["grants"]} if local else {}
     code_ranks = {row["ordinal"]: row for row in (local or report).get(CODE_SEARCH_RANKS, ())}
     if local:
