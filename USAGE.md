@@ -15023,6 +15023,14 @@ Set `retry_truncated_tool_proposal = false` for new turns to use the
 summary-only behavior. `model.settled.retry_truncated_tool_stream` records
 when a replacement was admitted.
 
+On a supported direct Kimi or DeepSeek route, a recorded Lite turn with a
+spending budget can recover a confirmed native tool cutoff after a restart.
+Resume with `--resume-turn TURN_ID` using either launcher. Wairu keeps the
+original charge and any completed tools, discards the clipped proposal, and
+reports the turn as incomplete. A terminal turn may request a short report
+with tools disabled if the saved budget allows. An unconfirmed provider
+reply follows the existing recovery flow.
+
 If the final answer is clipped, Wairu tries one shorter answer using the saved
 results with tools disabled. A still-incomplete answer exits with code 8
 and reports `status: incomplete` and `output_truncated: true`. This streaming

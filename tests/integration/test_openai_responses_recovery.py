@@ -167,6 +167,158 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk", provid
     return env, profile
 
 
+@pytest.mark.parametrize(("provider", "model", "launcher", "interactive"), [
+    ("deepseek", "deepseek-v4-flash", "wairu", False),
+    ("kimi", "kimi-k2.5", "wairu-next", False),
+    ("kimi", "kimi-k2.5", "wairu-next", True),
+], ids=["deepseek-responses", "kimi-chat", "kimi-chat-interactive"])
+def test_budgeted_foreground_cutoff_replays_the_original_reply_without_an_edit(
+    tmp_path, monkeypatch, provider, model, launcher, interactive,
+):
+    from wairu.sessions.tool_outcomes import EXIT_OUTPUT_TRUNCATED
+
+    pytest.importorskip("openai")
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+    responses = provider == "deepseek"
+    second_launcher = "wairu-next" if launcher == "wairu" else "wairu"
+
+    def answer(body):
+        assert body["stream"] is True and body["model"] == model
+        if responses:
+            assert body["store"] is False and body["max_output_tokens"] == 96
+        else:
+            assert body["max_completion_tokens"] == 96
+        if len(script.requests) == 1:
+            return "read", "read_file_lines", {"path": "quote.py"}
+        if interactive and len(script.requests) == 3:
+            assert not body.get("tools") and "discarded-edit" not in json.dumps(body["messages"])
+            return "The file was read. The edit remains unfinished."
+        assert len(script.requests) == 2
+        if responses:
+            [feedback] = [item for item in body["input"] if item.get("type") == "function_call_output"]
+            assert feedback["call_id"] == "read"
+        else:
+            assert replacement.native_feedback(body["messages"], "read")[-1][0] == "reply"
+        return "discarded-edit", "edit_file", {"path": "quote.py", "edits": [
+            {"old": replacement.ORIGINAL, "new": replacement.EXPECTED},
+        ]}
+
+    script.answer = answer
+    plain_completion = replacement.completion
+
+    def chat_completion(body, reply):
+        clipped = reply[0] == "discarded-edit"
+        mime, payload = plain_completion(body, reply, fragment_tools=clipped)
+        if clipped:
+            head, _, tail = payload.split("\n\n", 2)
+            payload = head + "\n\n" + tail.replace('"finish_reason": "tool_calls"', '"finish_reason": "length"')
+        return mime, payload
+
+    if not responses:
+        monkeypatch.setattr(replacement, "completion", chat_completion)
+    interrupt = """
+import os
+import runpy
+import sys
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+async def stop(self, kind, key, **body):
+    if kind == 'attempt.settled' and body.get('truncated_tool_stream') is True:
+        if os.isatty(1):
+            os.write(1, b'Finished saving the provider cutoff')
+        os._exit(73)
+    return await original(self, kind, key, **body)
+CodingReceipts.add = stop
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+    def respond(body, reply):
+        return responses_completion(body, reply, truncate_tool="edit_file", partial_arguments=True)
+
+    with replacement.serve(script, responses=respond if responses else None) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True, provider=provider, model=model)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        cards = tmp_path / "cards"
+        cards.mkdir()
+        (cards / "writer.json").write_text(json.dumps({
+            "provider": provider, "model_id": model, "model_type": "chat",
+            "context": {"max_input_tokens": 32768, "max_output_tokens": 1024},
+            "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+        }))
+        settings = profile.read_text()
+        if not responses:
+            settings = settings.replace('responses_api="always"', 'responses_api="never"')
+        profile.write_text(settings + f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
+        entry = Path(sys.executable).with_name(launcher)
+
+        def invoke(*args, app=launcher, cut=False, code=0):
+            command = [str(entry.with_name(app))]
+            if cut:
+                command = [sys.executable, "-B", "-c", interrupt, *command]
+            result = subprocess.run([*command, "--config", str(profile), *args], cwd=workspace, env=env,
+                                    capture_output=True, text=True, timeout=90)
+            assert result.returncode == code and not script.failures, (result.stdout, result.stderr, script.failures)
+            return result.stdout
+
+        budget = json.loads(invoke("budget", "create", "--usd", "1", "--max-output-tokens", "96"))["budget_id"]
+        args = ("--engine", "lite", "--model", f"{provider}:{model}", "--allowed-tools", "read_file_lines,edit_file",
+                "--output-format", "jsonl")
+        if interactive:
+            pytest.importorskip("avui")
+            monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+            from replacement_interactive import Peer
+
+            command = [sys.executable, "-B", "-c", interrupt, str(entry), "--config", str(profile), "run",
+                       "--session", "cutoff-owner", "--engine", "lite", "--budget", budget,
+                       "--provider", provider, "--model", model]
+            with Peer(command, env, workspace, 90, tmp_path / "foreground.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(replacement.PROMPT.encode() + b"\r")
+                peer.terminal(b"Finished saving the provider cutoff")
+                assert peer.process.wait(timeout=10) == 73
+        else:
+            invoke(*args, "--record-turn", "--budget", budget, "-p", replacement.PROMPT, cut=True, code=73)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        saved = json.loads(invoke("budget", "show", budget, "--attempts"))["attempts"]
+        assert len(saved) == len(script.requests) == 2 and all(row["state"] == "settled" for row in saved)
+        assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
+
+        if interactive:
+            command = [str(entry.with_name(second_launcher)), "--config", str(profile), "--resume", "cutoff-owner"]
+            with Peer(command, env, workspace, 90, tmp_path / "resume.log") as peer:
+                peer.terminal(b"during a tool proposal")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=20) == 0
+        else:
+            resume = (*args, "--resume-turn", turn["id"])
+            output = invoke(*resume, app=second_launcher, code=EXIT_OUTPUT_TRUNCATED)
+            frames = [json.loads(line) for line in output.splitlines()]
+            [cutoff] = [frame for frame in frames if frame["type"] == "model.settled" and frame.get("truncated_tool_stream")]
+            assert cutoff["recovered"] is True and cutoff["finish_reason"] == "length"
+            assert frames[-1]["status"] == "incomplete" and frames[-1]["result"]["truncated_tool_stream"] is True
+            assert not any(frame["type"] == "tool.proposed" and frame["step"] >= 1 for frame in frames)
+            replay = invoke(*resume, code=EXIT_OUTPUT_TRUNCATED)
+            assert json.loads(replay.splitlines()[-1])["result"] == frames[-1]["result"]
+        final = json.loads(invoke("budget", "show", budget, "--attempts"))
+        assert final["held"] == 0 and len(final["attempts"]) == len(script.requests) == (3 if interactive else 2)
+        assert all(row["state"] == "settled" for row in final["attempts"])
+        by_id = {row["id"]: row for row in final["attempts"]}
+        assert all(by_id[row["id"]] == row for row in saved)
+        assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
+        events = journal.events(str(workspace), "coding", turn["id"])
+        assert sum(event["kind"] == "effect.started" for event in events) == 1
+        [reconciled] = [event for event in events if event["kind"] == "attempt.reconciled"]
+        assert reconciled["body"]["truncated_tool_stream"] is True and reconciled["body"]["calls"] == []
+        [closed] = [event for event in events if event["kind"] == "turn.closed"]
+        assert closed["body"]["truncated_tool_stream"] is True
+        [staged] = [event for event in events if event["kind"] == "attempt.started" and event["body"]["step"] == 1]
+        assert staged["body"]["accept_truncated_tool_stream"] is True
+
+
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
 @pytest.mark.parametrize("first", ["kimi", "deepseek"])
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])

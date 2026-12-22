@@ -376,8 +376,16 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
     )
     if not selected.instance:
         raise UnsettledTurn("contract_changed", "The budgeted model has no configured instance")
-    revision = None
-    if reactive or effort is not None:
+    route = MemberRoute(worker_grant(selected.instance, selected.model, effort), selected.provider, selected.instance)
+    saved = receipts.recorded_direct_budget_route
+    # Before the first dispatch, a foreground turn can admit the native
+    # destination needed to distinguish a verified cutoff from a lost reply.
+    admit_cutoff = (
+        saved is None and not receipts.steps and not receipts.provider_attempt and not receipts.provider_retries
+        and (not receipts.opened or (receipts.reports_output_limit and receipts.response_schema is None))
+        and route.supports_guarded_tool_cutoff(client)
+    )
+    if reactive or effort is not None or admit_cutoff or (saved and saved.destination_revision):
         from llmcore.exceptions import LLMCoreError
 
         from wairu.sessions.reactive_compaction import require_reactive_context
@@ -394,8 +402,12 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
         if not revision:
             raise UnsettledTurn("context_recovery_unavailable" if reactive else "contract_changed",
                                "The budgeted route requires a pinned native destination")
-    return guard, MemberRoute(worker_grant(selected.instance, selected.model, effort),
-                              selected.provider, selected.instance, revision)
+        route = replace(route, destination_revision=revision)
+    if saved is not None and saved != route:
+        raise UnsettledTurn("contract_changed", "The configured budgeted route changed")
+    if admit_cutoff and receipts.opened and not (receipts.interactive or receipts.headless_context):
+        await receipts.add("turn.direct_budget_route_admitted", "", budget_route=route.record())
+    return guard, route
 
 
 def coding_charge_options(turn, spend) -> dict:

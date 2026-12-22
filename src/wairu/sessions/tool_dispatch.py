@@ -3150,6 +3150,8 @@ class ToolDispatcher:
                 origin = getattr(source, "name", None) or type(source).__name__
             elif definition.name in direct:
                 origin = direct[definition.name].source_label
+            elif "read_file_lines" in direct and _is_builtin_range_reader(definition):
+                origin = direct["read_file_lines"].source_label
             else:
                 owner = getattr(definition.handler, "__self__", None)
                 origin = owner.name if isinstance(owner, WairuPlugin) else "plugins"
@@ -3174,16 +3176,17 @@ class ToolDispatcher:
         inventory = attempt.get("tool_inventory", {})
         if any(td.name == "read_file_ranges" for td, _ in entries):
             return
-        if not any(row["name"] == "read_file_ranges" and row["source"] == "files"
-                   and row["exposure"] in {"prepared", "withheld", "on demand"}
-                   for row in inventory.get("catalog", ())):
+        origin = next((row["source"] for row in inventory.get("catalog", ())
+                       if row["name"] == "read_file_ranges" and row["source"] in {"files", "wairu"}
+                       and row["exposure"] in {"prepared", "withheld", "on demand"}), None)
+        if origin is None:
             return
         for index, (reader, source) in enumerate(entries):
             if reader.name == "read_file_lines" and source is None and _foreground_file_read(reader):
                 files = reader.handler.__self__
                 if definition := files.recorded_range_tool():
                     if self._rune_catalog is not None:
-                        definition = self._rune_catalog.inspect_plugin_tool(files.name, definition, version=files.version)
+                        definition = self._rune_catalog.inspect_plugin_tool(origin, definition, version=files.version)
                     entries.insert(index + 1, (definition, None))
                 return
 
@@ -4303,7 +4306,7 @@ class ToolDispatcher:
                                 previous_completion.get("runtime"))
             if expected_runtime and previous_attempt.get("tool_inventory", {}).get("runtime") == expected_runtime:
                 saved_mcp_attempt = previous_attempt
-                if receipts.interactive:
+                if receipts.stream_category == "coding":
                     self._restore_recorded_range_reader(tool_entries, previous_attempt)
         mcp_catalog_sha256 = None
         mcp_catalog_names = None
@@ -7374,10 +7377,10 @@ class ToolDispatcher:
             if receipts.exit_after_reply:
                 raise UnsettledTurn("quit_before_next_reply", "Resume this recorded turn to request another model reply.")
             guarded_tool_cutoff = bool(
-                worker_turn and self._spend_guard is not None and worker_turn.guarded_tool_cutoff_scope
+                self._spend_guard is not None and self._member_route is not None and receipts.guarded_tool_cutoff_scope
                 and completion and completion.get("tool_stream") and prepared_options.get("tools")
                 and _accepts_kwarg(self._llmcore.chat, "accept_truncated_tool_stream")
-                and worker_turn.worker.route.supports_guarded_tool_cutoff(self._llmcore)
+                and self._member_route.supports_guarded_tool_cutoff(self._llmcore)
             )
             try:
                 await receipts.add(

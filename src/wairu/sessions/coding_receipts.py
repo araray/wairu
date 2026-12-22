@@ -824,6 +824,7 @@ class CodingReceipts(JournalWriter):
         self.steering_steps: dict[int, list[dict[str, str]]] = {}
         self.pool = None
         self.managed_budget_route: MemberRoute | None = None
+        self.direct_budget_route: MemberRoute | None = None
         self.archive_request: dict[str, Any] | None = None
         self.archived: dict[str, Any] | None = None
         self.file_instruction_targets: dict[str, dict[str, Any]] = {}
@@ -1671,7 +1672,9 @@ class CodingReceipts(JournalWriter):
                         raise ValueError("Invalid budgeted interactive route")
                     _, _, selected_effort = split_worker_route(route.get("grant"))
                     fields = {"grant", "provider", "instance"}
-                    if guarded_recovery or selected_effort is not None:
+                    if (guarded_recovery or selected_effort is not None or (
+                        "destination_revision" in route and body.get("host_tool_validation") in GUARDED_OUTPUT_LIMIT_POLICIES
+                    )):
                         fields.add("destination_revision")
                     managed = isinstance(route, dict) and "openrouter_quote" in route
                     if managed:
@@ -1679,7 +1682,7 @@ class CodingReceipts(JournalWriter):
                     if (
                         "budget_pool" in body or set(route) != fields or not route["instance"]
                         or (managed and route["openrouter_quote"] is None)
-                        or (guarded_recovery and not route["destination_revision"])
+                        or ("destination_revision" in fields and not route["destination_revision"])
                     ):
                         raise ValueError("Invalid budgeted interactive route")
                     admitted = MemberRoute(**route)
@@ -2118,8 +2121,23 @@ class CodingReceipts(JournalWriter):
             route = MemberRoute(**record)
             if route.openrouter_quote is None:
                 raise ValueError("Missing managed coding quote")
-            self._check_headless_managed_choice(route)
+            self._check_headless_budget_choice(route)
             self.managed_budget_route = route
+        elif kind == "turn.direct_budget_route_admitted":
+            if (self.stream_category != "coding" or not self.budget_id or self.pool_name or self.interactive
+                    or self.headless_context or self.closed or not self.reports_output_limit
+                    or self.direct_budget_route or self.managed_budget_route or self.provider_attempt
+                    or self.steps or self.provider_retries or body.keys() != {"budget_route"}):
+                raise ValueError("Unexpected direct coding route admission")
+            record = body["budget_route"]
+            if not isinstance(record, dict) or set(record) != {"grant", "provider", "instance", "destination_revision"}:
+                raise ValueError("Invalid direct coding route admission")
+            route = MemberRoute(**record)
+            grant_instance, _, _ = split_worker_route(route.grant)
+            if route.instance != grant_instance or not route.destination_revision:
+                raise ValueError("Direct coding cutoff recovery requires a pinned native destination")
+            self._check_headless_budget_choice(route)
+            self.direct_budget_route = route
         elif kind == "context.headless_bound":
             needs_route = self.budget_id is not None and not self.pool_name
             fields = {"store", "config"} | ({"budget_route"} if needs_route else set())
@@ -2140,7 +2158,7 @@ class CodingReceipts(JournalWriter):
                 if managed:
                     if admitted.openrouter_quote is None:
                         raise ValueError("Missing managed coding quote")
-                    self._check_headless_managed_choice(admitted)
+                    self._check_headless_budget_choice(admitted)
                     self.managed_budget_route = admitted
             self.headless_context_binding = body
         elif kind == "response.repair_requested":
@@ -2430,6 +2448,11 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid saved completion binding")
             elif self.budget_id:
                 raise ValueError("Budgeted coding requires a pinned stream completion")
+            if self.stream_category == "coding" and "accept_truncated_tool_stream" in body and (
+                body["accept_truncated_tool_stream"] is not True or not self.guarded_tool_cutoff_scope
+                or not (body.get("completion") or {}).get("tool_stream")
+            ):
+                raise ValueError("Budgeted tool cutoff recovery requires a pinned foreground stream")
             if "capacity_queue" in body and (
                 body["capacity_queue"] is not True or self.category not in {"coding", "swarm-turn"} or self.budget_id
                 or not body.get("completion") or not body.get("replay_pin")
@@ -3118,7 +3141,7 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid settled native stream")
             if "truncated_tool_stream" in body:
-                guarded_cutoff = (self.stream_category == "swarm-turn" and spending is not None
+                guarded_cutoff = (self.guarded_tool_cutoff_scope and spending is not None
                                   and model_attempt.get("accept_truncated_tool_stream") is True)
                 unguarded_cutoff = (self.opened.get("max_output_tokens")
                                     and self.opened.get("output_limit_redraft") in OUTPUT_LIMIT_REDRAFT_POLICIES)
@@ -5691,9 +5714,24 @@ class CodingReceipts(JournalWriter):
             return None
         if self.managed_budget_route is not None:
             return self.managed_budget_route
-        if record := (self.headless_context_binding or {}).get("budget_route"):
+        return self.recorded_direct_budget_route
+
+    @property
+    def recorded_direct_budget_route(self) -> MemberRoute | None:
+        """Return the direct route admitted by the foreground turn."""
+        if self.direct_budget_route is not None:
+            return self.direct_budget_route
+        if self.interactive and (record := self.opened.get("budget_route")) and "openrouter_quote" not in record:
+            return MemberRoute(**record)
+        if (record := (self.headless_context_binding or {}).get("budget_route")) and "openrouter_quote" not in record:
             return MemberRoute(**record)
         return None
+
+    @property
+    def guarded_tool_cutoff_scope(self) -> bool:
+        route = self.recorded_direct_budget_route
+        return bool(self.stream_category == "coding" and self.budget_id and self.reports_output_limit
+                    and self.response_schema is None and not self.planning and route and route.destination_revision)
 
     @property
     def budget_owner(self) -> str:
@@ -5702,13 +5740,13 @@ class CodingReceipts(JournalWriter):
     def spend_owner_for_completion(self, key: str) -> str:
         return self.budget_owner
 
-    def _check_headless_managed_choice(self, route: MemberRoute) -> None:
+    def _check_headless_budget_choice(self, route: MemberRoute) -> None:
         if opening := self.opened.get("headless_route"):
             from wairu.sessions.swarm_routes import worker_grant
 
             choice = opening["choice"]
             if route.grant != worker_grant(choice["provider"], choice["model"], choice.get("effort")):
-                raise ValueError("The managed coding quote differs from the recorded direct route")
+                raise ValueError("The budgeted route differs from the recorded direct route")
 
     @property
     def tracks_file_instructions(self) -> bool:
