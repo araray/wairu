@@ -146,6 +146,8 @@ async def saved_reply(self, kind, key, **body):
                  and self.provider_attempt.get("observe_results")))):
         await cut_after_left(self, self.worker.workspace, self.worker.batch)
     await add(self, kind, key, **body)
+    if cut == "hosted_context_rejected" and self.worker.member == 2 and kind == "attempt.context_rejected":
+        await cut_after_left(self, self.worker.workspace, self.worker.batch)
     if cut == "after_review_native_start" and self.worker.member == 2 and kind == "attempt.started":
         os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "saved_page" and self.worker.member == 2 and kind == "tool.result":
@@ -559,6 +561,129 @@ def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tm
     timeline = cli("swarm", "timeline", batch, "--member", "2")
     phases = [entry for entry in timeline["worker_events"] if entry["kind"] == "attempt.started"]
     assert len(phases) == 3 and [entry["generation"] for entry in phases] == [1, 1, 2]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+@pytest.mark.parametrize("mode", ["shorter-native-history", "pinned-full-history", "retained-read", "stale"])
+def test_workflow_darwin_context_retry_keeps_required_native_read(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from llmcore.context.native_input import measure_native_input
+    from wairu.sessions.swarm_reads import read_receipts
+
+    keep_confirmed, retained_middle = mode == "pinned-full-history", mode == "retained-read"
+    verdict_line = 18 if retained_middle else 17
+    refused_request = 5 if retained_middle else 4
+    workspace, overlay = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(
+        RITUAL.replace("      exports: [batch", "        member_engines: [null, darwin]\n      exports: [batch"),
+    )
+    (workspace / "left.txt").write_text("LEFT_MARKER\n")
+    earlier = "".join(f"EARLIER_ROW_{index} " + "x" * 70 + "\n" for index in range(16))
+    source = workspace / "right.txt"
+    source.write_text(earlier + ("RIGHT_INTERMEDIATE\n" if retained_middle else "") + "RIGHT_VERDICT\n")
+    (workspace / "report.txt").write_text("Pending\n")
+    launcher = tmp_path / "wairu"
+    launcher.write_text(f"#!{sys.executable}\n{CLI}")
+    launcher.chmod(0o700)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures, self.right = [], [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            text = "\n".join(row["content"] or "" for row in messages)
+            if "left.txt" in text:
+                if "LEFT_MARKER" in text:
+                    return "Final Answer: Verified the left file. GOAL_COMPLETE"
+                return "left", "read_file_lines", {"path": "left.txt"}
+            self.right.append(body)
+            request = len(self.right)
+            if request == 1:
+                return "Plan:\n1. Review the earlier lines.\n2. Read and report the final verdict."
+            if request == 2:
+                return "earlier", "read_file_lines", {"path": "right.txt", "offset": 1, "limit": 16}
+            if request == 3:
+                assert "EARLIER_ROW_0" in text and "RIGHT_VERDICT" not in text
+                if retained_middle:
+                    return "middle", "read_file_lines", {"path": "right.txt", "offset": 17, "limit": 1}
+                return "verdict", "read_file_lines", {"path": "right.txt", "offset": verdict_line, "limit": 1}
+            if retained_middle and request == 4:
+                assert "RIGHT_INTERMEDIATE" in text
+                return "verdict", "read_file_lines", {"path": "right.txt", "offset": verdict_line, "limit": 1}
+            if request == refused_request:
+                assert "EARLIER_ROW_0" in text and "RIGHT_VERDICT" in text
+                return fixture.HttpFailure(400, {"code": "context_length_exceeded", "message": "Oversized review input."})
+            assert request == refused_request + 1 and "older_iterations_omitted" in text and "RIGHT_VERDICT" in text
+            assert ("EARLIER_ROW_0" in text) is keep_confirmed
+            assert ("RIGHT_INTERMEDIATE" in text) is retained_middle
+            feedback, = [row for row in messages if row["role"] == "tool" and "RIGHT_VERDICT" in row["content"]]
+            assert fixture.native_feedback(messages, feedback["tool_call_id"]) == [
+                ("call", "read_file_lines"), ("reply", feedback["content"], False),
+            ]
+            assert all(new < old for new, old in zip(
+                measure_native_input(body), measure_native_input(self.right[-2]), strict=True,
+            ))
+            return "Final Answer: Verified the right verdict. GOAL_COMPLETE"
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        profile = config.read_text() + (
+            f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
+            "[wairu.swarm_darwin]\nplanning_mode=\"first\"\nreflection_mode=\"on_failure\"\n"
+            f"max_tool_attempts=4\nmax_model_attempts=6\nretry_history_iterations={2 if retained_middle else 1}\n"
+        )
+        if keep_confirmed:
+            profile += "retry_omit_confirmed_reads=false\n"
+        if retained_middle:
+            # The short content cap cuts the marker. Native call identities still preserve the retained pair.
+            profile += "[wairu.swarm_darwin.history_limits]\nretry_excerpt_chars=28\n"
+        config.write_text(profile)
+
+        def cli(*args, fault=None, status=0):
+            child = {**env, **({"SWARM_CUT": fault} if fault else {})}
+            code, expired, stdout, stderr = fixture.invoke(launcher, [*flags[:2], *args], child, workspace, 65)
+            assert not script.failures, script.failures
+            assert not expired and code == (-signal.SIGKILL if fault else status), (stdout, stderr)
+            return json.loads(stdout) if not fault else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "180")["budget_id"]
+        run = cli("workflow", "open", "team/review", "--budget", budget, "--model-tokens", "180",
+                  "--model-route", f"deepseek:{fixture.MODEL}?effort=none")["id"]
+        review = cli("workflow", "run", run)["steps"]["review"]
+        cli("workflow", "decide", run, review["approval"], "approve")
+        cli("workflow", "run", run, fault="hosted_context_rejected")
+        assert len(script.right) == refused_request and len(script.requests) == refused_request + 2
+        batch = review["call_id"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        before = read_receipts(journal, str(workspace), batch, member=2)
+        assert [bool(row["confirmation"]) for row in before] == [True] * (2 if retained_middle else 1) + [False]
+        config.write_text(profile.replace("retry_omit_confirmed_reads=false\n", "").replace(
+            "[wairu.swarm_darwin]\n", f"[wairu.swarm_darwin]\nretry_omit_confirmed_reads={json.dumps(keep_confirmed)}\n",
+        ))
+        if mode == "stale":
+            source.write_text("UNAPPROVED_RIGHT_VERDICT\n")
+            stopped = cli("workflow", "run", run, status=1)
+            assert stopped["steps"]["review"]["reason"] == WORKFLOW_REVIEW_REVISION_CHANGED
+            assert len(script.requests) == refused_request + 2
+            return
+        resumed = cli("workflow", "run", run)
+        assert resumed["steps"]["review"]["state"] == "succeeded"
+        assert resumed["steps"]["save"]["state"] == "awaiting_approval"
+        after = read_receipts(journal, str(workspace), batch, member=2)
+        assert [row["id"] for row in after] == [row["id"] for row in before]
+        assert [row["confirmation"] for row in after[:-1]] == [row["confirmation"] for row in before[:-1]]
+        assert after[-1]["confirmation"]
+        timeline = cli("swarm", "timeline", batch, "--member", "2")
+        retry, = [row for row in timeline["worker_events"] if row.get("darwin_context_retry")]
+        assert retry.get("darwin_omitted_read_pairs", 0) == int(not keep_confirmed)
+        assert len(script.right) == refused_request + 1 and len(script.requests) == refused_request + 3
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")

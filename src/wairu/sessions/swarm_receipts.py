@@ -77,7 +77,7 @@ from wairu.sessions.swarm_peer_wakes import (
 )
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
-from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
+from wairu.sessions.swarm_darwin import RETRY_OMIT_CONFIRMED_READS, member_engine, validate_member_engines
 from wairu.sessions.swarm_read_redirect import unapplied_anchor_rejection
 from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
 from wairu.sessions.swarm_reads import read_counts
@@ -1933,6 +1933,9 @@ def read_swarm(
                        if "retry_history_iterations" in descriptor else {}),
                     **({"retry_excerpt_keep_tail": descriptor.get("retry_excerpt_keep_tail", False)}
                        if "retry_excerpt_chars" in descriptor.get("history_limits", {}) else {}),
+                    **({RETRY_OMIT_CONFIRMED_READS: engine.get(RETRY_OMIT_CONFIRMED_READS, False)}
+                       if descriptor.get("retry_history_iterations")
+                       and (engine.get("workflow_reader") or engine.get("observe_source_reads")) else {}),
                     "post_edit_evidence_paths": engine.get("post_edit_evidence", {}).get("max_paths", 0),
                 }
             else:

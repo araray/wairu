@@ -854,6 +854,7 @@ warn_usd = 0.0
 [wairu.swarm_darwin]
 retry_history_iterations = 0  # Keep this many recent iterations in one retry after a confirmed context rejection. Zero disables.
 # retry_excerpt_keep_tail = true  # Keep both ends when a retry excerpt cap is set and llmcore supports it.
+# retry_omit_confirmed_reads = true  # On shorter retries, omit native read pairs already confirmed and outside the retained history.
 max_phase_input_tokens = 0  # Estimated native input cap before sending. Zero disables.
 pool_input_fallback = false  # Continue a capped guarded pool after a verified local refusal.
 phase_steering = true  # Deliver an owner instruction at the next recorded phase.

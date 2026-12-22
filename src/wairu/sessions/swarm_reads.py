@@ -404,6 +404,32 @@ def _commit_confirmed_reads(db, worker, matched, response_id, service):
     )
 
 
+def fully_confirmed_read_feedback(worker, feedback):
+    """Return feedback IDs whose pages all reached the worker's serving adapter."""
+    if not feedback:
+        return set()
+    confirmed, unconfirmed = set(), set()
+    with worker.journal.transaction() as db:
+        if not _read_table(db, "swarm_file_reads"):
+            return set()
+        for row in db.execute(
+            """SELECT seq,id,member,generation,body,confirmation FROM swarm_file_reads
+               WHERE batch=? AND member=? AND generation BETWEEN ? AND ?
+               AND json_extract(body,'$.session')=?
+               AND json_extract(body,'$.feedback') IN (SELECT value FROM json_each(?))""",
+            (worker.batch, worker.member, worker.origin, worker.generation, worker.session, json.dumps(feedback)),
+        ):
+            receipt = _verified_row(row, worker.workspace, worker.batch)
+            proof = receipt["confirmation"] or {}
+            generation = proof.get("confirmed_generation", receipt["generation"])
+            if (isinstance(proof.get("response"), str) and proof["response"]
+                    and type(generation) is int and receipt["generation"] <= generation <= worker.generation):
+                confirmed.add(receipt["feedback"])
+            else:
+                unconfirmed.add(receipt["feedback"])
+    return confirmed - unconfirmed
+
+
 def read_counts(journal, workspace, batch):
     """Aggregate observed and unconfirmed reads without loading private receipt bodies."""
     with journal.transaction() as db:

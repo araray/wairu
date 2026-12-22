@@ -22,7 +22,7 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.context_retry_evidence import record_context_rejection
 from wairu.sessions.darwin_source_history import GREP_SOURCE_POLICY
-from wairu.sessions.journal import contract_bytes, contract_digest
+from wairu.sessions.journal import _is_contention, contract_bytes, contract_digest
 from wairu.sessions.live_native_sources import require_current_worktree_sample
 from wairu.sessions.signals import worker_escalation
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
@@ -87,6 +87,8 @@ _CONTEXT_COUNTS = frozenset({
 _HISTORY_LIMITS = frozenset({
     "iterations", "excerpt_chars", "finalize_iterations", "finalize_excerpt_chars", "retry_excerpt_chars",
 })
+RETRY_OMIT_CONFIRMED_READS = "retry_omit_confirmed_reads"
+_RETRY_READ_FEEDBACK = "retry_read_feedback"
 _DESCRIPTOR_OPTIONS = (
     "reflection_mode", "reflect_initial_context", "require_final_answer", "compact_context", "history_limits",
     "max_proposal_repairs",
@@ -98,6 +100,7 @@ _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
 _REVIEW_BINDING_FIELDS = set(_ENGINE_ARGS) | {
     "workflow_reader", "show_spend_availability", "max_phase_input_tokens", "tool_budget_guidance",
+    RETRY_OMIT_CONFIRMED_READS,
 }
 _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
 _WRITE_TOOLS = WORKTREE_EDITS | {PATCH_FILES}
@@ -206,6 +209,7 @@ def read_darwin_binding(binding):
         "continue_after_argument_rejection",
         "anchor_repair_feedback", "anchor_repair_retries", "direct_anchor_repair", "revisioned_line_patches",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
+        RETRY_OMIT_CONFIRMED_READS,
         LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY, VERIFY_RETRY_SOURCES,
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
@@ -265,6 +269,10 @@ def read_darwin_binding(binding):
         or ("recall_source_reads" in binding and binding["recall_source_reads"] is not True)
         or ("preserve_original_assignment" in binding and binding["preserve_original_assignment"] is not True)
         or ("observe_source_reads" in binding and binding["observe_source_reads"] is not True)
+        or (RETRY_OMIT_CONFIRMED_READS in binding and (
+            binding[RETRY_OMIT_CONFIRMED_READS] is not True or not descriptor.get("retry_history_iterations")
+            or not (binding.get("workflow_reader") or binding.get("observe_source_reads"))
+        ))
         or ("anchor_repair_feedback" in binding and binding["anchor_repair_feedback"] is not True)
         or ("revisioned_line_patches" in binding and binding["revisioned_line_patches"] is not True)
         or ("anchor_repair_retries" in binding and (
@@ -438,7 +446,7 @@ def supports_hosted_source_history(describe) -> bool:
     return {"project_history_results", "project_history_context"} <= inspect.signature(describe).parameters.keys()
 
 
-def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=False):
+def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=False, workflow_reader=False):
     if not _supports_darwin_workers(client):
         raise ValueError("Darwin workers require llmcore with hosted tool replay and saved native responses")
 
@@ -750,6 +758,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     observe_reads = config.get("observe_source_reads", False)
     if type(observe_reads) is not bool:
         raise ValueError("Set wairu.swarm_darwin.observe_source_reads to true or false")
+    omit_confirmed_reads = config.get(RETRY_OMIT_CONFIRMED_READS, True)
+    if type(omit_confirmed_reads) is not bool:
+        raise ValueError(f"Set wairu.swarm_darwin.{RETRY_OMIT_CONFIRMED_READS} to true or false")
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
@@ -761,6 +772,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({"recall_source_reads": True} if recall_source_reads else {}),
         **({"preserve_original_assignment": True} if preserve_assignment else {}),
         **({"observe_source_reads": True} if observe_reads else {}),
+        **({"workflow_reader": True} if workflow_reader else {}),
+        **({RETRY_OMIT_CONFIRMED_READS: True} if omit_confirmed_reads and retry_history
+           and (workflow_reader or observe_reads) else {}),
         **({"max_phase_input_tokens": input_limit} if input_limit else {}),
         **({"pool_input_fallback": pool_input_policy} if pool_input_policy else {}),
         **({"continue_after_limit": True} if continue_after_limit else {}),
@@ -790,13 +804,13 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
 def admit_workflow_darwin_binding(client, config, runtime):
     options = set(_LIMITS) | set(_DESCRIPTOR_OPTIONS) | {
         "planning_mode", "max_calls_per_reply", "max_phase_input_tokens", "show_spend_availability", "show_tool_budget",
+        RETRY_OMIT_CONFIRMED_READS,
     }
     settings = {key: value for key, value in config.items() if key in options}
     settings["phase_steering"] = False
     settings["retire_stale_tool_sources"] = False
     settings["revisioned_line_patches"] = False
-    binding = admit_darwin_binding(client, settings, runtime, guarded=True)
-    binding = read_darwin_binding({**binding, "workflow_reader": True})
+    binding = admit_darwin_binding(client, settings, runtime, guarded=True, workflow_reader=True)
     require_darwin_descriptor(client, binding)
     return binding
 
@@ -1174,6 +1188,41 @@ def _native_read_results(receipts, step):
             yield source, results
 
 
+def _retry_read_feedback(receipts, step, request, feedback):
+    from wairu.sessions.darwin_findings import darwin_history_rows
+    from wairu.sessions.swarm_reads import fully_confirmed_read_feedback
+
+    alternate = request.reduced_history_prompt
+    if not feedback or not alternate:
+        return feedback
+    rows = list(darwin_history_rows([{"content": alternate}]))
+    if not rows:
+        return feedback
+    retained_calls = set()
+    for row in rows:
+        result = row.get("tool_result")
+        if isinstance(result, dict):
+            if isinstance(call_id := result.get("tool_call_id"), str):
+                retained_calls.add(call_id)
+            if isinstance(calls := result.get("calls"), list):
+                retained_calls.update(call["effect_id"] for call in calls
+                                      if isinstance(call, dict) and isinstance(call.get("effect_id"), str))
+    context = "\n".join([alternate, *(msg.content for msg in request.messages[:-1] if msg.role != "system")])
+    candidates = []
+    for source, results in _native_read_results(receipts, step):
+        for call, _ in results:
+            identifier = _read_message_id(receipts, source, call["id"])
+            if identifier in feedback and call["id"] not in retained_calls and f"wairu-read:{identifier}" not in context:
+                candidates.append(identifier)
+    try:
+        omitted = fully_confirmed_read_feedback(receipts.worker, candidates)
+    except sqlite3.OperationalError as exc:
+        if not _is_contention(exc):
+            raise
+        return feedback
+    return [identifier for identifier in feedback if identifier not in omitted]
+
+
 def _history_source_projectors(receipts, archives, live_sources=None):
     from wairu.sessions.handoff_summary import json_line
     from wairu.sessions.swarm_source_retirement import (
@@ -1502,6 +1551,14 @@ def project_phase(receipts, kind, body, sequence=None):
         cap = engine.get("max_phase_input_tokens")
         retry_enabled = engine["descriptor"].get("retry_history_iterations")
         fields = {"step", "attempt_sequence", "rejection", "retry_history"}
+        if _RETRY_READ_FEEDBACK in body:
+            fields.add(_RETRY_READ_FEEDBACK)
+            selected = body[_RETRY_READ_FEEDBACK]
+            original = prior.get("observe_results", ()) if prior else ()
+            if (not engine.get(RETRY_OMIT_CONFIRMED_READS) or body.get("retry_history") is not True
+                    or not isinstance(selected, list) or len(selected) >= len(original)
+                    or selected != [key for key in original if key in selected]):
+                raise ValueError("The shorter Darwin retry has invalid native read feedback")
         if body.get("request_not_sent") is True:
             fields.add("request_not_sent")
             rejected = local_input_proof(body["rejection"], cap)
@@ -1632,9 +1689,16 @@ def project_phase(receipts, kind, body, sequence=None):
                 frozen["completion"] = {**frozen["completion"], "key": completion["key"]}
             if retry.get("source") == "darwin_context":
                 before, after = prior["darwin_context"], body["darwin_context"]
+                replaced = {"user_bytes": before["user_bytes"]}
+                if _RETRY_READ_FEEDBACK in retry:
+                    frozen["observe_results"] = retry[_RETRY_READ_FEEDBACK]
+                    for key in ("prior_message_bytes", "prior_messages"):
+                        if after[key] >= before[key]:
+                            raise ValueError("Omitting confirmed Darwin reads must shorten the native feedback")
+                        replaced[key] = before[key]
                 if (after["user_bytes"] >= before["user_bytes"]
-                        or {**after, "user_bytes": before["user_bytes"]} != before):
-                    raise ValueError("The sealed Darwin context retry changed more than the history prompt")
+                        or {**after, **replaced} != before):
+                    raise ValueError("The Darwin context retry changed more than its admitted history and read feedback")
                 frozen.update(darwin_context=after, darwin_dispatch_sha256=digest, darwin_context_retry=retry["sequence"])
                 if input_binding:
                     frozen["darwin_steered_prompt_sha256"] = prompt_digest
@@ -2591,8 +2655,11 @@ async def run_darwin_worker(dispatcher, receipts):
             reads = []
             if observe_reads:
                 try:
+                    retained_reads = attempt["observe_results"] if retry else None
+                    if context_retry is not None:
+                        retained_reads = rejection.get(_RETRY_READ_FEEDBACK, retained_reads)
                     original, reads = await asyncio.to_thread(
-                        _native_read_inputs, receipts, step, original, attempt["observe_results"] if retry else None,
+                        _native_read_inputs, receipts, step, original, retained_reads,
                     )
                 except UnsettledTurn as exc:
                     raise AdviceModelRefused(exc.state) from None
@@ -2677,11 +2744,18 @@ async def run_darwin_worker(dispatcher, receipts):
             if not (retry_enabled or input_limit):
                 raise AdviceModelRefused("context_recovery_stopped") from None
             can_retry = not preparation and bool(retry_enabled and request.reduced_history_prompt) and rejection is None
+            native_reads = {}
+            if can_retry and binding.get(RETRY_OMIT_CONFIRMED_READS):
+                original_reads = attempt.get("observe_results", [])
+                retained_reads = await asyncio.to_thread(_retry_read_feedback, receipts, step, request, original_reads)
+                if retained_reads != original_reads:
+                    native_reads[_RETRY_READ_FEEDBACK] = retained_reads
             saved_refusal = receipts.darwin_pool_input_refusals.get((proof.instance, proof.model))
             recorded = record_context_rejection(proof)
             await receipts.add(
                 "attempt.context_rejected", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
                 rejection=recorded, retry_history=can_retry,
+                **native_reads,
                 **({"request_not_sent": True} if exc.request_not_sent else {}),
                 **({"pool_refusal_sequence": saved_refusal["sequence"]}
                    if exc.request_not_sent and saved_refusal and saved_refusal["rejection"] == recorded else {}),

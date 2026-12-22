@@ -13107,6 +13107,13 @@ supports it. Set `retry_excerpt_keep_tail = false` in
 `[wairu.swarm_darwin]` to keep prefixes. `wairu swarm status BATCH_ID`
 reports the policy admitted for each worker.
 
+When a recorded Darwin worker attaches native numbered reads, a shorter
+retry keeps unconfirmed reads and reads referenced by the retained
+history. Confirmed reads outside that history can stay in the journal.
+The Swarm timeline shows how many pairs the shorter request omitted.
+Set `retry_omit_confirmed_reads = false` under `[wairu.swarm_darwin]`
+to retain the full set on retries for new workers and workflow reviewers.
+
 Wairu reserves and settles each hosted model phase before running its proposed
 tools. For a saved OpenRouter reply awaiting accounting,
 `wairu swarm recovery BATCH` shows the resume command for checking the original
