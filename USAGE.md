@@ -4590,6 +4590,12 @@ required rows already delivered to the worker through rolling and
 continuation cuts. Each excerpt carries its read receipt and revision.
 A cut that would exceed the excerpt budget keeps the current projection.
 
+For an unbudgeted reviewer on a direct Kimi or DeepSeek SDK route with
+`responses_api = "always"`, add `--stream` to verify reads on the native
+Responses request. `swarm watch` reports confirmed coverage after the
+worker settles its reply. A saved context retry can reuse the original
+read receipt across a restart.
+
 Pair required source ranges with `swarm run --findings FILE` to check
 each answer's source line and exact quote. A findings contract can set
 `"allow_surrounding_prose": true` to accept a short preface before a

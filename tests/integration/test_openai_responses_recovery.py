@@ -1210,10 +1210,21 @@ def test_responses_reports_wire_input_and_retained_output(tmp_path, provider, mo
 
 
 @pytest.mark.parametrize("scenario", ["ordinary", "resume", "second-rejection"])
-def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path, scenario):
+@pytest.mark.parametrize(("provider", "model", "launcher"), [
+    ("openai", MODEL, "wairu"),
+    ("kimi", "kimi-k2.5", "wairu"),
+    ("deepseek", "deepseek-v4-flash", "wairu-next"),
+])
+def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path, scenario, provider, model, launcher):
     from llmcore.context.native_input import RESPONSES_API, measure_native_input
+    from llmcore.providers.kimi_provider import KimiProvider
 
     pytest.importorskip("openai")
+    if provider != "openai" and not hasattr(KimiProvider, "supports_guarded_buffered_chat"):
+        pytest.skip("requires llmcore scheduled Kimi and DeepSeek Responses proofs")
+    entrypoint = Path(sys.executable).with_name(launcher)
+    if not entrypoint.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
     workspace = tmp_path / "work"
     workspace.mkdir()
     (workspace / "archive.txt").write_text("Older evidence. " * 750 + "\n")
@@ -1229,7 +1240,7 @@ def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path,
 
     def answer(body):
         step = len(script.requests)
-        assert body["model"] == MODEL and body["stream"] is True and body["store"] is False
+        assert body["model"] == model and body["stream"] is True and body["store"] is False
         assert not body.get("previous_response_id") and assignment in json.dumps(body["input"])
         if step == 1:
             return "call_archive", "read_file_lines", {"path": "archive.txt", "limit": 1}
@@ -1252,7 +1263,7 @@ def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path,
 import os
 import sys
 from openai import _base_client
-from wairu.cli.main import main
+from wairu.cli.main import main, next_main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 transport = getattr(_base_client, 'httpx2', None) or _base_client.httpx
@@ -1264,7 +1275,8 @@ async def local_fixture(self, request):
                                   headers={'content-type': 'application/json'})
     return await forward(self, forwarded)
 
-transport.AsyncHTTPTransport.handle_async_request = local_fixture
+if sys.argv[4] == 'openai':
+    transport.AsyncHTTPTransport.handle_async_request = local_fixture
 if sys.argv[2] == 'cut':
     record = RecordedWorkerTurn.add
     async def exit_after_retry(self, kind, *args, **kwargs):
@@ -1272,15 +1284,18 @@ if sys.argv[2] == 'cut':
         if kind == 'context.retry.prepared':
             os._exit(74)
     RecordedWorkerTurn.add = exit_after_retry
-del sys.argv[1:3]
-main()
+launcher = sys.argv[3]
+del sys.argv[1:5]
+(next_main if launcher == 'wairu-next' else main)()
 """
-    entrypoint = Path(sys.executable).with_name("wairu")
-    with replacement.serve(script, responses=responses_completion) as endpoint:
-        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+    with replacement.serve(script, responses=responses_completion, count_kimi=lambda _: 20) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True, provider=provider, model=model)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
-        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n', "") + (
+        settings = profile.read_text()
+        if provider == "openai":
+            settings = settings.replace(f'base_url="{endpoint}/v1"\n', "")
+        profile.write_text(settings + (
             '\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\nthreshold=0.99\n'
             if scenario != "ordinary" else ""
         ))
@@ -1288,16 +1303,17 @@ main()
         def cli(*args, mode=None, expected=0):
             flags = ["--config", str(profile), "swarm", *args]
             if mode:
-                flags = ["-B", "-c", bootstrap, endpoint, mode, *flags]
+                flags = ["-B", "-c", bootstrap, endpoint, mode, launcher, provider, *flags]
             code, expired, output, error = replacement.invoke(sys.executable if mode else entrypoint, flags, env, workspace, 55)
             assert code == expected and not expired and not script.failures, (
                 output.decode(errors="replace"), error.decode(errors="replace"), script.failures,
             )
             return json.loads(output) if output else None
 
-        outcome = cli("run", "--task", assignment, "--model", f"openai:{MODEL}", "--stream",
+        outcome = cli("run", "--task", assignment, "--model", f"{provider}:{model}", "--stream",
                       "--require-workspace-read", "current.txt:1-1",
-                      mode="run" if scenario == "ordinary" else "cut", expected=0 if scenario == "ordinary" else 74)
+                      mode=("run" if provider == "openai" else None) if scenario == "ordinary" else "cut",
+                      expected=0 if scenario == "ordinary" else 74)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
         [turn] = journal.streams(str(workspace), "swarm-turn")
@@ -1310,7 +1326,8 @@ main()
             assert before["context_retry_sequence"] > before["at"] and before["input_bytes"] > 0
             assert member["read_coverage"]["confirmed"] == 0
             profile.write_text(profile.read_text().replace("reactive=true", "reactive=false"))
-            outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1", mode="resume",
+            outcome = cli("resume", batch["id"], "--generation", "1", "--member", "1",
+                          mode="resume" if provider == "openai" else None,
                           expected=1 if scenario == "second-rejection" else 0)
             assert len(script.requests) == 4
         rows = journal.events(str(workspace), "swarm-turn", turn["id"])
@@ -1333,7 +1350,8 @@ main()
                 [published] = journal.events(str(workspace), "coding-context", handoff["id"])
                 assert published["body"] == retry["body"]["handoff"]
         (tmp_path / "scheduled-responses-grade.json").write_text(json.dumps({
-            "scenario": scenario, "native_api": RESPONSES_API, "completion_requests": len(script.requests),
+            "scenario": scenario, "provider": provider, "launcher": launcher, "native_api": RESPONSES_API,
+            "completion_requests": len(script.requests),
             "original_input_bytes": before["input_bytes"] if before else None,
             "final_input_bytes": measure_native_input(script.requests[-1]["body"], api=RESPONSES_API)[1],
             "tool_results": 2, "final_state": outcome["members"][0]["state"],
