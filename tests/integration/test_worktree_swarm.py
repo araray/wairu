@@ -2701,10 +2701,18 @@ main()
 
 @pytest.mark.parametrize("case", [
     "restart", "steered", "exhausted", "disabled", "failed-check", "tool-offer", "follow-cutoff",
+    "guarded-restart", "guarded-tool-restart", "guarded-tool-drift", "guarded-tool-exhausted",
 ])
 def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
 
+    guarded = case.startswith("guarded-")
+    clipped_tool = case.startswith("guarded-tool-")
+    if guarded:
+        from llmcore import LLMCore
+
+        if not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
+            pytest.skip("Installed llmcore predates guarded DeepSeek tool cutoff receipts")
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "base.txt").write_text("base\n")
@@ -2716,17 +2724,22 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
     host.chmod(0o700)
 
     truncated = "An incomplete reply. GOAL_COMPLETE"
+    clip_id = "clipped-duplicate-edit"
     steering = "Confirm the existing check result in a fresh reply."
     failed_check = case in {"failed-check", "follow-cutoff"}
     original_completion = fixture.completion
+    command_timeout = 180
 
     def completion(body, answer):
-        kind, payload = original_completion(body, answer)
+        clipped = isinstance(answer, tuple) and answer[0] == clip_id
+        kind, payload = original_completion(body, answer, fragment_tools=clipped)
         if answer == truncated:
-            assert kind == "application/json"
-            reply = json.loads(payload)
-            reply["choices"][0]["finish_reason"] = "length"
-            payload = json.dumps(reply)
+            assert (kind == "text/event-stream") is guarded and '"finish_reason": "stop"' in payload
+            payload = payload.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+        if clipped:
+            prefix, tail, terminal = payload.split("\n\n", 2)
+            assert kind == "text/event-stream" and '"arguments"' in tail and '"finish_reason": "tool_calls"' in terminal
+            payload = prefix + "\n\n" + terminal.replace('"finish_reason": "tool_calls"', '"finish_reason": "length"')
         if isinstance(answer, tuple) and answer[0] == "duplicate-edit":
             reply = json.loads(payload)
             reply["choices"][0]["message"]["content"] = "An unadvertised edit. GOAL_COMPLETE"
@@ -2748,17 +2761,21 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
                         "expected_revision": "absent"}
             if "previous answer was cut off" in messages[-1]["content"]:
                 assert not body.get("tools") and not failed_check and case != "disabled"
+                assert clip_id not in json.dumps(messages)
                 assert steering not in messages[-1]["content"]
                 assert "sdk-values passed after your edit" in messages[-1]["content"]
                 assert fixture.native_feedback(messages, "edit")
                 if case == "tool-offer":
                     return "duplicate-edit", "patch_file", proposal
-                return truncated if case == "exhausted" else "The verified edit is ready. GOAL_COMPLETE"
+                return truncated if case.endswith("exhausted") else "The verified edit is ready. GOAL_COMPLETE"
             if steering in messages[-1]["content"]:
                 assert case == "steered" and body.get("tools")
                 return "The existing check passed. GOAL_COMPLETE"
             if edit := fixture.native_feedback(messages, "edit"):
                 assert json.loads(edit[-1][1])["draft_check"]["state"] == ("failed" if failed_check else "passed")
+                if clipped_tool:
+                    assert body.get("tools")
+                    return clip_id, "patch_file", proposal
                 return truncated
             return "edit", "patch_file", proposal
 
@@ -2772,7 +2789,8 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         config.write_text(config.read_text().replace('tool_loop="coding"',
                                                      f'tool_loop="coding"\nchecked_draft_summary_retry={retry_setting}') +
                           f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
-                          f'\n[wairu.subagents]\nmax_iterations_per_child={iterations}\nmax_tool_rounds_per_iteration=1\n')
+                          f'\n[wairu.subagents]\nmax_iterations_per_child={iterations}\n'
+                          f'max_tool_rounds_per_iteration={2 if clipped_tool else 1}\n')
         checks = tmp_path / "checks.toml"
         check_log = tmp_path / "check.log"
         code = f"from pathlib import Path\nwith Path({str(check_log)!r}).open('a') as log: log.write('checked\\n')\n"
@@ -2780,30 +2798,41 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         checks.write_text('version=1\n[[checks]]\nname="sdk-values"\ntimeout_seconds=25\n'
                           f'argv={json.dumps([sys.executable, "-B", "-c", code])}\n')
 
-        def command(*args):
-            code, expired, out, err = fixture.invoke(host, ["--config", str(config), *args], env, origin, 90)
-            assert not expired and code == 0, (out + err).decode(errors="replace")
+        def command(*args, expected=0):
+            code, expired, out, err = fixture.invoke(host, ["--config", str(config), *args], env, origin, command_timeout)
+            assert not expired and code == expected, (out + err).decode(errors="replace")
             return json.loads(out)
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt",
                              "--require-verification", "--verifier-profile", str(checks))["assignment"]
         launch = ("swarm", "run", "--task", "Write assigned.txt.", "--model", f"deepseek:{fixture.MODEL}",
                   "--worktree", f"1={assignment}", "--require-edit", "1", "--draft-check", "1=sdk-values")
-        if case in {"restart", "steered"}:
+        if guarded:
+            budget = command("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
+            launch += ("--budget", budget, "--require-edit-path", "1=assigned.txt")
+        if case.endswith(("restart", "drift")) or case == "steered":
             code, expired, out, err = fixture.invoke(
-                host, ["--config", str(config), *launch], {**env, "CUT_CHECKED_SUMMARY": "1"}, origin, 90,
+                host, ["--config", str(config), *launch], {**env, "CUT_CHECKED_SUMMARY": "1"}, origin, command_timeout,
             )
             assert not expired and code == -signal.SIGKILL, (out + err).decode(errors="replace")
             assert len(script.requests) == 2 and check_log.read_text().splitlines() == ["checked"]
+            if guarded:
+                saved_charges = command("budget", "show", budget, "--attempts")["attempts"]
+                assert len(saved_charges) == 2 and all(row["state"] == "settled" for row in saved_charges)
             config.write_text(config.read_text().replace("checked_draft_summary_retry=true", "checked_draft_summary_retry=false"))
             [batch] = command("swarm", "list")
             [recovery] = command("swarm", "recovery", batch["id"])["workers"]
             assert recovery["retry_unknown"] is False
+            if guarded:
+                assert recovery["action"] == "resume" and "summary" in recovery["reason"]
             if case == "steered":
                 existing = command("swarm", "status", batch["id"])
                 command("swarm", "steer", batch["id"], steering, "--member", "1", "--generation", "1",
                         "--parent", existing["session_id"])
-            report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+            if case == "guarded-tool-drift":
+                (checkout / "assigned.txt").write_text("owner edit\n")
+            report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1",
+                             expected=1 if case == "guarded-tool-drift" else 0)
         elif case == "follow-cutoff":
             seed = command("swarm", "run", "--task", "Inspect the assignment.", "--model", f"deepseek:{fixture.MODEL}",
                            "--worktree", f"1={assignment}")
@@ -2815,8 +2844,16 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         else:
             report = command(*launch)
         result = report["members"][0]["result"]
-        retried = case in {"restart", "steered", "exhausted", "tool-offer"}
+        if case == "guarded-tool-drift":
+            assert not result["ok"] and "draft_check_changed" in result["error"]
+            assert len(script.requests) == 2 and not script.failures
+            assert (checkout / "assigned.txt").read_text() == "owner edit\n"
+            assert check_log.read_text().splitlines() == ["checked"]
+            assert command("budget", "show", budget, "--attempts")["attempts"] == saved_charges
+            return
+        retried = guarded or case in {"restart", "steered", "exhausted", "tool-offer"}
         assert len(script.requests) == 2 + int(retried) + int(case == "steered") + int(case == "follow-cutoff")
+        assert not script.failures
         assert result["iterations"] == iterations and result["worktree_writes"] == 1
         assert check_log.read_text().splitlines() == ["checked"]
         assert (checkout / "assigned.txt").read_text() == "verified output\n"
@@ -2824,7 +2861,14 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         timeline = command("swarm", "timeline", report["batch_id"])
         followups = [row for row in timeline["worker_events"] if row.get("worker_synthesis") == "checked_draft_summary"]
         assert len(followups) == int(retried)
-        if case in {"restart", "steered"}:
+        if guarded:
+            charges = command("budget", "show", budget, "--attempts")["attempts"]
+            assert len(charges) == 3 and all(row["state"] == "settled" for row in charges)
+            if case.endswith("restart"):
+                by_id = {row["id"]: row for row in charges}
+                assert all(by_id[row["id"]] == row for row in saved_charges)
+            assert clip_id not in json.dumps(timeline)
+        if case.endswith("restart") or case == "steered":
             assert result["ok"] and result["verified_draft"]["state"] == "passed"
             assert result["summary"] == ("The existing check passed." if case == "steered" else "The verified edit is ready.")
             assert not result.get("output_truncated")

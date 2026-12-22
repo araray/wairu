@@ -5593,11 +5593,12 @@ class CodingReceipts(JournalWriter):
     @property
     def truncated_tool_stream(self) -> bool:
         return any(
-            row.get("truncated_tool_stream") is True and not (
-                row.get("retry_truncated_tool_stream") and self.steps.get(step + 1, {}).get("calls")
-            )
+            row.get("truncated_tool_stream") is True and not self.recovered_tool_cutoff(step, row)
             for step, row in self.steps.items()
         )
+
+    def recovered_tool_cutoff(self, step, reply) -> bool:
+        return bool(reply.get("retry_truncated_tool_stream") and self.steps.get(step + 1, {}).get("calls"))
 
     def can_retry_truncated_tool_proposal(self, step: int) -> bool:
         policy = self.opened.get("output_limit_redraft")

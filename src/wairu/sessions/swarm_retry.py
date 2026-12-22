@@ -227,6 +227,8 @@ def needs_replay_authority(member):
                     SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                     SAVED_FOCUSED_EDIT_REMINDER}:
         return False
+    if boundary == SAVED_SYNTHESIS and member.get("worktree"):
+        return False
     if (member.get("result") or {}).get("timed_out") is True and boundary not in {
         SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
     }:

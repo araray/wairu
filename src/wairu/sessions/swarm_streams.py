@@ -851,7 +851,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["checked_draft_summary_retry"] is not True or not self.can_retry_checked_summary()
                 or body.get("record_buffered_finish_reason") is not True
             ):
-                raise ValueError("A checked draft summary retry requires a direct buffered Lite writer")
+                raise ValueError("A checked draft summary retry requires a direct Lite writer")
             if "repair_failed_draft_after_cutoff" in body and (
                 body["repair_failed_draft_after_cutoff"] is not True
                 or body.get("host_tool_validation") not in FAILED_DRAFT_CUTOFF_REPAIR_POLICIES
@@ -1188,8 +1188,10 @@ class RecordedWorkerTurn(CodingReceipts):
     def can_retry_checked_summary(self) -> bool:
         worker, route = self.worker, self.worker.route
         return bool(worker.engine is None and worker.checkout and worker.draft_check
-                    and not (worker.guarded or worker.native_stream)
-                    and isinstance(route, MemberRoute) and not route.openrouter_quote)
+                    and (self.guarded_tool_cutoff_scope or (
+                        not (worker.guarded or worker.native_stream)
+                        and isinstance(route, MemberRoute) and not route.openrouter_quote
+                    )))
 
     @property
     def guarded_tool_cutoff_scope(self) -> bool:
@@ -1220,7 +1222,16 @@ class RecordedWorkerTurn(CodingReceipts):
     def checked_summary_finish(self) -> str | None:
         if self.checked_summary is None:
             return None
-        return self.steps.get(self.checked_summary[0], {}).get("buffered_finish_reason", "unknown")
+        reply = self.steps.get(self.checked_summary[0], {})
+        return reply.get("stream_finish_reason") or reply.get("buffered_finish_reason", "unknown")
+
+    def recovered_tool_cutoff(self, step, reply) -> bool:
+        if self.checked_summary is not None and self.checked_summary[0] == step + 1:
+            summary = self.steps.get(step + 1, {})
+            return (self.checked_summary_finish == "stop" and not summary.get("calls")
+                    and not summary.get("tool_rejection") and not summary.get("tool_round_rejected")
+                    and not summary.get("unexpected_response_tool_call"))
+        return super().recovered_tool_cutoff(step, reply)
 
     def synthesis_phase(self, step):
         if self.opened.get("tool_limit_synthesis") in WORKER_SYNTHESIS_POLICIES and not self.tool_stall:

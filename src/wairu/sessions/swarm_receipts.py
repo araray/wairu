@@ -1010,6 +1010,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                       json_extract(e.body,'$.tool_stop') AS tool_stop,
                       json_extract(e.body,'$.result.tool_name') AS tool_name,
                       json_type(e.body,'$.draft_repair') AS draft_repair,
+                      json_type(e.body,'$.checked_draft_summary') AS checked_draft_summary,
                       json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason,
                       coalesce(json_extract(o.body,'$.draft_verifier_block_profile_version'),
                                json_extract(o.body,'$.version')) AS opening_version,
@@ -1064,7 +1065,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         read_stall = last["opening_version"] == READ_STALL_FINDINGS_WORKER_TURN_VERSION and last["kind"] in {
             "tools.stalled", "attempt.settled", "attempt.reconciled",
         }
-        if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall) and (
+        checked_summary = last["kind"] in {"attempt.settled", "attempt.reconciled"} and last["checked_draft_summary"] == "object"
+        if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary) and (
             worker.engine is not None or last["kind"] != "context.retry.stopped"
         ):
             # Check the request boundary before replaying a guarded worker's journal.
@@ -1335,7 +1337,7 @@ def _mark_saved_worker_requests(
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
-                    SAVED_FOCUSED_EDIT_REMINDER, SAVED_FINDING_CHECK,
+                    SAVED_FOCUSED_EDIT_REMINDER, SAVED_FINDING_CHECK, SAVED_SYNTHESIS,
                 } and "pool_input_preflight" not in projection:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
@@ -1345,7 +1347,7 @@ def _mark_saved_worker_requests(
                 if pending_reply or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
-                    SAVED_FOCUSED_EDIT_REMINDER,
+                    SAVED_FOCUSED_EDIT_REMINDER, SAVED_SYNTHESIS,
                 } or settled_at_cutoff:
                     member.update(projection)
 
