@@ -590,14 +590,22 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     refreshable.add(worker["ordinal"])
                     worker["reason"] = "The checkout changed after restart admission. No worker turn has opened in that origin."
 
-        if not selected and (offline := operator_settlement_offer(roster)):
-            recover_members = offline.get("recover_members", [])
+        offline = operator_settlement_offer(roster)
+        cutoff_members = {member["ordinal"] for member in positions
+                          if submission == "operator" and roster["state"] == "open"
+                          and member["state"] == "started" and member.get("generation", 1) == generation
+                          and member.get("saved_lite_cutoff")}
+        if not selected and (offline or cutoff_members):
+            recover_members = sorted(set((offline or {}).get("recover_members", ())) | cutoff_members)
             for worker in workers:
                 if worker["ordinal"] in recover_members:
                     member = roster["members"][worker["ordinal"] - 1]
-                    reason = ("The finished worker's exact result is saved. Publish it offline."
-                              if member.get("retained_completion") else
-                              f"{format_context_retry_stop(worker['context_stop'])}. Settle offline from the saved stop.")
+                    if member.get("retained_completion"):
+                        reason = "The finished worker's exact result is saved. Publish it offline."
+                    elif worker["ordinal"] in cutoff_members:
+                        reason = "The worker finished and its delivery is pending. Publish the saved draft offline."
+                    else:
+                        reason = f"{format_context_retry_stop(worker['context_stop'])}. Settle offline from the saved stop."
                     worker.update(action="settle", reason=reason)
             choices.insert(0, {
                 "action": "settle", "members": recover_members, "retry_unknown": False,

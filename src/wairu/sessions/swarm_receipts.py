@@ -1060,6 +1060,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             # Its final reply and effects are checked against the same snapshot.
             if pending is None and closed_turn is not None and _settled_worker_turn(db, closed_turn):
                 pending = SAVED_DARWIN_TURN if worker.engine is not None else SAVED_WORKER_TURN
+                if closed_turn.closed.get("lite_verified_draft_cutoff"):
+                    return {"dispatch_state": pending, "saved_lite_cutoff": True}
             return {"dispatch_state": pending} if pending else None
         if last["kind"] == "turn.closed":
             if preflight_only:

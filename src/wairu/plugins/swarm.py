@@ -4060,6 +4060,7 @@ class LocalSwarm:
         state = "failed"
         parent_result = None
         pending_results = set()
+        pending_cutoff_publication = False
         scheduler = None
         route_scope = ExitStack()
         member_deadlines = {}
@@ -4083,6 +4084,7 @@ class LocalSwarm:
             self.start_peer_wakes()
 
         async def member_event(position, result):
+            nonlocal pending_cutoff_publication
             from wairu.sessions.signals import WORKER_ESCALATED
             from wairu.sessions.swarm_required_paths import (
                 MISSING_REQUIRED_PATH_EDITS, checked_worker_path_edits, missing_partial_paths,
@@ -4159,6 +4161,8 @@ class LocalSwarm:
                     if (result.ok and worker is not None and (draft_check or require_edit or darwin_archive)
                             and isinstance(exc, (WorkerTranscriptUnavailable, OSError, sqlite3.OperationalError))):
                         pending_results.add(ordinal)
+                        if result.lite_verified_draft_cutoff and retain_completions and not (recorded_parent or tower_plan):
+                            pending_cutoff_publication = True
                         return SubagentResult(
                             error="The worker finished, but its transcript store is unavailable. Resume from the saved result.",
                             recovery_state="result_settlement_pending",
@@ -4568,11 +4572,12 @@ class LocalSwarm:
                 if parent_result is not None and memory_manifest:
                     parent_result = owner_swarm_feedback(parent_result)
                 try:
-                    await receipt.record("close", "batch.closed", {
-                        "state": state,
-                        **({"coding_result": parent_result} if parent_result is not None else {}),
-                        **({"pending_results": sorted(pending_results)} if pending_results else {}),
-                    })
+                    if not pending_cutoff_publication or state == "cancelled":
+                        await receipt.record("close", "batch.closed", {
+                            "state": state,
+                            **({"coding_result": parent_result} if parent_result is not None else {}),
+                            **({"pending_results": sorted(pending_results)} if pending_results else {}),
+                        })
                 except RetainedSwarmResults:
                     # Leave this generation available for offline result settlement.
                     pass

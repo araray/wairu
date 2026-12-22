@@ -1,5 +1,8 @@
 """Close a proved terminal batch without reopening a model session."""
 
+from contextlib import nullcontext
+from pathlib import Path
+
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.context_retry_evidence import format_context_retry_stop, saved_context_stop
 from wairu.sessions.journal import JournalConflict
@@ -10,19 +13,21 @@ from wairu.sessions.swarm_completed_members import (
     validate_member_result_in,
 )
 from wairu.sessions.swarm_control import dispatch_hold_in, ensure_dispatch_control, member_stops_in
+from wairu.sessions.swarm_draft_checks import verified_checkpoint_in
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_retry import supersede_queued_retries
 from wairu.sessions.swarm_scheduling import RouteScheduler
-from wairu.sessions.swarm_submissions import operator_admission
+from wairu.sessions.swarm_submissions import admitted_draft_check, operator_admission
 from wairu.sessions.swarm_timeline import (
     replay_worker_turn,
     require_worker_result_admission,
     swarm_batch_events,
     swarm_worker_turns,
 )
-from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, member_worktrees
 from wairu.sessions.turn_usage import model_step_receipts_in
 from wairu.sessions.usage import UsageTally
+from wairu.sessions.worktrees import Worktrees
 
 
 def tally_saved_worker_turn(db, turn, usage):
@@ -88,7 +93,10 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
 def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=None, tower_plan=None):
     """Publish proved results and optionally close the original generation in one transaction."""
     journal, batch, generation = receipt.journal, receipt.id, receipt.generation
-    with journal.write_receipts() as db:
+    check_cutoff = any(member.get("saved_lite_cutoff") for member in members)
+    worktrees = Worktrees(journal, Path(receipt.workspace)) if check_cutoff else None
+    lease = worktrees.coordinator.claim(wait_seconds=10) if worktrees else nullcontext()
+    with lease, journal.write_receipts() as db:
         _, manifest, roster, starts = swarm_batch_events(db, receipt, None)
         tail = roster[-1]
         if tail["sequence"] != receipt.tail or tail["generation"] != generation or tail["kind"] == "batch.closed":
@@ -122,6 +130,14 @@ def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=No
             if member.get("retained_completion"):
                 body, start = retained_member_body_in(db, receipt, starts, ordinal)
                 body["retained_completion"] = {"start_sequence": start, "settled_from": receipt.tail}
+                if body["result"].get("lite_verified_draft_cutoff"):
+                    if worktrees is None or not (check := admitted_draft_check(manifest, ordinal)):
+                        raise JournalConflict("The checked writer's admission changed before delivery")
+                    checkout = WorkerCheckout(worktrees, member_worktrees(manifest)[ordinal - 1])
+                    checkpoint, verdict = verified_checkpoint_in(db, checkout, receipt, ordinal,
+                                                                  member["stream_origin"], check)
+                    if (checkpoint, verdict) != (body["result"]["worktree_checkpoint"], body["result"]["verified_draft"]):
+                        raise JournalConflict("The checked writer's draft changed before delivery")
             else:
                 body = _stopped_member_result(db, receipt, manifest, starts, member)
             validate_member_result_in(db, receipt, manifest, body)

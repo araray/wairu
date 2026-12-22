@@ -2735,11 +2735,12 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
     host = tmp_path / "host"
-    archive_fault = """
+    archive_fault = r"""
 from llmcore import LLMCore
 from llmcore.exceptions import StorageUnavailableError
 
 original_import = LLMCore.import_session
+original_create = LLMCore.create
 
 async def import_session(self, *args, **kwargs):
     metadata = kwargs.get("destination_metadata") or {}
@@ -2756,6 +2757,26 @@ async def import_session(self, *args, **kwargs):
     return ident
 
 LLMCore.import_session = import_session
+
+async def create_session_store(cls, *args, **kwargs):
+    if os.environ.get("FIXTURE_SESSIONS_ONLY"):
+        assert kwargs.get("startup_providers") == ()
+        assert kwargs.get("require_default_provider") is False
+    return await original_create(*args, **kwargs)
+
+LLMCore.create = classmethod(create_session_store)
+
+if os.environ.get("FIXTURE_DRAFT_CHANGED_AT_PUBLICATION"):
+    from pathlib import Path
+    from wairu.sessions import swarm_offline_settlement
+
+    original_settle = swarm_offline_settlement.commit_offline_swarm_settlement
+
+    def settle_changed_draft(*args, **kwargs):
+        Path(os.environ["FIXTURE_DRAFT_CHANGED_AT_PUBLICATION"]).write_text("owner edit\n")
+        return original_settle(*args, **kwargs)
+
+    swarm_offline_settlement.commit_offline_swarm_settlement = settle_changed_draft
 """
     host.write_text(f"#!{sys.executable}\n" + (HOST.replace("\nmain()", archive_fault + "\nmain()") if archive_failure else HOST))
     host.chmod(0o700)
@@ -2892,12 +2913,13 @@ LLMCore.import_session = import_session
         elif archive_failure:
             unavailable = command(*launch, extra_env={"FIXTURE_TRANSCRIPT_UNAVAILABLE": archive_failure})
             [waiting] = unavailable["members"]
-            assert unavailable["state"] == "partial" and waiting["state"] == "started"
-            assert waiting["result_settlement_pending"] is True and "result" not in waiting
+            assert unavailable["state"] == "open" and waiting["state"] == "started"
+            assert waiting["saved_lite_cutoff"] and "result" not in waiting
             assert len(script.requests) == 2 and check_log.read_text().splitlines() == ["checked"]
             batch = unavailable["batch_id"]
-            [recovery] = command("swarm", "recovery", batch)["workers"]
-            assert recovery["action"] == "resume" and not recovery["retry_unknown"] and "saved result" in recovery["reason"]
+            inspection = command("swarm", "recovery", batch)
+            [recovery] = inspection["workers"]
+            assert recovery["action"] == "settle" and not recovery["retry_unknown"] and "offline" in recovery["reason"]
             if archive_failure == "before":
                 from importlib.util import find_spec
 
@@ -2927,13 +2949,29 @@ LLMCore.import_session = import_session
                 assert config.read_bytes() == profile and len(script.requests) == 2
             if guarded:
                 saved_charges = command("budget", "show", budget, "--attempts")["attempts"]
-            report = command(
-                "swarm", "resume", batch, "--generation", "1", "--member", "1",
-                extra_env={"FIXTURE_TRANSCRIPT_UNAVAILABLE": "reopen"} if archive_failure == "after" else None,
-            )
+            config.write_text(config.read_text().replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
+            offline_env = {"FIXTURE_SESSIONS_ONLY": "1"}
+            if archive_failure == "after":
+                offline_env["FIXTURE_TRANSCRIPT_UNAVAILABLE"] = "reopen"
+            resume = ("swarm", "resume", batch, "--generation", "1")
+            settle = (*resume, "--settle", "--at", str(inspection["through_seq"]))
+            if archive_failure == "before":
+                target = checkout / "assigned.txt"
+                status, expired, out, err = fixture.invoke(
+                    host, ["--config", str(config), *settle],
+                    {**env, **offline_env, "FIXTURE_DRAFT_CHANGED_AT_PUBLICATION": str(target)}, origin, command_timeout,
+                )
+                assert not expired and status == 2, (out + err).decode(errors="replace")
+                assert target.read_text() == "owner edit\n" and len(script.requests) == 2
+                retained = command("swarm", "status", batch)
+                assert retained["through_seq"] == inspection["through_seq"]
+                assert retained["members"][0]["retained_completion"] and "result" not in retained["members"][0]
+                target.write_text("verified output\n")
+            report = command(*(resume if archive_failure == "after" else settle), extra_env=offline_env)
             [delivered] = report["members"]
+            assert report["state"] == "completed" and report["generation"] == 1
             assert delivered["stream_origin"] == waiting["stream_origin"]
-            assert "result_settlement_pending" not in delivered
+            assert command(*settle, extra_env=offline_env) == report
         elif case == "follow-cutoff":
             seed = command("swarm", "run", "--task", "Inspect the assignment.", "--model", f"deepseek:{fixture.MODEL}",
                            "--worktree", f"1={assignment}")

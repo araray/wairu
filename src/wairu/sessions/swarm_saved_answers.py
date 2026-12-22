@@ -1,10 +1,10 @@
-"""Settle stored terminal replies from guarded Lite Swarm workers."""
+"""Settle stored replies and checked Lite worker results without providers."""
 
 import asyncio
 import logging
 import sqlite3
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -14,6 +14,7 @@ from wairu.sessions.coding_archive import (
     recover_bound_card_completion,
     recover_settled_openrouter_completion,
     saved_completion_spend,
+    storage_binding,
 )
 from wairu.sessions.coding_receipts import history_receipt
 from wairu.sessions.goal_candidate_checks import CandidateChanged
@@ -39,6 +40,8 @@ from wairu.sessions.swarm_job_notices import notice_tip
 from wairu.sessions.swarm_offline_settlement import tally_saved_worker_turn
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_required_paths import assigned_required_paths, worker_path_edits
+from wairu.sessions.swarm_rejected_proposal import publish_lite_cutoff_transcript
+from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_timeline import (
     replay_worker_turn,
     require_worker_result_admission,
@@ -85,6 +88,19 @@ def _goal_checkpoint(attempt, parent_effect):
     return attempt.get("goal_candidate_checkpoint") if parent_effect and "goal" in parent_effect else None
 
 
+def _closed_lite_cutoff(turn):
+    if (turn.closed or {}).get("lite_verified_draft_cutoff") is not True or turn.worker.owner_memory:
+        return None
+    step = turn.steps[max(turn.steps)]
+    usage = step.get("worker_usage") or step.get("model_usage", {}).get("fields", {})
+    service = {key: usage[key] for key in ("provider", "model", "configured_instance", "reported_model", "adapter_provider")
+               if usage.get(key)}
+    store = (turn.provider_attempt or {}).get("completion", {}).get("store")
+    if store and {"provider", "model", "configured_instance"} <= service.keys():
+        return store, service
+    return None
+
+
 def saved_worker_candidates(receipt, roster, parent_effect):
     """Find attempts that may have a saved answer, without adopting it."""
     pending = {member["ordinal"]: member["stream_origin"] for member in roster["members"]
@@ -104,14 +120,18 @@ def saved_worker_candidates(receipt, roster, parent_effect):
         for ordinal, origin, iteration, _, _, worker in swarm_worker_turns(
             receipt.journal, db, receipt, manifest, starts, None, {},
         ):
-            if pending.get(ordinal) == origin and worker.guarded and worker.engine is None:
+            if pending.get(ordinal) == origin and worker.engine is None and (
+                worker.guarded or (parent_effect is None and admitted_draft_check(manifest, ordinal))
+            ):
                 turn = replay_worker_turn(worker, iteration, manifest, receipt.generation)
                 turn.load_in(db)
                 require_worker_result_admission(db, turn, starts, turn.tail)
                 grouped[ordinal].append(turn)
-    candidates = [turns for turns in grouped.values()
-                  if all(turn.iteration == i for i, turn in enumerate(turns))
-                  and all(turn.closed for turn in turns[:-1]) and _eligible_attempt(turns[-1], parent_effect)]
+    candidates = [
+        turns for turns in grouped.values()
+        if all(turn.iteration == i for i, turn in enumerate(turns)) and all(turn.closed for turn in turns[:-1])
+        and (_eligible_attempt(turns[-1], parent_effect) or (parent_effect is None and _closed_lite_cutoff(turns[-1])))
+    ]
     return manifest, candidates
 
 
@@ -124,8 +144,8 @@ def _append_turn(receipt, db, turn, kind, key, body):
     turn.tail = sequence
 
 
-def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout, parent_effect, goal_checkpoint,
-            *, handoff_event):
+@contextmanager
+def _saved_result_transaction(receipt, manifest, turns, checkout, parent_effect):
     lease = checkout.worktrees.coordinator.claim(wait_seconds=10) if checkout else nullcontext()
     with lease, receipt.journal.write_receipts() as db:
         batch = db.execute("SELECT tail FROM streams WHERE id=?", (receipt.id,)).fetchone()
@@ -147,6 +167,14 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
         worker.require_current(db, publishing_saved_reply=True)
         if turn.cancellation_enabled and cancellation_requested_in(db, turn.workspace, turn.id):
             raise _UnfinishedReply("The worker has a pending cancellation")
+        yield db
+
+
+def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout, parent_effect, goal_checkpoint,
+            *, handoff_event):
+    with _saved_result_transaction(receipt, manifest, turns, checkout, parent_effect) as db:
+        turn = turns[-1]
+        worker = turn.worker
         if goal_checkpoint:
             _require_goal_checkpoint(checkout, goal_checkpoint)
         step, spend = step_body["step"], step_body["spend"]
@@ -210,16 +238,60 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
             _append_turn(receipt, db, turn, "turn.closed", "", close)
         if handoff_event is not None:
             receipt.journal.append_in_transaction(db, **handoff_event)
-        tally = UsageTally()
-        for iteration in turns:
-            result.tools_used.extend(tool["tool_name"] for tool in iteration.executed_tool_results())
-            tally_saved_worker_turn(db, iteration, tally)
-        result.input_tokens, result.output_tokens, result.cost_usd = tally.input_tokens, tally.output_tokens, tally.cost_usd
-        result.metered_calls, result.unmetered_calls, result.priced_calls = tally.calls, tally.unmetered_calls, tally.priced_calls
-        result.reported_fees_usd, result.fee_calls = tally.reported_fees_usd, tally.fee_calls
-        body = {"ordinal": worker.member, "generation": receipt.generation, "result": result.to_dict()}
-        validate_member_result_in(db, receipt, manifest, body)
-        retain_completed_member_in(db, receipt, body)
+        _retain_result(db, receipt, manifest, turns, result)
+
+
+def _retain_result(db, receipt, manifest, turns, result):
+    tally = UsageTally()
+    for iteration in turns:
+        result.tools_used.extend(tool["tool_name"] for tool in iteration.executed_tool_results())
+        tally_saved_worker_turn(db, iteration, tally)
+    result.input_tokens, result.output_tokens, result.cost_usd = tally.input_tokens, tally.output_tokens, tally.cost_usd
+    result.metered_calls, result.unmetered_calls, result.priced_calls = tally.calls, tally.unmetered_calls, tally.priced_calls
+    result.reported_fees_usd, result.fee_calls = tally.reported_fees_usd, tally.fee_calls
+    body = {"ordinal": turns[-1].worker.member, "generation": receipt.generation, "result": result.to_dict()}
+    validate_member_result_in(db, receipt, manifest, body)
+    retain_completed_member_in(db, receipt, body)
+
+
+def _retain_cutoff(receipt, manifest, turns, result, checkout):
+    with _saved_result_transaction(receipt, manifest, turns, checkout, None) as db:
+        turn = turns[-1]
+        worker = turn.worker
+        turn._check_verified_draft_completion(db, turn.closed)
+        if worker.steering and not close_idle_inbox_in(db, worker.batch, worker.member, worker.generation):
+            raise _UnfinishedReply("The worker has a newer queued instruction")
+        if worker.guarded:
+            ledger = BudgetLedger(receipt.journal, worker.workspace)
+            for iteration in turns:
+                for step in iteration.steps.values():
+                    iteration.check_spend(ledger, step["spend"], db=db)
+        result.worktree_writes = count_worktree_writes(
+            receipt.journal, worker.workspace, worker.parent, worker.batch, worker.member,
+            worker.origin, checkout.binding["assignment"],
+        )
+        _retain_checked_edit(db, receipt, manifest, worker, checkout, result)
+        _retain_result(db, receipt, manifest, turns, result)
+
+
+async def _retain_cutoff_candidate(client, receipt, manifest, turns, store, service):
+    from wairu.subagents import SubagentResult
+
+    turn = turns[-1]
+    worker = turn.worker
+    if storage_binding(client) != store:
+        raise _UnfinishedReply("The saved worker belongs to a different session store")
+    worktrees = await asyncio.to_thread(Worktrees, receipt.journal, Path(worker.workspace))
+    checkout = WorkerCheckout(worktrees, worker.checkout.binding)
+    await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
+    result = SubagentResult(
+        ok=True, summary=turn.closed["response"], iterations=len(turns), lite_verified_draft_cutoff=True,
+        last_service=service,
+    )
+    result.session_id = await publish_lite_cutoff_transcript(client, worker, result)
+    result.transcript = await review_transcript(client, result.to_dict())
+    await receipt.journal.run_write(_retain_cutoff, receipt, manifest, turns, result, checkout)
+    return True
 
 
 def _retain_checked_edit(db, receipt, manifest, worker, checkout, result):
@@ -349,10 +421,13 @@ async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_
             for turns in candidates:
                 try:
                     with turns[-1].claim():
-                        retained |= await _retain_candidate(sessions, receipt, manifest, turns, parent_effect)
+                        if parent_effect is None and (cutoff := _closed_lite_cutoff(turns[-1])):
+                            retained |= await _retain_cutoff_candidate(sessions, receipt, manifest, turns, *cutoff)
+                        else:
+                            retained |= await _retain_candidate(sessions, receipt, manifest, turns, parent_effect)
                 except (CandidateChanged, GoalDeadlineReached, GoalRevisionChanged):
                     raise
-                except (ValueError, StopBeforeDispatch) as exc:
+                except (OSError, ValueError, sqlite3.Error, StopBeforeDispatch) as exc:
                     logger.debug("Saved worker reply remains pending (%s)", type(exc).__name__)
     except (LLMCoreError, OSError) as exc:
         logger.debug("Cannot open the saved worker sessions (%s)", type(exc).__name__)

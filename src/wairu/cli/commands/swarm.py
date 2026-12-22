@@ -741,9 +741,13 @@ def resume_swarm(
         )
         retained = any(row.get("retained_completion") for row in roster["members"])
         if not exact_selection and not (key_from_dotenv or trace_dir or trace_http_bodies):
+            saved_cutoff = roster["state"] == "open" and any(
+                row["state"] == "started" and row.get("generation", 1) == generation and row.get("saved_lite_cutoff")
+                for row in roster["members"]
+            )
             if (roster["state"] in {"open", "completed"} and operator_settlement_state(roster) == "completed") or (
                 retained and operator_settlement_offer(roster)
-            ):
+            ) or saved_cutoff:
                 report = asyncio.run(settle_operator_swarm(
                     journal, workspace, batch, generation, roster["through_seq"],
                     config_path=(ctx.obj or {}).get("config_path"),
