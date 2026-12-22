@@ -2874,6 +2874,7 @@ class REPLCommandHandler:
             "    For either command, use --restart for every selected reader or --restart-member N for specific selections.\n"
             "/swarm recovery BATCH [--member N ...]    Inspect recovery options and exact commands\n"
             "/swarm settle BATCH --generation G --at SEQ [--member N ...]    Publish saved results offline\n"
+            "/swarm withhold BATCH --generation G --at SEQ --member N    Keep the checkout and withhold one saved writer report\n"
             "/swarm assignment BATCH MEMBER [--page N] [--sha256 DIGEST]\n"
             "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION] [--read-bytes N]    Prepare a synthesis draft\n"
             "/swarm find QUERY [--batch BATCH] [--before CURSOR]    Search saved worker findings\n"
@@ -2890,7 +2891,7 @@ class REPLCommandHandler:
             "address", "assignment", "brief", "broadcast", "commit", "compare", "continue", "diff", "find", "follow",
             "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "preview-memory", "recover", "recovery",
             "relaunch", "research-findings", "result", "resume", "retry", "roles",
-            "settle", "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch",
+            "settle", "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch", "withhold",
         ),
     )
     async def _cmd_swarm(self, args: str) -> bool:
@@ -2925,7 +2926,7 @@ class REPLCommandHandler:
             fields[0].lower() in {
                 "assignment", "brief", "commit", "compare", "continue", "diff", "find",
                 "launch", "list", "follow", "pause", "preview-memory", "recovery", "relaunch", "research-findings",
-                "retry", "result", "settle",
+                "retry", "result", "settle", "withhold",
             }
             or (len(fields) == 2 and fields[0].lower() == "status")
         ):

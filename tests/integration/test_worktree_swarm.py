@@ -6560,7 +6560,8 @@ LLMCore.create = classmethod(create)
         assert runs.read_text().splitlines() == ["checked"] and (writer / "answer.txt").read_text() == "new\n"
 
 
-def test_darwin_resume_delivers_checked_workers_independently(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resolution", ["restore", "withhold-classic", "withhold-next", "withhold-offline"])
+def test_darwin_resume_delivers_checked_workers_independently(tmp_path, monkeypatch, resolution):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -6569,6 +6570,7 @@ def test_darwin_resume_delivers_checked_workers_independently(tmp_path, monkeypa
     from tests.integration.test_recorded_darwin import invoke, profile_for
     from tests.integration.test_repl_route_picker import Script
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_recovery_view import read_swarm_recovery
 
     origin = tmp_path / "origin"
     origin.mkdir()
@@ -6592,6 +6594,7 @@ def test_darwin_resume_delivers_checked_workers_independently(tmp_path, monkeypa
     assignments = []
     requested_workers = []
     proposed = False
+    withhold = resolution != "restore"
     provider = Script()
 
     def answer(body):
@@ -6606,7 +6609,12 @@ def test_darwin_resume_delivers_checked_workers_independently(tmp_path, monkeypa
                     "description": "Repair the two assigned files", "prompt_template": "Repair only {{item}}.",
                     "items": list(files), "member_worktrees": assignments,
                 }
-            assert "Executed agent_swarm" in wire and all(f"Checked {path}" in wire for path in files)
+            assert "Executed agent_swarm" in wire and f"Checked {files[1]}" in wire
+            if withhold:
+                assert "The operator withheld the saved writer report" in wire
+                assert f"Checked {files[0]}" not in wire and "operator edit" not in wire
+            else:
+                assert f"Checked {files[0]}" in wire
             if "You are a reflective AI agent" in wire:
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
             return f"Final Answer: {final}"
@@ -6658,7 +6666,7 @@ main()
             assignments.append(assignment)
             grant += f" --worktree {assignment} --require-edit-path {assignment}={file} --draft-check {assignment}={name}"
         launch = ["--config", str(config), "run", "--engine", "darwin", "--session", "owner"]
-        with Peer([*cut, *launch, "--tui-backend", "avui"], env, origin, 95, tmp_path / "owner.log") as peer:
+        with Peer([*cut, *launch, "--tui-backend", "avui"], env, origin, 150, tmp_path / "owner.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
@@ -6678,6 +6686,15 @@ main()
         requests = len(provider.requests)
         changed = tmp_path / "left" / files[0]
         changed.write_text("operator edit\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+
+        def withheld_command():
+            report = read_swarm_recovery(journal, str(origin), batch, [1], conversation="owner")
+            [choice] = [choice for choice in report["choices"] if choice["action"] == "withhold"]
+            assert choice["members"] == [1] and not choice["retry_unknown"]
+            assert choice["command"].startswith("/swarm withhold ")
+            return choice["command"]
+
         with Peer([str(classic.with_name("wairu-next")), *launch], env, origin, 50, tmp_path / "next.log",
                   dimensions=(24, 80)) as peer:
             peer.terminal(b"Enter sends")
@@ -6688,18 +6705,55 @@ main()
             peer.terminal(b"1 of 2 workers settled")
             peer.terminal(b"Member 1")
             peer.terminal(b"verified revision.")
-            peer.terminal(f"/swarm recovery {batch}".encode())
+            peer.terminal(f"/swarm recovery {batch} --member 1".encode())
+            partial = cli("swarm", "status", batch)
+            assert partial["through_seq"] == roster["through_seq"] + 1
+            assert partial["members"][0]["retained_completion"] and partial["members"][1]["state"] == "completed"
+            if withhold:
+                command = withheld_command()
+                give_up = command.removeprefix("/").split()
+                wrong_at = [*give_up]
+                wrong_at[wrong_at.index("--at") + 1] = str(roster["through_seq"])
+                refused = invoke(origin, env, config, *wrong_at, timeout=60)
+                assert refused.returncode == 2 and "reviewed roster has changed" in refused.stderr.lower()
+                assert cli("swarm", "status", batch)["through_seq"] == partial["through_seq"]
+            if resolution == "withhold-next":
+                peer.send(command.encode() + b"\r")
+                peer.terminal(b"Member 1 report withheld")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
-        partial = cli("swarm", "status", batch)
-        assert partial["through_seq"] == roster["through_seq"] + 1
-        assert partial["members"][0]["retained_completion"] and partial["members"][1]["state"] == "completed"
         assert not partial.get("coding_result_sealed") and len(provider.requests) == requests
         assert cli("turn", "show", turn["id"])["state"] == "open" and changed.read_text() == "operator edit\n"
-        changed.write_text("verified\n")
+        if resolution == "withhold-offline":
+            from wairu.sessions.swarm_offline_settlement import withhold_saved_writer
+
+            with pytest.raises(ValueError, match="original conversation"):
+                withhold_saved_writer(journal, str(origin), batch, 1, 1, partial["through_seq"], conversation="other")
+            no_client = [sys.executable, "-B", "-c", """
+from llmcore import LLMCore
+from wairu.cli.main import main
+
+async def unavailable(*args, **kwargs):
+    raise AssertionError("Withholding a retained result should work with the journal alone")
+
+LLMCore.create = unavailable
+main()
+"""]
+            original = config.read_text()
+            config.write_text(original.replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
+            receipt = invoke(origin, env, config, *give_up, cli=no_client, timeout=60)
+            config.write_text(original)
+            assert receipt.returncode == 0, (receipt.stdout, receipt.stderr)
+            assert json.loads(receipt.stdout)["sequence"] == partial["through_seq"] + 1
+            assert len(provider.requests) == requests
+        if not withhold:
+            changed.write_text("verified\n")
         with Peer([str(classic), *launch, "--no-tui"], env, origin, 50, tmp_path / "classic.log",
                   dimensions=(24, 80)) as peer:
             peer.terminal(b"wairu [owner]>")
+            if resolution == "withhold-classic":
+                peer.send(command.encode() + b"\r")
+                peer.terminal(b"Member 1 report withheld")
             peer.send(b"/resume-turn\r")
             peer.terminal(final.encode())
             peer.send(b"/quit\r")
@@ -6708,11 +6762,19 @@ main()
         assert sealed["generation"] == 1 and sealed["coding_result_sealed"]
         assert sealed["members"][1] == partial["members"][1]
         assert cli("turn", "show", turn["id"])["state"] == "completed"
-        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         members = [event["body"]["ordinal"] for event in journal.events(str(origin), "swarm", batch)
                    if event["kind"] == "member.result"]
         assert members == [2, 1] and ran.read_text().splitlines() == list(files)
         assert requested_workers == [files[0], files[0], files[1], files[1]]
+        if withhold:
+            assert changed.read_text() == "operator edit\n"
+            refused_report = sealed["members"][0]["result"]
+            assert refused_report["state"] == "withheld" and refused_report["cancelled"]
+            assert not ({"verified_draft", "worktree_checkpoint", "transcript"} & refused_report.keys())
+            replay = cli(*give_up)
+            timeline = cli("swarm", "timeline", batch, "--member", "1")
+            [event] = [item for item in timeline["batch_events"] if item.get("withheld_completion")]
+            assert event["sequence"] == replay["sequence"] and event["withheld_completion"] == replay["withheld_completion"]
         assert not provider.failures
 
 

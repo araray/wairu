@@ -1,13 +1,16 @@
 """Close a proved terminal batch without reopening a model session."""
 
+import json
 from contextlib import nullcontext
 from pathlib import Path
+from uuid import UUID
 
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.context_retry_evidence import format_context_retry_stop, saved_context_stop
-from wairu.sessions.journal import JournalConflict
+from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_completed_members import (
     discard_member_completions_in,
+    is_foreground_swarm_effect,
     keeps_member_completions,
     retained_member_body_in,
     validate_member_result_in,
@@ -163,3 +166,69 @@ def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=No
             body["settled_from"] = receipt.tail
         journal.append_in_transaction(db, **scope, expected_tail=cursor, command=f"{generation}:close", kind="batch.closed",
                                       body=body)
+
+
+def withhold_saved_writer(journal, workspace, batch, member, generation, reviewed_at, *, conversation=None):
+    """Retire the selected retained draft from its parent's report, keeping the worker history."""
+    try:
+        batch = UUID(batch).hex
+    except ValueError:
+        raise ValueError("Use a complete Swarm batch ID.") from None
+    if any(type(value) is not int or value < 1 for value in (member, generation, reviewed_at)):
+        raise ValueError("Use the member, generation and journal cursor displayed in Swarm recovery.")
+    events = journal.events(workspace, "swarm", batch, limit=1)
+    opened = events[0]["body"] if events and events[0]["kind"] == "batch.opened" else {}
+    effect = opened.get("parent_effect")
+    if not is_foreground_swarm_effect(effect) or not keeps_member_completions(opened):
+        raise ValueError("Select a saved writer from a recorded foreground Swarm.")
+    if conversation is not None and opened["session_id"] != conversation:
+        raise ValueError("Open the Swarm's original conversation to withhold its saved result.")
+
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+
+    receipt = SwarmReceipts(journal, workspace, opened["session_id"], batch)
+    receipt.generation = generation
+    command = f"{generation}:result-{member}"
+    with receipt.claim(), journal.write_receipts() as db:
+        _, manifest, roster, starts = swarm_batch_events(db, receipt, member)
+        if roster[-1]["generation"] != generation:
+            raise JournalConflict("The Swarm generation changed. Inspect swarm recovery again.")
+        prior = db.execute(
+            "SELECT seq, body FROM events WHERE stream=? AND command=? AND kind='member.result'", (batch, command),
+        ).fetchone()
+        if prior:
+            pin = json.loads(prior["body"]).get("withheld_completion")
+            if not pin or pin["reviewed_at"] != reviewed_at:
+                raise JournalConflict("This worker already has a recorded outcome. Inspect swarm recovery again.")
+            return _withholding_receipt(receipt, member, prior["seq"], pin)
+        if roster[-1]["sequence"] != reviewed_at or roster[-1]["kind"] == "batch.closed":
+            raise JournalConflict("The reviewed roster has changed. Inspect swarm recovery again.")
+        require_parent_effect(db, receipt, effect, opened=manifest)
+        if (generation, member) in member_stops_in(db, workspace, batch):
+            raise JournalConflict("The worker already has a stop decision.")
+        saved, start = retained_member_body_in(db, receipt, starts, member)
+        result = saved["result"]
+        if not result.get("verified_draft"):
+            raise ValueError("Select a retained writer result with a saved draft check.")
+        validate_member_result_in(db, receipt, manifest, saved)
+        pin = {
+            "start_sequence": start, "reviewed_at": reviewed_at,
+            "source_sha256": contract_digest(saved), "verification_run": result["verified_draft"]["run"],
+        }
+        withheld = {
+            "ok": False, "cancelled": True, "state": "withheld",
+            "summary": "The operator withheld the saved writer report and kept the current checkout.",
+            **{key: result[key] for key in ("iterations", "tools_used", "usage", "worktree_writes") if key in result},
+        }
+        sequence = journal.append_in_transaction(
+            db, stream=batch, workspace=workspace, parent=receipt.parent, category=receipt.category,
+            expected_tail=reviewed_at, command=command, kind="member.result",
+            body={"ordinal": member, "generation": generation, "result": withheld, "withheld_completion": pin},
+        )
+        discard_member_completions_in(db, batch, generation, member)
+        return _withholding_receipt(receipt, member, sequence, pin)
+
+
+def _withholding_receipt(receipt, member, sequence, pin):
+    return {"batch_id": receipt.id, "generation": receipt.generation, "member": member,
+            "sequence": sequence, "withheld_completion": pin}

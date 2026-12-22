@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import sqlite3
 from collections import defaultdict
@@ -190,6 +191,20 @@ def _batch_timeline(rows, opening, batch):
                             or entry["outcome"] != "completed" or result.get("recovery_state")):
                         raise ValueError("Invalid recovered Swarm completion")
                     entry["retained_completion"] = pin
+                if "withheld_completion" in body:
+                    pin = body["withheld_completion"]
+                    if (not isinstance(pin, dict)
+                            or pin.keys() != {"start_sequence", "reviewed_at", "source_sha256", "verification_run"}
+                            or not start or start.get("origin") is None or pin["start_sequence"] != start["sequence"]
+                            or type(pin["reviewed_at"]) is not int or pin["reviewed_at"] != sequence - 1
+                            or not isinstance(pin["source_sha256"], str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", pin["source_sha256"])
+                            or not isinstance(pin["verification_run"], str)
+                            or not re.fullmatch(r"[0-9a-f]{32}", pin["verification_run"])
+                            or result.get("state") != "withheld" or result.get("cancelled") is not True
+                            or result.get("ok") is not False or "retained_completion" in body):
+                        raise ValueError("Invalid withheld Swarm completion")
+                    entry["withheld_completion"] = pin
                 results[ordinal] = entry
         elif kind == "batch.closed":
             if body.get("state") in _BATCH_OUTCOMES:
@@ -1191,6 +1206,9 @@ def format_swarm_batch_entry(entry, parent):
     lines = [title]
     if recovered := entry.get("recovered_context_stop"):
         lines.append(f"  Recovered offline from worker context stop #{recovered['sequence']}")
+    if withheld := entry.get("withheld_completion"):
+        lines.append(f"  Owner withheld the saved report · review #{withheld['reviewed_at']}")
+        lines.append(f"  Original verification {withheld['verification_run']}")
     if cursor := entry.get("settled_from"):
         lines.append(f"  Settled offline from batch receipt #{cursor}")
     if cursor := entry.get("parent_sealed_from"):

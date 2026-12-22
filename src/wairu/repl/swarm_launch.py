@@ -47,11 +47,12 @@ from wairu.sessions.swarm_submissions import (
 
 
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
-    if action == "settle":
+    if action in {"settle", "withhold"}:
         from wairu.sessions.swarm_recovery_view import parse_swarm_recovery_members
         from wairu.sessions.tasks import ConversationTasks
 
-        usage = "Use /swarm settle BATCH --generation G --at SEQ [--member N ...]."
+        members = "--member N" if action == "withhold" else "[--member N ...]"
+        usage = f"Use /swarm {action} BATCH --generation G --at SEQ {members}."
         fields = arguments.split()
         if (len(fields) < 5 or fields[1:5:2] != ["--generation", "--at"]
                 or not all(value.isascii() and value.isdecimal() and len(value) <= 19 and int(value) > 0
@@ -66,6 +67,18 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
         except ValueError:
             raise ValueError("Use the complete Swarm batch ID.") from None
         store = ConversationTasks.for_session(session)
+        if action == "withhold":
+            from wairu.sessions.swarm_offline_settlement import withhold_saved_writer
+
+            if len(selection) != 1:
+                raise ValueError(usage)
+            [member] = selection
+            receipt = await asyncio.to_thread(
+                withhold_saved_writer, store.journal, store.workspace, batch, member, int(fields[2]), int(fields[4]),
+                conversation=store.parent,
+            )
+            return (f"Member {member} report withheld · generation {receipt['generation']} · "
+                    f"journal #{receipt['sequence']}\nUse /resume-turn to check the parent.")
         roster = await store.settle_swarm(batch, int(fields[2]), int(fields[4]), selection=selection)
         title = "Saved results published" if roster["state"] == "open" else "Swarm settled"
         members = f" · members {', '.join(str(ordinal) for ordinal in sorted(selection))}" if selection else ""

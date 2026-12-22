@@ -96,6 +96,9 @@ def _worker_action(roster, member, *, findings_required=False):
         return {**row, "action": None, "retry_unknown": False,
                 "reason": "The finished worker's exact result is saved. It can be published offline."}
     result = member.get("result") or {}
+    if result.get("state") == "withheld":
+        return {**row, "action": None, "retry_unknown": False,
+                "reason": "The owner withheld the saved writer report and kept the current checkout."}
     tools = result.get("tools_used")
     if row["state"] in {"failed", "cancelled", "stop_unconfirmed"} and tools and isinstance(tools, list):
         row["tools_used"] = [name for name in tools if isinstance(name, str) and name]
@@ -651,6 +654,15 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                         selection=recover_members if selected else (),
                     ),
                 })
+            if parent_turn and len(positions) == 1:
+                [member] = positions
+                if member.get("retained_completion") and member.get("draft_check"):
+                    command = "/swarm withhold" if settlement_conversation else "wairu swarm withhold"
+                    ordinal = member["ordinal"]
+                    choices.append({
+                        "action": "withhold", "members": [ordinal], "retry_unknown": False,
+                        "command": f"{command} {batch} --generation {generation} --at {cursor} --member {ordinal}",
+                    })
 
         def command_for(ordinals, fresh, unknown, *, retry_unknown_members=(), checkout_sha256=None):
             if headless_parent and not resume_after_parent_result:
@@ -852,6 +864,8 @@ def format_swarm_recovery(report: dict) -> str:
                 lines.append("Replace <path> with a new managed worktree path for the checked revision.")
         elif choice["action"] == "withdraw":
             lines.append("Withdraw this unsent instruction only if you intend to discard it. Refresh recovery to follow up.")
+        elif choice["action"] == "withhold":
+            lines.append("Keep the current checkout and omit this saved writer report from the parent turn.")
         elif allowed := choice.get("retry_unknown_members"):
             lines.append("Authorize a possible resend and charge for members " + ", ".join(map(str, allowed)) + ".")
         elif pending_members.intersection(choice["members"]):

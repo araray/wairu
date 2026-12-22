@@ -316,12 +316,18 @@ class DarwinEffectCheckpoint:
         roster = await asyncio.to_thread(read_swarm, writer.journal, writer.workspace, batch, reconcile_stops=True)
         total = len(roster["members"])
         settled = total - len(unresolved_parent_members(roster))
-        inspect = f"wairu swarm recovery {batch} --text" if writer.category == DARWIN_RECORDING else f"/swarm recovery {batch}"
+        headless = writer.category == DARWIN_RECORDING
+        inspect = f"wairu swarm recovery {batch}" if headless else f"/swarm recovery {batch}"
+        if len(refusals) == 1:
+            inspect += f" --member {next(iter(refusals))}"
+        if headless:
+            inspect += " --text"
         return "\n".join([
             f"Darwin Swarm {batch} has no sealed result.",
             f"Generation {roster['generation']} · {settled} of {total} workers settled.",
             *(f"Member {ordinal} · {reason}" for ordinal, reason in sorted(refusals.items())),
-            f"Inspect with {inspect}.",
+            "Inspect the pending workers.",
+            inspect,
         ])
 
     def _shell_feedback(self, receipt: dict) -> dict:

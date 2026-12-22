@@ -992,6 +992,23 @@ def watch(
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("withhold")
+def withhold(
+    batch_id: str,
+    generation: int = typer.Option(..., "--generation", min=1, help="Generation shown in swarm recovery."),
+    at: int = typer.Option(..., "--at", min=1, help="Journal cursor shown in swarm recovery."),
+    member: int = typer.Option(..., "--member", min=1, help="The saved writer whose report to withhold."),
+) -> None:
+    """Keep the current checkout and withhold one saved writer report from its recorded parent."""
+    from wairu.sessions.swarm_offline_settlement import withhold_saved_writer
+
+    try:
+        receipt = withhold_saved_writer(default_journal(), str(Path.cwd().resolve()), batch_id, member, generation, at)
+        typer.echo(json.dumps(receipt))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("recovery")
 def recovery(
     batch_id: str,
