@@ -1511,6 +1511,12 @@ class RecordedWorkerTurn(CodingReceipts):
         current = latest_draft_for_turn(self) if self.has_settled_worktree_edit else None
         require_repair_checkpoint(self.worker, current or repair)
 
+    def schedule_provider_request(self, schedule):
+        if self.repair_input is None:
+            return schedule.for_request(self.id, self.provider_attempt["sequence"])
+        return schedule.for_request(self.id, self.provider_attempt["sequence"],
+                                    check_dispatch=partial(self._verify_repair_request_draft, self.repair_input))
+
     @property
     def focused_edit_read_rounds(self) -> int | None:
         return self.opened.get("edit_focus_read_rounds", self.opened.get("required_edit_opening_read_rounds"))

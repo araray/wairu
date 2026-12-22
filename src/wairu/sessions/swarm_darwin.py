@@ -2024,7 +2024,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             options["spend_guard"] = spend_guard
         if completion["stream"]:
             if attempt.get("capacity_queue"):
-                schedule = schedule.for_request(receipts.id, attempt["sequence"])
+                schedule = receipts.schedule_provider_request(schedule)
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
             if (request.tools and receipts.worker.checkout is not None
                     and _accepts_kwarg(client.chat, "accept_truncated_tool_stream")):
@@ -2673,7 +2673,11 @@ async def run_darwin_worker(dispatcher, receipts):
             raise AdviceModelRefused("context_recovery_stopped") from None
         except LLMCoreError as exc:
             from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata
+            from wairu.sessions.swarm_draft_checks import repair_dispatch_refusal
 
+            if refusal := repair_dispatch_refusal(exc):
+                local_failure = refusal
+                raise AdviceModelRefused(refusal.state) from None
             if not (failure := provider_failure_metadata(exc)):
                 raise
             local_failure = UnsettledTurn("host_dispatch_failed", format_provider_failure(failure))

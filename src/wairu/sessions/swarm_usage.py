@@ -30,7 +30,7 @@ from wairu.sessions.swarm_job_notices import owned_background_batches, review_jo
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start
 from wairu.sessions.swarm_routes import MemberRoute, manifest_routes
-from wairu.sessions.swarm_scheduling import worker_request_waited_without_dispatch
+from wairu.sessions.swarm_scheduling import refused_worker_dispatches_in, worker_request_waited_without_dispatch
 from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_worker_provider_usage
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
@@ -172,6 +172,21 @@ def _ledger_rows(db, receipt, manifest, starts):
         }
 
 
+def _dispatch_refusal_row(ordinal, stream, event, admission, worker):
+    body = event["body"]
+    streamed = body["completion"]["stream"] if worker.engine is not None else worker.native_stream
+    row = {
+        "member": ordinal, "generation": body["worker_generation"], "source": "stream_step" if streamed else "buffered_step",
+        "turn_id": stream, "step": body["step"],
+        "start_sequence": event["seq"], "batch_start_sequence": admission["sequence"], "state": "not_sent", "usage": None,
+        "reason": "draft_check_changed",
+    }
+    if worker.engine is not None:
+        row["darwin_phase"] = body["darwin_input"]["operation"]
+    _admitted_route_fallback(row, worker.route)
+    return row
+
+
 def _provider_usage(body):
     observation = body.get("model_usage")
     if observation is None and "model_usage" not in body:
@@ -198,13 +213,15 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
     spending = BudgetLedger(journal, workspace)
     ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest, starts)}
     unsent_phases = []
-    for ordinal, origin, _, stream, _, worker in turns:
+    for ordinal, origin, iteration, stream, _, worker in turns:
         managed = isinstance(worker.route, MemberRoute) and worker.route.openrouter_quote is not None
         pool = worker.route if isinstance(worker.route, CodingPool) else None
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
         start = None
         phase_charges = {}
         pool_refused = False
+        dispatch_refused = False
+        refusals = refused_worker_dispatches_in(db, workspace, receipt.id, ordinal, stream) if iteration else set()
         candidates = []
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             kind, body = event["kind"], event["body"]
@@ -214,8 +231,13 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                 observation = observations.get(event["seq"])
                 generation = body.get("worker_generation")
                 admission = starts.get((ordinal, generation)) if type(generation) is int else None
+                dispatch_refused = (generation, event["seq"]) in refusals
                 key = (body.get("completion") or {}).get("key")
                 candidates = pool.attempt_ids(key) if pool and key else [key]
+                if dispatch_refused:
+                    if admission is None or admission.get("origin") != origin or any(item in ledger for item in candidates):
+                        raise ValueError("A refused worker dispatch conflicts with its admission or spending receipt")
+                    unsent_phases.append(_dispatch_refusal_row(ordinal, stream, event, admission, worker))
                 if worker.engine is not None:
                     phase_charges = {candidate: ledger[candidate] for candidate in candidates if candidate in ledger}
                     for charge in phase_charges.values():
@@ -254,7 +276,7 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                 local_context = member_refusal or (kind == "attempt.context_rejected" and body.get("request_not_sent") is True
                                                    and "pool_refusal_sequence" not in body)
                 pool_refused = pool_refused or member_refusal
-                if local_context or (state == "not_sent" and not phase_charges and not pool_refused):
+                if not dispatch_refused and (local_context or (state == "not_sent" and not phase_charges and not pool_refused)):
                     row = {
                         "member": ordinal, "generation": generation, "source": "stream_step", "turn_id": stream,
                         "step": body["step"], "start_sequence": start["seq"], "end_sequence": event["seq"],
@@ -343,6 +365,7 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
     journal, workspace = receipt.journal, receipt.workspace
     for ordinal, origin, iteration, stream, _, worker in turns:
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
+        refusals = refused_worker_dispatches_in(db, workspace, receipt.id, ordinal, stream) if iteration else set()
         pending = None
         deadline = None
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
@@ -367,6 +390,8 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 }
                 if darwin_phase:
                     pending["darwin_phase"] = darwin_phase["operation"]
+                if (generation, seq) in refusals:
+                    pending.update(state="not_sent", reason="draft_check_changed")
                 deadline = None
                 if body.get("capacity_queue") is True:
                     deadline = member_deadlines.get((ordinal, generation)) or generation_deadlines.get(generation)
@@ -406,7 +431,7 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 yield pending
                 pending = None
         if pending is not None:
-            if deadline and worker_request_waited_without_dispatch(
+            if pending["state"] != "not_sent" and deadline and worker_request_waited_without_dispatch(
                 db, workspace, receipt.id, pending["generation"], ordinal, stream, pending["start_sequence"],
             ):
                 pending.update(state="not_sent", deadline_scope="route_queue", batch_deadline_sequence=deadline)
@@ -1022,6 +1047,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     lines.extend(f"{_usage_member(row)} · {_summary(row)}" for row in members[:row_limit])
     for row in attempts[:row_limit]:
         label = f"  {_usage_member(row)} · {row['state'].replace('_', ' ')}"
+        if row.get("reason") == "draft_check_changed":
+            label += " · checked draft could not be confirmed before dispatch"
         if phase := row.get("darwin_phase"):
             label += f" · Darwin {phase.removeprefix('cognitive.')}"
             if row.get("phase_state") in {"not_sent", "unconfirmed"} and row["phase_state"] != row["state"]:

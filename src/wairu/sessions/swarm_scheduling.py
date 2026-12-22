@@ -61,8 +61,12 @@ _worker_request: ContextVar[tuple[str, int] | None] = ContextVar("swarm_budget_o
 _tree_scheduler: ContextVar[tuple[str, asyncio.AbstractEventLoop, RouteScheduler] | None] = ContextVar(
     "swarm_tree_scheduler", default=None,
 )
-_ADMISSION_COUNT = "count(CASE WHEN state<>'expired_before_dispatch' THEN started_at END)"
-_UNSENT_COUNT = "sum(state IN ('queued','held','abandoned','cancelled','expired','expired_before_dispatch'))"
+_DISPATCH_REFUSED = "refused_before_dispatch"
+_DISPATCH_CANCELLED = "cancelled_before_dispatch"
+_CHECK_ABORTS = {_DISPATCH_REFUSED, _DISPATCH_CANCELLED}
+_NO_DISPATCH_AFTER_GRANT = f"'expired_before_dispatch','{_DISPATCH_REFUSED}','{_DISPATCH_CANCELLED}'"
+_ADMISSION_COUNT = f"count(CASE WHEN state NOT IN ({_NO_DISPATCH_AFTER_GRANT}) THEN started_at END)"
+_UNSENT_COUNT = f"sum(state IN ('queued','held','abandoned','cancelled','expired',{_NO_DISPATCH_AFTER_GRANT}))"
 
 
 @contextmanager
@@ -192,6 +196,17 @@ def worker_request_waited_without_dispatch(db: Connection, workspace: str, batch
         FROM swarm_slots WHERE workspace=? AND batch=? AND generation=? AND member=?
         AND request_stream=? AND request_start_seq=?""", (workspace, batch, generation, member, turn, sequence)).fetchone()
     return bool(row["waited"]) and row["admitted"] == 0
+
+
+def refused_worker_dispatches_in(db: Connection, workspace: str, batch: str, member: int, turn: str) -> set[tuple[int, int]]:
+    """Return the exact requests rejected by a local dispatch check before any route sent them."""
+    if "request_stream" not in _slot_columns(db):
+        return set()
+    return {(row["generation"], row["request_start_seq"]) for row in db.execute(f"""
+        SELECT generation,request_start_seq FROM swarm_slots
+        WHERE workspace=? AND batch=? AND member=? AND request_stream=? AND request_start_seq IS NOT NULL
+        GROUP BY generation,request_start_seq HAVING {_ADMISSION_COUNT}=0 AND sum(state=?)>0
+    """, (workspace, batch, member, turn, _DISPATCH_REFUSED))}
 
 
 def live_route_slots_in(db: Connection, workspace: str, batch: str) -> dict[int, dict]:
@@ -1045,6 +1060,10 @@ class RouteScheduler:
         if state == "cancelled" and ticket["state"] in {"cancelled", "expired", "expired_before_dispatch"}:
             # Cancellation can race delivery of a committed admission expiry.
             return ticket["started_at"] is None or ticket["state"] == "expired_before_dispatch"
+        if state in _CHECK_ABORTS and ticket["state"] in {"active", "released", state}:
+            db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
+            wake.update(self._capacity_wakes.release_keys(db, self.workspace, ticket["provider"], ticket["model"]))
+            return True
         if ticket["state"] not in {"active", "queued", "held"}:
             return False
         if ticket["state"] != "held":
@@ -1296,19 +1315,34 @@ class MemberSchedule:
     track_dispatch: bool = False
     request_start_seq: int | None = None
     request_stream: str | None = None
+    check_dispatch: Callable[[], None] | None = None
     # A slot can expire after its grant, before the SDK takes control.
     ended_before_admission: bool = field(default=False, init=False)
 
     _delay_managed_error: Exception | None = None
 
-    def for_request(self, stream: str, sequence: int) -> MemberSchedule:
-        return replace(self, request_start_seq=sequence, request_stream=stream, track_dispatch=True)
+    def for_request(self, stream: str, sequence: int, *, check_dispatch: Callable[[], None] | None = None) -> MemberSchedule:
+        return replace(self, request_start_seq=sequence, request_stream=stream, track_dispatch=True,
+                       check_dispatch=check_dispatch)
 
     def handles_retry_delay(self, exc: BaseException) -> bool:
         return exc is self._delay_managed_error
 
     async def pool_cooldowns(self, instances: tuple[str, ...]) -> dict[str, float]:
         return await asyncio.to_thread(self.scheduler.pool_account_cooldowns, instances)
+
+    def _verify_dispatch_authority(self):
+        # A local dispatch check can block on Git or file IO. Recheck controls
+        # after that wait, before giving the granted slot to the transport.
+        with self.scheduler.journal.transaction() as db:
+            db.execute("BEGIN")
+            if self.check_admission is not None:
+                self.check_admission(db)
+            if db.execute("""SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=? AND generation<=?""",
+                          (self.batch, self.member, self.generation)).fetchone():
+                raise StopBeforeDispatch
+            if dispatch_hold_in(db, self.batch) is not None:
+                raise SchedulePaused("The owner paused dispatch during the local request check")
 
     @asynccontextmanager
     async def slot(self, provider: str, model: str):
@@ -1346,6 +1380,22 @@ class MemberSchedule:
                 waiting = False
             if self.scheduler.clock() >= self.deadline:
                 raise ScheduleDeadline("Request reached its scheduling deadline before provider dispatch")
+            if self.check_dispatch is not None:
+                try:
+                    await asyncio.to_thread(self.check_dispatch)
+                except asyncio.CancelledError:
+                    state = _DISPATCH_CANCELLED
+                    raise
+                except Exception:
+                    state = _DISPATCH_REFUSED
+                    raise
+                try:
+                    await asyncio.to_thread(self._verify_dispatch_authority)
+                except (Exception, asyncio.CancelledError):
+                    state = _DISPATCH_CANCELLED
+                    raise
+                if self.scheduler.clock() >= self.deadline:
+                    raise ScheduleDeadline("Request reached its scheduling deadline before provider dispatch")
             self._delay_managed_error = None
             provider_entered = True
             context = _active_ticket.set((self, token))
@@ -1355,11 +1405,13 @@ class MemberSchedule:
                 _active_ticket.reset(context)
             state = "completed"
         except StopBeforeDispatch as exc:
-            state = "cancelled"
+            if state not in _CHECK_ABORTS:
+                state = "cancelled"
             self.ended_before_admission = isinstance(exc, _StoppedTicket)
             raise asyncio.CancelledError(MEMBER_STOP) from None
         except (asyncio.CancelledError, GeneratorExit, SchedulePaused):
-            state = "cancelled"
+            if state not in _CHECK_ABORTS:
+                state = "cancelled"
             raise
         except ScheduleDeadline as exc:
             state = "expired"
@@ -1368,6 +1420,8 @@ class MemberSchedule:
                 raise ScheduleDeadline(str(exc)) from None
             raise
         except Exception as exc:
+            if state in _CHECK_ABORTS:
+                raise
             provider_error = getattr(exc, "provider_error", None) or exc
             if getattr(provider_error, "status_code", None) == 503:
                 if (hint := service_retry_after(provider_error)) is not None:

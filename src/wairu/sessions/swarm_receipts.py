@@ -115,7 +115,7 @@ from wairu.sessions.swarm_retry import (
 )
 from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, MemberRoute, manifest_routes, pinned_route
-from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_scheduling import RouteScheduler, refused_worker_dispatches_in
 from wairu.sessions.swarm_streams import (
     BUFFERED_WORKER_CHECKPOINT,
     GUARDED_PEER_EFFECTS,
@@ -1066,6 +1066,13 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             "tools.stalled", "attempt.settled", "attempt.reconciled",
         }
         checked_summary = last["kind"] in {"attempt.settled", "attempt.reconciled"} and last["checked_draft_summary"] == "object"
+        if worker.draft_check and last["kind"] in {"attempt.started", "recovery.blocked"}:
+            refused = refused_worker_dispatches_in(db, worker.workspace, worker.batch, worker.member, turn.id)
+            if refused:
+                latest_start = db.execute("""SELECT json_extract(body,'$.worker_generation'),seq FROM events
+                    WHERE stream=? AND kind='attempt.started' ORDER BY seq DESC LIMIT 1""", (turn.id,)).fetchone()
+                if latest_start is not None and tuple(latest_start) in refused:
+                    return {"dispatch_state": SAVED_CAPACITY_REQUEST, "draft_dispatch_refused": True}
         if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary) and (
             worker.engine is not None or last["kind"] != "context.retry.stopped"
         ):
@@ -1313,6 +1320,7 @@ def _mark_saved_worker_requests(
                               or member["result"].get("recovery_state") in context_states
                               or member["result"].get("recovery_state") == "context_recovery_stopped"
                               or (member["result"].get("error") or "").startswith("context_recovery_stopped:")
+                              or (member["result"].get("error") or "").startswith("draft_check_changed:")
                           ))
                   )]
     if not candidates:
@@ -1338,7 +1346,7 @@ def _mark_saved_worker_requests(
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                     SAVED_FOCUSED_EDIT_REMINDER, SAVED_FINDING_CHECK, SAVED_SYNTHESIS,
-                } and "pool_input_preflight" not in projection:
+                } and not ("pool_input_preflight" in projection or projection.get("draft_dispatch_refused")):
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
                     SAVED_DARWIN_TURN, SAVED_WORKER_TURN,

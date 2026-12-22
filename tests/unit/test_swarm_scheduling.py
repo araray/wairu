@@ -26,12 +26,44 @@ from wairu.sessions.swarm_scheduling import (
     RECOVERY_SECONDS,
     RouteScheduler,
     ScheduleDeadline,
+    SchedulePaused,
     observe_schedule_wait,
     queued_before_dispatch,
     queued_requests_before_dispatch_in,
+    refused_worker_dispatches_in,
     swarm_tree_route_scheduler,
     worker_request_waited_without_dispatch,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["pause", "stop"])
+async def test_operator_controls_still_fence_a_granted_slot_during_a_dispatch_check(tmp_path, control):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo")
+    batch = JournalWriter(journal, "repo", "owner", "swarm")
+    journal.append(workspace="repo", parent="owner", category="swarm", stream=batch.id, expected_tail=0,
+                   command="open", kind="batch.opened", body={"generation": 1, "member_control": 1, "items": ["writer"]})
+    turn = uuid.uuid4().hex
+
+    def check():
+        if control == "pause":
+            set_dispatch_hold(journal, "repo", batch.id, 1, pause=True)
+        else:
+            request_member_stop(journal, "repo", batch.id, 1, 1)
+
+    with batch.claim():
+        scheduler.start_generation(batch.id, 1, dispatch_control=True)
+        owner = scheduler.bind(batch.id, 1, 1, scheduler.clock() + 60)
+        attempt = owner.for_request(turn, 5, check_dispatch=check)
+        with pytest.raises(SchedulePaused if control == "pause" else asyncio.CancelledError):
+            async with attempt.slot("primary", "chat"):
+                pytest.fail("Transport entered after the owner revoked dispatch")
+        with journal.transaction() as db:
+            assert worker_request_waited_without_dispatch(db, "repo", batch.id, 1, 1, turn, 5)
+            assert refused_worker_dispatches_in(db, "repo", batch.id, 1, turn) == set()
+            [slot] = db.execute("SELECT state FROM swarm_slots").fetchall()
+            assert slot["state"] == "cancelled_before_dispatch"
 
 
 @pytest.mark.asyncio

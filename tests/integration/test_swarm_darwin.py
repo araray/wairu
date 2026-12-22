@@ -1663,15 +1663,19 @@ main()
 
 
 @pytest.mark.parametrize("case", ["phase", "handoff", "stale", "disabled", "escalated", "exhausted",
-                                  "late-opening", "late-after-read", "late-after-edit", "late-lite-opening"])
+                                  "late-opening", "late-after-read", "late-after-edit", "late-lite-opening",
+                                  "queued-darwin", "queued-lite", "queued-cut-darwin"])
 def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, monkeypatch, case):
     from llmcore import LLMCore
 
     from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_usage import format_swarm_usage
 
     clipped_tool = case == "phase"
     late_change = case.startswith("late-")
-    engine = "lite" if case == "late-lite-opening" else "darwin"
+    queued_change = case.startswith("queued-")
+    queued_cut = case == "queued-cut-darwin"
+    engine = "lite" if case in {"late-lite-opening", "queued-lite"} else "darwin"
     drift_step = int(case in {"late-after-read", "late-after-edit"})
     if clipped_tool and not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
         pytest.skip("Installed llmcore predates guarded DeepSeek tool cutoff receipts")
@@ -1728,7 +1732,10 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
                     return "clipped-edit", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                           "new_string": "discarded", "expected_revision": byte_revision(b"incomplete\n")}
                 return clipped_text
-            assert "This clipped report is evidence only" not in input_text and "clipped-edit" not in input_text
+            if queued_change and (checkout / "source.txt").read_text() == "owner change\n":
+                return "Final Answer: NEEDS_ESCALATION: A stale queued request was sent."
+            if engine == "darwin":
+                assert "This clipped report is evidence only" not in input_text and "clipped-edit" not in input_text
             if phase == 4:
                 assert "still fails on the latest edited draft" in input_text and "expected verified" in input_text
                 assert byte_revision(b"incomplete\n") in input_text and "1|incomplete" in input_text
@@ -1749,22 +1756,57 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
 
     script = Writer()
     interrupt = r'''
+import asyncio
 import os
 from wairu.cli.main import main
+from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
+repair_file = None
 original = RecordedWorkerTurn.add
 async def at_boundary(self, kind, key, **body):
+    global repair_file
     boundary = os.environ['CUT_BOUNDARY']
     if (boundary == 'late' and self.iteration == 1 and kind == 'attempt.started'
             and body['step'] == int(os.environ['DRIFT_STEP'])):
         (self.worker.checkout.root / 'source.txt').write_text('owner change\n')
     await original(self, kind, key, **body)
+    if boundary.startswith('queued') and self.iteration == 1 and kind == 'attempt.started' and body['step'] == 0:
+        repair_file = self.worker.checkout.root / 'source.txt'
     if (boundary == 'phase' and kind == 'attempt.settled' and body.get('stream_finish_reason') == 'length') or (
             boundary == 'handoff' and kind == 'turn.closed' and body.get('output_truncated') and body.get('draft_repair')):
         os._exit(74)
 
 RecordedWorkerTurn.add = at_boundary
+
+original_admit = RouteScheduler.admit
+async def admit(self, token, owner, provider, model):
+    global repair_file
+    if repair_file is None:
+        return await original_admit(self, token, owner, provider, model)
+    path, repair_file = repair_file, None
+    await asyncio.to_thread(self.set_route_limit, provider, model, 1)
+    holder = self.bind(owner.batch, owner.generation, owner.member, owner.deadline)
+    held = token + '-holder'
+    assert await original_admit(self, held, holder, provider, model) == 0
+    try:
+        delay = await original_admit(self, token, owner, provider, model)
+        assert delay > 0
+        path.write_text('owner change\n')
+    finally:
+        await self.settle(held, 'completed', None, share_cooldown=True)
+    return delay
+
+RouteScheduler.admit = admit
+original_settle = RouteScheduler.settle
+async def settle(self, token, state, hint, **options):
+    result = await original_settle(self, token, state, hint, **options)
+    if os.environ['CUT_BOUNDARY'] == 'queued-cut' and state == 'refused_before_dispatch':
+        assert result
+        os._exit(74)
+    return result
+
+RouteScheduler.settle = settle
 main()
 '''
     with fixture.serve(script) as endpoint:
@@ -1789,9 +1831,10 @@ main()
                          "--verifier-profile", str(profile))["assignment"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(origin))
-        budget = ledger.create(50_000_000_000, 256)
+        budget = None if queued_cut else ledger.create(50_000_000_000, 256)
         launch = ("swarm", "run", "--task", "Deliver the verified source", "--model", f"deepseek:{fixture.MODEL}",
-                  "--worktree", f"1={assignment}", "--member-engine", f"1={engine}", "--budget", budget,
+                  "--worktree", f"1={assignment}", "--member-engine", f"1={engine}",
+                  *(("--budget", budget) if budget else ()),
                   "--require-edit-path", "1=source.txt", "--draft-check", "1=candidate")
         if case in {"phase", "handoff", "stale"}:
             code, expired, out, err = fixture.invoke(
@@ -1815,17 +1858,47 @@ main()
                          expected=1 if case == "stale" else 0)
             after = {row["id"]: row for row in ledger.status(budget, attempts=True)["attempts"]}
             assert all(after[row["id"]] == row for row in before)
-        elif late_change:
+        elif late_change or queued_change:
+            boundary = "queued-cut" if queued_cut else "queued" if queued_change else "late"
             code, expired, out, err = fixture.invoke(
                 sys.executable, ["-B", "-c", interrupt, *flags[:2], *launch],
-                {**env, "CUT_BOUNDARY": "late", "DRIFT_STEP": str(drift_step)}, origin, 140,
+                {**env, "CUT_BOUNDARY": boundary, "DRIFT_STEP": str(drift_step)}, origin, 140,
             )
-            assert not expired and code == 0 and not script.failures, (script.failures, out, err)
-            report = json.loads(out)
+            assert not expired and code == (74 if queued_cut else 0) and not script.failures, (script.failures, out, err)
+            if queued_cut:
+                [batch] = run("swarm", "list")
+                report = run("swarm", "status", batch["id"])
+            else:
+                report = json.loads(out)
         else:
             report = run(*launch)
         [member] = report["members"]
-        result = member["result"]
+        result = member.get("result") or {}
+        if queued_change:
+            assert len(script.requests) == 3 and (checkout / "source.txt").read_text() == "owner change\n"
+            if budget:
+                assert "draft_check_changed" in result["error"]
+                before = ledger.status(budget, attempts=True)["attempts"]
+                assert len(before) == 3 and all(row["state"] == "settled" for row in before)
+            batch = report.get("batch_id") or report["id"]
+            usage = run("swarm", "usage", batch, "--attempts")
+            [refused] = [row for row in usage["attempts"] if row.get("reason") == "draft_check_changed"]
+            assert refused["state"] == "not_sent" and refused["usage"] is None
+            assert "checked draft could not be confirmed before dispatch" in format_swarm_usage(usage)
+            [recovery] = run("swarm", "recovery", batch)["workers"]
+            assert recovery["action"] == "resume" and not recovery["retry_unknown"]
+            assert "checked draft" in recovery["reason"] and "unsent request" in recovery["reason"]
+            (checkout / "source.txt").write_text("incomplete\n")
+            resumed = run("swarm", "resume", batch, "--generation", "1", "--member", "1")
+            assert resumed["state"] == "completed" and len(script.requests) == 5
+            assert ran.read_text().splitlines() == ["incomplete", "verified"]
+            if budget:
+                after = {row["id"]: row for row in ledger.status(budget, attempts=True)["attempts"]}
+                assert len(after) == 5 and all(after[row["id"]] == row for row in before)
+            [still_refused] = [row for row in run("swarm", "usage", batch, "--attempts")["attempts"]
+                               if row.get("reason") == "draft_check_changed"]
+            assert still_refused["state"] == "not_sent" and still_refused["start_sequence"] == refused["start_sequence"]
+            return
         repaired = case in {"phase", "handoff"}
         changed_again = repaired or case == "exhausted"
         assert (member["state"] == "completed") is repaired

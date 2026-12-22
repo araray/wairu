@@ -442,8 +442,8 @@ class _CutoffSchedule:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._schedule, name)
 
-    def for_request(self, stream: str, sequence: int) -> _CutoffSchedule:
-        return _CutoffSchedule(self._schedule.for_request(stream, sequence), self._cutoff)
+    def for_request(self, stream: str, sequence: int, **options) -> _CutoffSchedule:
+        return _CutoffSchedule(self._schedule.for_request(stream, sequence, **options), self._cutoff)
 
     @asynccontextmanager
     async def slot(self, provider: str, model: str):

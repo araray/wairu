@@ -538,6 +538,19 @@ def require_repair_checkpoint(worker, repair):
         raise UnsettledTurn("draft_check_changed", str(exc)) from exc
 
 
+def repair_dispatch_refusal(error):
+    """Read the local checkpoint verdict through llmcore's scheduling exception."""
+    from llmcore.exceptions import RequestScheduleError
+
+    if isinstance(error, UnsettledTurn):
+        error = error.__cause__
+    if isinstance(error, RequestScheduleError) and not error.during_release:
+        cause = error.__cause__
+        if isinstance(cause, UnsettledTurn) and cause.state == "draft_check_changed":
+            return cause
+    return None
+
+
 def require_draft_checkpoint(checkout, checkpoint, check):
     manager = checkout.worktrees
     ref = f"refs/wairu/worktrees/{checkout.binding['assignment']}/draft-checks/{check['run']}"

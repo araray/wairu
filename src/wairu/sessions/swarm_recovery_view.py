@@ -222,9 +222,12 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = "OpenAI accepted this worker's request. Resume to look up its original reply."
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
         action = "resume"
-        reason = ("The worker's deadline expired before provider dispatch. Resume can queue the same input."
-                  if (member.get("result") or {}).get("timed_out") is True
-                  else "The saved request was never sent. Resume can queue the same input.")
+        if member.get("draft_dispatch_refused"):
+            reason = "The checked draft could not be confirmed before dispatch. Restore it before resuming the unsent request."
+        elif result.get("timed_out") is True:
+            reason = "The worker's deadline expired before provider dispatch. Resume can queue the same input."
+        else:
+            reason = "The saved request was never sent. Resume can queue the same input."
     elif member.get("dispatch_state") == SAVED_CONTEXT_PREFLIGHT:
         action = "resume"
         preflight = row["context_preflight"] = member["context_preflight"]

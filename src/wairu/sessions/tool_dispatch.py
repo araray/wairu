@@ -7476,7 +7476,9 @@ class ToolDispatcher:
                     if capacity is not None:
                         tracked_capacity = self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
                     elif worker_capacity is not None:
-                        tracked_capacity = self.recorded_capacity(worker_capacity.for_request(receipts.id, receipts.tail))
+                        tracked_capacity = self.recorded_capacity(worker_turn.schedule_provider_request(worker_capacity))
+                    elif worker_turn and worker_turn.repair_input is not None and self._request_schedule is not None:
+                        tracked_capacity = self.recorded_capacity(worker_turn.schedule_provider_request(self._request_schedule))
                     accounting = self._accounting_scope(
                         completion, step, receipts.tail, source="dispatch",
                         defer=self._supports_deferred_accounting() and receipts.managed_budget_route is not None,
@@ -7625,6 +7627,11 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", detail) from exc
                 refusal = exc
             except Exception as exc:
+                if worker_turn and worker_turn.repair_input is not None:
+                    from wairu.sessions.swarm_draft_checks import repair_dispatch_refusal
+
+                    if refusal := repair_dispatch_refusal(exc):
+                        raise refusal from None
                 if (isinstance(exc, UnsettledTurn) and exc.state == BUDGET_ADMISSION_BUSY
                         and receipts.budget_id and not worker_turn and owner_retry is None
                         and self._retry_policy.max_attempts > 1):
