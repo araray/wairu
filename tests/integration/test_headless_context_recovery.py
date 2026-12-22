@@ -43,7 +43,7 @@ def test_failed_scoped_checkpoint_guidance_survives_a_read_and_restart(tmp_path,
         "raise SystemExit(0 if value == 'after\\n' else 7)\n"
     )
     verifier = f"{shlex.quote(sys.executable)} -B verify.py"
-    hint = "The required check already failed and only verified reads followed it."
+    hint = "The saved required-check failure still guides this repair."
 
     class Script:
         def __init__(self):

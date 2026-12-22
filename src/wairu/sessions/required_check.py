@@ -1034,8 +1034,8 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
                    "Use the saved output and native tools to make a repair before running it again. ")
     elif retained_failure:
         failure = (
-            "The required check already failed and only verified reads followed it. "
-            "Use that saved failure and the source just read to make the required edit before rerunning the check. "
+            "The saved required-check failure still guides this repair. "
+            "Use that failure and any verified source to make the required edit before rerunning the check. "
         )
     if editor:
         source_guidance = (
