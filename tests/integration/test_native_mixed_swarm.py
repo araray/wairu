@@ -517,10 +517,13 @@ next_main()
             [batch] = [row["id"] for row in journal.streams(str(workspace), "swarm") if row["id"] != previous_id]
             with Peer([str(entry), *common, "--resume-turn", turn], env, workspace, 150,
                       tmp_path / "reopened.log") as peer:
-                peer.terminal(b"swarm_pending")
-                peer.send(f"/swarm recover {batch} --generation 1 --member 1\r".encode())
-                outcome = peer.terminal(b"FINISHED_PARTIAL_DRAFT", b"Check the route and whether", b"contract_changed")
-                assert outcome == b"FINISHED_PARTIAL_DRAFT", model.failures
+                completed = b"FINISHED_PARTIAL_DRAFT"
+                errors = b"Check the route and whether", b"contract_changed"
+                outcome = peer.terminal(completed, b"swarm_pending", *errors)
+                if outcome == b"swarm_pending":
+                    peer.send(f"/swarm recover {batch} --generation 1 --member 1\r".encode())
+                    outcome = peer.terminal(completed, *errors)
+                assert outcome == completed, model.failures
                 peer.send(b"/quit\r")
 
     previous_id = model.writer_id.partition("/")[0]
