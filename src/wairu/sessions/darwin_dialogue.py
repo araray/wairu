@@ -140,6 +140,19 @@ def dialogue_source_text(exchange: dict) -> str:
     return f"User\n{exchange['prompt']}\n\nAssistant\n{exchange['response']}"
 
 
+def read_dialogue_exchange_in(db, workspace: str, conversation: str, turn: str) -> dict | None:
+    """Read a settled local exchange while an evidence grant is being admitted."""
+    rows = _read_dialogue_in(db, workspace, conversation, limit=1, only_turn=turn, all_native_sessions=True)
+    if not rows:
+        return None
+    row = dict(rows[0])
+    if row["background_reply"]:
+        from wairu.sessions.background_questions import background_answer_text
+
+        row["prompt"] = background_answer_text(row["prompt"])
+    return row
+
+
 def select_dialogue_lines(text: str, line_range: str) -> tuple[int, int, str]:
     match = _LINE_RANGE.fullmatch(line_range)
     if match is None:

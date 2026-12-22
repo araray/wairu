@@ -238,7 +238,7 @@ class ConversationParticipants:
             return resumed
 
     def start(self, member, question, *, reply_to=None, delivery_turn=None, discussion=None, assistant_call=None,
-              patch_review=None, training=None):
+              patch_review=None, training=None, dialogue=(), client=None):
         question = question.strip()
         validate_participant_question(member, question)
         with self.journal.transaction(write=True) as db:
@@ -253,6 +253,14 @@ class ConversationParticipants:
             call = {"request_id": uuid4().hex, "membership_id": identity, "alias": member["alias"],
                     "actor": "owner", "question": question, "audience": member["audience"],
                     **({"engine": member["engine"]} if member.get("engine", "lite") != "lite" else {})}
+            if dialogue:
+                from wairu.sessions.participant_dialogue import freeze_participant_dialogue, participant_dialogue_limits
+
+                if any(value is not None for value in (discussion, assistant_call, patch_review, training)):
+                    raise ValueError("A dialogue grant requires a direct question from the owner.")
+                limits = participant_dialogue_limits(member)
+                call["dialogue_evidence"] = freeze_participant_dialogue(db, self, dialogue, limits, client=client)
+                call["dialogue_limits"] = limits
             if training is not None:
                 if any(value is not None for value in (reply_to, delivery_turn, discussion, assistant_call, patch_review)):
                     raise ValueError("Model lesson extraction uses a private owner request.")
@@ -341,9 +349,11 @@ class ConversationParticipants:
                     raise ValueError("The recorded participant source evidence changed.")
                 material["source_evidence"] = evidence
         else:
-            if "reply_to" not in call and not pins:
+            if "reply_to" not in call and not pins and "dialogue_evidence" not in call:
                 return call["question"]
             material = {"owner_question": call["question"]}
+            if evidence := call.get("dialogue_evidence"):
+                material["dialogue_evidence"] = evidence
         if "reply_to" not in call and not pins:
             return json.dumps(material, ensure_ascii=False)
         with self.journal.transaction() as db:
@@ -379,6 +389,10 @@ class ConversationParticipants:
             from wairu.sessions.participant_review import REVIEW_INSTRUCTIONS
 
             system += "\n\n" + REVIEW_INSTRUCTIONS
+        if "dialogue_evidence" in call:
+            from wairu.sessions.participant_dialogue import DIALOGUE_INSTRUCTIONS
+
+            system += "\n\n" + DIALOGUE_INSTRUCTIONS
         if "discussion_id" in call:
             from wairu.sessions.participant_discussion import DISCUSSION_INSTRUCTIONS, DISCUSSION_SOURCE_INSTRUCTIONS
 
@@ -394,6 +408,10 @@ class ConversationParticipants:
         key = call["request_id"]
         if state.requests.get(key) != call or call["membership_id"] != member["membership_id"] or key in state.outcomes:
             raise ValueError("The participant request is no longer current.")
+        if evidence := call.get("dialogue_evidence"):
+            from wairu.sessions.participant_dialogue import require_participant_dialogue
+
+            require_participant_dialogue(db, self, evidence, call["dialogue_limits"])
         if training := call.get("training"):
             require_training_space(db, self, member, training["space"])
         if review := call.get("patch_review"):
@@ -505,6 +523,9 @@ class ConversationParticipants:
             }
             if "delivery_turn" in call:
                 message["delivery_turn"] = call["delivery_turn"]
+            if evidence := call.get("dialogue_evidence"):
+                message["dialogue_sources"] = [{field: value for field, value in row.items() if field != "text"}
+                                               for row in evidence]
             if "memory_selection" in call:
                 message["memory_selection"] = call["memory_selection"]
                 message["memory_admitted"] = state.memory_admissions.get(key, [])
@@ -528,7 +549,7 @@ class ConversationParticipants:
             return message
 
     async def ask(self, client, member, question, *, check_persona, reply_to=None, delivery_turn=None, discussion=None,
-                  assistant_call=None, patch_review=None, training=None):
+                  assistant_call=None, patch_review=None, training=None, dialogue=()):
         require_guarded_chat(client)
         darwin = member.get("engine", "lite") == "darwin"
         ledger = BudgetLedger(self.journal, self.workspace)
@@ -539,6 +560,7 @@ class ConversationParticipants:
             **({"assistant_call": assistant_call} if assistant_call is not None else {}),
             **({"patch_review": patch_review} if patch_review is not None else {}),
             **({"training": training} if training is not None else {}),
+            **({"dialogue": dialogue, "client": client} if dialogue else {}),
         ))
 
         if darwin and call.get("budget_owner"):

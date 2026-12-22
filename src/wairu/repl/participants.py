@@ -40,7 +40,7 @@ _HELP = (
     "/participants list | personas | history [@NAME]\n"
     "/participants invite NAME persona:ID[@SHA256] --route INSTANCE:MODEL --budget ID [--engine lite|darwin] [--memory SPACE_ID]\n"
     "Add --share-lesson LESSON_ID@REV for each reviewed lesson to share with this conversation.\n"
-    "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] QUESTION\n"
+    "/participants ask @NAME [--deliver] [--reply-to REPLY_ID] [--cite-dialogue TURN@SEQ[:FIRST-LAST] ...] QUESTION\n"
     "/participants recover REQUEST_ID [--continue]\n"
     "/participants suspend @NAME | resume @NAME | leave @NAME\n"
     "/participants review @NAME [--veto]\n"
@@ -197,6 +197,8 @@ def _reply_text(result):
     if lessons := result.get("memory_admitted"):
         label = "Shared lessons" if result["audience"] == "conversation" else "Recalled lessons"
         suffix += f"\n{label} · " + ", ".join(f"{item['id']}@{item['revision']}" for item in lessons)
+    if sources := result.get("dialogue_sources"):
+        suffix += "\nRecorded dialogue · " + ", ".join(source["address"] for source in sources)
     relation = f" · reply to {result['reply_to']}" if "reply_to" in result else ""
     if "assistant_call" in result:
         relation += " · asked by assistant"
@@ -723,21 +725,30 @@ async def participants_command(session, arguments):
         return "\n\n".join(rows[-limit:]) or "No participant replies recorded."
     if verb == "ask":
         target, question = (rest.split(maxsplit=1) + ["", ""])[:2]
-        reply_to = None
-        delivery_turn = None
-        if question.split(maxsplit=1)[:1] == ["--deliver"]:
-            fields = question.split(maxsplit=1)
-            if len(fields) != 2:
+        delivery = question.split(maxsplit=1)
+        deliver = delivery[:1] == ["--deliver"]
+        if deliver:
+            if len(delivery) != 2:
                 raise ValueError("Supply a question after --deliver.")
-            question = fields[1]
-            delivery_turn = await asyncio.to_thread(
-                live_target, participants.journal, participants.workspace, participants.conversation,
-            )
-        if question.split(maxsplit=1)[:1] == ["--reply-to"]:
-            fields = question.split(maxsplit=2)
-            if len(fields) != 3:
-                raise ValueError("Use /participants ask @NAME --reply-to REPLY_ID QUESTION.")
-            _, reply_to, question = fields
+            question = delivery[1]
+        reply_to, dialogue = None, []
+        while fields := question.split(maxsplit=1):
+            flag = fields[0]
+            if flag not in {"--reply-to", "--cite-dialogue"}:
+                break
+            value = fields[1].split(maxsplit=1) if len(fields) == 2 else []
+            if len(value) != 2 or value[0].startswith("--") or (flag == "--reply-to" and reply_to is not None):
+                raise ValueError(f"Supply a recorded receipt and a question after {flag}.")
+            receipt, question = value
+            if flag == "--cite-dialogue":
+                dialogue.append(receipt)
+            else:
+                reply_to = receipt
+        if question.split(maxsplit=1)[:1] == ["--deliver"]:
+            raise ValueError("Use --deliver before the other options.")
+        delivery_turn = (await asyncio.to_thread(
+            live_target, participants.journal, participants.workspace, participants.conversation,
+        )) if deliver else None
         alias = participant_alias(target)
         member = state.active(alias, participants.clock())
         if member is None:
@@ -747,7 +758,7 @@ async def participants_command(session, arguments):
 
         return _reply_text(await participants.ask(
             _client(session), member, question, check_persona=lambda: check_participant_persona(catalog, member),
-            reply_to=reply_to, delivery_turn=delivery_turn,
+            reply_to=reply_to, delivery_turn=delivery_turn, dialogue=dialogue,
         ))
     raise ValueError(_HELP)
 

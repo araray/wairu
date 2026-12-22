@@ -8661,6 +8661,23 @@ the admitted brief, with workspace tools and ambient memory disabled.
 `darwin_planning_mode`, `darwin_max_iterations` and
 `darwin_max_model_attempts` for Darwin's bounds.
 
+#### Ask a persona about an earlier exchange
+
+In Classic or NEXT, find a settled turn with `/history find PHRASE`.
+Use `/history read TURN --lines FIRST-LAST` to inspect the exact excerpt
+and copy its `TURN@SEQ:FIRST-LAST` address. Then ask the persona.
+
+```text
+@auditor --cite-dialogue TURN@SEQ:5-7 What did this decision assume about rollback?
+```
+
+Repeat `--cite-dialogue` to grant more excerpts from the same conversation.
+Omit the line range to grant the full exchange. You can also use
+`--reply-to` for a saved persona reply. For a live review put `--deliver`
+first to send the resulting advice to the active turn. The reply history
+shows the granted addresses. `guidance_max_replies` and
+`guidance_max_bytes` bound the number and size of the dialogue excerpts.
+
 To bring saved advice into the main assistant's next recorded Lite turn,
 select one or more reply IDs from `/participants history`.
 

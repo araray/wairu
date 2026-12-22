@@ -2782,6 +2782,7 @@ class REPLCommandHandler:
               "/participants personas    List conversation personas\n"
               "/participants invite NAME persona:ID --route INSTANCE:MODEL --budget ID [--memory SPACE_ID [--share-lesson LESSON_ID@REV ...]]\n"
               "@NAME [--deliver] [--reply-to REPLY_ID] QUESTION    Ask an invited persona for advice\n"
+              "@NAME --cite-dialogue TURN@SEQ[:FIRST-LAST] QUESTION    Grant exact lines from a saved exchange\n"
               "/participants history [@NAME]    Reopen attributed replies\n"
               "/participants use [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION    Use advice in a read-only assistant turn\n"
               "/participants use --edit PATH [--edit PATH ...] [--with-sources] REPLY_ID[,REPLY_ID...] QUESTION    Review patches to selected files\n"

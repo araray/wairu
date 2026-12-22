@@ -61,6 +61,117 @@ def _use_fixture_memory_principal(monkeypatch, env):
     monkeypatch.setattr("wairu.sessions.participant_memory.local_memory_principal", lambda: principal)
 
 
+@pytest.mark.parametrize(("engine", "source_engine"), [("lite", "lite"), ("darwin", "lite"), ("lite", "darwin")])
+def test_participant_receives_only_the_owner_selected_exchange_lines(tmp_path, engine, source_engine):
+    import subprocess
+
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.darwin_dialogue import read_dialogue
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    earlier = "Record the deployment decision."
+    secret_prompt = "Record a credential filtering fixture."
+    selected = "The release named λ-19 keeps the old archive reader."
+    outside = "Unrelated discussion outside the grant. " * 20
+    secret = "synthetic-fixture-credential-value"
+    question = "Which release requires a reader compatibility check?"
+    advice = "Check the archive reader for release λ-19."
+    script = Script()
+    delivered = []
+
+    def answer(body):
+        text = body["messages"][-1]["content"]
+        if '{"owner_question"' not in text:
+            includes_secret = secret_prompt in text
+            assert includes_secret or earlier in text
+            response = f"{secret}\n{selected}" if includes_secret else f"{outside}\n{selected}\n{outside}"
+            if source_engine == "darwin" and text not in (earlier, secret_prompt):
+                if "strategic planning agent" in body["messages"][0]["content"]:
+                    return "Plan:\n1. Record the requested baseline."
+                return f"Final Answer: {response}"
+            return response
+        start = text.index('{"owner_question"')
+        parsed, _ = json.JSONDecoder().raw_decode(text[start:])
+        assert not body.get("tools") and parsed["owner_question"] == question
+        assert len(parsed["dialogue_evidence"]) == 1 and parsed["dialogue_evidence"][0]["text"].strip() == selected
+        rendered = json.dumps(body["messages"], ensure_ascii=False)
+        assert outside not in rendered and earlier not in rendered and secret not in rendered
+        system = body["messages"][0]["content"]
+        if engine == "darwin" and "This hosted run has no tools" not in system:
+            return "Plan:\n1. Identify the release in the selected line."
+        assert "historical data" in system
+        delivered.append(parsed["dialogue_evidence"])
+        return f"Final Answer: {advice}" if engine == "darwin" else advice
+
+    script.answer = answer
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["FIXTURE_PRIVATE_TOKEN"] = secret
+        config = Path(flags[1])
+        configured = _configured_review_personas(tmp_path, config, ["reviewer"])
+        with config.open("a") as file:
+            file.write('\n[wairu.coordination.participants]\nguidance_max_bytes=600\n'
+                       '[agents.reflection]\nmode="on_failure"\n'
+                       '[agents.convergence]\nrequire_final_answer=true\n'
+                       '[wairu.darwin]\nrepl_record_turns=true\nrepl_history_turns=0\n')
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        host = ConversationParticipants(journal, str(workspace), "owner")
+        budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 512)
+        persona = configured["reviewer"]
+        invite = (f"/participants invite reviewer persona:{persona.persona_id} --route deepseek:{fixture.MODEL} "
+                  f"--budget {budget} --engine {engine}")
+        entry = Path(sys.executable).with_name("wairu")
+        profile = ["--config", str(config), "run", "--record-turns"]
+
+        def classic(*commands, conversation="owner", main_engine="lite"):
+            result = subprocess.run([str(entry), *profile, "--session", conversation, "--no-tui", "--engine", main_engine],
+                                    cwd=workspace, env={**env, "COLUMNS": "80"},
+                                    input="\n".join((*commands, "/quit", "")), text=True, capture_output=True, timeout=35)
+            assert result.returncode == 0, (result.stdout, result.stderr, script.failures)
+            return result.stdout
+
+        assert "Invited @reviewer" in classic(earlier, secret_prompt, invite, main_engine=source_engine)
+        [filtered, source] = read_dialogue(journal, str(workspace), "owner", limit=2, all_native_sessions=True)
+        classic(earlier, conversation="outside-owner")
+        [other] = read_dialogue(journal, str(workspace), "outside-owner", limit=1, all_native_sessions=True)
+        address = f"{source['turn_id']}@{source['sequence']}:6-6"
+        sensitive = f"{filtered['turn_id']}@{filtered['sequence']}:6-6"
+        wrong_conversation = f"{other['turn_id']}@{other['sequence']}:6-6"
+        source_requests = len(script.requests)
+        ask = f"@reviewer --cite-dialogue {address} {question}"
+        rejected = classic(f"@reviewer --cite-dialogue {sensitive} {question}",
+                           f"@reviewer --cite-dialogue {source['turn_id']}@1:6-6 {question}",
+                           f"@reviewer --cite-dialogue {address} --cite-dialogue {address} {question}",
+                           f"@reviewer --cite-dialogue {source['turn_id']}@{source['sequence']} {question}",
+                           f"@reviewer --cite-dialogue {wrong_conversation} {question}")
+        assert "recognized credential" in rejected
+        assert "closing sequence differs" in rejected and "distinct dialogue" in rejected
+        assert "600-byte advice allowance" in rejected
+        assert "Select a settled exchange from this conversation and workspace" in rejected
+        assert not host.snapshot().requests and len(script.requests) == source_requests
+        terminal_env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+        terminal_env.pop("NO_COLOR", None)
+        run_terminal_case(
+            [str(entry.with_name("wairu-next")), *profile, "--session", "owner"], terminal_env,
+            [("Enter sends", ask.encode() + b"\x1bv"), (("FAROL", "--cite-dialogue"), b"\r"),
+             ("Recorded dialogue", b"/quit\r")], cwd=workspace, dimensions=(24, 80), visible=True, line_input=False,
+        )
+        state = host.snapshot()
+        [call] = state.requests.values()
+        [reply] = state.outcomes.values()
+        assert reply["text"] == advice and delivered == [call["dialogue_evidence"]]
+        [proof] = reply["dialogue_sources"]
+        assert proof == {key: value for key, value in call["dialogue_evidence"][0].items() if key != "text"}
+        assert proof["address"] == address and proof["engine"] == source_engine
+        requests = len(script.requests)
+        history = " ".join(classic("/participants history @reviewer").split())
+        assert address in history and "Recorded dialogue" in history
+        assert len(script.requests) == requests and not script.failures
+        assert advice in classic(ask)
+        assert delivered == [call["dialogue_evidence"], call["dialogue_evidence"]] and not script.failures
+
+
 @pytest.mark.parametrize(("mixed_engines", "interrupted", "share"),
                          [(False, False, False), (True, False, False), (False, True, False),
                           (False, True, True), (True, False, True)],

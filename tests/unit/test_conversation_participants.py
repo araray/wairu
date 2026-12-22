@@ -305,6 +305,33 @@ def test_participant_admission_and_reply_are_fenced_to_the_live_membership(tmp_p
         resumed.start(second, "What about a late question?")
 
 
+def test_participant_dialogue_pins_evidence_and_allowance_for_an_older_invitation(tmp_path, monkeypatch):
+    from wairu.config import load_default_config
+    from wairu.sessions import participant_dialogue
+
+    journal = SessionJournal(tmp_path / "journal")
+    host = ConversationParticipants(journal, str(tmp_path), "owner")
+    limits = {"max_members": 1, "ttl_seconds": 50, "calls": 2, "question_chars": 60, "response_chars": 80}
+    member = host.invite("reviewer", {"revision": 1}, Seat.from_spec("reviewer=fixture:model"), "budget", "Advice.", limits)
+    turn = "b" * 32
+    saved = {"sequence": 7, "engine": "lite", "prompt": "Record the decision.", "response": "Chosen path A."}
+
+    def exchange(db, workspace, conversation, identifier):
+        assert (workspace, conversation, identifier) == (str(tmp_path), "owner", turn)
+        return saved
+
+    monkeypatch.setattr(participant_dialogue, "read_dialogue_exchange_in", exchange)
+    call = host.start(member, "Check the decision.", dialogue=[f"{turn}@7:5-5"])
+    defaults = load_default_config()["wairu"]["coordination"]["participants"]
+    assert call["dialogue_limits"] == {"excerpts": defaults["guidance_max_replies"], "bytes": defaults["guidance_max_bytes"]}
+    with journal.transaction(write=True) as db:
+        host.permit(db, member, call)
+    saved["response"] = "Chosen path B."
+    with journal.transaction(write=True) as db, pytest.raises(ValueError, match="selected dialogue changed"):
+        host.permit(db, member, call)
+    assert json.loads(host._brief(call))["dialogue_evidence"][0]["text"] == "Chosen path A."
+
+
 def test_suspended_invitation_keeps_limits_across_reactivation(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     now = 10
