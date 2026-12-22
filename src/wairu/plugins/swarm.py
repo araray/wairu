@@ -2769,9 +2769,14 @@ class LocalSwarm:
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
                 direct_window = (compaction or {}).get("policy", {}).get("direct_input_window_preflight") is True
-                if direct_window or nested_limit or "darwin" in engine_names:
-                    def pin_destination(route):
+                if direct_window or nested_limit or "darwin" in engine_names or (guarded and checkout_mounts):
+                    def pin_destination(index, route):
                         if not isinstance(route, MemberRoute) or route.destination_revision:
+                            return route
+                        if not (direct_window or nested_limit or engine_names[index] == "darwin" or (
+                            guarded and index >= len(sources) and index + 1 in checkout_mounts
+                            and route.supports_guarded_tool_cutoff(self.dispatcher._llmcore)
+                        )):
                             return route
                         preview = self.dispatcher._llmcore.preview_chat_destination(route.target)
                         if (preview.status != "resolved" or not preview.revision
@@ -2780,10 +2785,9 @@ class LocalSwarm:
                             raise ValueError("The worker route cannot pin its native destination")
                         return replace(route, destination_revision=preview.revision)
 
-                    routes = await asyncio.to_thread(lambda: [
-                        pin_destination(route) if direct_window or nested_limit or engine_names[index] == "darwin" else route
-                        for index, route in enumerate(routes)
-                    ])
+                    routes = await asyncio.to_thread(
+                        lambda: [pin_destination(index, route) for index, route in enumerate(routes)],
+                    )
                 engines = workflow_engines
                 if engines is not None:
                     from wairu.sessions.swarm_darwin import require_darwin_descriptor

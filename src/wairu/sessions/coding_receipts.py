@@ -3117,12 +3117,14 @@ class CodingReceipts(JournalWriter):
                 or (body["calls"] and finish != "tool_calls")
             ):
                 raise ValueError("Invalid settled native stream")
-            if "truncated_tool_stream" in body and (
-                body["truncated_tool_stream"] is not True or finish != "length" or body["calls"]
-                or not completion.get("tool_stream") or not self.opened.get("max_output_tokens")
-                or self.opened.get("output_limit_redraft") not in OUTPUT_LIMIT_REDRAFT_POLICIES
-            ):
-                raise ValueError("Invalid recorded native tool cutoff")
+            if "truncated_tool_stream" in body:
+                guarded_cutoff = (self.stream_category == "swarm-turn" and spending is not None
+                                  and model_attempt.get("accept_truncated_tool_stream") is True)
+                unguarded_cutoff = (self.opened.get("max_output_tokens")
+                                    and self.opened.get("output_limit_redraft") in OUTPUT_LIMIT_REDRAFT_POLICIES)
+                if (body["truncated_tool_stream"] is not True or finish != "length" or body["calls"]
+                        or not completion.get("tool_stream") or not (guarded_cutoff or unguarded_cutoff)):
+                    raise ValueError("Invalid recorded native tool cutoff")
             if "retry_truncated_tool_stream" in body and (
                 body["retry_truncated_tool_stream"] is not True or body.get("truncated_tool_stream") is not True
                 or not _valid_digest(body.get("history")) or not self.can_retry_truncated_tool_proposal(body["step"])

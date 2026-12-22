@@ -2014,10 +2014,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
             if (request.tools and receipts.worker.checkout is not None
                     and _accepts_kwarg(client.chat, "accept_truncated_tool_stream")):
-                can_recover = getattr(client, "can_recover_guarded_tool_cutoff", None)
                 if spend_guard is None or (
-                    pool is None and route.openrouter_quote is None and options["expected_destinations"]
-                    and callable(can_recover) and can_recover(route.target)
+                    pool is None and route.destination_revision is not None and route.supports_guarded_tool_cutoff(client)
                 ):
                     options["accept_truncated_tool_stream"] = True
         input_limit = receipts.worker.engine.get("max_phase_input_tokens")

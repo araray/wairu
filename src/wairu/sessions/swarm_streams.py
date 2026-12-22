@@ -939,6 +939,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 or len(set(feedback)) != len(feedback)
             ):
                 raise ValueError("Invalid recorded worker attempt scope")
+            if "accept_truncated_tool_stream" in body and (
+                body["accept_truncated_tool_stream"] is not True or not self.guarded_tool_cutoff_scope
+                or body["completion"].get("tool_stream") is not True
+            ):
+                raise ValueError("Guarded tool cutoff recovery requires a pinned native Lite writer")
             if binding := self.feedback_session_binding(body["step"]):
                 if any(body["completion"].get(field) != binding[field] for field in ("session", "store")):
                     raise ValueError("Worker feedback must reuse the settled session pin")
@@ -1186,10 +1191,21 @@ class RecordedWorkerTurn(CodingReceipts):
                     and not (worker.guarded or worker.native_stream)
                     and isinstance(route, MemberRoute) and not route.openrouter_quote)
 
+    @property
+    def guarded_tool_cutoff_scope(self) -> bool:
+        worker = self.worker
+        route = worker.route
+        return (worker.engine is None and worker.guarded and worker.checkout is not None
+                and isinstance(route, MemberRoute) and route.destination_revision is not None
+                and route.openrouter_quote is None)
+
     def can_repair_output_cutoff(self) -> bool:
+        last = self.steps.get(max(self.steps, default=-1), {})
         return (self.opened.get("repair_failed_draft_after_cutoff") is True
-                and not self.truncated_tool_stream
-                and output_limited_answer(self.steps.get(max(self.steps, default=-1), {})))
+                and output_limited_answer(last)
+                and (not self.truncated_tool_stream or (
+                    self.guarded_tool_cutoff_scope and last.get("truncated_tool_stream") is True and "spend" in last
+                )))
 
     @property
     def final_redraft(self) -> tuple[int, str] | None:

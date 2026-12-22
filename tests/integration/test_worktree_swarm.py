@@ -3450,6 +3450,7 @@ main()
     "partial-repair", "partial-exclusive", "partial-restart", "partial-no-edit", "partial-blocker",
     "partial-cutoff", "partial-cutoff-restart", "partial-cutoff-disabled", "partial-cutoff-last-round",
     "partial-cutoff-stream", "partial-cutoff-stream-restart",
+    "partial-cutoff-stream-tool-restart", "partial-cutoff-stream-tool-reconcile",
     "timeout-repair-restart", "timeout-repair-disabled", "timeout-no-location",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch, case):
@@ -3478,17 +3479,30 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
     draft_timeout = case.startswith("timeout-")
     cutoff = case.startswith("partial-cutoff")
     guarded_cutoff = case.startswith("partial-cutoff-stream")
+    clipped_tool = case.startswith("partial-cutoff-stream-tool-")
+    reconcile_cutoff = case == "partial-cutoff-stream-tool-reconcile"
+    if clipped_tool:
+        from llmcore import LLMCore
+
+        if not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
+            pytest.skip("Installed llmcore predates guarded tool cutoff receipts")
     limit = 1 if follow_failure or case == "partial-cutoff-last-round" else 3 if focused_failure else 2
     case_timeout = 90 if cutoff else 45
     clipped_text = "I started the repair. GOAL_COMPLETE"
+    clipped_call = "cutoff-unpublished-edit"
     if cutoff:
         complete = fixture.completion
 
         def clipped_reply(body, answer):
-            mime, content = complete(body, answer)
+            truncated_args = isinstance(answer, tuple) and answer[0] == clipped_call
+            mime, content = complete(body, answer, fragment_tools=truncated_args)
             if answer == clipped_text:
                 assert bool(body.get("stream")) is guarded_cutoff
                 content = content.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+            elif truncated_args:
+                prefix, tail, terminal = content.split("\n\n", 2)
+                assert mime == "text/event-stream" and '"arguments"' in tail and '"finish_reason": "tool_calls"' in terminal
+                content = prefix + "\n\n" + terminal.replace('"finish_reason": "tool_calls"', '"finish_reason": "length"')
             return mime, content
 
         monkeypatch.setattr(fixture, "completion", clipped_reply)
@@ -3618,6 +3632,9 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
                     return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                     "new_string": "verified", "expected_revision": edit["revision"]}
                 if focused_failure:
+                    if clipped_tool:
+                        return clipped_call, "patch_file", {"path": "source.txt", "old_string": "incomplete",
+                                                           "new_string": "discard me", "expected_revision": edit["revision"]}
                     if cutoff:
                         return clipped_text
                     if case == "partial-blocker":
@@ -3893,7 +3910,7 @@ main()
             assert len(script.requests) == 4
             started = run("swarm", "resume", interrupted["batch_id"], "--generation", "1", "--member", "1",
                           "--retry-unknown")
-        elif (focused_failure or draft_timeout) and case.endswith("-restart"):
+        elif (focused_failure or draft_timeout) and (case.endswith("-restart") or reconcile_cutoff):
             cut = """
 import os
 import signal
@@ -3911,6 +3928,15 @@ main()
 """
             if draft_timeout:
                 cut = cut.replace('"still fails on the latest edited draft"', '"timed out on the latest edited draft"')
+            elif reconcile_cutoff:
+                cut = cut.replace(
+                    '    await original(self, kind, key, **body)\n'
+                    '    if kind == "turn.opened" and "still fails on the latest edited draft" in body["prompt"]:\n'
+                    '        os.killpg(os.getpid(), signal.SIGKILL)',
+                    '    if kind == "attempt.settled" and body.get("truncated_tool_stream"):\n'
+                    '        os.killpg(os.getpid(), signal.SIGKILL)\n'
+                    '    await original(self, kind, key, **body)',
+                )
             elif cutoff:
                 cut = cut.replace(
                     'kind == "turn.opened" and "still fails on the latest edited draft" in body["prompt"]',
@@ -3921,6 +3947,10 @@ main()
             )
             assert code == -signal.SIGKILL and not expired and len(script.requests) == 3, (output, error, script.failures)
             assert count.read_text().splitlines() == ["checked"]
+            if clipped_tool:
+                assert (checkout / "source.txt").read_text() == "incomplete\n"
+                saved_charges = run("budget", "show", budget, "--attempts")["attempts"]
+                assert len(saved_charges) == 3 and all(row["state"] == "settled" for row in saved_charges)
             if draft_timeout:
                 config.write_text(config.read_text().replace(
                     '[wairu.protocol]\n', '[wairu.protocol]\nrepair_timed_out_draft=false\n',
@@ -3933,8 +3963,11 @@ main()
                 config.write_text(config.read_text() + "required_edit_focus_read_rounds=false\n")
             [batch] = run("swarm", "list")
             [recovery] = run("swarm", "recovery", batch["id"])["workers"]
-            assert recovery["retry_unknown"] is False
-            if cutoff:
+            if reconcile_cutoff:
+                assert recovery["action"] == "resume" and all(word in recovery["reason"] for word in ("saved", "reply"))
+            else:
+                assert recovery["retry_unknown"] is False
+            if cutoff and not reconcile_cutoff:
                 assert "next admitted repair iteration" in recovery["reason"]
             started = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         else:
@@ -3996,6 +4029,15 @@ main()
                     if budget:
                         charged = run("budget", "show", budget, "--attempts")["attempts"]
                         assert len(charged) == 5 and all(row["state"] == "settled" for row in charged)
+                        if clipped_tool:
+                            final_charges = {row["id"]: row for row in charged}
+                            assert all(final_charges[row["id"]] == row for row in saved_charges)
+                            assert clipped_call not in json.dumps(timeline)
+                            [ended] = [event for turn in journal.streams(str(origin), "swarm-turn")
+                                       for event in journal.events(str(origin), "swarm-turn", turn["id"])
+                                       if event["body"].get("truncated_tool_stream") and event["kind"].startswith("attempt.")]
+                            assert ended["kind"] == ("attempt.reconciled" if reconcile_cutoff else "attempt.settled")
+                            assert ended["body"]["stream_finish_reason"] == "length" and ended["body"]["calls"] == []
                 if case == "partial-repair":
                     base_args = ("swarm", "recover-draft", started["batch_id"], "1")
                     latest = run(*base_args)

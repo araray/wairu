@@ -1660,6 +1660,7 @@ class SubagentRunner:
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
                                    **({"output_truncated": True} if result.output_truncated else {}),
+                                   **({"truncated_tool_stream": True} if receipts.truncated_tool_stream else {}),
                                    **({"read_evidence": evidence} if evidence is not None else {}),
                                    **({"finding_evidence": result.finding_evidence} if result.finding_evidence else {}),
                                    **({"finding_report_from_stop": True} if report_from_stop else {}),

@@ -193,6 +193,10 @@ class MemberRoute:
             return {f"{self.provider}:{self.model}#{self.instance}": self.destination_revision}
         return {}
 
+    def supports_guarded_tool_cutoff(self, client) -> bool:
+        supports = getattr(client, "can_recover_guarded_tool_cutoff", None)
+        return self.openrouter_quote is None and callable(supports) and supports(self.target) is True
+
 
 WorkerRoute = MemberRoute | CodingPool
 

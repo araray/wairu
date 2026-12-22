@@ -7353,6 +7353,12 @@ class ToolDispatcher:
                 )
             if receipts.exit_after_reply:
                 raise UnsettledTurn("quit_before_next_reply", "Resume this recorded turn to request another model reply.")
+            guarded_tool_cutoff = bool(
+                worker_turn and self._spend_guard is not None and worker_turn.guarded_tool_cutoff_scope
+                and completion and completion.get("tool_stream") and prepared_options.get("tools")
+                and _accepts_kwarg(self._llmcore.chat, "accept_truncated_tool_stream")
+                and worker_turn.worker.route.supports_guarded_tool_cutoff(self._llmcore)
+            )
             try:
                 await receipts.add(
                     "attempt.started", attempt, step=step,
@@ -7382,6 +7388,7 @@ class ToolDispatcher:
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
+                    **({"accept_truncated_tool_stream": True} if guarded_tool_cutoff else {}),
                     **({"buffered_retry_route": buffered_route.record()} if buffered_route else {}),
                     **({"stored_response_route": stored_route.record()} if stored_route else {}),
                     **({"capacity_queue": True} if capacity is not None or worker_capacity is not None else {}),
@@ -7423,12 +7430,13 @@ class ToolDispatcher:
                         )
                     streaming = transport in ("tools", "text")
                     # Native tool transport also delivers feedback on tool-free requests.
-                    if (
+                    unguarded_tool_cutoff = (
                         transport == "tools" and prepared_options.get("tools") and self._spend_guard is None
                         and receipts.opened.get("max_output_tokens")
                         and receipts.opened.get("output_limit_redraft") in OUTPUT_LIMIT_REDRAFT_POLICIES
                         and _accepts_kwarg(self._llmcore.chat, "accept_truncated_tool_stream")
-                    ):
+                    )
+                    if guarded_tool_cutoff or unguarded_tool_cutoff:
                         prepared_options = {**prepared_options, "route_options": {
                             **prepared_options.get("route_options", {}), "accept_truncated_tool_stream": True,
                         }}
