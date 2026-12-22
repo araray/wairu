@@ -33,7 +33,7 @@ def function_arguments(arguments):
     return json.dumps(arguments, sort_keys=True, separators=(", ", " : "))
 
 
-def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None, partial_arguments=False):
+def responses_completion(body, answer, *, truncate_tool=None, stream_fault=None, partial_arguments=False):
     truncated = False
     if isinstance(answer, str):
         output = [{"type": "message", "id": "msg_answer", "role": "assistant",
@@ -41,7 +41,7 @@ def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None
                    "content": [{"type": "output_text", "text": answer, "annotations": []}]}]
     else:
         call_id, name, arguments = answer
-        truncated = truncate_edit and name == "edit_file"
+        truncated = name == truncate_tool
         incomplete_function = stream_fault == "incomplete-function" and name == "edit_file"
         arguments_json = function_arguments(arguments)
         output = [reasoning_item(call_id), {
@@ -1938,7 +1938,7 @@ def test_incomplete_responses_edit_is_rejected_before_repair(tmp_path, monkeypat
         return final
 
     script.answer = answer
-    responder = partial(responses_completion, truncate_edit=True)
+    responder = partial(responses_completion, truncate_tool="edit_file")
     with replacement.serve(script, responses=responder) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint)
         command = [str(entry), "--config", str(profile), "--engine", "lite", "--provider", "openai", "--model", MODEL,
@@ -2082,7 +2082,8 @@ def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatc
     effort = {"deepseek": "none"}.get(provider)
     script = ResponsesCodingScript(workspace, stream=True, effort="high" if reject_effort else effort,
                                    reject_effort=reject_effort)
-    responder = partial(responses_completion, truncate_edit=fault == "output-cap", stream_fault=fault)
+    responder = partial(responses_completion, truncate_tool="edit_file" if fault == "output-cap" else None,
+                        stream_fault=fault)
     captures = tmp_path / "traces"
     captures.mkdir()
     with replacement.serve(script, responses=responder, count_kimi=lambda _: 20) as endpoint:
@@ -2163,13 +2164,13 @@ async def cut_after_provider_save(self, kind, key, **body):
 CodingReceipts.add = cut_after_provider_save
 runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
-    respond = partial(responses_completion, truncate_edit=True, partial_arguments=True)
+    respond = partial(responses_completion, truncate_tool="edit_file", partial_arguments=True)
     with replacement.serve(script, responses=respond) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint, stream=True, transport=transport)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile.write_text(profile.read_text().replace(
-            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\nretry_truncated_tool_proposal=false\n",
         ))
         options = ["--config", str(profile), "--model", f"openai:{MODEL}", "--engine", "lite",
                    "--allowed-tools", "edit_file", "--output-format", "jsonl"]

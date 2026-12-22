@@ -1662,7 +1662,7 @@ main()
         assert "failed_draft" in member["result"]
 
 
-@pytest.mark.parametrize("case", ["phase", "handoff", "stale", "disabled", "escalated", "exhausted",
+@pytest.mark.parametrize("case", ["phase", "phase-responses", "handoff", "stale", "disabled", "escalated", "exhausted",
                                   "late-opening", "late-after-read", "late-after-edit", "late-lite-opening",
                                   "queued-darwin", "queued-lite", "queued-cut-darwin",
                                   "effect-darwin", "effect-lite", "effect-reopened", "effect-patch",
@@ -1675,7 +1675,8 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.swarm_usage import format_swarm_usage
 
-    clipped_tool = case == "phase"
+    native_responses = case == "phase-responses"
+    clipped_tool = case in {"phase", "phase-responses"}
     late_change = case.startswith("late-")
     queued_change = case.startswith("queued-")
     queued_cut = case == "queued-cut-darwin"
@@ -1723,7 +1724,17 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
             payload = first + "\n\n" + terminal.replace('"finish_reason": "tool_calls"', '"finish_reason": "length"')
         return mime, payload
 
-    monkeypatch.setattr(fixture, "completion", completion)
+    responses = None
+    if native_responses:
+        from tests.integration.test_openai_responses_recovery import responses_completion
+
+        def responses(wire, answer):
+            assert wire["store"] is False and wire["stream"] is True
+            clipped = isinstance(answer, tuple) and answer[0] == "clipped-edit"
+            return responses_completion(wire, answer, truncate_tool="patch_file" if clipped else None,
+                                        partial_arguments=clipped)
+    else:
+        monkeypatch.setattr(fixture, "completion", completion)
 
     class Writer:
         def __init__(self):
@@ -1737,7 +1748,11 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
             if phase == 2:
                 return "draft", "patch_file", {"path": "source.txt", "old_string": "original", "new_string": "incomplete",
                                                "expected_revision": byte_revision(b"original\n")}
-            input_text = "\n".join(row["content"] or "" for row in wire["messages"])
+            if native_responses:
+                assert "messages" not in wire
+                input_text = json.dumps(wire["input"], ensure_ascii=False) + wire.get("instructions", "")
+            else:
+                input_text = "\n".join(row["content"] or "" for row in wire["messages"])
             if phase == 3:
                 assert "expected verified" in input_text
                 if engine == "darwin":
@@ -1896,9 +1911,11 @@ async def settle(self, token, state, hint, **options):
 RouteScheduler.settle = settle
 main()
 '''
-    with fixture.serve(script) as endpoint:
+    with fixture.serve(script, responses=responses) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
+        if native_responses:
+            config.write_text(config.read_text().replace('[providers.deepseek]\n', '[providers.deepseek]\nresponses_api="always"\n'))
         enabled = 'false' if case == 'disabled' else 'true'
         config.write_text(config.read_text().replace('tool_loop="coding"',
                                                      f'tool_loop="coding"\nrepair_failed_draft_after_cutoff={enabled}')
@@ -1926,7 +1943,7 @@ main()
                   "--worktree", f"1={assignment}", "--member-engine", f"1={engine}",
                   *(("--budget", budget) if budget else ()),
                   "--require-edit-path", "1=source.txt", "--draft-check", "1=candidate")
-        if case in {"phase", "handoff", "stale"}:
+        if case in {"phase", "phase-responses", "handoff", "stale"}:
             code, expired, out, err = fixture.invoke(
                 sys.executable, ["-B", "-c", interrupt, *flags[:2], *launch],
                 {**env, "CUT_BOUNDARY": "phase" if clipped_tool else "handoff"}, origin, 140,
@@ -2166,7 +2183,7 @@ main()
                                if row.get("reason") == "draft_check_changed"]
             assert still_refused["state"] == "not_sent" and still_refused["start_sequence"] == refused["start_sequence"]
             return
-        repaired = case in {"phase", "handoff"}
+        repaired = case in {"phase", "phase-responses", "handoff"}
         changed_again = repaired or case == "exhausted"
         assert (member["state"] == "completed") is repaired
         assert len(script.requests) == (5 if changed_again else 3 + drift_step)

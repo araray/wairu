@@ -3495,6 +3495,7 @@ main()
     "partial-cutoff", "partial-cutoff-restart", "partial-cutoff-disabled", "partial-cutoff-last-round",
     "partial-cutoff-stream", "partial-cutoff-stream-restart",
     "partial-cutoff-stream-tool-restart", "partial-cutoff-stream-tool-reconcile",
+    "partial-cutoff-stream-tool-responses-kimi-reconcile", "partial-cutoff-stream-tool-responses-deepseek-restart",
     "timeout-repair-restart", "timeout-repair-disabled", "timeout-no-location",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch, case):
@@ -3524,7 +3525,12 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
     cutoff = case.startswith("partial-cutoff")
     guarded_cutoff = case.startswith("partial-cutoff-stream")
     clipped_tool = case.startswith("partial-cutoff-stream-tool-")
-    reconcile_cutoff = case == "partial-cutoff-stream-tool-reconcile"
+    reconcile_cutoff = clipped_tool and case.endswith("-reconcile")
+    responses_provider = case.split("-responses-")[1].split("-")[0] if "-responses-" in case else None
+    provider = responses_provider or "deepseek"
+    model = {"kimi": "kimi-k2.5", "deepseek": "deepseek-v4-flash"}[provider] if responses_provider else fixture.MODEL
+    launcher = "wairu-next" if responses_provider == "deepseek" else "wairu"
+    resume_launcher = ("wairu" if launcher == "wairu-next" else "wairu-next") if responses_provider else launcher
     if clipped_tool:
         from llmcore import LLMCore
 
@@ -3534,7 +3540,16 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
     case_timeout = 90 if cutoff else 45
     clipped_text = "I started the repair. GOAL_COMPLETE"
     clipped_call = "cutoff-unpublished-edit"
-    if cutoff:
+    responses = None
+    if responses_provider:
+        from tests.integration.test_openai_responses_recovery import responses_completion
+
+        def responses(body, answer):
+            assert body["model"] == model and body["store"] is False and body["stream"] is True
+            clipped = isinstance(answer, tuple) and answer[0] == clipped_call
+            return responses_completion(body, answer, truncate_tool="patch_file" if clipped else None,
+                                        partial_arguments=clipped)
+    elif cutoff:
         complete = fixture.completion
 
         def clipped_reply(body, answer):
@@ -3587,6 +3602,29 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
                        + ("diagnostic_head_bytes=383\ndiagnostic_bytes=6144\n" if verbose_failure else "")
                        + ('report="counters-v1"\n' if check_base else ""))
 
+    def responses_as_messages(body):
+        assert "messages" not in body
+        messages = [{"role": "system", "content": body["instructions"]}] if body.get("instructions") else []
+        calls = set()
+        for item in body["input"]:
+            kind = item.get("type", "message")
+            if kind == "message":
+                text = item["content"]
+                if isinstance(text, list):
+                    text = "".join(part["text"] for part in text)
+                messages.append({"role": item["role"], "content": text})
+            elif kind == "function_call":
+                call = item["call_id"]
+                assert call not in calls and call != clipped_call
+                calls.add(call)
+                messages.append({"role": "assistant", "tool_calls": [{"id": call, "function": {"name": item["name"]}}]})
+            elif kind == "function_call_output":
+                assert item["call_id"] in calls
+                messages.append({"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]})
+            else:
+                assert kind == "reasoning"
+        return {"messages": messages, "tools": [{"function": tool} for tool in body.get("tools", [])]}
+
     class Writer:
         def __init__(self):
             self.lock = threading.Lock()
@@ -3595,6 +3633,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
             self.required_edit_retries = 0
 
         def answer(self, body):
+            if responses_provider:
+                body = responses_as_messages(body)
             messages = body["messages"]
             if not body.get("tools") and messages[-1]["content"].startswith("{"):
                 evidence = json.loads(messages[-1]["content"])["review_evidence"]
@@ -3785,11 +3825,25 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
             return "Verified candidate. GOAL_COMPLETE"
 
     script = Writer()
-    with fixture.serve(script) as endpoint:
+    with fixture.serve(script, responses=responses) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if responses_provider and (pythonpath := os.environ.get("PYTHONPATH")):
+            env["PYTHONPATH"] = pythonpath
         if draft_timeout:
             env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = Path(flags[1])
+        if responses_provider:
+            cards = tmp_path / "cards"
+            cards.mkdir()
+            (cards / "writer.json").write_text(json.dumps({
+                "provider": provider, "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 32768, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+            config.write_text(config.read_text().replace('default_provider="deepseek"', f'default_provider="{provider}"')
+                              .replace('[providers.deepseek]', f'[providers.{provider}]\nresponses_api="always"')
+                              .replace(f'default_model="{fixture.MODEL}"', f'default_model="{model}"')
+                              + f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
         if case == "resume":
             config.write_text(config.read_text().replace(
                 '[providers.deepseek]\n', '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\n',
@@ -3806,10 +3860,10 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
             config.write_text(config.read_text().replace(
                 '[wairu.protocol]\n', '[wairu.protocol]\nrepair_timed_out_draft=false\n',
             ))
-        cli = Path(sys.executable).with_name("wairu")
+        cli = Path(sys.executable).with_name(launcher)
 
-        def run(*args, status=0):
-            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, case_timeout)
+        def run(*args, status=0, app=launcher):
+            code, expired, output, error = fixture.invoke(cli.with_name(app), [*flags[:2], *args], env, origin, case_timeout)
             assert code == status and not expired and not script.failures, (
                 expired, error.decode(), output.decode(), script.failures,
             )
@@ -3819,7 +3873,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
                          "--verifier-profile", str(profile))["assignment"]
         budget = (run("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
                   if guarded_cutoff else None)
-        launch = ("swarm", "run", "--task", "Draft the candidate", "--model", f"deepseek:{fixture.MODEL}",
+        launch = ("swarm", "run", "--task", "Draft the candidate", "--model", f"{provider}:{model}",
                   "--worktree", f"1={assignment}", *(("--require-edit", "1") if focused_failure else ()),
                   *(("--budget", budget) if budget else ()))
         assert "no check named missing" in run(*launch, "--draft-check", "1=missing", status=2)
@@ -3986,6 +4040,8 @@ main()
                     'kind == "turn.opened" and "still fails on the latest edited draft" in body["prompt"]',
                     'kind == "turn.closed" and body.get("output_truncated") and body.get("draft_repair")',
                 )
+            if launcher == "wairu-next":
+                cut = cut.replace("from wairu.cli.main import main", "from wairu.cli.main import next_main as main")
             code, expired, output, error = fixture.invoke(
                 sys.executable, ["-B", "-c", cut, *flags[:2], *request], env, origin, case_timeout,
             )
@@ -4013,7 +4069,7 @@ main()
                 assert recovery["retry_unknown"] is False
             if cutoff and not reconcile_cutoff:
                 assert "next admitted repair iteration" in recovery["reason"]
-            started = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+            started = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", app=resume_launcher)
         else:
             started = run(*request)
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
@@ -4082,6 +4138,13 @@ main()
                                        if event["body"].get("truncated_tool_stream") and event["kind"].startswith("attempt.")]
                             assert ended["kind"] == ("attempt.reconciled" if reconcile_cutoff else "attempt.settled")
                             assert ended["body"]["stream_finish_reason"] == "length" and ended["body"]["calls"] == []
+                            if responses_provider:
+                                (tmp_path / "responses-cutoff-grade.json").write_text(json.dumps({
+                                    "provider": provider, "launcher": launcher, "resume_launcher": resume_launcher,
+                                    "requests": len(script.requests), "retained_charges": len(saved_charges),
+                                    "total_charges": len(charged), "receipt": ended["kind"],
+                                    "checked_drafts": len(count.read_text().splitlines()),
+                                }, indent=2) + "\n")
                 if case == "partial-repair":
                     base_args = ("swarm", "recover-draft", started["batch_id"], "1")
                     latest = run(*base_args)

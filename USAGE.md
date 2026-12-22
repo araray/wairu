@@ -12980,6 +12980,9 @@ apply.
 An output-limited Lite reply can also hand off an exact failed check.
 The next admitted iteration uses the saved diagnostics to repair that
 same checkout. The capped reply stays visible in `swarm timeline`.
+On pinned budgeted Kimi and DeepSeek Responses routes, a verified cutoff
+can include a clipped patch proposal. Wairu retains the original usage
+and charge, discards the proposal, and continues from the saved check.
 Set `repair_failed_draft_after_cutoff = false` in `[wairu.protocol]`
 to disable this for newly opened worker turns.
 
