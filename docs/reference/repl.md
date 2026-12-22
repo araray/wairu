@@ -78,7 +78,7 @@ consultation and the action to continue it on its saved engine.
 
 | Command | Aliases | Purpose |
 |---|---|
-| `/add-dir` | — | Attach a directory for Lite file reads and searches in this conversation |
+| `/add-dir` | — | Attach a read-only reference directory in Lite or recorded Auto. Use `list` or `remove PATH`. |
 | `/archive` | — | Continue from the verified prefix with `/archive` CURSOR from `/archive-review` |
 | `/archive-review` | — | Review the verified prefix and effects of an interrupted turn |
 | `/artifacts` | — | Browse retained decisions, media, and research in this workspace |

@@ -13892,6 +13892,21 @@ scope described below.
 start in `ask` for edits. Pending approvals and workers keep their original
 authority.
 
+### Attach a read-only reference directory
+
+In Lite or recorded Auto, run `/add-dir ../another checkout` in either
+launcher. Use `/add-dir list` to see the saved paths and
+`/add-dir remove ../another checkout` to revoke one. The grant follows this
+conversation in the current workspace across terminal restarts. Settle any
+pending turn with `/recovery` before changing the list.
+
+Lite can list, search and read the attached directory. File edits and shell
+commands keep their existing permissions. In Auto, `/context --text DRAFT`
+shows the directory guidance for a Lite draft. A Darwin forecast reports
+that the reference scope is available to Lite turns. Auto still selects an
+engine per prompt. Use `/engine lite` when a task needs to read the reference
+directory.
+
 ### Remember an exact shell command
 
 When a recorded Lite turn asks for an eligible local shell approval,

@@ -16,6 +16,7 @@ from wairu.sessions.darwin_dialogue import (
 )
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import default_journal
+from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.saved_commands import approval_evidence_allowed
 
 
@@ -74,6 +75,9 @@ async def preview_darwin_context(session, draft, *, routes, show_text, compact, 
         rows.append(f"Prior dialogue withheld by evidence policy · {dialogue['omitted_sensitive_pairs']:,} exchanges")
     if images:
         rows.append(f"Staged images · {len(images):,} · image tokens are measured by the provider")
+    roots = await asyncio.to_thread(read_reference_dirs, default_journal(), str(workspace), session.session_id)
+    if roots:
+        rows.append(f"Reference directories · {len(roots)} · available to Lite turns")
     if limit := phase_input_limit(config):
         rows.append(f"Configured input cap · {limit:,} tokens per phase")
     if session.required_check:

@@ -942,7 +942,7 @@ class REPLCommandHandler:
     @command(
         "add-dir", options=("list", "remove"),
         help=("Attach a directory for Lite file reads and searches in this conversation\n"
-              "/add-dir PATH          Attach an existing directory\n"
+              "/add-dir PATH          Attach an existing directory in Lite or recorded Auto\n"
               "/add-dir [list]        Show attached paths\n"
               "/add-dir remove PATH   Remove the directory from future turns"),
     )
@@ -960,8 +960,9 @@ class REPLCommandHandler:
             else:
                 if mode == "remove" and not value.strip():
                     raise ValueError("Use /add-dir remove PATH.")
-                if mode != "remove" and self.session.active_engine != "lite":
-                    raise ValueError("Reference directories require the Lite coding engine.")
+                if (mode != "remove" and self.session.active_engine != "lite"
+                        and getattr(self.session, "recorded_auto", False) is not True):
+                    raise ValueError("Attach reference directories in Lite or recorded Auto.")
                 roots = await asyncio.to_thread(
                     change_reference_dirs, journal, workspace, self.session.session_id,
                     value.strip() if mode == "remove" else args.strip(), remove=mode == "remove",

@@ -78,7 +78,7 @@ from wairu.sessions.deferred_tools import (
 )
 from wairu.sessions.saved_text_reads import offload_file_feedback_from_config, saved_text_requires_selector_from_config
 from wairu.sessions.journal import JournalConflict, JournalWriter, _is_contention, contract_digest, default_journal
-from wairu.sessions.reference_dirs import read_reference_dirs
+from wairu.sessions.reference_dirs import read_reference_dirs, with_reference_dirs
 from wairu.sessions.required_check import (
     AUTOMATIC_CHECK_RESERVATION_KEY,
     EXIT_REQUIRED_CHECK_FAILED,
@@ -2255,7 +2255,10 @@ class REPLSession:
         compaction = None
         questions = ()
         memory_block = ""
-        message = draft
+        roots = await asyncio.to_thread(read_reference_dirs, default_journal(), str(workspace), self.session_id)
+        message = with_reference_dirs(draft, roots)
+        if roots:
+            omissions.append(f"Reference directories · {len(roots)} · Lite read access")
         if self._wairu_config_section("memory").get("long_term"):
             from wairu.long_term_memory import preview_memory_from_registry
 
@@ -3768,14 +3771,8 @@ class REPLSession:
                 memory_block = await self._build_long_term_memory_block(user_message)
                 observation = self._last_memory_recall
                 recalled_block, recall_slot = memory_block, "system_prompt"
-                message = task
                 await self._refresh_reference_dirs()
-                if self._reference_dirs and self.active_engine == "lite":
-                    message += (
-                        "\n\nAdditional reference directories for this conversation. If relevant, use list_dir, glob, "
-                        "grep or read_file_lines with an absolute path. These directories carry no additional edit "
-                        "or command permissions.\n" + json.dumps(self._reference_dirs, ensure_ascii=False)
-                    )
+                message = with_reference_dirs(task, self._reference_dirs) if self.active_engine == "lite" else task
                 if memory_block and getattr(
                     self._tool_dispatcher, "system_message_sent", False
                 ):

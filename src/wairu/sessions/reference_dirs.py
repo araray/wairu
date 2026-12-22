@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from wairu.sessions.conversation_index import pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal
 
 _CATEGORY = "reference-dirs"
@@ -37,9 +38,17 @@ def read_reference_dirs(journal, workspace, parent):
         return ()
 
 
-def change_reference_dirs(journal, workspace, parent, path, *, remove=False):
-    from wairu.sessions.coding_receipts import pending_interactive_in
+def with_reference_dirs(prompt: str, roots: tuple[str, ...]) -> str:
+    if not roots:
+        return prompt
+    return (
+        f"{prompt}\n\nAdditional reference directories for this conversation. If relevant, use list_dir, glob, "
+        "grep or read_file_lines with an absolute path. These directories carry no additional edit "
+        "or command permissions.\n" + json.dumps(roots, ensure_ascii=False)
+    )
 
+
+def change_reference_dirs(journal, workspace, parent, path, *, remove=False):
     if not path.isprintable() or len(path) > 1024:
         raise ValueError("Enter one directory path of at most 1,024 printable characters.")
     try:
@@ -58,7 +67,7 @@ def change_reference_dirs(journal, workspace, parent, path, *, remove=False):
         raise ValueError("Could not resolve the reference directory.") from exc
 
     with journal.transaction(write=True) as db:
-        if pending_interactive_in(db, workspace, parent):
+        if pending_interactive_in(db, workspace, parent, include_darwin=True):
             raise ValueError("Settle the pending turn with /recovery before changing reference directories.")
         tail, roots = _state(db, workspace, parent)
         if remove:
