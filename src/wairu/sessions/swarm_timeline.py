@@ -210,6 +210,13 @@ def _batch_timeline(rows, opening, batch):
                     or result.get("batch_id") != batch or type(result.get("ok")) is not bool):
                     raise ValueError("Invalid sealed swarm generation")
                 entry["parent_result_sealed"] = True
+            if "parent_sealed_from" in body:
+                cursor = body["parent_sealed_from"]
+                if (type(cursor) is not int or not 0 < cursor < sequence or not opening.get("parent_effect")
+                        or not entry.get("parent_result_sealed") or "settled_from" in body
+                        or entry.get("outcome") not in {"completed", "partial"}):
+                    raise ValueError("Invalid offline Swarm parent seal cursor")
+                entry["parent_sealed_from"] = cursor
         entries.append(entry)
     return entries, starts
 
@@ -1186,6 +1193,8 @@ def format_swarm_batch_entry(entry, parent):
         lines.append(f"  Recovered offline from worker context stop #{recovered['sequence']}")
     if cursor := entry.get("settled_from"):
         lines.append(f"  Settled offline from batch receipt #{cursor}")
+    if cursor := entry.get("parent_sealed_from"):
+        lines.append(f"  Sealed the parent result from batch receipt #{cursor}")
     if entry["kind"] == "batch.opened" and parent and (repair := parent.get("repair_after")):
         lines.append(f"  Repair after unchanged goal round {repair['ordinal']} · verification {repair['verification']}")
         lines.append(f"  Original failed verification {repair['failed_verification']}")

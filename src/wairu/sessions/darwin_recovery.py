@@ -144,6 +144,18 @@ def _next_boundary(recording, snapshot):
             if result is not None:
                 return "resume", f"Resume observes the sealed Swarm {batch} in its original iteration.", resume
             if opened:
+                from wairu.sessions.swarm_receipts import (
+                    SwarmReceipts,
+                    read_swarm,
+                    unresolved_parent_members,
+                )
+
+                writer = recording.writer
+                receipt = SwarmReceipts(writer.journal, writer.workspace, recording.opening["swarm_session_id"], batch)
+                if not receipt.claimed():
+                    roster = read_swarm(writer.journal, writer.workspace, batch, reconcile_stops=True)
+                    if not unresolved_parent_members(roster):
+                        return "resume", f"Resume seals the finished Swarm {batch} and observes its original result.", resume
                 return ("review_swarm", f"Inspect Swarm {batch} before selecting its generation for --swarm-retry.",
                         ["wairu", "swarm", "recovery", batch, "--text"])
             return ("recover_swarm", f"Open the approved Swarm {batch} under its recorded scope.",

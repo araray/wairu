@@ -1179,7 +1179,7 @@ def test_foreground_swarm_recovers_a_saved_worker_reply(coding, router_script, m
                 return
             assert settled.exit_code == 0, (settled.output, settled.exception)
             result = json.loads(settled.stdout)
-            assert result["state"] == "open" and result["generation"] == 1
+            assert result["state"] == "completed" and result["generation"] == 1 and result["coding_result_sealed"]
             assert result["members"][0] == sibling
             assert result["members"][1]["result"]["summary"] == "Line checked."
             assert invoke(*args).stdout == settled.stdout
@@ -1603,7 +1603,7 @@ def test_managed_swarm_publishes_a_checked_writer_offline(coding, router_script,
     if boundary == "changed-checkout":
         saved_file.write_text("answer = 2\n")
         refused = invoke(*settle)
-        assert refused.exit_code == 2 and "unfinished results" in refused.output
+        assert refused.exit_code == 2 and "Member 1" in refused.output and "verified revision" in refused.output
         assert ledger.status(budget, attempts=True) == charges
         assert read_swarm(journal, workspace, batch)["through_seq"] == roster["through_seq"]
         assert saved_file.read_text() == "answer = 2\n" and counter.read_text() == "check\n"

@@ -14,6 +14,7 @@ from wairu.sessions.swarm_receipts import (
     operator_settlement_command,
     operator_settlement_offer,
     read_swarm,
+    unresolved_parent_members,
 )
 from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
@@ -606,6 +607,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         offered = set((offline or {}).get("recover_members", ())) | checked_members
         if selected:
             offered &= retained_members | checked_members
+        ready_to_seal = parent_turn and not selected and not unresolved_parent_members(roster)
         if submission == "operator" and (offered or (not selected and offline)):
             recover_members = sorted(offered)
             for worker in workers:
@@ -625,8 +627,9 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     selection=recover_members if selected else (),
                 ),
             })
-        elif (not resume_after_parent_result and (submission == "operator" or parent_turn)
-              and roster["state"] == "open"):
+        elif not resume_after_parent_result and (
+            ready_to_seal or ((submission == "operator" or parent_turn) and roster["state"] == "open")
+        ):
             saved_replies = [
                 member["ordinal"] for member in positions
                 if member["state"] == "started" and member.get("generation", 1) == generation
@@ -641,7 +644,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                     if worker["ordinal"] in checked_members:
                         worker.update(action="settle", retry_unknown=False,
                                       reason="The checked draft is saved. Publish it offline before resuming the parent.")
-            if saved_replies or saved:
+            if saved_replies or saved or ready_to_seal:
                 recover_members = sorted(set(saved_replies) | saved)
                 choices.insert(0, {
                     "action": "check_saved_reply" if saved_replies else "settle_parent",
@@ -838,8 +841,11 @@ def format_swarm_recovery(report: dict) -> str:
         elif choice["action"] == "check_saved_reply":
             lines.append("Verify saved replies and publish completed results when their charges can be checked offline.")
         elif choice["action"] == "settle_parent":
-            lines.append("Publish the finished workers to their original turn without starting a model client."
-                         " Refresh recovery to continue unfinished work.")
+            if choice["members"]:
+                lines.append("Publish the finished workers to their original turn without starting a model client."
+                             " Refresh recovery to continue unfinished work.")
+            else:
+                lines.append("Seal the saved report for the original turn without starting workers.")
         elif choice["action"] == "follow":
             lines.append("Replace <instruction> with a quoted instruction for the saved worker.")
         elif choice["action"] == "recover_draft":

@@ -173,7 +173,7 @@ class DarwinEffectCheckpoint:
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
                 recorded = {**recorded, "state": "succeeded" if state == "delivered" else "failed", "evidence": {}}
             elif skip is None and recorded.get("swarm"):
-                opened, result = await self.swarm_result(recorded)
+                opened, result = await self.swarm_result(recorded, reconcile=True)
                 if result is None:
                     from wairu.sessions.darwin_recording import DARWIN_RECORDING
 
@@ -282,12 +282,19 @@ class DarwinEffectCheckpoint:
 
         return await asyncio.to_thread(darwin_council_result, self._manager, receipt)
 
-    async def swarm_result(self, receipt: dict):
+    async def swarm_result(self, receipt: dict, *, reconcile=False):
         from wairu.sessions.darwin_recording import DARWIN_RECORDING
         from wairu.sessions.darwin_swarm_reports import project_swarm_reports, swarm_report_context_limit
         from wairu.sessions.swarm_parent import darwin_swarm_feedback, darwin_swarm_result
 
         admitted, result = await asyncio.to_thread(darwin_swarm_result, self._manager, receipt)
+        if admitted and result is None and reconcile:
+            from wairu.sessions.swarm_receipts import SwarmReceipts
+
+            writer = self._manager.writer
+            effect = receipt["swarm"]
+            batch = SwarmReceipts(writer.journal, writer.workspace, self._manager.opening["swarm_session_id"], effect["batch"])
+            result = await batch.reconcile_parent(effect)
         if result is None:
             return admitted, None
         if swarm_report_context_limit(self._manager.opening["darwin_config"]):

@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -6371,9 +6371,16 @@ def test_foreground_swarm_publishes_a_checked_writer_without_starting_the_provid
     archive_fault = """
 from llmcore import LLMCore
 from llmcore.exceptions import StorageUnavailableError
+from wairu.sessions.swarm_receipts import SwarmReceipts
 
 original_import = LLMCore.import_session
 original_create = LLMCore.create
+
+if os.getenv("FIXTURE_INTERRUPT_PARENT_SEAL"):
+    async def interrupt_seal(*args, **kwargs):
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+    SwarmReceipts.seal_recovered_parent = interrupt_seal
 
 async def import_session(self, *args, **kwargs):
     metadata = kwargs.get("destination_metadata") or {}
@@ -6466,7 +6473,10 @@ LLMCore.create = classmethod(create)
             peer.terminal(b"/deny 1")
             peer.send(b"/allow 1\r")
             if boundary != "store-outage":
-                assert peer.process.wait(timeout=45) == -signal.SIGKILL
+                with suppress(ValueError):
+                    while peer.process.poll() is None:
+                        peer.read("the writer checkpoint interruption")
+                assert peer.process.wait(timeout=5) == -signal.SIGKILL
             else:
                 peer.terminal(b"swarm_pending")
 
@@ -6509,15 +6519,23 @@ LLMCore.create = classmethod(create)
                 peer.send(b"\x1bv")
                 peer.terminal(b"FAROL")
                 peer.send(b"\r")
-                peer.terminal(b"Saved results published")
+                peer.terminal(b"Swarm settled")
                 peer.send(b"/quit --after-turn\r")
                 assert peer.process.wait(timeout=10) == 0
             closed = subprocess.run([str(classic), *launch, "--session", "owner", "--no-tui", "--record-turns"],
                                     env={**env, "COLUMNS": "80"}, cwd=origin,
                                     input=f"{inspect}\n{publish}\n/quit\n", text=True, capture_output=True, timeout=35)
-            assert closed.returncode == 0 and "Saved results published" in closed.stdout, (closed.stdout, closed.stderr)
+            assert closed.returncode == 0 and "Swarm settled" in closed.stdout, (closed.stdout, closed.stderr)
+        if boundary == "process-cut":
+            crash_env = {**env, "FIXTURE_SESSIONS_ONLY": "1", "FIXTURE_INTERRUPT_PARENT_SEAL": "1"}
+            code, expired, out, err = fixture.invoke(host, [*flags[:2], *settle], crash_env, origin, 60)
+            assert code == -signal.SIGKILL and not expired, (out, err)
+            between = cli("swarm", "status", batch)
+            assert between["state"] == "open" and all(row["state"] == "completed" for row in between["members"])
+            assert between["through_seq"] == original["through_seq"] + 1
         offline = cli(*settle, session_only=True)
-        assert offline["state"] == "open" and offline["generation"] == 1
+        assert offline["state"] == "completed" and offline["generation"] == 1 and offline["coding_result_sealed"]
+        assert offline["through_seq"] == original["through_seq"] + 2
         assert offline["members"][0] == settled_observer and offline["members"][1]["state"] == "completed"
         assert not cli("turn", "show", turn["id"])["closed"]
         assert cli(*settle, session_only=True) == offline

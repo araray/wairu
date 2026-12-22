@@ -741,7 +741,7 @@ def test_terminal_schema_command_publishes_only_valid_darwin_json(tmp_path, monk
 
 @pytest.mark.parametrize("cut", [
     "live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure", "failed-post-hook",
-    "failed-skip-hook", "structured-decision", "archive-proposal", "archive-group", "auto-parent",
+    "failed-skip-hook", "structured-decision", "archive-proposal", "archive-group", "auto-parent", "finished", "offline-finished",
 ])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -775,6 +775,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
     skipping = cut == "failed-skip-hook"
     with_hook = cut in {"failed-post-hook", "failed-skip-hook"}
     failed_worker = cut == "worker-failure" or with_hook
+    finished_roster = cut in {"finished", "offline-finished"}
     final = "One worker failed and the other read was verified." if failed_worker else "Both delegated reads were verified."
     assignment = "Inspect the assigned file "
     worker_calls = {path: 0 for path in values}
@@ -837,7 +838,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
                     phases.append("observe")
                 assert "Executed agent_swarm" in text and "Historical Swarm result" not in text
                 assert ("The operator skipped an interrupted coordination post-tool hook" in text) == skipping
-                if with_hook or cut in {"parent", "partial", "seal"}:
+                if with_hook or finished_roster or cut in {"parent", "partial", "seal"}:
                     assert "agent_swarm" not in names
                 verified = True
                 if "You are a reflective AI agent" in text:
@@ -920,6 +921,7 @@ async def record(self, command, kind, body, **kwargs):
     if ({cut!r} == "parent" and kind == "darwin.checkpoint" and effect.get("swarm") and effect["state"] == "started"
             or {cut!r} == "decision" and proposal.get("action", {{}}).get("name") == "agent_swarm"
             or {cut!r} == "partial" and kind == "member.result" and body["ordinal"] == 1
+            or {finished_roster!r} and kind == "member.result" and body["ordinal"] == 2
             or {archive!r} and kind == "darwin.checkpoint" and "council_archive_proposal" in
             (body.get("pending_read_observation") or {{}}).get("result", {{}}).get("content", "")
             or {cut!r} in ("seal", "failed-post-hook") and kind == "batch.closed" and body.get("coding_result")):
@@ -1002,7 +1004,8 @@ JournalWriter.record = record
             with pytest.raises(ValueError, match="No settled"):
                 saved_archive_proposal(journal, str(workspace), "different-conversation", reference)
         elif not live:
-            expected = {"parent": [0, 0], "partial": [2, 0], "seal": [2, 2]}
+            expected = {"parent": [0, 0], "partial": [2, 0], "seal": [2, 2],
+                        "finished": [2, 2], "offline-finished": [2, 2]}
             if with_hook:
                 assert ran_hook.exists() is skipping
                 assert worker_calls["alpha.txt"] >= 1 and worker_calls["beta.txt"] == 2
@@ -1017,9 +1020,44 @@ JournalWriter.record = record
                          AND json_extract(body, '$.darwin_effect.swarm.batch') IS NOT NULL""",
                 ).fetchall()
             batch = row["batch"]
-            with Peer([*entry, *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
-                      tmp_path / "resume.log") as peer:
-                peer.terminal(b"Enter sends")
+            reopen = [*entry, *options]
+            if finished_roster:
+                reports = json.loads(invoke(workspace, env, profile, "swarm", "recovery", batch).stdout)
+                [offer] = reports["choices"]
+                assert offer["action"] == "settle_parent" and offer["members"] == []
+                assert not read_swarm(journal, str(workspace), batch).get("coding_result_sealed")
+                assert len(phases) == 2 and sum(worker_calls.values()) == 4
+                if cut == "offline-finished":
+                    saved_profile = profile.read_text()
+                    profile.write_text(saved_profile.replace(f'api_key="{replacement.KEY}"', 'api_key=""'))
+                    sessions_unavailable = [sys.executable, "-B", "-c", """
+from llmcore import LLMCore
+from wairu.cli.main import main
+
+async def unavailable(*args, **kwargs):
+    raise AssertionError("The finished roster must seal without a session or provider client")
+
+LLMCore.create = unavailable
+main()
+"""]
+                    settle_args = shlex.split(offer["command"])[1:]
+                    for _ in range(2):
+                        result = invoke(workspace, env, profile, *settle_args, cli=sessions_unavailable)
+                        assert result.returncode == 0, result.stderr
+                        published = json.loads(result.stdout)
+                        assert published["coding_result_sealed"] and published["state"] == "completed"
+                        assert published["through_seq"] == reports["through_seq"] + 1
+                        assert len(phases) == 2 and sum(worker_calls.values()) == 4
+                    profile.write_text(saved_profile)
+                    reopen = [str(Path(sys.executable).with_name("wairu-next")), *options]
+                else:
+                    reopen = [str(Path(sys.executable).with_name("wairu")), *options[:-2], "--no-tui"]
+            with Peer(reopen, env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "resume.log", dimensions=(24, 80)) as peer:
+                peer.terminal(b"wairu [darwin-swarm]>" if cut == "finished" else b"Enter sends")
+                if cut == "offline-finished":
+                    peer.send(b"\x1bv")
+                    peer.terminal(b"FAROL")
                 if cut in {"parent", "partial"}:
                     peer.send(b"/recovery\r")
                     peer.terminal(f"Swarm batch {batch}".encode())
@@ -1052,6 +1090,13 @@ JournalWriter.record = record
     roster = read_swarm(journal, str(workspace), batch_id)
     assert roster["coding_result_sealed"]
     assert [row["state"] for row in roster["members"]] == ["failed" if failed_worker else "completed", "completed"]
+    if finished_roster:
+        assert roster["generation"] == 1 and list(worker_calls.values()) == [2, 2]
+        seals = [row for row in journal.replay(str(workspace), "swarm", batch_id) if row["kind"] == "batch.closed"]
+        [seal] = seals
+        assert seal["body"]["coding_result"]["generation"] == 1
+        if cut == "offline-finished":
+            assert seal["body"]["parent_sealed_from"] == reports["through_seq"]
     parent = inspect_swarm_timeline(journal, str(workspace), batch_id)["parent"]
     assert parent["kind"] == "darwin"
     recording = find_darwin_recording(parent["turn_id"], include_interactive=True, journal=journal, workspace=str(workspace))

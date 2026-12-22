@@ -284,6 +284,13 @@ def _retain_checked_draft(receipt, manifest, turns, result, checkout, parent_eff
         _retain_result(db, receipt, manifest, turns, result)
 
 
+async def _verify_saved_checkout(receipt, worker, checkout):
+    try:
+        await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
+    except (ValueError, OSError) as exc:
+        raise _UnfinishedReply("The checked checkout or verifier receipt changed. Restore the verified revision.") from exc
+
+
 async def _retain_checked_candidate(client, receipt, manifest, turns, parent_effect, store, service, summary):
     from wairu.subagents import SubagentResult
 
@@ -293,10 +300,7 @@ async def _retain_checked_candidate(client, receipt, manifest, turns, parent_eff
         raise _UnfinishedReply("The saved worker belongs to a different transcript store. Use its original profile.")
     worktrees = await asyncio.to_thread(Worktrees, receipt.journal, Path(worker.workspace))
     checkout = WorkerCheckout(worktrees, worker.checkout.binding)
-    try:
-        await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
-    except (ValueError, OSError) as exc:
-        raise _UnfinishedReply("The checked checkout or verifier receipt changed. Restore the verified revision.") from exc
+    await _verify_saved_checkout(receipt, worker, checkout)
     result = SubagentResult(
         ok=True, summary=summary, iterations=len(turns), last_service=service,
         lite_verified_draft_cutoff=bool(turn.closed.get("lite_verified_draft_cutoff")),
@@ -364,7 +368,7 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
         if goal_checkpoint:
             await asyncio.to_thread(_require_goal_checkpoint, checkout, goal_checkpoint)
         else:
-            await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
+            await _verify_saved_checkout(receipt, worker, checkout)
 
     def verified_spend(saved_reply):
         return saved_completion_spend(saved_reply, key, turn, pool=turn.pool, route=worker.route)

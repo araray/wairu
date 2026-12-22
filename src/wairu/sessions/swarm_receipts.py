@@ -38,7 +38,13 @@ from wairu.sessions.swarm_completed_members import (
     validate_member_result_in,
 )
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
-from wairu.sessions.swarm_control import ensure_stop_table, member_stops, member_stops_in, read_dispatch_control
+from wairu.sessions.swarm_control import (
+    dispatch_hold_in,
+    ensure_stop_table,
+    member_stops,
+    member_stops_in,
+    read_dispatch_control,
+)
 from wairu.sessions.swarm_inbox import (
     enable_inbox,
     message_receipts,
@@ -572,21 +578,27 @@ class SwarmReceipts(JournalWriter):
                     raise ValueError("The reviewed Swarm roster changed.")
                 if "dispatch_paused_at" not in roster:
                     roster = await self.publish_parent_completions(effect, roster, open_sessions=open_sessions)
-                result = swarm_parent_report(roster, {
-                    "description": roster["description"], "batch_id": self.id, "generation": roster["generation"],
-                })
-                if result is None:
-                    return None
-                if budget := roster.get("budget_id"):
-                    ledger = BudgetLedger(self.journal, self.workspace)
-                    result["budget"] = await asyncio.to_thread(ledger.status, budget)
-                if any(member.get("results_audience") == "owner" for member in roster["members"]):
-                    result = owner_swarm_feedback(result)
-                self.tail, self.generation = roster["through_seq"], roster["generation"]
-                await self.seal_recovered_parent(effect, result)
-                return result
+                return await self.seal_ready_parent(effect, roster)
         except CoordinatorBusy:
             return None
+
+    async def seal_ready_parent(self, effect, roster, *, settled_from=None):
+        """Link a terminal roster to its parent while holding the batch lease."""
+        if roster.get("coding_result_sealed"):
+            return None
+        result = swarm_parent_report(roster, {
+            "description": roster["description"], "batch_id": self.id, "generation": roster["generation"],
+        })
+        if result is None:
+            return None
+        if budget := roster.get("budget_id"):
+            ledger = BudgetLedger(self.journal, self.workspace)
+            result["budget"] = await asyncio.to_thread(ledger.status, budget)
+        if any(member.get("results_audience") == "owner" for member in roster["members"]):
+            result = owner_swarm_feedback(result)
+        self.tail, self.generation = roster["through_seq"], roster["generation"]
+        await self.seal_recovered_parent(effect, result, settled_from=settled_from)
+        return result
 
     async def publish_parent_completions(self, effect, roster, *, open_sessions=None, selection=(), refusals=None):
         """Publish saved worker results while holding the original batch lease."""
@@ -612,7 +624,7 @@ class SwarmReceipts(JournalWriter):
                 self._on_receipt(self.id, "member.result", body, sequence)
         return await asyncio.to_thread(read_swarm, self.journal, self.workspace, self.id, reconcile_stops=True)
 
-    async def seal_recovered_parent(self, effect, result) -> None:
+    async def seal_recovered_parent(self, effect, result, *, settled_from=None) -> None:
         # A previous coordinator can have closed the generation without a parent result.
         state = "completed" if result["ok"] else "partial"
 
@@ -620,6 +632,8 @@ class SwarmReceipts(JournalWriter):
             opened = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
             manifest = json.loads(opened["body"])
             require_parent_effect(db, self, effect, opened=manifest if "goal" in effect else None)
+            if settled_from is not None and dispatch_hold_in(db, self.id) is not None:
+                raise JournalConflict("The Swarm dispatch hold changed. Inspect swarm recovery before settling.")
             if manifest.get("member_memory") and result != owner_swarm_feedback(result):
                 raise ValueError("The parent result exposes an owner-only Swarm.")
             close_member_completions_in(db, self, state)
@@ -629,21 +643,26 @@ class SwarmReceipts(JournalWriter):
             "generation": self.generation,
             "state": state,
             "coding_result": result,
+            **({"parent_sealed_from": settled_from} if settled_from is not None else {}),
         }
         sequence = await super().record(f"{self.generation}:parent-seal", "batch.closed", event, before_insert=verify)
         if self._on_receipt is not None:
             self._on_receipt(self.id, "batch.closed", event, sequence)
 
 
-def swarm_parent_report(roster, result, *, allow_pending=False):
+def unresolved_parent_members(roster):
     # A validated context stop ends the worker's turn even if the provider
     # received and definitively rejected the last request.
-    unresolved = [member["ordinal"] for member in roster["members"] if (
+    return [member["ordinal"] for member in roster["members"] if (
         member["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
         or (member["state"] != "stop_unconfirmed"
             and (recovery := (member.get("result") or {}).get("recovery_state"))
             and not (recovery == "context_recovery_stopped" and settled_context_stop(member)))
     )]
+
+
+def swarm_parent_report(roster, result, *, allow_pending=False):
+    unresolved = unresolved_parent_members(roster)
     if unresolved and not allow_pending:
         return None
     fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation",
@@ -831,17 +850,20 @@ def _retained_for_settlement(roster, selection, refusals):
 
 async def _replayed_member_publication(journal, workspace, batch, roster, reviewed_at, *, selection=()):
     cursor = roster["through_seq"]
-    if not 0 < reviewed_at < cursor or (not selection and roster["state"] != "open"):
+    if not 0 < reviewed_at < cursor:
         return False
     later = await asyncio.to_thread(
         journal.events, workspace, "swarm", batch, after=reviewed_at, limit=len(roster["members"]) + 1,
     )
     if not later or later[-1]["seq"] != cursor:
         return False
-    if selection and later[-1]["kind"] == "batch.closed":
-        if later[-1]["body"].get("settled_from") != reviewed_at:
+    if later[-1]["kind"] == "batch.closed":
+        closing = later[-1]["body"]
+        if closing.get("parent_sealed_from", closing.get("settled_from")) != reviewed_at:
             return False
         later = later[:-1]
+        if not later:
+            return not selection
     return bool(later and all(
         row["kind"] == "member.result" and row["body"].get("retained_completion", {}).get("settled_from") == reviewed_at
         for row in later
@@ -866,15 +888,22 @@ async def settle_saved_swarm(journal, workspace, batch, generation, reviewed_at,
         if roster["generation"] != generation:
             raise JournalConflict(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
         selection = _settlement_selection(roster, selection)
-        if reviewed_at is not None and reviewed_at != roster["through_seq"]:
-            if await _replayed_member_publication(journal, workspace, batch, roster, reviewed_at, selection=selection):
-                return roster
-            raise JournalConflict("The reviewed roster has changed")
+        cursor = roster["through_seq"]
         refusals = {}
-        settled = await receipt.publish_parent_completions(
-            effect, roster, open_sessions=partial(session_store_client, config_path), selection=selection, refusals=refusals,
-        )
-        if settled is roster:
+        replayed = reviewed_at is not None and reviewed_at != cursor
+        if replayed:
+            if not await _replayed_member_publication(journal, workspace, batch, roster, reviewed_at, selection=selection):
+                raise JournalConflict("The reviewed roster has changed")
+            settled = roster
+        else:
+            settled = await receipt.publish_parent_completions(
+                effect, roster, open_sessions=partial(session_store_client, config_path), selection=selection, refusals=refusals,
+            )
+        if "dispatch_paused_at" not in settled and await receipt.seal_ready_parent(
+            effect, settled, settled_from=reviewed_at if replayed else cursor,
+        ) is not None:
+            return await asyncio.to_thread(read_swarm, journal, workspace, batch, reconcile_stops=True)
+        if settled is roster and not replayed:
             raise ValueError(_settlement_refusal(
                 refusals, "This recorded Swarm has no saved worker results to publish. Inspect swarm recovery.",
             ))

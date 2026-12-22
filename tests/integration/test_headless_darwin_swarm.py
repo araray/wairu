@@ -584,7 +584,9 @@ main()
         assert observed["complete"] == [1] and observed["excerpts"] == []
 
 
-@pytest.mark.parametrize("boundary", ["parent", "parent-tools", "partial", "retained", "seal", "stream-seal", "denied"])
+@pytest.mark.parametrize("boundary", [
+    "parent", "parent-tools", "partial", "retained", "finished", "closed-unsealed", "seal", "stream-seal", "denied",
+])
 def test_headless_darwin_recovers_its_original_swarm(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -664,6 +666,10 @@ async def publish(self, command, kind, body, **kwargs):
     if {boundary!r} == 'retained' and kind == 'member.result' and body['ordinal'] == 1:
         Path({str(barrier)!r}).touch()
         await asyncio.Event().wait()
+    if {boundary!r} == 'closed-unsealed' and kind == 'batch.closed' and body.get('coding_result'):
+        await record_swarm(self, command, kind, {{key: value for key, value in body.items() if key != 'coding_result'}}, **kwargs)
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
     return await record_swarm(self, command, kind, body, **kwargs)
 
 async def checkpoint(self, command, kind, body, **kwargs):
@@ -672,6 +678,7 @@ async def checkpoint(self, command, kind, body, **kwargs):
     if ({boundary!r} in ('parent', 'parent-tools') and kind == 'darwin.checkpoint'
             and effect.get('swarm') and effect['state'] == 'started'
             or {boundary!r} == 'partial' and kind == 'member.result' and body['ordinal'] == 1
+            or {boundary!r} == 'finished' and kind == 'member.result' and body['ordinal'] == 2
             or {boundary!r} in ('seal', 'stream-seal') and kind == 'batch.closed' and body.get('coding_result')):
         Path({str(barrier)!r}).touch()
         await asyncio.Event().wait()
@@ -710,7 +717,8 @@ main()
             args.extend(("--trace-file", str(tmp_path / "trace.jsonl"), "--trace-workers"))
         turn = cut(workspace, env, profile, args, barrier.is_file, cli=launcher, timeout=120)
         assert list(entered.values()) == {"parent": [0, 0], "parent-tools": [0, 0], "partial": [2, 0], "retained": [2, 0],
-                                          "seal": [2, 2], "stream-seal": [2, 2]}[boundary]
+                                          "finished": [2, 2], "closed-unsealed": [2, 2], "seal": [2, 2],
+                                          "stream-seal": [2, 2]}[boundary]
         status = json.loads(run("turn", "recovery", turn, "--json").stdout)
         expected = {"parent": "recover_swarm", "parent-tools": "recover_swarm",
                     "partial": "review_swarm", "retained": "review_swarm"}
@@ -718,6 +726,12 @@ main()
         resume = ["--resume-turn", turn, "--output-format", "json"]
         batch = status["swarm_batch"]
         calls = len(provider.requests)
+        if boundary in {"finished", "closed-unsealed"}:
+            assert "seals the finished Swarm" in status["recovery"]["detail"]
+            report = json.loads(run("swarm", "recovery", batch).stdout)
+            [choice] = report["choices"]
+            assert choice["action"] == "settle_parent" and choice["members"] == []
+            assert len(provider.requests) == calls
         if boundary in {"parent", "parent-tools"}:
             refused = run(*resume, "--swarm-retry", uuid.uuid4().hex)
             assert refused.returncode != 0 and len(provider.requests) == calls
