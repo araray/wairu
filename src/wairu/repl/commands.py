@@ -1282,8 +1282,9 @@ class REPLCommandHandler:
                 console.print(str(exc), markup=False)
             else:
                 if exchanges := result.get("dialogue_turns"):
-                    console.print(f"Exported {result['messages']} native messages and {exchanges} settled exchanges "
-                                  "to the private archive.")
+                    images = f", and {count} saved dialogue images" if (count := result.get("dialogue_images")) else ""
+                    console.print(f"Exported {result['messages']} native messages, {exchanges} settled exchanges"
+                                  f"{images} to the private archive.")
                 else:
                     console.print(f"Exported {result['messages']} messages to the private archive.")
             return True
@@ -1839,13 +1840,19 @@ class REPLCommandHandler:
             await self.session.process_input(inline_message)
         return True
 
-    @command("image-ref", help="Reattach an image from the saved handoff. /image-ref REF [message]")
+    @command("image-ref", options=("list",),
+             help="List saved Darwin images with /image-ref list [LIMIT]. Reattach with /image-ref REF [MESSAGE].")
     async def _cmd_image_ref(self, args: str) -> bool:
         parts = args.split(maxsplit=1)
         if not parts:
-            console.print("Use /image-ref REF [message].")
+            console.print("Use /image-ref list [LIMIT] or /image-ref REF [MESSAGE].")
             return True
         try:
+            if parts[0] == "list":
+                console.print(Text(await self.session.saved_dialogue_image_report(parts[1] if len(parts) == 2 else "")))
+                return True
+            if len(parts) == 2 and parts[1].startswith("/"):
+                raise ValueError("Give the image a prompt, or omit the message to stage it")
             media_type = await self.session.stage_saved_image(parts[0])
         except (OSError, ValueError) as exc:
             console.print(Text(f"Cannot reattach image. {exc}"))

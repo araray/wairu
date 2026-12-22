@@ -893,6 +893,7 @@ class REPLSession:
         if self.staged_images != current:
             raise ValueError("The staged images changed. Attach the file again")
         self.append_prepared_draft_images((image,))
+        return image
 
     def append_prepared_draft_images(self, images):
         """Publish an already validated selection without yielding the owning loop."""
@@ -914,6 +915,14 @@ class REPLSession:
         from wairu.sessions.coding_handoff import restore_offloaded_images
         from wairu.sessions.handoff_images import MAX_IMAGES, require_vision_route
 
+        if "/" in reference:
+            from wairu.sessions.saved_dialogue_images import saved_dialogue_image
+
+            if self._recorded_budget is not None or not (self._record_coding_turns or self.darwin_recording_enabled):
+                raise ValueError("Open a recorded conversation with a direct vision route to stage a saved image")
+            journal, workspace, parent = default_journal(), str(Path.cwd().resolve()), self.session_id
+            image = await self._stage_new_draft_image(lambda: saved_dialogue_image(journal, workspace, parent, reference))
+            return image["media_type"]
         if not self._record_coding_turns or self._recorded_budget is not None:
             raise ValueError("Open the recorded Lite conversation with a direct vision route")
         if not self._tool_dispatcher or not self._tool_dispatcher._supports_chat_field("require_inline_images"):
@@ -928,6 +937,12 @@ class REPLSession:
         )
         self._pending_attachments.append({"saved_ref": reference})
         return image["media_type"]
+
+    async def saved_dialogue_image_report(self, limit: str) -> str:
+        from wairu.sessions.saved_dialogue_images import saved_dialogue_image_report
+
+        return await asyncio.to_thread(saved_dialogue_image_report, default_journal(), str(Path.cwd().resolve()),
+                                       self.session_id, limit)
 
     def attach_ui(self, ui: Optional[Any]) -> None:
         """Install (or clear) a full-screen TUI bridge (F2 "Full").

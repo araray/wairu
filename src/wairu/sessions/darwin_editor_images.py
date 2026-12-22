@@ -65,30 +65,41 @@ def insert_recorded_images(db, turn_id, blobs):
 
 
 def restore_recorded_images(recording):
+    if "terminal_images" not in recording.opening and "editor_images" not in recording.opening:
+        return ()
+    writer = recording.writer
+    try:
+        with writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            return restore_recorded_images_in(db, recording)
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("The saved Darwin image bytes are unavailable.") from exc
+
+
+def restore_recorded_images_in(db, recording, *, ordinal=None, byte_limit=None):
     terminal = "terminal_images" in recording.opening
     manifest = recording.opening.get("terminal_images" if terminal else "editor_images")
     if manifest is None:
         return ()
     validate_recorded_images(manifest, terminal=terminal)
-    writer = recording.writer
-    try:
-        with writer.journal.transaction() as db:
-            db.execute("BEGIN")
-            rows = db.execute(
-                "SELECT ordinal, length(data), typeof(data) FROM darwin_editor_images "
-                "WHERE stream=? ORDER BY ordinal LIMIT ?", (writer.id, MAX_IMAGES + 1),
-            ).fetchall()
-            if [tuple(row) for row in rows] != [
-                (position, item["bytes"], "blob") for position, item in enumerate(manifest)
-            ]:
-                raise ValueError("The saved Darwin image bytes are unavailable or changed.")
-            blobs = [row[0] for row in db.execute(
-                "SELECT data FROM darwin_editor_images WHERE stream=? ORDER BY ordinal", (writer.id,),
-            )]
-    except (OSError, sqlite3.Error) as exc:
-        raise ValueError("The saved Darwin image bytes are unavailable.") from exc
+    if ordinal is not None and not 0 <= ordinal < len(manifest):
+        raise ValueError("Choose one of the saved image positions")
+    selected = manifest if ordinal is None else [manifest[ordinal]]
+    if byte_limit is not None and sum(item["bytes"] for item in selected) > byte_limit:
+        raise ValueError("Saved Darwin images exceed the private archive size limit")
+    stream = recording.writer.id
+    rows = db.execute(
+        "SELECT ordinal, length(data), typeof(data) FROM darwin_editor_images "
+        "WHERE stream=? ORDER BY ordinal LIMIT ?", (stream, MAX_IMAGES + 1),
+    ).fetchall()
+    if [tuple(row) for row in rows] != [(position, item["bytes"], "blob") for position, item in enumerate(manifest)]:
+        raise ValueError("The saved Darwin image bytes are unavailable or changed.")
+    blobs = [row[0] for row in db.execute(
+        "SELECT data FROM darwin_editor_images WHERE stream=? AND (? IS NULL OR ordinal=?) ORDER BY ordinal",
+        (stream, ordinal, ordinal),
+    )]
     images = []
-    for item, raw in zip(manifest, blobs, strict=True):
+    for item, raw in zip(selected, blobs, strict=True):
         if sha256(raw).hexdigest() != item["sha256"]:
             raise ValueError("The saved Darwin image bytes changed.")
         images.append(encode_draft_image(raw, expected_type=item["media_type"]))

@@ -1755,6 +1755,9 @@ class WairuAvui:
             source, text = split_path_argument(args)
         except ValueError as exc:
             raise ValueError("Quote image paths with spaces. Use /image PATH [MESSAGE]") from exc
+        if saved and source == "list":
+            self._show_report(await self.session.saved_dialogue_image_report(text))
+            return
         if not saved and source in (None, "list") and not text:
             images = self._staged_images()
             labels = [image.get("media_type", "saved image") for image in images]

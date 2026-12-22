@@ -74,7 +74,7 @@ def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str |
                   before_turn: str | None = None, offset: int = 0, older_than: str | None = None,
                   only_turn: str | None = None, all_native_sessions: bool = False,
                   include_darwin_diagnostics: bool = False, include_forks: bool = False,
-                  require_idle: bool = False) -> list[dict]:
+                  require_idle: bool = False, include_image_counts: bool = False, images_only: bool = False) -> list[dict]:
     """Get the most recent real exchanges, newest first, under the owner's journal scope."""
     from wairu.sessions.background_questions import background_answer_text
     from wairu.sessions.response_schema import response_failure_text
@@ -102,6 +102,7 @@ def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str |
                 db, workspace, parent, limit=limit, lite_session=lite_session, before_turn=before_turn,
                 offset=offset, older_than=older_than, only_turn=only_turn, all_native_sessions=all_native_sessions,
                 include_darwin_diagnostics=include_darwin_diagnostics, scopes=scopes, imported=imported,
+                images_only=images_only,
             )]
         for row in rows:
             if row.pop("background_reply"):
@@ -111,6 +112,8 @@ def read_dialogue(journal, workspace, parent, *, limit: int, lite_session: str |
                 row.update(response=response_failure_text(reason), outcome="invalid_response")
             if not row["imported"]:
                 row.pop("imported")
+            if not include_image_counts and not images_only:
+                row.pop("image_count")
         return rows
     except (FileNotFoundError, UninitializedJournal):
         return []
@@ -125,7 +128,8 @@ def _imported_dialogue(db, workspace, scopes, all_native_sessions):
             continue
         # An imported conversation is the root of its branch chain and precedes all local receipts.
         return [
-            {**row, "turn_id": f"archive:{parent}:{index + 1}", "position": index - len(dialogue)}
+            {**{key: value for key, value in row.items() if key != "images"}, "image_count": len(row.get("images", ())),
+             "turn_id": f"archive:{parent}:{index + 1}", "position": index - len(dialogue)}
             for index, row in enumerate(dialogue)
             if row["engine"] == "darwin" or lite_session is not None or all_native_sessions
         ]
@@ -171,7 +175,7 @@ def dialogue_refresh_retries(config: dict) -> int:
 
 def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before_turn=None, offset=0,
                       older_than=None, only_turn=None, all_native_sessions=False, include_darwin_diagnostics=False,
-                      source_addresses_only=False, scopes=None, imported=()):
+                      source_addresses_only=False, scopes=None, imported=(), images_only=False):
     columns = "turn_id, engine, sequence" if source_addresses_only else "*"
     return db.execute(f"""
         WITH scopes AS (
@@ -190,7 +194,9 @@ def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before
                    json_extract(closing.body, '$.required_check.status') AS verification,
                    json_extract(closing.body, '$.terminal_mode') AS outcome,
                    json_extract(closing.body, '$.response_validation.reason') AS response_validation_reason,
-                   json_type(opening.body, '$.background_reply')='object' AS background_reply, 0 AS imported
+                   json_type(opening.body, '$.background_reply')='object' AS background_reply, 0 AS imported,
+                   coalesce(json_array_length(opening.body,'$.terminal_images'),
+                            json_array_length(opening.body,'$.editor_images'),0) AS image_count
             FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
             JOIN events closing ON closing.stream=s.id AND closing.seq=s.tail
             JOIN scopes ON scopes.parent=s.parent
@@ -204,7 +210,7 @@ def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before
                    coalesce(json_extract(closing.body, '$.required_check.status'),
                             json_extract(closing.body, '$.spec_verification.status')),
                    CASE WHEN json_type(closing.body, '$.output_truncated')='true'
-                        THEN 'incomplete' ELSE json_extract(closing.body, '$.tool_stop') END, NULL, NULL, 0
+                        THEN 'incomplete' ELSE json_extract(closing.body, '$.tool_stop') END, NULL, NULL, 0, 0
             FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
             JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
             JOIN scopes ON scopes.parent=s.parent
@@ -218,7 +224,7 @@ def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before
             SELECT json_extract(value,'$.turn_id'), json_extract(value,'$.engine'),
                    json_extract(value,'$.asked_at'), json_extract(value,'$.answered_at'),
                    json_extract(value,'$.position'), 1, json_extract(value,'$.prompt'),
-                   json_extract(value,'$.response'), NULL, NULL, NULL, NULL, 1
+                   json_extract(value,'$.response'), NULL, NULL, NULL, NULL, 1, json_extract(value,'$.image_count')
             FROM json_each(:imported)
         )
         SELECT {columns} FROM settled
@@ -228,13 +234,14 @@ def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before
           AND (:before_turn IS NULL OR position < (SELECT cutoff FROM boundary))
           AND (:older_than IS NULL OR position < (SELECT position FROM settled WHERE turn_id=:older_than))
           AND (:only_turn IS NULL OR turn_id=:only_turn)
+          AND (NOT :images_only OR image_count>0)
         ORDER BY position DESC LIMIT :limit OFFSET :offset
     """, {"workspace": workspace, "parent": parent, "darwin": INTERACTIVE_DARWIN_RECORDING,
           "scopes": json.dumps(scopes if scopes is not None else [(parent, lite_session, None)]),
           "imported": json.dumps(imported),
           "limit": limit, "before_turn": before_turn, "offset": offset,
           "older_than": older_than, "only_turn": only_turn, "all_native_sessions": all_native_sessions,
-          "include_darwin_diagnostics": include_darwin_diagnostics}).fetchall()
+          "include_darwin_diagnostics": include_darwin_diagnostics, "images_only": images_only}).fetchall()
 
 
 def _json(value) -> str:

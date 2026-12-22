@@ -13,6 +13,7 @@ from tests.unit.test_session_history import add_turn
 from wairu.cli.commands.session import app
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.portable import (
+    DIALOGUE_IMAGE_SCHEMA,
     IMAGE_SCHEMA,
     MIXED_SCHEMA,
     REDACTED_SCHEMA,
@@ -121,6 +122,30 @@ def test_mixed_archive_accepts_darwin_dialogue_without_native_messages(tmp_path)
     exchange["engine"] = "lite"
     write()
     with pytest.raises(ValueError, match="requires settled Darwin dialogue"):
+        read_archive(path)
+
+
+def test_dialogue_image_archive_refuses_external_bytes_and_older_schema(tmp_path):
+    exchange = {"engine": "darwin", "prompt": "Check the image.", "response": "The image is ready.",
+                "asked_at": "2026-01-01T00:00:00+00:00", "answered_at": "2026-01-01T00:01:00+00:00",
+                "images": [{"media_type": "image/png", "data": "iVBORw0KGgo="}]}
+    payload = {"schema": DIALOGUE_IMAGE_SCHEMA, "source": {"session": "fixture", "workspace_sha256": "a" * 64},
+               "chat": {"llmcore_export_version": "1.0", "messages": []}, "dialogue": [exchange]}
+    path = tmp_path / "images.json"
+
+    def write():
+        path.write_text(json.dumps({**payload, "sha256": _checksum(payload)}))
+
+    write()
+    assert read_archive(path)["dialogue"] == [exchange]
+    payload["schema"] = MIXED_SCHEMA
+    write()
+    with pytest.raises(ValueError, match="Invalid settled exchange"):
+        read_archive(path)
+    payload["schema"] = DIALOGUE_IMAGE_SCHEMA
+    exchange["images"] = [{"url": "https://example.invalid/image.png"}]
+    write()
+    with pytest.raises(ValueError, match="self-contained saved bytes"):
         read_archive(path)
 
 

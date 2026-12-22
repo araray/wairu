@@ -112,7 +112,7 @@ consultation and the action to continue it on its saved engine.
 | `/help` | `/h`, `/?` | List commands or use `/help` COMMAND for syntax |
 | `/history` | — | Browse settled exchanges, read `TURN [--lines FIRST-LAST]`, or find saved file ranges with `/history files PATH [--line N] [--before TURN]` |
 | `/image` | `/img` | Stage an image with `/image` PATH or submit it with `/image` PATH MESSAGE. Use a Lite or Darwin vision route |
-| `/image-ref` | — | Reattach an image from the saved handoff. `/image-ref` REF [message] |
+| `/image-ref` | — | List saved Darwin images with `/image-ref list [LIMIT]`, or reattach one with `/image-ref REF [MESSAGE]`. Existing handoff references also work. |
 | `/import-sessions` | — | Import settled conversation text with `/import-sessions` kimi\|deepseek PATH |
 | `/index` | — | Rebuild with `/index` [DIRECTORY] [--keyword-only] |
 | `/init` | — | Analyze this checkout and create or update its AGENTS.md through the normal edit review |

@@ -26,7 +26,9 @@ from wairu.sessions.journal import (
 SCHEMA = "wairu.session.archive.v1"
 IMAGE_SCHEMA = "wairu.session.archive.v2"
 MIXED_SCHEMA = "wairu.session.archive.v3"
+DIALOGUE_IMAGE_SCHEMA = "wairu.session.archive.v4"
 REDACTED_SCHEMA = "wairu.session.archive.redacted.v1"
+_DIALOGUE_SCHEMAS = (MIXED_SCHEMA, DIALOGUE_IMAGE_SCHEMA)
 ARCHIVE_CATEGORY = "session-import"
 ARCHIVE_IMPORTED = "archive.imported"
 _REDACTED_TIMESTAMP = "2000-01-01T00:00:00Z"
@@ -140,14 +142,21 @@ def _dialogue_time(value):
     return stamped.astimezone(UTC).isoformat()
 
 
-def _validate_dialogue_rows(rows):
+def _validate_dialogue_rows(rows, *, include_images=False, verify_images=True):
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_MESSAGES // 2:
         raise ValueError("Invalid settled dialogue in mixed session archive")
     for row in rows:
-        if (not _fields(row, _DIALOGUE_FIELDS) or row["engine"] not in ("lite", "darwin")
+        has_images = include_images and isinstance(row, dict) and "images" in row
+        required = _DIALOGUE_FIELDS | ({"images"} if has_images else set())
+        if (not _fields(row, required) or row["engine"] not in ("lite", "darwin")
                 or any(not isinstance(row[key], str) or not row[key].strip() for key in ("prompt", "response"))
                 or any(_dialogue_time(row[key]) != row[key] for key in ("asked_at", "answered_at"))):
             raise ValueError("Invalid settled exchange in mixed session archive")
+        if has_images:
+            if row["engine"] != "darwin" or not isinstance(row["images"], list) or not row["images"]:
+                raise ValueError("Only a Darwin exchange can carry saved dialogue images")
+            if verify_images:
+                _validate_inline_images(row["images"])
     if not any(row["engine"] == "darwin" for row in rows):
         raise ValueError("A mixed session archive requires settled Darwin dialogue")
 
@@ -155,8 +164,8 @@ def _validate_dialogue_rows(rows):
 def _validate(payload: dict) -> dict:
     schema = payload.get("schema") if isinstance(payload, dict) else None
     keys = {"schema", "chat", "sha256"}
-    if schema in (SCHEMA, IMAGE_SCHEMA, MIXED_SCHEMA) and _fields(
-        payload, keys | {"source"} | ({"dialogue"} if schema == MIXED_SCHEMA else set())
+    if schema in (SCHEMA, IMAGE_SCHEMA, *_DIALOGUE_SCHEMAS) and _fields(
+        payload, keys | {"source"} | ({"dialogue"} if schema in _DIALOGUE_SCHEMAS else set())
     ):
         source = payload["source"]
         if (not _fields(source, {"session", "workspace_sha256"})
@@ -170,12 +179,14 @@ def _validate(payload: dict) -> dict:
         raise ValueError("Unsupported session archive chat payload")
     if payload["sha256"] != _checksum({key: value for key, value in payload.items() if key != "sha256"}):
         raise ValueError("Session archive checksum mismatch")
-    _validate_messages(chat["messages"], include_images=schema in (IMAGE_SCHEMA, MIXED_SCHEMA),
-                       allow_empty=schema == MIXED_SCHEMA)
-    if schema == MIXED_SCHEMA:
-        _validate_dialogue_rows(payload["dialogue"])
+    _validate_messages(chat["messages"], include_images=schema in (IMAGE_SCHEMA, *_DIALOGUE_SCHEMAS),
+                       allow_empty=schema in _DIALOGUE_SCHEMAS)
+    if schema in _DIALOGUE_SCHEMAS:
+        _validate_dialogue_rows(payload["dialogue"], include_images=schema == DIALOGUE_IMAGE_SCHEMA)
         if len(chat["messages"]) + 2 * len(payload["dialogue"]) > MAX_MESSAGES:
             raise ValueError(f"Session archive must contain at most {MAX_MESSAGES:,} native and dialogue messages")
+        if schema == DIALOGUE_IMAGE_SCHEMA and not any("images" in row for row in payload["dialogue"]):
+            raise ValueError("This session archive requires saved Darwin images")
     if schema == IMAGE_SCHEMA and not any("metadata" in row for row in chat["messages"]):
         raise ValueError("An image archive requires at least one inline image")
     if schema == REDACTED_SCHEMA and any(
@@ -207,9 +218,11 @@ def describe_archive(payload: dict) -> dict:
     return {"schema": payload["schema"], "sha256": payload["sha256"],
             **({"source": payload["source"]} if "source" in payload else {}),
             **({"inline_images": sum(len(row["metadata"]["inline_images"]) for row in rows if "metadata" in row)}
-               if payload["schema"] in (IMAGE_SCHEMA, MIXED_SCHEMA) else {}),
+               if payload["schema"] in (IMAGE_SCHEMA, *_DIALOGUE_SCHEMAS) else {}),
             **({"dialogue_turns": len(dialogue), "dialogue_sha256": _checksum({"dialogue": dialogue})}
                if dialogue is not None else {}),
+            **({"dialogue_images": sum(len(row.get("images", ())) for row in dialogue)}
+               if payload["schema"] == DIALOGUE_IMAGE_SCHEMA else {}),
             "messages": len(rows), "tool_results": sum(row["role"] == "tool" for row in rows)}
 
 
@@ -248,10 +261,19 @@ async def export_archive(client, session_id: str, workspace: Path, output: Path,
 
     async def snapshot():
         return await asyncio.to_thread(read_dialogue, journal, root, parent, lite_session=session_id,
-                                       limit=MAX_MESSAGES // 2 + 1, include_forks=True, require_idle=True)
+                                       limit=MAX_MESSAGES // 2 + 1, include_forks=True, require_idle=True,
+                                       include_image_counts=include_images)
 
     settled = await snapshot()
-    dialogue = _portable_dialogue(settled) if any(row["engine"] == "darwin" for row in settled) else None
+    dialogue = None
+    if any(row["engine"] == "darwin" for row in settled):
+        images = {}
+        if include_images and any(row["image_count"] for row in settled):
+            from wairu.sessions.saved_dialogue_images import load_dialogue_images
+
+            # Base64 alone needs four output bytes for every three source bytes.
+            images = await asyncio.to_thread(load_dialogue_images, journal, root, settled, byte_limit=MAX_BYTES * 3 // 4)
+        dialogue = _portable_dialogue(settled, images)
     try:
         chat = await client.export_session(session_id, format="dict", include_metadata=include_images,
                                            include_context_items=False)
@@ -265,17 +287,21 @@ async def export_archive(client, session_id: str, workspace: Path, output: Path,
                                    dialogue=dialogue)
 
 
-def _portable_dialogue(settled):
+def _portable_dialogue(settled, images):
     return [
         {**{key: row[key] for key in ("engine", "prompt", "response")},
-         **{key: _dialogue_time(row[key]) for key in ("asked_at", "answered_at")}}
+         **{key: _dialogue_time(row[key]) for key in ("asked_at", "answered_at")},
+         **({"images": images[row["turn_id"]]} if row["turn_id"] in images else {})}
         for row in reversed(settled)
     ]
 
 
 def _export_chat(chat, session_id, workspace, output, *, include_images, dialogue=None):
     rows = [_project_message(row, include_images=include_images) for row in chat["messages"] if row["role"] != "system"]
-    schema = MIXED_SCHEMA if dialogue is not None else IMAGE_SCHEMA if any("metadata" in row for row in rows) else SCHEMA
+    if dialogue is not None:
+        schema = DIALOGUE_IMAGE_SCHEMA if any("images" in row for row in dialogue) else MIXED_SCHEMA
+    else:
+        schema = IMAGE_SCHEMA if any("metadata" in row for row in rows) else SCHEMA
     payload = {
         "schema": schema,
         "source": {"session": session_id, "workspace_sha256": contract_digest({"workspace": str(workspace)})},
@@ -330,13 +356,14 @@ def _import_scope(client, journal, workspace):
 def _verify_imported_prefix(session, archive, dialogue=None):
     count = archive["messages"]
     prefix = [message for message in session.messages if message.role != "system"][:count]
-    rows = [_project_message(message.model_dump(mode="json"), include_images=archive["schema"] in (IMAGE_SCHEMA, MIXED_SCHEMA))
+    rows = [_project_message(message.model_dump(mode="json"),
+                             include_images=archive["schema"] in (IMAGE_SCHEMA, *_DIALOGUE_SCHEMAS))
             for message in prefix]
     expected = {
         "schema": archive["schema"],
         "chat": {"llmcore_export_version": "1.0", "messages": rows},
         **({"source": archive["source"]} if "source" in archive else {}),
-        **({"dialogue": dialogue} if archive["schema"] == MIXED_SCHEMA else {}),
+        **({"dialogue": dialogue} if archive["schema"] in _DIALOGUE_SCHEMAS else {}),
     }
     if session.metadata.get("wairu_imported_archive") != archive["sha256"] or _checksum(expected) != archive["sha256"]:
         raise ValueError("Reserved session no longer matches the imported history")
@@ -363,14 +390,14 @@ def read_portable_import_in(db, workspace, ident, *, through=None):
     required = {"session_id", "scope", "archive", "history", "title", "preview"}
     if not isinstance(receipt, dict) or not isinstance(archive := receipt.get("archive"), dict):
         raise ValueError("Invalid portable conversation receipt")
-    mixed = archive.get("schema") == MIXED_SCHEMA
+    mixed = archive.get("schema") in _DIALOGUE_SCHEMAS
     if mixed:
         required.add("dialogue")
     if not _fields(receipt, required) or receipt["session_id"] != ident:
         raise ValueError("Invalid portable conversation receipt")
     if mixed:
         dialogue = receipt["dialogue"]
-        _validate_dialogue_rows(dialogue)
+        _validate_dialogue_rows(dialogue, include_images=archive["schema"] == DIALOGUE_IMAGE_SCHEMA, verify_images=False)
         if (archive.get("dialogue_turns") != len(dialogue)
                 or archive.get("dialogue_sha256") != _checksum({"dialogue": dialogue})):
             raise ValueError("The imported dialogue differs from the portable archive receipt")

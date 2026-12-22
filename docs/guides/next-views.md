@@ -24,6 +24,8 @@ With `run --engine auto --record-turns`, either launcher can choose Darwin for a
 
 Darwin records the original image bytes when it admits the prompt. If the terminal stops mid-turn, reopen the same conversation and use `/recovery` then `/resume-turn`. A request whose outcome is unknown requires explicit resend approval. Recovery uses the saved bytes even if the original files moved.
 
+Use `/image-ref list` to find images on settled Darwin replies. Run one of the listed commands to stage its image, then send a new prompt. `/session export --include-images PATH` carries these images into an imported conversation, where `/image-ref list` shows the destination references.
+
 To save an image and question for later, use `/queue pause`, stage the image and run `/queue add QUESTION`. Reopen the same conversation in either launcher with Darwin or recorded Auto. Use `/queue list` to inspect the saved item, `/queue edit ID QUESTION` to change the caption, and `/queue resume` to send it. NEXT also exposes these actions in the queue inspector. A refusal leaves the item paused with its images.
 
 ## Take a guided tour without a model account

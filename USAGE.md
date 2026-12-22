@@ -604,7 +604,7 @@ unverified, and checkpoint token counts are independent of recorded spending.
 
 Run `/session export ./conversation.json` in an idle REPL or AVUI session.
 From another terminal, `wairu session export SESSION ./conversation.json`
-uses the conversation ID displayed by `/session`. Wairu writes a private
+uses the workspace session ID from `wairu session list`. Wairu writes a private
 archive at a new path with the text and complete native tool exchanges.
 
 If the conversation has settled Darwin replies, the archive also carries
@@ -616,10 +616,15 @@ with the original conversation. Settle or archive an in-flight turn before
 writing a private archive.
 
 Use `--include-images` on `session export` to transfer the original bytes
-of saved inline images from the native Lite history too. In the REPL or AVUI, run
+of saved Lite and Darwin images. In the REPL or AVUI, run
 `/session export --include-images ./conversation.json`. Image archives
-are private and share the 16 MiB archive limit. Use a vision-capable model
-in the destination profile to continue working with the images.
+are private and share the 16 MiB archive limit.
+
+To revisit an imported Darwin image, run `/image-ref list` in the imported
+conversation. Use a displayed `/image-ref REF` command to stage that image,
+then send your question on a direct vision route. Attach more than one image
+by staging each one in the order you want the model to receive it. Ordinary
+follow-ups use the imported text dialogue.
 
 ```sh
 wairu session inspect ./conversation.json
