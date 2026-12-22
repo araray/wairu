@@ -243,7 +243,7 @@ from wairu.sessions.swarm_streams import (
 from wairu.sessions.swarm_routes import (
     MemberRoute, RouteEvidenceError, read_member_route, verify_worker_efforts, worker_replay_config,
 )
-from wairu.sessions.swarm_scheduling import MemberSchedule
+from wairu.sessions.swarm_scheduling import MemberSchedule, worker_dispatch_refusal
 from wairu.sessions.source_read_advice import (
     CAT_ADVICE_VERSION,
     SED_GREP_ADVICE_VERSION,
@@ -7085,6 +7085,7 @@ class ToolDispatcher:
                 live_grep_enabled,
                 live_native_source_limits,
                 pins_worktree_retry_sources,
+                require_current_worktree_sample,
             )
             from wairu.sessions.prior_live_sources import admitted_prior_live_turn_limit
             from wairu.sessions.repair_focus import focused_correction_source
@@ -7234,18 +7235,14 @@ class ToolDispatcher:
                 if changes:
                     detail = "The authorized resend differs in " + replay_change_labels(changes)
                 raise UnsettledTurn("provider_retry_changed", detail, replay_changes=changes)
-            if owner_retry and worktree_retry_sources:
-                changed = await asyncio.to_thread(
-                    changed_worktree_retry_source, worker_turn, worktree_retry_sources, live_source_allowed,
+            check_worktree_sources = None
+            if worktree_retry_sources:
+                check_worktree_sources = partial(
+                    require_current_worktree_sample, changed_worktree_retry_source, worker_turn,
+                    worktree_retry_sources, live_source_allowed,
                 )
-                if changed:
-                    from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
-
-                    path, state = changed
-                    raise UnsettledTurn(
-                        WORKER_RETRY_SOURCE_CHANGED,
-                        f"Source {path!r} was {state} before provider resend. Restore its recorded revision in the worktree.",
-                    )
+                if owner_retry:
+                    await asyncio.to_thread(check_worktree_sources)
             if verify_staged_worktree_feedback is not None:
                 await verify_staged_worktree_feedback(staged_worktree_revisions)
             buffered_route = None
@@ -7276,7 +7273,8 @@ class ToolDispatcher:
                     raise UnsettledTurn("provider_retry_refused", "The saved route cannot override its HTTP read timeout")
             capacity = self._recorded_capacity if completion and replay_pin else None
             worker_capacity = (
-                self._request_schedule if worker_turn and replay_pin and not receipts.budget_id else None
+                self._request_schedule if worker_turn and replay_pin and (not receipts.budget_id or check_worktree_sources)
+                else None
             )
             throttle = None
             if (
@@ -7507,7 +7505,9 @@ class ToolDispatcher:
                     if capacity is not None:
                         tracked_capacity = self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
                     elif worker_capacity is not None:
-                        tracked_capacity = self.recorded_capacity(worker_turn.schedule_provider_request(worker_capacity))
+                        tracked_capacity = self.recorded_capacity(worker_turn.schedule_provider_request(
+                            worker_capacity, check_sources=check_worktree_sources,
+                        ))
                     elif worker_turn and worker_turn.repair_input is not None and self._request_schedule is not None:
                         tracked_capacity = self.recorded_capacity(worker_turn.schedule_provider_request(self._request_schedule))
                     accounting = self._accounting_scope(
@@ -7658,11 +7658,8 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", detail) from exc
                 refusal = exc
             except Exception as exc:
-                if worker_turn and worker_turn.repair_input is not None:
-                    from wairu.sessions.swarm_draft_checks import repair_dispatch_refusal
-
-                    if refusal := repair_dispatch_refusal(exc):
-                        raise refusal from None
+                if worker_turn and (refusal := worker_dispatch_refusal(exc)):
+                    raise refusal from None
                 if (isinstance(exc, UnsettledTurn) and exc.state == BUDGET_ADMISSION_BUSY
                         and receipts.budget_id and not worker_turn and owner_retry is None
                         and self._retry_policy.max_attempts > 1):

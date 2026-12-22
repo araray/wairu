@@ -1522,11 +1522,17 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise
             raise UnsettledTurn(exc.state, "The checked draft changed before the approved repair edit") from exc
 
-    def schedule_provider_request(self, schedule):
-        if self.repair_input is None:
-            return schedule.for_request(self.id, self.provider_attempt["sequence"])
-        return schedule.for_request(self.id, self.provider_attempt["sequence"],
-                                    check_dispatch=partial(self._verify_checked_repair_draft, self.repair_input))
+    def schedule_provider_request(self, schedule, *, check_sources=None):
+        def verify_dispatch():
+            if self.repair_input is not None:
+                self._verify_checked_repair_draft(self.repair_input)
+            if check_sources is not None:
+                check_sources()
+
+        return schedule.for_request(
+            self.id, self.provider_attempt["sequence"],
+            check_dispatch=verify_dispatch if self.repair_input is not None or check_sources is not None else None,
+        )
 
     def repair_edit_checkpoint(self, step: int) -> Callable[[], None] | None:
         """Each model reply starts its native edit group on the most recent checked draft."""
@@ -2581,7 +2587,7 @@ class RecordedWorkerTurn(CodingReceipts):
         def check(reader):
             if self.pool_input_refusals and worker.guarded and not self._has_charge(reader, attempt):
                 return "pool_input_refusal"
-            if not attempt.get("capacity_queue"):
+            if not attempt.get("capacity_queue") or (worker.guarded and self._has_charge(reader, attempt)):
                 return None
             waited = worker_request_waited_without_dispatch(
                 reader, self.workspace, worker.batch, attempt["worker_generation"], worker.member,

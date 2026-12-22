@@ -358,6 +358,18 @@ def changed_worktree_retry_source(turn, sources, allowed):
     return None
 
 
+def require_current_worktree_sample(check, *args):
+    if changed := check(*args):
+        from wairu.sessions.coding_receipts import UnsettledTurn
+        from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
+
+        path, state = changed
+        raise UnsettledTurn(
+            WORKER_RETRY_SOURCE_CHANGED,
+            f"Source {path!r} was {state} before provider dispatch. Restore its recorded revision in the worktree.",
+        )
+
+
 def valid_live_retirement(record, turn, step):
     """Check the attribution against historical receipts without touching the current filesystem."""
     if not isinstance(record, dict) or not record:

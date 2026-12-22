@@ -9,6 +9,7 @@ import re
 import sqlite3
 from contextlib import ExitStack, aclosing, nullcontext
 from dataclasses import asdict
+from functools import partial
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.line_reader import (
@@ -22,6 +23,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.context_retry_evidence import record_context_rejection
 from wairu.sessions.darwin_source_history import GREP_SOURCE_POLICY
 from wairu.sessions.journal import contract_bytes, contract_digest
+from wairu.sessions.live_native_sources import require_current_worktree_sample
 from wairu.sessions.signals import worker_escalation
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
 from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
@@ -41,6 +43,7 @@ from wairu.sessions.swarm_darwin_live_sources import (
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
 from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
+from wairu.sessions.swarm_scheduling import worker_dispatch_refusal
 from wairu.sessions.swarm_read_redirect import (
     DIRECTIVE,
     NUMBERED_MATCHING,
@@ -1978,7 +1981,8 @@ async def _recorded_phase_usage(dispatcher, receipts, completion, reply):
     return fields
 
 
-async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers, reuse_readers, saved_reply):
+async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, redirect_readers, reuse_readers, saved_reply,
+                          *, check_sources=None):
     from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
     from llmcore.agents.cognitive.hosted_replay import HostedProposalRejection
     from llmcore.agents.cognitive.hosted_tools import HostedToolModelReply
@@ -2024,7 +2028,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             options["spend_guard"] = spend_guard
         if completion["stream"]:
             if attempt.get("capacity_queue"):
-                schedule = receipts.schedule_provider_request(schedule)
+                schedule = receipts.schedule_provider_request(schedule, check_sources=check_sources)
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
             if (request.tools and receipts.worker.checkout is not None
                     and _accepts_kwarg(client.chat, "accept_truncated_tool_stream")):
@@ -2032,6 +2036,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                     pool is None and route.destination_revision is not None and route.supports_guarded_tool_cutoff(client)
                 ):
                     options["accept_truncated_tool_stream"] = True
+        elif check_sources is not None:
+            await asyncio.to_thread(check_sources)
         input_limit = receipts.worker.engine.get("max_phase_input_tokens")
         if input_limit or receipts.worker.engine["descriptor"].get("retry_history_iterations"):
             rejection = receipts.darwin_context_rejection if attempt.get("darwin_context_retry") else None
@@ -2598,14 +2604,14 @@ async def run_darwin_worker(dispatcher, receipts):
                 if context_retry is not None:
                     admission["darwin_context_retry"] = context_retry
                 if retry and live_sources is not None and binding.get(VERIFY_RETRY_SOURCES):
-                    changed = await asyncio.to_thread(live_sources.changed_retry_source, step, attempt[LIVE_SOURCE_RECEIPT])
-                    if changed:
-                        path, state = changed
-                        local_failure = UnsettledTurn(
-                            WORKER_RETRY_SOURCE_CHANGED,
-                            f"Source {path!r} was {state} before provider resend. Restore its recorded revision in the worktree.",
+                    try:
+                        await asyncio.to_thread(
+                            require_current_worktree_sample, live_sources.changed_retry_source,
+                            step, attempt[LIVE_SOURCE_RECEIPT],
                         )
-                        raise AdviceModelRefused(local_failure.state)
+                    except UnsettledTurn as exc:
+                        local_failure = exc
+                        raise AdviceModelRefused(exc.state) from None
                 try:
                     await receipts.add(
                         "attempt.started", f"{step}-after-{retry['sequence']}" if retry else str(step),
@@ -2631,13 +2637,20 @@ async def run_darwin_worker(dispatcher, receipts):
                     raise AdviceModelRefused(exc.state) from None
                 break
             attempt = receipts.provider_attempt
+        check_sources = None
+        if (phase_input is not None and live_sources is not None and binding.get(VERIFY_RETRY_SOURCES)
+                and (source_sample := attempt.get(LIVE_SOURCE_RECEIPT))):
+            check_sources = partial(require_current_worktree_sample, live_sources.changed_retry_source, step, source_sample)
         try:
             reply, phase_usage, completed_phase = await _complete_phase(
                 dispatcher, receipts, request, attempt, phase_input, redirect_readers, reuse_readers, saved_reply,
+                check_sources=check_sources,
             )
         except UnsettledTurn as exc:
             if exc.state == WORKER_BUDGET_WAIT:
                 budget_wait = exc
+            if exc.state == WORKER_RETRY_SOURCE_CHANGED:
+                local_failure = exc
             raise AdviceModelRefused(exc.state) from None
         except (ContextRequestRejected, RequiredContextOverflow) as exc:
             preparation = isinstance(exc, RequiredContextOverflow)
@@ -2673,9 +2686,8 @@ async def run_darwin_worker(dispatcher, receipts):
             raise AdviceModelRefused("context_recovery_stopped") from None
         except LLMCoreError as exc:
             from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata
-            from wairu.sessions.swarm_draft_checks import repair_dispatch_refusal
 
-            if refusal := repair_dispatch_refusal(exc):
+            if refusal := worker_dispatch_refusal(exc):
                 local_failure = refusal
                 raise AdviceModelRefused(refusal.state) from None
             if not (failure := provider_failure_metadata(exc)):

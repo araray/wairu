@@ -63,8 +63,9 @@ _tree_scheduler: ContextVar[tuple[str, asyncio.AbstractEventLoop, RouteScheduler
 )
 _DISPATCH_REFUSED = "refused_before_dispatch"
 _DISPATCH_CANCELLED = "cancelled_before_dispatch"
-_CHECK_ABORTS = {_DISPATCH_REFUSED, _DISPATCH_CANCELLED}
-_NO_DISPATCH_AFTER_GRANT = f"'expired_before_dispatch','{_DISPATCH_REFUSED}','{_DISPATCH_CANCELLED}'"
+_SOURCE_REFUSED = "source_changed_before_dispatch"
+_CHECK_ABORTS = {_DISPATCH_REFUSED, _DISPATCH_CANCELLED, _SOURCE_REFUSED}
+_NO_DISPATCH_AFTER_GRANT = f"'expired_before_dispatch','{_DISPATCH_REFUSED}','{_DISPATCH_CANCELLED}','{_SOURCE_REFUSED}'"
 _ADMISSION_COUNT = f"count(CASE WHEN state NOT IN ({_NO_DISPATCH_AFTER_GRANT}) THEN started_at END)"
 _UNSENT_COUNT = f"sum(state IN ('queued','held','abandoned','cancelled','expired',{_NO_DISPATCH_AFTER_GRANT}))"
 
@@ -198,15 +199,35 @@ def worker_request_waited_without_dispatch(db: Connection, workspace: str, batch
     return bool(row["waited"]) and row["admitted"] == 0
 
 
-def refused_worker_dispatches_in(db: Connection, workspace: str, batch: str, member: int, turn: str) -> set[tuple[int, int]]:
+def refused_worker_dispatches_in(db: Connection, workspace: str, batch: str, member: int, turn: str) -> dict[tuple[int, int], str]:
     """Return the exact requests rejected by a local dispatch check before any route sent them."""
+    from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
+
     if "request_stream" not in _slot_columns(db):
-        return set()
-    return {(row["generation"], row["request_start_seq"]) for row in db.execute(f"""
-        SELECT generation,request_start_seq FROM swarm_slots
+        return {}
+    rows = db.execute(f"""
+        SELECT generation,request_start_seq,max(state=?) AS source_refused FROM swarm_slots
         WHERE workspace=? AND batch=? AND member=? AND request_stream=? AND request_start_seq IS NOT NULL
-        GROUP BY generation,request_start_seq HAVING {_ADMISSION_COUNT}=0 AND sum(state=?)>0
-    """, (workspace, batch, member, turn, _DISPATCH_REFUSED))}
+        GROUP BY generation,request_start_seq HAVING {_ADMISSION_COUNT}=0 AND sum(state IN (?,?))>0
+    """, (_SOURCE_REFUSED, workspace, batch, member, turn, _DISPATCH_REFUSED, _SOURCE_REFUSED))
+    return {(row["generation"], row["request_start_seq"]):
+            WORKER_RETRY_SOURCE_CHANGED if row["source_refused"] else "draft_check_changed" for row in rows}
+
+
+def worker_dispatch_refusal(error):
+    """Read the local worktree verdict through the transport's scheduling exception."""
+    from llmcore.exceptions import RequestScheduleError
+
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
+
+    if isinstance(error, UnsettledTurn):
+        error = error.__cause__
+    if isinstance(error, RequestScheduleError) and not error.during_release:
+        cause = error.__cause__
+        if isinstance(cause, UnsettledTurn) and cause.state in {"draft_check_changed", WORKER_RETRY_SOURCE_CHANGED}:
+            return cause
+    return None
 
 
 def live_route_slots_in(db: Connection, workspace: str, batch: str) -> dict[int, dict]:
@@ -1386,8 +1407,12 @@ class MemberSchedule:
                 except asyncio.CancelledError:
                     state = _DISPATCH_CANCELLED
                     raise
-                except Exception:
-                    state = _DISPATCH_REFUSED
+                except Exception as exc:
+                    from wairu.sessions.coding_receipts import UnsettledTurn
+                    from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
+
+                    source_changed = isinstance(exc, UnsettledTurn) and exc.state == WORKER_RETRY_SOURCE_CHANGED
+                    state = _SOURCE_REFUSED if source_changed else _DISPATCH_REFUSED
                     raise
                 try:
                     await asyncio.to_thread(self._verify_dispatch_authority)

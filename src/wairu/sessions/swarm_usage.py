@@ -29,6 +29,7 @@ from wairu.sessions.spending import BudgetLedger, format_usd, managed_charge_opt
 from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start
+from wairu.sessions.swarm_retry import WORKER_RETRY_SOURCE_CHANGED
 from wairu.sessions.swarm_routes import MemberRoute, manifest_routes
 from wairu.sessions.swarm_scheduling import refused_worker_dispatches_in, worker_request_waited_without_dispatch
 from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_worker_provider_usage
@@ -41,6 +42,7 @@ from wairu.sessions.swarm_tool_activity import (
     swarm_tool_result_lines,
 )
 from wairu.sessions.swarm_wake import recorded_wake_source
+from wairu.sessions.swarm_worktrees import member_worktrees
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.usage import UsageRoute, format_estimated_cost, format_reported_fees, nonnegative_usd
@@ -172,14 +174,14 @@ def _ledger_rows(db, receipt, manifest, starts):
         }
 
 
-def _dispatch_refusal_row(ordinal, stream, event, admission, worker):
+def _dispatch_refusal_row(ordinal, stream, event, admission, worker, reason):
     body = event["body"]
     streamed = body["completion"]["stream"] if worker.engine is not None else worker.native_stream
     row = {
         "member": ordinal, "generation": body["worker_generation"], "source": "stream_step" if streamed else "buffered_step",
         "turn_id": stream, "step": body["step"],
         "start_sequence": event["seq"], "batch_start_sequence": admission["sequence"], "state": "not_sent", "usage": None,
-        "reason": "draft_check_changed",
+        "reason": reason,
     }
     if worker.engine is not None:
         row["darwin_phase"] = body["darwin_input"]["operation"]
@@ -207,13 +209,13 @@ def _worker_request(observation, ordinal, start, stream, event):
     }
 
 
-def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=None, compare_input=False,
+def _guarded_rows(db, receipt, manifest, starts, turns, *, worktree_members, provider_requests=None, compare_input=False,
                   include_unobserved=False):
     journal, workspace = receipt.journal, receipt.workspace
     spending = BudgetLedger(journal, workspace)
     ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest, starts)}
     unsent_phases = []
-    for ordinal, origin, iteration, stream, _, worker in turns:
+    for ordinal, origin, _iteration, stream, _, worker in turns:
         managed = isinstance(worker.route, MemberRoute) and worker.route.openrouter_quote is not None
         pool = worker.route if isinstance(worker.route, CodingPool) else None
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
@@ -221,7 +223,7 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
         phase_charges = {}
         pool_refused = False
         dispatch_refused = False
-        refusals = refused_worker_dispatches_in(db, workspace, receipt.id, ordinal, stream) if iteration else set()
+        refusals = refused_worker_dispatches_in(db, workspace, receipt.id, ordinal, stream) if ordinal in worktree_members else {}
         candidates = []
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             kind, body = event["kind"], event["body"]
@@ -231,13 +233,13 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                 observation = observations.get(event["seq"])
                 generation = body.get("worker_generation")
                 admission = starts.get((ordinal, generation)) if type(generation) is int else None
-                dispatch_refused = (generation, event["seq"]) in refusals
+                dispatch_refused = refusals.get((generation, event["seq"]))
                 key = (body.get("completion") or {}).get("key")
                 candidates = pool.attempt_ids(key) if pool and key else [key]
                 if dispatch_refused:
                     if admission is None or admission.get("origin") != origin or any(item in ledger for item in candidates):
                         raise ValueError("A refused worker dispatch conflicts with its admission or spending receipt")
-                    unsent_phases.append(_dispatch_refusal_row(ordinal, stream, event, admission, worker))
+                    unsent_phases.append(_dispatch_refusal_row(ordinal, stream, event, admission, worker, dispatch_refused))
                 if worker.engine is not None:
                     phase_charges = {candidate: ledger[candidate] for candidate in candidates if candidate in ledger}
                     for charge in phase_charges.values():
@@ -359,13 +361,13 @@ def _admitted_route_fallback(pending, route):
             pending["route_source"] = "admitted"
 
 
-def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_deadlines, *,
+def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_deadlines, *, worktree_members,
                       provider_requests=None, compare_input=False,
                       include_unobserved=False):
     journal, workspace = receipt.journal, receipt.workspace
     for ordinal, origin, iteration, stream, _, worker in turns:
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
-        refusals = refused_worker_dispatches_in(db, workspace, receipt.id, ordinal, stream) if iteration else set()
+        refusals = refused_worker_dispatches_in(db, workspace, receipt.id, ordinal, stream) if ordinal in worktree_members else {}
         pending = None
         deadline = None
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
@@ -390,8 +392,8 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 }
                 if darwin_phase:
                     pending["darwin_phase"] = darwin_phase["operation"]
-                if (generation, seq) in refusals:
-                    pending.update(state="not_sent", reason="draft_check_changed")
+                if reason := refusals.get((generation, seq)):
+                    pending.update(state="not_sent", reason=reason)
                 deadline = None
                 if body.get("capacity_queue") is True:
                     deadline = member_deadlines.get((ordinal, generation)) or generation_deadlines.get(generation)
@@ -561,8 +563,9 @@ def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_reque
         raise ValueError("Unknown generation in this swarm")
     budget = manifest.get("budget_id")
     turns = swarm_worker_turns(receipt.journal, db, receipt, manifest, starts, member, {})
+    worktree_members = {ordinal for ordinal, worktree in enumerate(member_worktrees(manifest) or (), 1) if worktree}
     observation_options = {"provider_requests": provider_requests, "compare_input": compare_input,
-                           "include_unobserved": include_unobserved}
+                           "include_unobserved": include_unobserved, "worktree_members": worktree_members}
     if budget is not None:
         rows = _guarded_rows(db, receipt, manifest, starts, turns, **observation_options)
     else:
@@ -1049,6 +1052,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
         label = f"  {_usage_member(row)} · {row['state'].replace('_', ' ')}"
         if row.get("reason") == "draft_check_changed":
             label += " · checked draft could not be confirmed before dispatch"
+        elif row.get("reason") == WORKER_RETRY_SOURCE_CHANGED:
+            label += " · worktree source changed before dispatch"
         if phase := row.get("darwin_phase"):
             label += f" · Darwin {phase.removeprefix('cognitive.')}"
             if row.get("phase_state") in {"not_sent", "unconfirmed"} and row["phase_state"] != row["state"]:

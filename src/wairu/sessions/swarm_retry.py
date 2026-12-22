@@ -219,7 +219,7 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 def needs_replay_authority(member):
     if (member.get("result") or {}).get("recovery_state") == WORKER_RETRY_SOURCE_CHANGED:
         return False
-    if member.get("transport_no_send") or member.get("draft_dispatch_refused"):
+    if member.get("transport_no_send") or member.get("draft_dispatch_refused") or member.get("source_dispatch_refused"):
         return False
     if member.get("pending_buffered_reply") or (member.get("engine") == "darwin" and member.get("pending_guarded_reply")):
         return True

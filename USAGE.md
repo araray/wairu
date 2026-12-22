@@ -12791,6 +12791,13 @@ and the replacement attempt's recheck. Set
 `[wairu.swarm_compaction].worktree_verify_retry_source_revisions = false`
 for the earlier behavior on new workers.
 
+Lite and Darwin also recheck the saved sample after acquiring provider
+capacity. If it changed while queued, `swarm usage BATCH --attempts`
+shows the request as unsent. Restore the sampled source and use the
+command from `swarm recovery BATCH` to queue the same input with its
+existing authorization. The same engine setting governs this check and
+the exact resend check.
+
 Both engines also recheck files in previously delivered built-in
 `grep` results. When a matched file changes or disappears, its old
 matches and the page's continuation are removed. The worker can keep

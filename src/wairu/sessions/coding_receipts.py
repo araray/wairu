@@ -2455,11 +2455,18 @@ class CodingReceipts(JournalWriter):
                 or not (body.get("completion") or {}).get("tool_stream")
             ):
                 raise ValueError("Budgeted tool cutoff recovery requires a pinned foreground stream")
-            if "capacity_queue" in body and (
-                body["capacity_queue"] is not True or self.category not in {"coding", "swarm-turn"} or self.budget_id
-                or not body.get("completion") or not body.get("replay_pin")
-            ):
-                raise ValueError("Capacity recovery requires a pinned unguarded Lite request")
+            if "capacity_queue" in body:
+                from wairu.sessions.live_native_sources import (
+                    WORKTREE_RETRY_SOURCES,
+                    pins_worktree_retry_sources,
+                )
+
+                guarded_worktree = bool(self.budget_id and body.get(WORKTREE_RETRY_SOURCES)
+                                        and pins_worktree_retry_sources(self))
+                if (body["capacity_queue"] is not True or self.category not in {"coding", "swarm-turn"}
+                        or (self.budget_id and not guarded_worktree)
+                        or not body.get("completion") or not body.get("replay_pin")):
+                    raise ValueError("Capacity recovery requires a pinned Lite request with the admitted dispatch policy")
             if "buffered_retry_route" in body:
                 route = self.buffered_unsent_route(body)
                 completion = body.get("completion") or {}

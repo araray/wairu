@@ -1074,13 +1074,17 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                                and last["blocked_state"] == "draft_check_changed")
         draft_snapshot_refused = (worker.draft_check and last["kind"] == "recovery.blocked"
                                   and last["blocked_state"] == WORKER_DRAFT_SNAPSHOT_CHANGED)
-        if worker.draft_check and last["kind"] in {"attempt.started", "recovery.blocked"}:
+        if worker.checkout and last["kind"] in {"attempt.started", "recovery.blocked"}:
             refused = refused_worker_dispatches_in(db, worker.workspace, worker.batch, worker.member, turn.id)
             if refused:
                 latest_start = db.execute("""SELECT json_extract(body,'$.worker_generation'),seq FROM events
                     WHERE stream=? AND kind='attempt.started' ORDER BY seq DESC LIMIT 1""", (turn.id,)).fetchone()
-                if latest_start is not None and tuple(latest_start) in refused:
-                    return {"dispatch_state": SAVED_CAPACITY_REQUEST, "draft_dispatch_refused": True}
+                if latest_start is not None:
+                    reason = refused.get(tuple(latest_start))
+                    if reason == WORKER_RETRY_SOURCE_CHANGED:
+                        return {"dispatch_state": SAVED_CAPACITY_REQUEST, "source_dispatch_refused": True}
+                    if worker.draft_check and reason == "draft_check_changed":
+                        return {"dispatch_state": SAVED_CAPACITY_REQUEST, "draft_dispatch_refused": True}
         if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary
                                    or draft_check_refused or draft_snapshot_refused) and (
             worker.engine is not None or last["kind"] != "context.retry.stopped"
@@ -1371,7 +1375,8 @@ def _mark_saved_worker_requests(
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_CHECK, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                     SAVED_FOCUSED_EDIT_REMINDER, SAVED_FINDING_CHECK, SAVED_SYNTHESIS,
-                } and not ("pool_input_preflight" in projection or projection.get("draft_dispatch_refused")):
+                } and not ("pool_input_preflight" in projection or projection.get("draft_dispatch_refused")
+                           or projection.get("source_dispatch_refused")):
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
                     SAVED_DARWIN_TURN, SAVED_WORKER_TURN,

@@ -224,6 +224,8 @@ def _worker_action(roster, member, *, findings_required=False):
         action = "resume"
         if member.get("draft_dispatch_refused"):
             reason = "The checked draft could not be confirmed before dispatch. Restore it before resuming the unsent request."
+        elif member.get("source_dispatch_refused"):
+            reason = "The worktree source check stopped the request before dispatch. Restore the sampled source to resume."
         elif result.get("timed_out") is True:
             reason = "The worker's deadline expired before provider dispatch. Resume can queue the same input."
         else:
