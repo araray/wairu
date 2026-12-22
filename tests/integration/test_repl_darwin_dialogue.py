@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -181,7 +182,7 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
 def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkeypatch, launcher):
-    from wairu.sessions.dialogue_file_reads import lookup_file_reads
+    from wairu.sessions.dialogue_file_reads import find_dialogue_file_reads, lookup_file_reads
     from wairu.sessions.dialogue_lookup import DialogueLookupPolicy
 
     if launcher == "wairu-next":
@@ -191,7 +192,7 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
-    source = workspace / "handoff.txt"
+    source = workspace / "handoff's café.txt"
     detail = "Handoff notes propose using elder timber."
     batch = launcher == "wairu-next"
     extra = ["Wider history sample. " * 20, "Another numbered line. " * 19, "文" * 300]
@@ -202,8 +203,10 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
     foundation = workspace / "foundation.txt"
     original = "FOUNDATION-CODE-042"
     foundation.write_text(original + "\n")
+    decoy = workspace / "another-foundation.txt"
+    decoy.write_text("Another foundation note.\n")
     first_prompt = "Establish the handoff note location."
-    first_answer = "The working notes are in handoff.txt."
+    first_answer = f"The working notes are in {source.name}."
     review_prompt = "Read the working notes and report the proposed material."
     review_answer = "The notes propose elder timber."
     last_prompt = "Confirm the material from the review."
@@ -213,10 +216,14 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
     provider = Script()
 
     def answer(body):
-        context = json.dumps(body["messages"])
+        context = json.dumps(body["messages"], ensure_ascii=False)
         if phase == "first":
             assert first_prompt in context
             if original not in context:
+                if batch:
+                    return "read-foundation", "read_file_ranges", {"ranges": [
+                        {"path": decoy.name, "limit": 1}, {"path": foundation.name, "limit": 1},
+                    ]}
                 return "read-foundation", "read_file_lines", {"path": foundation.name, "limit": 1}
             return first_answer
         if phase == "review":
@@ -226,7 +233,7 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
             if "You are a reflective AI agent" in context and detail not in context:
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.6"
             if original not in context:
-                return recall(body, context, first_turn, foundation.name, "review")
+                return recall(body, context, foundation.name, "review")
             if detail in context:
                 return f"Final Answer: {review_answer}"
             if batch:
@@ -239,32 +246,41 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
         assert "strategic planning agent" not in context
         assert secret not in context
         if detail not in context:
-            return recall(body, context, review_turn, source.name, "last")
+            return recall(body, context, source.name, "last")
         assert json.dumps(replacement.native_feedback(body["messages"], "open-last")).count(detail) == 1
         return last_answer
 
-    def recall(body, context, turn_id, path, stage):
+    def recall(body, context, path, stage):
         schema = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "recall_conversation")
-        assert "file_reads" in schema["parameters"]["properties"]
+        assert "path" in schema["parameters"]["properties"]["file_reads"]["properties"]
         assert "REPLACED_SOURCE" not in context
         if not switches[stage]:
-            switches[stage].append("list")
-            return f"list-{stage}", "recall_conversation", {"turn_id": turn_id, "file_reads": {}}
-        assert switches[stage] == ["list"], context[-2000:]
-        with journal.transaction() as db:
-            if stage == "review":
-                sequence, = db.execute("SELECT seq FROM events WHERE stream=? AND kind='tool.result'", (turn_id,)).fetchone()
-            else:
-                sequence, = db.execute(
-                    "SELECT seq FROM events WHERE stream=? AND kind='darwin.checkpoint' "
-                    "AND json_type(body,'$.pending_read_observation')='object'", (turn_id,),
-                ).fetchone()
-        assert path in context and "saved_first_line" in context and str(sequence) in context
+            switches[stage].append("find")
+            return f"find-{stage}", "recall_conversation", {"file_reads": {"path": path, "line": 1}}
+        assert switches[stage] == ["find"], context[-2000:]
+        if stage == "last":
+            _, reply = replacement.native_feedback(body["messages"], "find-last")
+            assert reply[0] == "reply" and not reply[2]
+            [match] = json.loads(reply[1])["matches"]
+            [extent] = match["ranges"]
+            assert extent["path"] == path and extent["saved_first_line"] == 1 and match["historical"]
+            turn, selection = match["turn_id"], {"receipt": match["receipt"]}
+            if extent["batch_index"] is not None:
+                assert batch and extent["batch_index"] == 2
+                selection["batch_index"] = extent["batch_index"]
+        else:
+            match = re.search(
+                r"'matches': \[\{'turn_id': '([a-f0-9]{32})', 'engine': 'lite', 'historical': True, "
+                r"'closing_sequence': [0-9]+, 'receipt': ([0-9]+)", context,
+            )
+            assert match and f"'path': '{path}'" in context, context[-2200:]
+            turn, receipt = match.groups()
+            selection = {"receipt": int(receipt)}
+            if batch:
+                assert "'batch_index': 2" in context and decoy.name not in context
+                selection["batch_index"] = 2
         switches[stage].append("open")
-        selection = {"receipt": sequence}
-        if batch and stage == "last":
-            selection["batch_index"] = 2
-        return f"open-{stage}", "recall_conversation", {"turn_id": turn_id, "file_reads": selection}
+        return f"open-{stage}", "recall_conversation", {"turn_id": turn, "file_reads": selection}
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
@@ -294,7 +310,8 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
 
             def exchange(prompt, reply, engine):
                 peer.send(f"{prompt}\r".encode())
-                peer.terminal(reply.encode())
+                outcome = peer.terminal(reply.encode(), b"Provider connection failed", b"Provider rejected the request")
+                assert outcome == reply.encode(), provider.failures
                 while time.monotonic() < peer.deadline and peer.process.poll() is None:
                     rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
                     if rows and rows[0]["response"] == reply:
@@ -317,12 +334,31 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
 
         assert not provider.failures
         assert source.read_text() == "REPLACED_SOURCE\n"
-        assert switches == {"review": ["list", "open"], "last": ["list", "open"]}
+        assert switches == {"review": ["find", "open"], "last": ["find", "open"]}
         rows = read_dialogue(journal, str(workspace), parent, limit=3, lite_session=parent)
         assert [row["response"] for row in rows] == [last_answer, review_answer, first_answer]
         lookup_scope = {"lite_session": parent, "client": None, "policy": DialogueLookupPolicy(bytes=1024)}
+
+        def find(selection, *, allowed=lambda *_: True):
+            return find_dialogue_file_reads(
+                journal, str(workspace), parent, selection, before_turn=final_turn, allowed=allowed,
+                **{**lookup_scope, "policy": DialogueLookupPolicy(candidates=1, limit=1, bytes=1024)},
+            )
+
+        skipped = find({"path": foundation.name})
+        assert skipped["matches"] == [] and skipped["next_before_turn"] == review_turn
+        older = find({"path": foundation.name, "line": 1, "before_turn": skipped["next_before_turn"]})
+        [earlier] = older["matches"]
+        assert earlier["turn_id"] == first_turn and earlier["engine"] == "lite"
+        assert earlier["ranges"][0]["batch_index"] == (2 if batch else None)
+        assert older["next_before_turn"] is None
+        assert not find({"path": foundation.name, "line": 2, "before_turn": review_turn})["matches"]
+        assert find({"path": source.name}, allowed=lambda *_: False)["scanned"] == 0
+        with pytest.raises(ValueError, match="earlier cursor"):
+            find({"path": foundation.name, "before_turn": final_turn})
         if batch:
             monkeypatch.setenv("LOOKUP_FIXTURE_TOKEN", secret)
+            assert find({"path": blocked.name})["matches"] == []
             saved = lookup_file_reads(journal, str(workspace), parent, review_turn, {}, before_turn=final_turn,
                                       allowed=lambda *_: True, **lookup_scope)
             [read] = saved["reads"]

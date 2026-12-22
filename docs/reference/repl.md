@@ -198,8 +198,10 @@ Interactive Darwin retains eligible reads when `repl_read_observation_bytes` in
 
 The agent can also look up those numbered reads after switching engines
 in a recorded conversation. It uses `recall_conversation` with `turn_id`
-and `file_reads={}` to find receipts. Set `lookup_file_reads = false` in
-`[wairu.history]` to disable that option for new turns.
+and `file_reads={}` to find receipts, or with `file_reads.path` to find a
+file's earlier reads when the turn is unknown. Set
+`lookup_file_reads = false` in `[wairu.history]` to disable these options
+for new turns.
 
 ## Workflow shortcuts
 

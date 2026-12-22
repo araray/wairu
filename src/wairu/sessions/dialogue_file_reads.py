@@ -12,7 +12,7 @@ from wairu.sessions.saved_text_reads import valid_saved_text_source
 from wairu.sessions.tool_inventory_receipts import _event_body
 
 
-def _selected_reads(db, journal, workspace, parent, turn_id, engine, closing, selector, candidates):
+def _selected_reads(db, journal, workspace, parent, turn_id, engine, closing, selector, candidates, *, wanted=None):
     receipt, before = selector.get("receipt"), min(selector.get("before", closing), closing)
     selected = deque(maxlen=candidates + 1)
 
@@ -29,7 +29,8 @@ def _selected_reads(db, journal, workspace, parent, turn_id, engine, closing, se
 
         def observation(sequence, tool, payload):
             pages = enumerate(payload["results"], 1) if tool == "read_file_ranges" else [(None, payload)]
-            collect(sequence, tool, tuple(pages))
+            if matching := tuple((index, page) for index, page in pages if wanted is None or wanted(page)):
+                collect(sequence, tool, matching)
 
         history = DarwinToolHistory(on_numbered_read=observation)
         darwin_tool_calls_in(db, journal, workspace, turn_id, parent=parent, closed=True, history=history)
@@ -49,9 +50,11 @@ def _selected_reads(db, journal, workspace, parent, turn_id, engine, closing, se
         for call in proposal["calls"]:
             key = turn.call_key(step, call["id"])
             saved = turn.results.get(key)
-            if (saved and turn.effects.get(key, {}).get("proof") == {"local_read": True}
-                    and (pages := native_numbered_pages(saved))):
-                reads.append((turn.result_sequences[key], call["name"], (step, call, pages)))
+            if not saved or turn.effects.get(key, {}).get("proof") != {"local_read": True}:
+                continue
+            pages = native_numbered_pages(saved)
+            if matching := tuple((index, page) for index, page in pages if wanted is None or wanted(page)):
+                reads.append((turn.result_sequences[key], call["name"], (step, call, matching)))
     for sequence, tool, read in sorted(reads):
         collect(sequence, tool, read)
     for sequence, tool, (step, call, pages) in reversed(selected):
@@ -100,30 +103,39 @@ def _line_page(identity, source, selection, line, budget):
     return {**result, "last_line": through, "next_line": through + 1 if through < last else None}
 
 
+def _turn_id(value):
+    try:
+        return UUID(value).hex
+    except (TypeError, ValueError, AttributeError):
+        raise ValueError("Use the full turn ID for saved file reads.") from None
+
+
+def _verified_source(db, exchange):
+    turn_id, closing = exchange["turn_id"], exchange["sequence"]
+    for event in db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (1,?)",
+                            (turn_id, closing)):
+        _event_body(event, label="dialogue boundary")
+    return {"turn_id": turn_id, "engine": exchange["engine"], "historical": True, "closing_sequence": closing}
+
+
 def lookup_file_reads(journal, workspace, parent, turn_id, selector, *, before_turn, lite_session, client, policy, allowed):
     if (not isinstance(selector, dict) or selector.keys() - {"receipt", "before", "batch_index", "line"}
             or any(type(value) is not int or not 1 <= value < 2**63 for value in selector.values())
             or ("receipt" not in selector and selector.keys() - {"before"})
             or ("receipt" in selector and "before" in selector)):
         raise ValueError("List file reads with file_reads={} or before. Open a receipt with optional batch_index and line.")
-    try:
-        turn_id = UUID(turn_id).hex
-    except (TypeError, ValueError, AttributeError):
-        raise ValueError("Use the full turn ID for saved file reads.") from None
+    turn_id = _turn_id(turn_id)
     if before_turn is None or allowed is None:
         raise ValueError("Saved file reads require an admitted conversation and current file-read permission.")
 
     with journal.transaction() as db:
         db.execute("BEGIN")
         exchange = _read_dialogue_in(db, workspace, parent, limit=1, only_turn=turn_id,
-                                     before_turn=before_turn, lite_session=lite_session)
+                                     before_turn=before_turn, lite_session=lite_session, source_addresses_only=True)
         if not exchange:
             raise ValueError("Select a settled exchange from this conversation and workspace.")
-        engine, closing = exchange[0]["engine"], exchange[0]["sequence"]
-        for event in db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (1,?)",
-                                (turn_id, closing)):
-            _event_body(event, label="dialogue boundary")
-        source = {"turn_id": turn_id, "engine": engine, "historical": True, "closing_sequence": closing}
+        source = _verified_source(db, exchange[0])
+        engine, closing = source["engine"], source["closing_sequence"]
         report = {**source, "reads": [], "next_before": closing}
         remaining = policy.bytes - len(contract_bytes(report))
         for count, (receipt, tool, pages) in enumerate(
@@ -155,3 +167,99 @@ def lookup_file_reads(journal, workspace, parent, turn_id, selector, *, before_t
         if "receipt" in selector:
             raise ValueError("No accessible numbered file range at that receipt. List reads to find its original batch index.")
         return {**report, "next_before": None}
+
+
+def _possibly_read_path(db, exchange, target):
+    """Filter the bounded history cheaply before replaying a candidate's journal."""
+    key = (exchange["turn_id"], exchange["sequence"])
+    if exchange["engine"] == "lite":
+        return db.execute("""
+            SELECT 1 FROM events WHERE stream=? AND seq<? AND kind='tool.result'
+              AND json_extract(body,'$.result.tool_name') IN ('read_file_lines','read_file_ranges')
+              AND (json_extract(body,'$.result.result.path')=? OR EXISTS (
+                  SELECT 1 FROM json_each(body,'$.result.result.results')
+                  WHERE json_extract(CASE WHEN type='object' THEN value END,'$.path')=?
+              )) LIMIT 1
+        """, (*key, target, target)).fetchone() is not None
+
+    from wairu.sessions.darwin_read_observation import MAX_READ_OBSERVATION_BYTES
+    from wairu.sessions.darwin_source_history import decode_read_payload
+
+    rows = db.execute("""
+        SELECT json_extract(body,'$.pending_read_observation.result.content') AS content,
+               json_extract(body,'$.pending_read_observation.act.action.name') AS name
+        FROM events WHERE stream=? AND seq<? AND kind='darwin.checkpoint'
+          AND name IN ('read_file_lines','read_file_ranges')
+    """, key)
+    for content, name in rows:
+        payload = (decode_read_payload(content)
+                   if isinstance(content, str) and 0 < len(content) <= MAX_READ_OBSERVATION_BYTES else None)
+        if payload is None:
+            continue
+        pages = payload.get("results") if name == "read_file_ranges" else [payload]
+        if isinstance(pages, list) and any(isinstance(page, dict) and page.get("path") == target for page in pages):
+            return True
+    return False
+
+
+def _newest_source_of_path(db, journal, workspace, parent, exchange, wanted, client, allowed, policy):
+    source = _verified_source(db, exchange)
+    reads = _selected_reads(db, journal, workspace, parent, source["turn_id"], source["engine"],
+                            source["closing_sequence"], {}, policy.candidates, wanted=wanted)
+    for count, (receipt, tool, pages) in enumerate(reads):
+        if count >= policy.candidates:
+            break
+        ranges = [info for index, page in pages
+                  if (info := _visible_range(page, Path(workspace), tool, index, client, allowed)) is not None]
+        if ranges:
+            return {**source, "receipt": receipt, "tool": tool, "ranges": ranges}
+    return None
+
+
+def find_dialogue_file_reads(journal, workspace, parent, selector, *, before_turn, lite_session, client, policy, allowed):
+    """Find the most recent accessible numbered read of a path in each earlier turn."""
+    path, line = selector.get("path"), selector.get("line")
+    if (selector.keys() - {"path", "line", "before_turn"} or not valid_saved_text_source(path)
+            or not path.isprintable() or "\\" in path or ":" in path or len(path) > 4096
+            or ("line" in selector and (type(line) is not int or not 1 <= line < 2**53))):
+        raise ValueError("Search with one exact workspace-relative file path, optional line and optional before_turn.")
+    cursor = _turn_id(selector["before_turn"]) if "before_turn" in selector else None
+    if not before_turn or allowed is None:
+        raise ValueError("Saved file reads require an admitted conversation and current file-read permission.")
+    report = {"historical": True, "next_before_turn": None, "scanned": 0, "unavailable_turns": 0, "matches": []}
+    if not any(allowed(tool, path) for tool in ("read_file_lines", "read_file_ranges")):
+        return report
+    target = str(Path(workspace) / path)
+
+    def matches_path(page):
+        if not isinstance(page, dict) or page.get("path") != target:
+            return False
+        if line is None:
+            return True
+        start, rows = page.get("offset"), page.get("lines")
+        return type(start) is int and isinstance(rows, list) and start <= line < start + len(rows)
+
+    scope = {"before_turn": before_turn, "lite_session": lite_session, "source_addresses_only": True}
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        if cursor and not _read_dialogue_in(db, workspace, parent, limit=1, only_turn=cursor, **scope):
+            raise ValueError("Select an earlier cursor from this conversation and workspace.")
+        rows = _read_dialogue_in(db, workspace, parent, limit=policy.candidates + 1, older_than=cursor, **scope)
+        for exchange in rows:
+            if report["scanned"] >= policy.candidates or len(report["matches"]) >= policy.limit:
+                return report
+            try:
+                match = (_newest_source_of_path(db, journal, workspace, parent, exchange, matches_path, client, allowed, policy)
+                         if _possibly_read_path(db, exchange, target) else None)
+            except (ValueError, OSError):
+                match = None
+                report["unavailable_turns"] += 1
+            updated = {**report, "scanned": report["scanned"] + 1, "next_before_turn": exchange["turn_id"]}
+            if match:
+                page = {**updated, "matches": [*report["matches"], match]}
+                if len(contract_bytes(page)) <= policy.bytes:
+                    updated = page
+                elif report["matches"]:
+                    return report
+            report = updated
+    return {**report, "next_before_turn": None}

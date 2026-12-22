@@ -130,7 +130,9 @@ def dialogue_refresh_retries(config: dict) -> int:
 
 
 def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before_turn=None, offset=0,
-                      older_than=None, only_turn=None, all_native_sessions=False, include_darwin_diagnostics=False):
+                      older_than=None, only_turn=None, all_native_sessions=False, include_darwin_diagnostics=False,
+                      source_addresses_only=False):
+    columns = "turn_id, engine, sequence" if source_addresses_only else "*"
     return db.execute(f"""
         WITH boundary AS (
             SELECT opening.rowid AS cutoff FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
@@ -166,7 +168,7 @@ def _read_dialogue_in(db, workspace, parent, *, limit, lite_session=None, before
               AND json_type(opening.body, '$.background_reply') IS NULL
               AND json_type(closing.body, '$.response_validation.reason') IS NULL
         )
-        SELECT * FROM settled
+        SELECT {columns} FROM settled
         WHERE typeof(prompt)='text' AND length(trim(prompt))>0
           AND ((response_validation_reason IS NULL AND typeof(response)='text' AND length(trim(response))>0)
                OR (:include_darwin_diagnostics AND response_validation_reason IS NOT NULL))

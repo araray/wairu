@@ -126,6 +126,13 @@ def test_native_lookup_recovers_exact_lines_behind_a_clipped_exchange(tmp_path):
         [previous_entry] = asyncio.run(previous.handler(query="NAMED-ENTRY"))["exchanges"]
         assert "line_count" not in previous_entry and "match_line" not in previous_entry
 
+    previous_file_reader = dialogue_lookup_definition(
+        journal, workspace, parent, before_turn=active, client=None, admission={**admission, "version": 5},
+    )
+    assert "path" not in previous_file_reader.parameters["file_reads"]["properties"]
+    with pytest.raises(ValueError, match="one exact turn_id"):
+        asyncio.run(previous_file_reader.handler(file_reads={"path": "src/notes.txt"}))
+
 
 def test_admission_cursor_changes_only_for_settled_dialogue_in_scope(tmp_path):
     journal = SessionJournal(tmp_path)

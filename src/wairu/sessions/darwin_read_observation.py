@@ -6,6 +6,7 @@ from wairu.sessions.process_jobs import SWARM_ARCHIVE_READERS
 
 READ_OBSERVATION = "pending_read_observation"
 READ_POST_HOOK = "pending_read_post_hook"
+MAX_READ_OBSERVATION_BYTES = 65_536
 SOURCE_READERS = frozenset({"read_file_lines", "read_file_ranges"})
 WORKSPACE_SEARCH_READERS = frozenset({"grep", "glob"})
 _OBSERVATION_READERS = SOURCE_READERS | {READ_EDITOR_TOOL}
@@ -42,8 +43,8 @@ def swarm_result_observation_limit(config: dict) -> int:
 
 def _observation_limit(config, setting):
     limit = config.get(setting, 0)
-    if type(limit) is not int or not 0 <= limit <= 65536:
-        raise ValueError(f"[wairu.darwin].{setting} must be an integer from 0 to 65536.")
+    if type(limit) is not int or not 0 <= limit <= MAX_READ_OBSERVATION_BYTES:
+        raise ValueError(f"[wairu.darwin].{setting} must be an integer from 0 to {MAX_READ_OBSERVATION_BYTES}.")
     return limit
 
 
