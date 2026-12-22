@@ -951,9 +951,7 @@ def print_command(
     if capture_workers and (trace_file is None or (not swarm and resume_turn is None)):
         print("Error: headless worker tracing requires --trace-file and a recorded swarm.", file=sys.stderr)
         return EXIT_FATAL
-    if trace_council and (trace_file is None or (council_preset is None and resume_turn is None)
-                          or (darwin_recording is not None
-                              and not darwin_recording.opening.get("private_council_scope"))):
+    if trace_council and (trace_file is None or (council_preset is None and resume_turn is None)):
         print("Error: --trace-council requires --trace-file and a recorded private Council grant.", file=sys.stderr)
         return EXIT_FATAL
     try:

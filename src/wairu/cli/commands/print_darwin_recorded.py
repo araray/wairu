@@ -119,6 +119,8 @@ def run_recorded_darwin(
             ownership.enter_context(recording.writer.journal.retain_wal_sync(enabled=keep_journal_open))
             if resume:
                 recording.load()
+                if council_trace is not None and not recording.opening.get("private_council_scope"):
+                    raise ValueError("--trace-council requires a recorded private Council grant")
                 saved_tool_scope = recording.opening.get("headless_tool_scope")
                 if options.get("tool_scope") is not None and options["tool_scope"] != saved_tool_scope:
                     raise ValueError("Resume with the originally recorded Darwin tool scope.")

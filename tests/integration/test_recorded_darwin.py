@@ -683,6 +683,11 @@ def test_recorded_darwin_requires_explicit_continuation_after_unconfirmed_send(t
         assert offer["recovery"]["kind"] == "retry_provider"
         assert offer["recovery"]["command"] == ["wairu", "--config", str(profile), "--resume-turn", turn,
                                                "--retry-provider-at", "1"]
+        unexpected_trace = tmp_path / "no-private-council.jsonl"
+        refused_trace = invoke(workspace, env, profile, "--resume-turn", turn, "--trace-file",
+                               str(unexpected_trace), "--trace-council")
+        assert refused_trace.returncode == 1 and "requires a recorded private Council grant" in refused_trace.stderr
+        assert not unexpected_trace.exists()
         assert len(provider.requests) == 1
         timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
         assert timeline.returncode == 0, timeline.stdout + timeline.stderr
