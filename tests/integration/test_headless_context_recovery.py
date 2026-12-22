@@ -27,6 +27,94 @@ from wairu.sessions.journal import JournalWriter
 routes = sdk_routes
 
 
+@pytest.mark.parametrize("retain", [True, False], ids=["retained", "opt-out"])
+def test_failed_scoped_checkpoint_guidance_survives_a_read_and_restart(tmp_path, retain):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    target.write_text("before\n")
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "value = Path('answer.txt').read_text()\n"
+        "with Path('checks').open('a') as record: record.write(value)\n"
+        "raise SystemExit(0 if value == 'after\\n' else 7)\n"
+    )
+    verifier = f"{shlex.quote(sys.executable)} -B verify.py"
+    hint = "The required check already failed and only verified reads followed it."
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            if step == 0:
+                return "checkpoint", "run_command", {"command": verifier}
+            if step == 1:
+                assert "Exit code: 7" in fixture.native_feedback(messages, "checkpoint")[-1][1]
+                return "inspect", "read_file_lines", {"path": "answer.txt"}
+            if step == 2:
+                assert fixture.native_feedback(messages, "inspect")[0] == ("call", "read_file_lines")
+                assert (hint in messages[-1]["content"]) is retain
+                return "repair", "patch_file", {"path": "answer.txt", "old_string": "before", "new_string": "after"}
+            if step == 3:
+                assert hint not in messages[-1]["content"] and target.read_text() == "after\n"
+                return "verification", "run_command", {"command": verifier}
+            assert step == 4 and "Exit code: 0" in fixture.native_feedback(messages, "verification")[-1][1]
+            return "Repaired and verified."
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add_call
+async def after_checkpoint(self, kind, step, wire_id, **body):
+    await record(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and body['result']['tool_name'] == 'run_command':
+        assert body['result']['result']['returncode'] == 7
+        os._exit(73)
+
+CodingReceipts.add_call = after_checkpoint
+main()
+"""
+    entry = Path(sys.executable).with_name("wairu")
+    with fixture.serve(script := Script()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        config = profile.read_text() + "check_after_rounds=0\nverifier_only_run_command=true\n"
+        profile.write_text(config + f"retain_failed_check_guidance = {str(retain).lower()}\n")
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl"]
+        initial = [*common, "--record-turn", "--model", f"deepseek:{fixture.MODEL}",
+                   "--allowed-tools", "read_file_lines,patch_file,run_command", "--require-edit", "answer.txt",
+                   "--require-check", verifier, "--reserve-check-round", "--max-tool-rounds", "4",
+                   "-p", "Change answer.txt from before to after and verify it."]
+        host = fixture.invoke(sys.executable, ["-B", "-c", cut, *initial], env, workspace, 40)
+        assert host[0:2] == (73, False), (host[2], host[3], script.failures)
+        assert (workspace / "checks").read_text() == "before\n"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        before = journal.events(str(workspace), "coding", turn["id"])
+        assert before[0]["body"].get("retain_failed_check_guidance", False) is retain
+        assert before[-1]["kind"] == "tool.result"
+
+        profile.write_text(config + f"retain_failed_check_guidance = {str(not retain).lower()}\n")
+        code, expired, output, diagnostics = fixture.invoke(
+            entry, [*common, "--resume-turn", turn["id"]], env, workspace, 50,
+        )
+        assert (code, expired) == (0, False), (output, diagnostics, script.failures)
+        result = json.loads(output.splitlines()[-1])["result"]
+        assert result["required_check"]["status"] == "passed"
+        assert journal.events(str(workspace), "coding", turn["id"])[:len(before)] == before
+        assert not script.failures and len(script.requests) == 5
+        assert (workspace / "checks").read_text() == "before\nafter\n"
+
+
 @pytest.mark.parametrize("compact", [False, True], ids=["legacy-json", "compact-json"])
 def test_native_numbered_feedback_keeps_source_and_cursor_after_restart(tmp_path, compact):
     import wairu

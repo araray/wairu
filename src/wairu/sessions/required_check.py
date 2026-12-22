@@ -184,7 +184,7 @@ RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "chec
                          "pytest_verifier_cases", "repair_verify_after_edit", "repair_edit_check_limit",
                          "repair_reserve_correction", "repair_correction_source_bytes", "repair_retry_correction_proposal",
                          "defer_rejection_check_until_edits", "defer_stall_check_until_edits",
-                         "verify_when_required_edits_ready")
+                         "verify_when_required_edits_ready", "retain_failed_check_guidance")
 AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
@@ -486,6 +486,11 @@ def reserved_check_fields(
         raise ValueError("[wairu.protocol] verifier_only_run_command must be true or false.")
     if scoped:
         fields["verifier_only_run_command"] = True
+        retain_failure = protocol.get("retain_failed_check_guidance", True)
+        if type(retain_failure) is not bool:
+            raise ValueError("[wairu.protocol] retain_failed_check_guidance must be true or false.")
+        if retain_failure and required_edit_paths and required_command:
+            fields["retain_failed_check_guidance"] = True
     return {**fields, **local_verifier_fallback_fields(protocol, scoped=scoped)}
 
 
@@ -1000,11 +1005,16 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
     if report is None or report["status"] == "passed":
         return None
     failed_now = scoped and report["status"] in ("failed", "inconsistent") and report.get("step") == step - 1
+    retained_failure = (
+        turn.opened.get("retain_failed_check_guidance") is True
+        and report["status"] in ("failed", "inconsistent") and report["step"] < step - 1
+        and not _later_effect(turn, report["result_sequence"])
+    )
     timed_out_now = (
         report["status"] == "timed_out" and report.get("step") == step - 1
         and turn.opened.get("required_check_evidence") in _TIMEOUT_RECHECK_POLICIES
     )
-    if not (checkpoint or failed_now or timed_out_now):
+    if not (checkpoint or failed_now or timed_out_now or retained_failure):
         return None
     remaining = turn.ordinary_tool_round_limit - step
     deferred = (base_check_evidence_policy(turn.opened) in DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS
@@ -1022,6 +1032,11 @@ def checkpoint_repair_prompt(turn, step: int) -> str | None:
         outcome = "timed out" if report["status"] == "timed_out" else "failed"
         failure = (f"The required check {outcome} on the current candidate. "
                    "Use the saved output and native tools to make a repair before running it again. ")
+    elif retained_failure:
+        failure = (
+            "The required check already failed and only verified reads followed it. "
+            "Use that saved failure and the source just read to make the required edit before rerunning the check. "
+        )
     if editor:
         source_guidance = (
             "Use current_source when available, or the successful edit's replacement text, as the exact matching source. "

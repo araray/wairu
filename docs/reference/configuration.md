@@ -336,6 +336,13 @@ local offer follows normal shell approval and uses the configured
 command, timeout and output tail. Reopening the turn recovers the
 same offer or result.
 
+`wairu.protocol.retain_failed_check_guidance` defaults to `true` for
+recorded Lite turns with a verifier-only shell, a reserved check and
+required edit paths. The model keeps receiving guidance to act on the
+saved failure after verified reads. An edit or an unverified effect
+ends that reminder. Set it to `false` to disable the reminder after
+reads. Reopening a turn uses the policy saved when it began.
+
 Focused managed writers can reopen the numbered reader after a
 literal replacement is rejected. Set
 `wairu.protocol.focused_anchor_read_retry = false` to disable all

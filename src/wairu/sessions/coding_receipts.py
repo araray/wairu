@@ -1210,10 +1210,12 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded reserved-check guidance")
             for policy in {"defer_rejection_check_until_edits", "defer_stall_check_until_edits",
-                           "verify_when_required_edits_ready"} & body.keys():
+                           "verify_when_required_edits_ready", "retain_failed_check_guidance"} & body.keys():
                 if (version not in RESERVED_CHECK_TURN_VERSIONS or body[policy] is not True
                         or not body.get("required_edit_paths") or not valid_check_command(body.get("required_check"))):
                     raise ValueError(f"{policy} requires named edits and a reserved verifier")
+            if "retain_failed_check_guidance" in body and body.get("verifier_only_run_command") is not True:
+                raise ValueError("Retained verifier guidance requires a scoped shell")
             if {"required_check_evidence", "required_check_tail_lines", "required_check_timeout"} & body.keys() and (
                 version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
                 or not valid_required_check_evidence(body)
