@@ -779,10 +779,17 @@ def with_draft_check(turn, step, calls, results, *, historical=False):
         return results
     from wairu.sessions.swarm_reads import verify_worktree_feedback
 
+    feedback_error = None
     if not historical:
-        verify_worktree_feedback(turn.worker.checkout, calls, results, ordered=turn.worker.engine is not None)
+        try:
+            verify_worktree_feedback(turn.worker.checkout, calls, results, ordered=turn.worker.engine is not None)
+        except UnsettledTurn as exc:
+            if turn.repair_input is None or exc.state != "worker_source_changed":
+                raise
+            feedback_error = exc
     try:
-        check = _check_round(turn, step, [results[index]["call_id"] for index in edited], historical=historical)
+        check = _check_round(turn, step, [results[index]["call_id"] for index in edited], historical=historical,
+                             feedback_error=feedback_error)
     except UnsettledTurn:
         raise
     except (OSError, ValueError) as exc:
@@ -850,23 +857,18 @@ def _repair_postimages(turn, step, calls, check):
     return expected
 
 
-def _require_repair_tree(turn, step, calls, check, expected, tree, *, run_id, parent, authorize):
+def _require_repair_tree(root, check, expected, tree):
     """The verifier's Git tree may differ from its prior input only by the approved file images."""
-    root = turn.worker.checkout.root
     candidate = _tree_entries(root, tree, paths=tuple(expected))
     for name, image in expected.items():
         if _blob_revision(root, name, candidate.get(name)) != image:
             raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The verifier candidate differs from the approved edit at {name!r}")
     changed = _git(root, "diff", *_PATH_DIFF, check["draft_commit"], tree, "--").stdout.split(b"\0")
     if extras := {os.fsdecode(path) for path in changed if path}.difference(expected):
-        from wairu.sessions.swarm_repair_candidates import retain_repair_candidate
-
-        retain_repair_candidate(turn, run_id, step, calls, check, parent,
-                                {name: candidate.get(name) for name in expected}, authorize)
         raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The verifier candidate includes an unapproved change at {min(extras)!r}")
 
 
-def _check_round(turn, step, calls, *, historical=False):
+def _check_round(turn, step, calls, *, historical=False, feedback_error=None):
     worker = turn.worker
     checkout = worker.checkout
     manager, binding = checkout.worktrees, checkout.binding
@@ -885,6 +887,13 @@ def _check_round(turn, step, calls, *, historical=False):
             raise ValueError("The draft check no longer belongs to this writer")
         return require_draft_verifier(db, worker.journal, binding, source)
 
+    def admit(db):
+        authorize(db)
+        if repair_base is not None:
+            from wairu.sessions.swarm_repair_postimages import discard_repair_postimages_in
+
+            discard_repair_postimages_in(db, turn, step, calls)
+
     with stream.claim():
         with manager.coordinator.claim(wait_seconds=10):
             repair_base = None
@@ -901,6 +910,8 @@ def _check_round(turn, step, calls, *, historical=False):
             names = [check["name"] for check in run["profile_checks"]] if "profile_checks" in run else None
             source_bytes = run["diagnostic_source_bytes"] if names is not None else None
             if saved:
+                if feedback_error is not None:
+                    raise feedback_error
                 admitted = saved[0]["body"]
                 if (any(admitted[key] != value for key, value in request.items())
                         or admitted.get("diagnostic_bytes") != run.get("diagnostic_bytes")
@@ -928,21 +939,20 @@ def _check_round(turn, step, calls, *, historical=False):
                 prior_check = repair_base["evidence"] if repair_base is not None else None
                 expected = _repair_postimages(turn, step, calls, prior_check) if prior_check is not None else None
                 try:
+                    if feedback_error is not None:
+                        raise feedback_error
                     checkpoint = manager.worker_checkpoint(binding)
                     tree, _ = WorkerCommit(manager, run_id, "swarm-draft-check").candidate(binding, {"checkpoint": checkpoint})
+                    if expected is not None:
+                        _require_repair_tree(checkout.root, prior_check, expected, tree)
                 except (OSError, ValueError) as exc:
                     if expected is None:
                         raise
-                    from wairu.sessions.swarm_repair_candidates import approved_checkout_entries, retain_repair_candidate
+                    from wairu.sessions.swarm_repair_candidates import retain_repair_candidate, retained_repair_entries
 
-                    # The full checkout may have staged changes or files outside the writer's scope.
-                    # The isolated candidate uses just the exact native postimages and the checked predecessor.
-                    entries = approved_checkout_entries(checkout, expected)
+                    entries = retained_repair_entries(turn, step, calls, expected)
                     retain_repair_candidate(turn, run_id, step, calls, prior_check, source["head"], entries, authorize)
                     raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, str(exc)) from exc
-                if repair_base is not None:
-                    _require_repair_tree(turn, step, calls, prior_check, expected, tree, run_id=run_id,
-                                         parent=checkpoint["head"], authorize=authorize)
                 head = _exact_oid(_git(
                     Path(binding["path"]), "-c", "user.name=Wairu", "-c", "user.email=wairu@localhost",
                     "-c", "commit.gpgSign=false", "commit-tree", tree, "-p", checkpoint["head"],
@@ -962,7 +972,7 @@ def _check_round(turn, step, calls, *, historical=False):
                       **({"profile_checks": names} if names is not None else {}),
                       **({"diagnostic_source_bytes": source_bytes} if source_bytes is not None else {}),
                       **({"diagnostic_bytes": run["diagnostic_bytes"]} if "diagnostic_bytes" in run else {})},
-                before_insert=authorize,
+                before_insert=admit,
             )
         revisions = {} if base else diagnostic_edit_revisions(checkout, native_edit_images(turn, through_step=step))
         output = _run_draft_verifier(manager, head, run, revisions)

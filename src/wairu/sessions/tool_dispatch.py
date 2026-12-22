@@ -10761,13 +10761,15 @@ class ToolDispatcher:
                             and proof and ("patch_files" in proof or "path" in proof)):
                         authorize = None
                         verify_draft = None
+                        retain_postimages = False
                         if isinstance(receipts, RecordedWorkerTurn):
                             if receipts.cutoff is not None:
                                 receipts.cutoff.admit()
                             authorize = receipts.worker.require_current
                             verify_draft = receipts.repair_edit_checkpoint(step)
+                            retain_postimages = receipts.repair_input is not None
                         file_effect = FileEffectAdmission(receipts, step, call["id"], proof, authorize=authorize,
-                                                          verify_draft=verify_draft)
+                                                          verify_draft=verify_draft, retain_postimages=retain_postimages)
                     else:
                         record_start = partial(
                             receipts.add_call, "effect.started", step, call["id"], call_id=call["id"], proof=proof,

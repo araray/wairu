@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 from contextlib import contextmanager
 
-from wairu.plugins.patch_files import admit_file_stage
+from wairu.plugins.patch_files import admit_file_stage, observe_staged_postimages
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalConflict, _is_contention
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
@@ -15,7 +15,7 @@ from wairu.sessions.turn_pausing import HeadlessPauseQueued, require_no_pause
 class FileEffectAdmission:
     """The file worker commits the start, then the owner projects it after the worker drains."""
 
-    def __init__(self, turn, step, call_id, proof, *, authorize=None, verify_draft=None):
+    def __init__(self, turn, step, call_id, proof, *, authorize=None, verify_draft=None, retain_postimages=False):
         self.turn = turn
         self.expected_tail = turn.tail
         self.key = turn.call_key(step, call_id)
@@ -23,6 +23,7 @@ class FileEffectAdmission:
         turn.check_native_file_effect(self.body)
         self.authorize = authorize
         self.verify_draft = verify_draft
+        self.retain_postimages = retain_postimages
         self.sequence = None
         self.failure = None
 
@@ -91,7 +92,7 @@ class FileEffectAdmission:
             self._start()
             loop.call_soon_threadsafe(on_start, self.sequence)
 
-        with admit_file_stage(start):
+        with admit_file_stage(start), observe_staged_postimages(self._retain if self.retain_postimages else None):
             try:
                 yield
             finally:
@@ -109,3 +110,8 @@ class FileEffectAdmission:
             else:
                 detail = "Could not record the approved file write"
             raise UnsettledTurn("file_admission_unavailable", detail) from self.failure
+
+    def _retain(self, images):
+        from wairu.sessions.swarm_repair_postimages import save_repair_postimages
+
+        save_repair_postimages(self.turn, self.sequence, self.body, images)

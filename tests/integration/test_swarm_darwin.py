@@ -1667,7 +1667,8 @@ main()
                                   "queued-darwin", "queued-lite", "queued-cut-darwin",
                                   "effect-darwin", "effect-lite", "effect-reopened", "effect-patch",
                                   "snapshot-darwin", "snapshot-lite", "snapshot-target", "snapshot-patch",
-                                  "snapshot-staged", "snapshot-unowned", "repair-check-chain"])
+                                  "snapshot-feedback", "snapshot-restart", "snapshot-legacy-target", "snapshot-staged",
+                                  "snapshot-unowned", "staged-without-install", "repair-check-chain"])
 def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, monkeypatch, case):
     from llmcore import LLMCore
 
@@ -1680,6 +1681,7 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
     queued_cut = case == "queued-cut-darwin"
     effect_change = case.startswith("effect-")
     snapshot_change = case.startswith("snapshot-")
+    replaced_target = case in {"snapshot-target", "snapshot-feedback", "snapshot-restart", "snapshot-legacy-target"}
     batch_patch = case in {"effect-patch", "snapshot-patch"}
     check_chain = case == "repair-check-chain"
     engine = "lite" if case in {"late-lite-opening", "queued-lite", "effect-lite", "snapshot-lite"} else "darwin"
@@ -1775,6 +1777,9 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
                 return "repair-again", "patch_file", {"path": "source.txt", "old_string": "almost",
                                                       "new_string": "verified", "expected_revision": byte_revision(b"almost\n")}
             assert phase == (6 if check_chain else 5)
+            if case == "staged-without-install":
+                assert "Stale file revision" in input_text
+                return "Final Answer: NEEDS_ESCALATION: The approved repair was not installed."
             if late_change:
                 return "Final Answer: NEEDS_ESCALATION: The stale feedback reached the server."
             if case == "exhausted":
@@ -1821,17 +1826,42 @@ def start(self):
 
 FileEffectAdmission._start = start
 
+original_retain = FileEffectAdmission._retain
+def retain(self, images):
+    boundary = os.environ['CUT_BOUNDARY']
+    if boundary != 'snapshot-legacy-target':
+        original_retain(self, images)
+    if boundary == 'staged-without-install':
+        (self.turn.worker.checkout.root / 'source.txt').write_text('owner interrupted installation\n')
+
+FileEffectAdmission._retain = retain
+
+original_feedback = swarm_draft_checks.with_draft_check
+def feedback(self, step, calls, results, **options):
+    boundary = os.environ['CUT_BOUNDARY']
+    if (boundary in {'snapshot-feedback', 'snapshot-restart'} and self.iteration == 1
+            and any(result['tool_name'] == 'patch_file' for result in results) and not options.get('historical')):
+        if boundary == 'snapshot-restart':
+            os._exit(74)
+        (self.worker.checkout.root / 'source.txt').write_text('verified\n\n')
+    return original_feedback(self, step, calls, results, **options)
+
+swarm_draft_checks.with_draft_check = feedback
+
 original_check = swarm_draft_checks._check_round
 def check(self, step, calls, **options):
     boundary = os.environ['CUT_BOUNDARY']
     if boundary.startswith('snapshot-') and self.iteration == 1 and calls and not options.get('historical'):
         root = self.worker.checkout.root
-        if boundary == 'snapshot-target':
+        if boundary in {'snapshot-target', 'snapshot-legacy-target'}:
             (root / 'source.txt').write_text('verified\n\n')
-        else:
+        elif boundary != 'snapshot-feedback':
             (root / 'context.txt').write_text('owner context change\n')
             if boundary == 'snapshot-staged':
                 swarm_draft_checks._git(root, 'add', '--', 'context.txt')
+            if boundary == 'snapshot-patch':
+                (root / 'deliver.sh').write_text('owner replaced moved file\n')
+                (root / 'deliver.sh').chmod(0o644)
     return original_check(self, step, calls, **options)
 
 swarm_draft_checks._check_round = check
@@ -1930,19 +1960,43 @@ main()
                 report = run("swarm", "status", batch["id"])
             else:
                 report = json.loads(out)
-        elif snapshot_change:
+        elif case == "staged-without-install":
             code, expired, out, err = fixture.invoke(
                 sys.executable, ["-B", "-c", interrupt, *flags[:2], *launch],
                 {**env, "CUT_BOUNDARY": case}, origin, 140,
             )
             assert code == 0 and not expired and not script.failures, (out, err, script.failures)
+            [member] = json.loads(out)["members"]
+            assert member["state"] == "failed" and ran.read_text().splitlines() == ["incomplete"]
+            assert (checkout / "source.txt").read_text() == "owner interrupted installation\n"
+            assert not fixture.git(origin, "for-each-ref", f"refs/wairu/worktrees/{assignment}/repair-candidates").strip()
+            with journal.transaction() as db:
+                [saved_edit] = db.execute("SELECT data FROM swarm_repair_postimages").fetchall()
+                assert saved_edit[0] == b"verified\n"
+            return
+        elif snapshot_change:
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", interrupt, *flags[:2], *launch],
+                {**env, "CUT_BOUNDARY": case}, origin, 140,
+            )
+            assert code == (74 if case == "snapshot-restart" else 0) and not expired and not script.failures, (out, err, script.failures)
             assert len(script.requests) == 4 and ran.read_text().splitlines() == ["incomplete"]
-            report = json.loads(out)
+            if case == "snapshot-restart":
+                assert (checkout / "source.txt").read_text() == "verified\n"
+                with journal.transaction() as db:
+                    [saved_edit] = db.execute("SELECT data FROM swarm_repair_postimages WHERE path=?",
+                                             (str(checkout / "source.txt"),)).fetchall()
+                    assert saved_edit[0] == b"verified\n"
+                [running] = run("swarm", "list")
+                (checkout / "source.txt").write_text("verified\n\n")
+                report = run("swarm", "resume", running["id"], "--generation", "1", "--member", "1", expected=1)
+            else:
+                report = json.loads(out)
             [member] = report["members"]
             assert "draft_snapshot_changed" in member["result"]["error"]
             before = ledger.status(budget, attempts=True)["attempts"]
             assert len(before) == 4 and all(row["state"] == "settled" for row in before)
-            if case == "snapshot-target":
+            if replaced_target:
                 file, changed, restored = "source.txt", "verified\n\n", "verified\n"
             else:
                 file, changed, restored = "context.txt", "owner context change\n", "checked context\n"
@@ -1954,7 +2008,7 @@ main()
             assert recovery["action"] == "resume" and not recovery["retry_unknown"]
             assert "resume verification" in recovery["reason"]
             available = [choice for choice in recovery_report["choices"] if choice.get("repair")]
-            if case == "snapshot-target":
+            if case == "snapshot-legacy-target":
                 assert not available and "checked_draft" not in recovery
                 assert not fixture.git(origin, "for-each-ref", f"refs/wairu/worktrees/{assignment}/repair-candidates").strip()
             else:
@@ -1967,11 +2021,13 @@ main()
                 assert preview["check"]["draft_commit"] != preview["previous_check"]["draft_commit"]
                 assert "context.txt" not in preview["changed_paths"]
                 if case != "snapshot-darwin":
-                    (checkout / "source.txt").write_text("owner follow-up after refusal\n")
+                    owner_source = changed if replaced_target else "owner follow-up after refusal\n"
+                    if not replaced_target:
+                        (checkout / "source.txt").write_text(owner_source)
                     destination = tmp_path / "recovered"
                     recovered = run(*select, "--worktree", str(destination))
                     assert run(*select, "--worktree", str(destination)) == recovered
-                    assert (checkout / "source.txt").read_text() == "owner follow-up after refusal\n"
+                    assert (checkout / "source.txt").read_text() == owner_source
                     assert (checkout / file).read_text() == changed
                     assert (destination / "source.txt").read_text() == "verified\n"
                     assert (destination / "context.txt").read_text() == "checked context\n"
@@ -1979,6 +2035,8 @@ main()
                         assert (destination / "notes" / "repair.txt").read_text() == "Verified draft\n"
                         assert not (destination / "run.sh").exists()
                         assert fixture.git(destination, "ls-tree", "HEAD", "deliver.sh").startswith("100755 blob ")
+                        assert (destination / "deliver.sh").read_text() == "#!/bin/sh\nexit 0\n"
+                        assert (checkout / "deliver.sh").read_text() == "owner replaced moved file\n"
                     new = recovered["worktree"]
                     assert new["state"] == "ready" and not new["dirty"]
                     assert ran.read_text().splitlines() == ["incomplete"]
@@ -2080,6 +2138,8 @@ main()
             assert member["state"] == "completed" and len(script.requests) == 6
             assert result["verified_draft"]["state"] == "passed" and result["worktree_writes"] == 3
             assert ran.read_text().splitlines() == ["incomplete", "almost", "verified"]
+            with journal.transaction() as db:
+                assert db.execute("SELECT count(*) FROM swarm_repair_postimages").fetchone()[0] == 0
             return
         if queued_change:
             assert len(script.requests) == 3 and (checkout / "source.txt").read_text() == "owner change\n"

@@ -45,6 +45,7 @@ _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
 _FILE_PUBLICATION = ContextVar("wairu_file_publication", default=None)
 _DIRECTORY_RETRY_GUARD = ContextVar("wairu_directory_retry_guard", default=None)
 _FILE_STAGE_GATE = ContextVar("wairu_file_stage_gate", default=None)
+_STAGED_POSTIMAGES = ContextVar("wairu_staged_postimages", default=None)
 _FILE_INSTALL_GUARD = ContextVar("wairu_file_install_guard", default=None)
 
 
@@ -396,6 +397,16 @@ def admit_file_stage(gate):
 
 
 @contextmanager
+def observe_staged_postimages(observer):
+    """Run a recorder after staging and before the native writer installs any file."""
+    token = _STAGED_POSTIMAGES.set(observer)
+    try:
+        yield
+    finally:
+        _STAGED_POSTIMAGES.reset(token)
+
+
+@contextmanager
 def guard_file_install(guard):
     token = _FILE_INSTALL_GUARD.set(guard)
     try:
@@ -477,7 +488,7 @@ async def write_revision_when_ready(path: Path, data: bytes, expected: str, *, c
 def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False, stop: Event | None = None) -> str:
     """Write a file, staging and rechecking revision-bound updates before publication."""
     if not expected:
-        if any(scope.get() is not None for scope in (_FILE_STAGE_GATE, _FILE_PUBLICATION, _FILE_INSTALL_GUARD)):
+        if any(scope.get() is not None for scope in (_FILE_STAGE_GATE, _FILE_PUBLICATION, _STAGED_POSTIMAGES, _FILE_INSTALL_GUARD)):
             raise ValueError("The approved file write requires its original revision")
         with _patch_directories({_absolute_patch_path(path).parent}):
             _check_file_stop(stop)
@@ -520,6 +531,8 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
                 publication.record(path, expected, revision, _publication_identity(staged_info),
                                    before_bytes=before.st_size if before is not None else None,
                                    after_bytes=staged_info.st_size)
+            if retain := _STAGED_POSTIMAGES.get():
+                retain(((path, staged_mode, data),))
             observer = _WRITE_IMAGES.get()
             remaining = MAX_BYTES - len(data)
             if observer is not None and expected != revision and remaining >= (before.st_size if before else 0):
@@ -855,6 +868,9 @@ def apply_prepared_files(
                         target.require_before(edit)
                 if on_staged is not None:
                     on_staged(tuple(edit for _, edit, _ in targets))
+                if retain := _STAGED_POSTIMAGES.get():
+                    retain(tuple((edit.path, edit.post_mode if edit.after is not None else None, edit.after)
+                                 for _, edit, _ in targets))
                 installed_targets = {}
                 for index, (target, edit, unchanged) in enumerate(targets):
                     if stop.is_set():

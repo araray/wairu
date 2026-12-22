@@ -52,6 +52,36 @@ def approved_checkout_entries(checkout, expected):
     return entries
 
 
+def retained_repair_entries(turn, step, calls, expected):
+    """Recover staged bytes and fall back to the live file for older, unretained calls."""
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_draft_checks import _git_file_mode
+    from wairu.sessions.swarm_repair_postimages import saved_repair_postimages
+    from wairu.sessions.swarm_retry import WORKER_DRAFT_SNAPSHOT_CHANGED
+
+    checkout = turn.worker.checkout
+    root = checkout.worktrees.origin
+    saved = saved_repair_postimages(turn, step, calls)
+    entries = {}
+    for name, (mode, data) in saved.items():
+        if data is None:
+            actual = ("absent", None)
+        elif isinstance(data, bytes) and type(mode) is int and 0 <= mode <= 0o7777:
+            actual = (byte_revision(data), _git_file_mode(mode))
+        else:
+            actual = None
+        if actual is None or actual != expected.get(name):
+            raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The saved repair bytes no longer match the approval at {name!r}")
+        entries[name] = None if data is None else (actual[1], _exact_oid(_git(
+            root, "hash-object", "-w", "--no-filters", "--stdin", input_data=data,
+        ).stdout))
+    missing = {name: image for name, image in expected.items() if name not in entries}
+    if missing:
+        entries.update(approved_checkout_entries(checkout, missing))
+    return entries
+
+
 def retain_repair_candidate(turn, run, step, calls, previous, parent, entries, authorize):
     """Pin the checked predecessor plus only the approved postimages as a new candidate."""
     from wairu.sessions.tower_commit_tree import replace_tree_entries
