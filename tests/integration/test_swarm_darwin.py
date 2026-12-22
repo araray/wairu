@@ -1441,14 +1441,25 @@ main()
     assert [row["status"] for row in rejected] == (["required_edit_pending"] if correct else [])
 
 
-@pytest.mark.parametrize("engine", ["darwin", "lite", "darwin-host-finish"])
-@pytest.mark.parametrize("scenario", ["resume", "stale-draft", "blocker", "missing-path", "failed-check"])
-def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path, engine, scenario):
+@pytest.mark.parametrize(("scenario", "engine"), [
+    (scenario, engine)
+    for scenario in ("resume", "stale-draft", "blocker", "missing-path", "failed-check")
+    for engine in ("darwin", "lite", "darwin-host-finish", "darwin-host-cutoff")
+] + [("closed-cutoff", "darwin-host-cutoff")])
+def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path, monkeypatch, engine, scenario):
     from wairu.sessions.journal import SessionJournal
 
     host_finish = engine == "darwin-host-finish"
-    if host_finish:
+    host_cutoff = engine == "darwin-host-cutoff"
+    clipped_tool = host_cutoff and scenario == "resume"
+    if host_finish or host_cutoff:
         engine = "darwin"
+    if clipped_tool:
+        from llmcore import LLMCore
+
+        if not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
+            pytest.skip("Installed llmcore predates guarded DeepSeek tool cutoff receipts")
+    command_timeout = 155 if host_cutoff else 65
     entry = Path(sys.executable).with_name("wairu")
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -1463,12 +1474,29 @@ def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path,
     expected = "state=other\n" if scenario == "failed-check" else "state=done\n"
     script = (f"from pathlib import Path\nwith Path({str(ran)!r}).open('a') as log: print('ran', file=log)\n"
               f"assert Path('assigned.txt').read_text() == {expected!r}\n")
-    check.write_text('version=1\n[[checks]]\nname="state-check"\ntimeout_seconds=10\nargv='
+    check.write_text(f'version=1\n[[checks]]\nname="state-check"\ntimeout_seconds={25 if host_cutoff else 10}\nargv='
                      + json.dumps([sys.executable, "-B", "-c", script]) + "\n")
-    cut_after_close = scenario in {"resume", "stale-draft"}
+    cut_after_close = (not host_cutoff and scenario in {"resume", "stale-draft"}) or scenario == "closed-cutoff"
     cut_after_check = host_finish and scenario in {"resume", "blocker"}
+    cut_after_cutoff = host_cutoff and scenario in {"resume", "stale-draft"}
     report = "I updated the assigned file."
     owner_instruction = "Before reporting, check whether any owner action is still required."
+    if host_cutoff:
+        complete = fixture.completion
+
+        def clip_report(wire, answer):
+            proposal = isinstance(answer, tuple) and answer[0] == "clipped-rewrite"
+            mime, payload = complete(wire, answer, fragment_tools=proposal)
+            if proposal:
+                prefix, tail, terminal = payload.split("\n\n", 2)
+                assert mime == "text/event-stream" and '"arguments"' in tail and '"finish_reason": "tool_calls"' in terminal
+                return mime, prefix + "\n\n" + terminal.replace('"finish_reason": "tool_calls"', '"finish_reason": "length"')
+            if isinstance(answer, str) and answer.startswith("Final Answer:"):
+                assert mime == "text/event-stream" and '"finish_reason": "stop"' in payload
+                return mime, payload.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+            return mime, payload
+
+        monkeypatch.setattr(fixture, "completion", clip_report)
 
     class Writer:
         def __init__(self):
@@ -1484,7 +1512,11 @@ def test_writer_can_complete_an_unmarked_report_from_its_checked_draft(tmp_path,
                     "path": "assigned.txt", "old_string": "pending", "new_string": "done",
                     "expected_revision": byte_revision(source),
                 }
-            assert phase == 3 and not wire.get("tools")
+            assert phase == 3 and bool(wire.get("tools")) == clipped_tool
+            if clipped_tool:
+                return "clipped-rewrite", "patch_file", {
+                    "path": "assigned.txt", "old_string": "done", "new_string": "discarded", "expected_revision": byte_revision(b"state=done\n"),
+                }
             prefix = "Final Answer: " if engine == "darwin" else ""
             if scenario == "blocker":
                 if host_finish:
@@ -1502,6 +1534,8 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 save = RecordedWorkerTurn.add
 async def cut(self, kind, key, **extra):
     result = await save(self, kind, key, **extra)
+    if os.environ.get('CUT_AFTER_OUTPUT_LIMIT') and kind == 'attempt.settled' and extra.get('stream_finish_reason') == 'length':
+        os._exit(76)
     if kind == 'turn.closed' and extra.get('verified_draft_completion'):
         os._exit(76)
     return result
@@ -1532,6 +1566,10 @@ main()
             config += "finish_after_verified_draft=true\n"
             if scenario == "resume":
                 config += "max_model_attempts=2\n"
+        if host_cutoff:
+            config += "finish_after_verified_cutoff=true\n"
+            if clipped_tool:
+                config = config.replace("max_tool_attempts=2", "max_tool_attempts=3")
         config += "\n[wairu.subagents]\nmax_tool_rounds_per_iteration=2\n"
         if engine == "lite" and scenario == "resume":
             config += 'tool_schema_budget=10000\ntool_schema_eager=["read_file_lines", "patch_file"]\n'
@@ -1540,7 +1578,7 @@ main()
         config_file.write_text(config)
 
         def command(*args, expected=0):
-            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, 65)
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, origin, command_timeout)
             assert not expired and code == expected, (model.failures, out, err)
             return json.loads(out)
 
@@ -1551,15 +1589,28 @@ main()
                   "--require-edit-path", "1=assigned.txt", "--draft-check", "1=state-check"]
         if scenario == "missing-path":
             launch.extend(["--require-edit-path", "1=neighbour.txt"])
-        if cut_after_close or cut_after_check:
+        if host_cutoff:
+            budget = command("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
+            launch.extend(["--budget", budget])
+        if cut_after_close or cut_after_check or cut_after_cutoff:
             if cut_after_check:
                 env["CUT_AFTER_DRAFT_CHECK"] = "1"
-            code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *flags[:2], *launch], env, origin, 65)
+            if cut_after_cutoff:
+                env["CUT_AFTER_OUTPUT_LIMIT"] = "1"
+            code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *flags[:2], *launch], env, origin, command_timeout)
             assert not expired and code == 76, (model.failures, out, err)
             env.pop("CUT_AFTER_DRAFT_CHECK", None)
+            env.pop("CUT_AFTER_OUTPUT_LIMIT", None)
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
             [saved] = journal.streams(str(origin), "swarm")
-            setting = ("finish_after_verified_draft" if host_finish else
+            if host_cutoff:
+                from wairu.sessions.spending import BudgetLedger
+
+                ledger = BudgetLedger(journal, str(origin))
+                attempts = ledger.status(budget, attempts=True)["attempts"]
+                assert len(attempts) == 3 and all(row["state"] == "settled" for row in attempts)
+                assert (checkout / "assigned.txt").read_text() == "state=done\n"
+            setting = ("finish_after_verified_cutoff" if host_cutoff else "finish_after_verified_draft" if host_finish else
                        "complete_verified_lite_draft" if engine == "lite" else "complete_verified_draft")
             config_file.write_text(config.replace(f"{setting}=true", f"{setting}=false"))
             if scenario == "stale-draft":
@@ -1572,25 +1623,30 @@ main()
                 submit_message(journal, str(origin), active["session_id"], saved["id"], 1, 1, "owner-steer", owner_instruction)
             result = command("swarm", "resume", saved["id"], "--generation", "1", "--member", "1",
                              expected=1 if scenario in {"stale-draft", "blocker"} else 0)
+            if host_cutoff:
+                assert ledger.status(budget, attempts=True)["attempts"] == attempts
         else:
             result = command(*launch)
         timeline = command("swarm", "timeline", result["batch_id"], "--member", "1")
-    local_completion = host_finish and scenario in {"resume", "stale-draft"}
-    assert not model.failures and len(model.requests) == (2 if local_completion else 3)
+    early_completion = host_finish and scenario in {"resume", "stale-draft"}
+    complete = scenario in {"resume", "closed-cutoff"}
+    local_completion = early_completion or (host_cutoff and complete)
+    assert not model.failures and len(model.requests) == (2 if early_completion else 3)
     assert ran.read_text() == "ran\n"
     [member] = result["members"]
-    assert (result["state"] == "completed") is (scenario == "resume"), result
+    assert (result["state"] == "completed") is complete, result
     assert (origin / "assigned.txt").read_bytes() == source
     proofs = [row["verified_draft_completion"] for row in timeline["worker_events"] if "verified_draft_completion" in row]
     assert any(row.get("darwin_verified_draft_stop") is True for row in timeline["worker_events"]) is local_completion
-    if cut_after_close:
+    assert any(row.get("darwin_verified_draft_cutoff") is True for row in timeline["worker_events"]) is (host_cutoff and local_completion)
+    if cut_after_close or (host_cutoff and complete):
         [proof] = proofs
         assert proof["state"] == "passed" and proof["check"] == "state-check"
     else:
         assert not proofs
-    if scenario == "resume":
+    if complete:
         assert member["result"]["summary"] == (
-            "Wairu verified the required file edits. The named draft check `state-check` passed." if host_finish else report
+            "Wairu verified the required file edits. The named draft check `state-check` passed." if local_completion else report
         )
         assert member["result"]["iterations"] == 1
         assert member["result"]["verified_draft"]["run"] == proof["run"]
@@ -1599,7 +1655,7 @@ main()
         assert member["result"]["required_edits"]["missing"] == ["assigned.txt"]
         assert (checkout / "assigned.txt").read_text() == "state=external\n"
     if scenario == "blocker":
-        assert member["result"]["error"] == "subagent requested escalation"
+        assert (member["result"]["output_truncated"] if host_cutoff else member["result"]["error"] == "subagent requested escalation")
     if scenario == "missing-path":
         assert member["result"]["required_edits"]["missing"] == ["neighbour.txt"]
     if scenario == "failed-check":

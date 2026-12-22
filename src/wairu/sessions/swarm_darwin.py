@@ -194,7 +194,8 @@ def read_darwin_binding(binding):
         "edit_correction_evidence", "scope_reserved_edit_decisions", "correct_reserved_edit_proposals",
         "narrow_excess_inspection_corrections", "correct_inline_edit_proposals",
         "correct_argument_continuation",
-        "complete_verified_draft", "finish_after_verified_draft", "max_draft_repair_turns", "show_spend_availability",
+        "complete_verified_draft", "finish_after_verified_draft", "finish_after_verified_cutoff",
+        "max_draft_repair_turns", "show_spend_availability",
         "focus_draft_repair_paths",
         "reuse_numbered_read_probe_bytes", "max_fully_reused_read_batches",
         "retain_numbered_reads_after_edit",
@@ -340,6 +341,7 @@ def read_darwin_binding(binding):
         ))
         or ("complete_verified_draft" in binding and binding["complete_verified_draft"] is not True)
         or ("finish_after_verified_draft" in binding and binding["finish_after_verified_draft"] is not True)
+        or ("finish_after_verified_cutoff" in binding and binding["finish_after_verified_cutoff"] is not True)
         or ("focus_draft_repair_paths" in binding and (
             binding["focus_draft_repair_paths"] is not True or "max_draft_repair_turns" not in binding
         ))
@@ -411,6 +413,7 @@ def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations)
     if not (checked and required_edit):
         engine.pop("complete_verified_draft", None)
         engine.pop("finish_after_verified_draft", None)
+        engine.pop("finish_after_verified_cutoff", None)
     if not (checked and required_edit and repair_turns):
         engine.pop("focus_draft_repair_paths", None)
     return engine
@@ -543,6 +546,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     finish_verified = config.get("finish_after_verified_draft", False)
     if type(finish_verified) is not bool:
         raise ValueError("Set wairu.swarm_darwin.finish_after_verified_draft to true or false")
+    finish_cutoff = config.get("finish_after_verified_cutoff", False)
+    if type(finish_cutoff) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.finish_after_verified_cutoff to true or false")
     edit_excerpt_chars = config.get("edit_correction_excerpt_chars", 0)
     edit_probe_bytes = config.get("edit_correction_probe_bytes", 0)
     edit_max_paths = config.get("edit_correction_max_paths", 4)
@@ -760,6 +766,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
            if retain_numbered_reads and (read_redirect or (reuse_probe_bytes and batch_limit > 1)) else {}),
         **({"complete_verified_draft": True} if complete_verified else {}),
         **({"finish_after_verified_draft": True} if finish_verified else {}),
+        **({"finish_after_verified_cutoff": True} if finish_cutoff else {}),
         **reserve,
         **evidence,
     })
@@ -848,6 +855,10 @@ def validate_member_engines(opened, worktrees, routes):
             raise ValueError("Darwin follow-up history differs from the admitted source")
         if "draft_check_feedback" in engine and not admitted_draft_check(opened, ordinal):
             raise ValueError("Darwin draft feedback needs an admitted writer check")
+        if engine.get("finish_after_verified_cutoff") and (
+            "draft_check_feedback" not in engine or ordinal not in required_edit_members(opened)
+        ):
+            raise ValueError("Darwin cutoff completion requires a checked writer with an admitted required edit")
         if "max_draft_repair_turns" in engine and (
             "draft_check_feedback" not in engine or engine["max_draft_repair_turns"] >= opened["policy"]["iterations"]
         ):
@@ -1876,8 +1887,17 @@ def validate_darwin_close(receipts, body):
     latest = receipts.steps.get(step, {})
     phase = latest.get("darwin_input", {}).get("operation")
     binding = receipts.worker.engine
-    if body.get("output_truncated") or output_limited_answer(latest):
-        if (not output_limited_answer(latest) or body.get("output_truncated") is not True
+    cutoff = output_limited_answer(latest)
+    if "darwin_verified_draft_stop" in body:
+        setting = "finish_after_verified_cutoff" if cutoff else "finish_after_verified_draft"
+        phases = {"cognitive.think", "cognitive.finalize"} if cutoff else {"cognitive.think"}
+        if (body["darwin_verified_draft_stop"] is not True or not binding.get(setting)
+                or not body.get("verified_draft_completion") or phase not in phases
+                or body.keys() & {"darwin_limit_reason", "darwin_argument_stop_at"}):
+            raise ValueError("Darwin host completion requires a verified native edit and its original check")
+        return
+    if body.get("output_truncated") or cutoff:
+        if (not cutoff or body.get("output_truncated") is not True
                 or receipts.inflight is not None or body["response"] != latest["text"]
                 or body.keys() & {"tool_stop", "draft_repair", "darwin_host_handoff", "darwin_limit_reason",
                                   "verified_draft_completion"}):
@@ -1892,12 +1912,6 @@ def validate_darwin_close(receipts, body):
         return
     if "darwin_argument_stop_at" in body:
         validate_darwin_argument_stop(receipts, body)
-        return
-    if "darwin_verified_draft_stop" in body:
-        if (body["darwin_verified_draft_stop"] is not True or not binding.get("finish_after_verified_draft")
-                or not body.get("verified_draft_completion") or phase != "cognitive.think"
-                or "darwin_limit_reason" in body):
-            raise ValueError("Darwin host completion requires a verified native edit and its original check")
         return
     if "darwin_limit_reason" in body:
         reason = body["darwin_limit_reason"]
@@ -2377,14 +2391,35 @@ async def run_darwin_worker(dispatcher, receipts):
     completed_phase = None
     await dispatcher.restore_worker_usage(receipts)
 
-    def output_cutoff_result():
+    async def check_host_completion(step, *, after_cutoff=False):
+        setting = "finish_after_verified_cutoff" if after_cutoff else "finish_after_verified_draft"
+        if not binding.get(setting) or not step or receipts.inflight is not None:
+            return None
+        if worker.steering and (await asyncio.to_thread(receipts.steering_input, step))[0]:
+            return None
+        from wairu.sessions.swarm_draft_checks import verified_draft_stop
+
+        try:
+            return await asyncio.to_thread(verified_draft_stop, receipts, confirm_checkout=True)
+        except (OSError, sqlite3.Error, ValueError):
+            return None
+
+    def verified_draft_result(proof, tools_executed):
+        from wairu.sessions.swarm_draft_checks import verified_draft_stop_response
+
+        return ToolTurnResult(response_text=verified_draft_stop_response(proof), tools_executed=tools_executed,
+                              verified_draft_completion=proof, darwin_verified_draft_stop=True)
+
+    async def output_cutoff_result():
         latest = receipts.steps.get(len(receipts.steps) - 1, {})
         if output_limited_answer(latest):
-            return ToolTurnResult(response_text=latest["text"], tools_executed=receipts.executed_tool_results(),
-                                  output_truncated=True)
+            tools_executed = receipts.executed_tool_results()
+            if proof := await check_host_completion(len(receipts.steps), after_cutoff=True):
+                return verified_draft_result(proof, tools_executed)
+            return ToolTurnResult(response_text=latest["text"], tools_executed=tools_executed, output_truncated=True)
         return None
 
-    if recorded_cutoff := output_cutoff_result():
+    if recorded_cutoff := await output_cutoff_result():
         return recorded_cutoff
 
     recovered_phase = False
@@ -2415,19 +2450,6 @@ async def run_darwin_worker(dispatcher, receipts):
         if _reserved_edit_decision(receipts, binding, ordinal - 1, "cognitive.think"):
             return tuple(name for name in offered if name in _WRITE_TOOLS)
         return offered
-
-    async def check_host_completion(step):
-        if not binding.get("finish_after_verified_draft") or not step or receipts.inflight is not None:
-            return None
-        if worker.steering and (await asyncio.to_thread(receipts.steering_input, step))[0]:
-            return None
-        from wairu.sessions.swarm_draft_checks import verified_draft_stop
-
-        try:
-            return await asyncio.to_thread(verified_draft_stop, receipts, confirm_checkout=True)
-        except (OSError, sqlite3.Error, ValueError):
-            # Ordinary provider feedback remains available for an unconfirmed draft.
-            return None
 
     async def dispatch_phase(request):
         nonlocal budget_wait, completed_phase, phase_usage, recovered_phase, local_failure, host_completion
@@ -2921,17 +2943,14 @@ async def run_darwin_worker(dispatcher, receipts):
         )
     if result.status == "host_handoff" and result.host_handoff is not None and handoff_repair is not None:
         return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
-    if result.status == "output_limit" and (recorded_cutoff := output_cutoff_result()):
+    if result.status == "output_limit" and (recorded_cutoff := await output_cutoff_result()):
         return recorded_cutoff
     if result.status in {"model_attempt_limit", "tool_attempt_limit"}:
         host_completion = await check_host_completion(len(receipts.steps))
     if host_completion is not None and result.status in {
         "verified_draft_complete", "model_attempt_limit", "tool_attempt_limit",
     }:
-        from wairu.sessions.swarm_draft_checks import verified_draft_stop_response
-
-        return ToolTurnResult(response_text=verified_draft_stop_response(host_completion), tools_executed=executed,
-                              verified_draft_completion=host_completion, darwin_verified_draft_stop=True)
+        return verified_draft_result(host_completion, executed)
     if result.status == "invalid_tool_arguments" and (stop := darwin_argument_stop(receipts)):
         sequence, issue = stop
         return ToolTurnResult(response_text=darwin_argument_stop_notice(issue), tools_executed=executed,

@@ -49,6 +49,7 @@ from wairu.sessions.tool_inventory_receipts import (
     read_tool_receipt_in,
     verified_research_findings_in,
 )
+from wairu.sessions.tool_outcomes import output_limited_answer
 from wairu.sessions.trace_timeline import (
     format_timeline_capture,
     format_timeline_entry,
@@ -755,6 +756,9 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entries[draft_completion_at]["verified_draft_completion"] = replayed.closed["verified_draft_completion"]
         if replayed.closed.get("darwin_verified_draft_stop") is True:
             entries[draft_completion_at]["darwin_verified_draft_stop"] = True
+            phase = replayed.steps.get(max(replayed.steps, default=-1), {})
+            if output_limited_answer(phase):
+                entries[draft_completion_at]["darwin_verified_draft_cutoff"] = True
     if finding_carry is not None:
         entries[1]["finding_carry"] = finding_carry
     for sequence in reverted_edits:
@@ -1299,7 +1303,7 @@ def format_swarm_worker_entry(entry):
     if proof := entry.get("verified_draft_completion"):
         details += ("\n" if details else "") + f"  Completed from passing draft check · {proof['check']} · edit #{proof['edit_receipt']}"
         if entry.get("darwin_verified_draft_stop"):
-            details += " · no further model request"
+            details += (" · after output cutoff" if entry.get("darwin_verified_draft_cutoff") else "") + " · no further model request"
     if budget := entry.get("darwin_budget"):
         details += ("\n" if details else "") + (
             f"  Allowance at dispatch · {budget['tool_positions']} tool positions · "

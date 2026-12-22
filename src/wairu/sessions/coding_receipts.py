@@ -4322,8 +4322,9 @@ class CodingReceipts(JournalWriter):
         )
         structured_cutoff = (self.structured_reports_output_limit
                              and (body.get("response_validation") or {}).get("reason") == OUTPUT_LIMIT_REASON)
+        host_report = self.stream_category == "swarm-turn" and body.get("darwin_verified_draft_stop") is True
         truncated = truncated_tools or structured_cutoff or (
-            self.reports_output_limit and report_output_limit and final != "stop"
+            self.reports_output_limit and report_output_limit and final != "stop" and not host_report
             and any(map(output_limited_answer, self.steps.values()))
         )
         if body.get("output_truncated") is not (True if truncated else None):

@@ -30,7 +30,7 @@ from wairu.sessions.swarm_diagnostic_source import (
 )
 from wairu.sessions.swarm_retry import WORKER_DRAFT_VERIFIER_UNAVAILABLE
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
-from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.tool_outcomes import output_limited_answer, tool_outcome_ok
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
@@ -413,8 +413,13 @@ def draft_completion_proof(turn, response, *, db=None, confirm_checkout=False, h
         if (finish != "stop" or terminal.get("calls") or terminal.get("text") != response
                 or not visible or token_regex(NEEDS_ESCALATION).search(visible)):
             return None
-    elif not worker.engine.get("finish_after_verified_draft" if host_completed else "complete_verified_draft"):
-        return None
+    else:
+        terminal = turn.steps.get(max(turn.steps, default=-1), {})
+        setting = "complete_verified_draft"
+        if host_completed:
+            setting = "finish_after_verified_cutoff" if output_limited_answer(terminal) else "finish_after_verified_draft"
+        if not worker.engine.get(setting):
+            return None
     draft = checked_draft_for_summary(turn, db=db)
     if draft is None:
         return None
@@ -444,16 +449,26 @@ def verified_draft_stop_response(proof):
 
 
 def verified_draft_stop(turn, *, db=None, confirm_checkout=False):
-    """Prove the host can finish at the last fully settled native edit group."""
+    """Prove the host can finish from a passing checked edit and a settled phase."""
     worker = turn.worker
     checkout = worker.checkout
-    if (not (worker.engine or {}).get("finish_after_verified_draft") or not worker.draft_check or checkout is None
+    step = max(turn.steps, default=-1)
+    terminal = turn.steps.get(step, {})
+    cutoff = output_limited_answer(terminal)
+    setting = "finish_after_verified_cutoff" if cutoff else "finish_after_verified_draft"
+    if (not (worker.engine or {}).get(setting) or not worker.draft_check or checkout is None
             or not checkout.required_edit_paths or turn.inflight is not None or turn.pending_provider_retry
             or turn.cancelled or turn.archive_request):
         return None
-    step = max(turn.steps, default=-1)
-    calls = turn.steps.get(step, {}).get("calls", ())
-    if not calls or any(
+    calls = terminal.get("calls", ())
+    if cutoff:
+        if (terminal.get("darwin_input", {}).get("operation") not in {"cognitive.think", "cognitive.finalize"}
+                or token_regex(NEEDS_ESCALATION).search(strip_think_blocks(terminal["text"]))
+                or turn.effects.keys() - turn.results.keys()
+                or any(turn.call_key(index, call["id"]) not in turn.results
+                       for index, phase in turn.steps.items() for call in phase["calls"])):
+            return None
+    elif not calls or any(
         call["name"] not in _EDITS or not (saved := turn.results.get(turn.call_key(step, call["id"])))
         or not saved["executed"] or not tool_outcome_ok(call["name"], saved["result"])
         for call in calls
@@ -462,7 +477,7 @@ def verified_draft_stop(turn, *, db=None, confirm_checkout=False):
     proof = draft_completion_proof(
         turn, "Required edits verified.", db=db, confirm_checkout=confirm_checkout, host_completed=True,
     )
-    if proof is None or proof["edit_receipt"] != turn.result_sequences[turn.call_key(step, calls[-1]["id"])]:
+    if proof is None or (not cutoff and proof["edit_receipt"] != turn.result_sequences[turn.call_key(step, calls[-1]["id"])]):
         return None
     if db is not None:
         from wairu.sessions.swarm_required_paths import worker_net_path_edits_in

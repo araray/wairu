@@ -870,6 +870,7 @@ direct_anchor_repair = true  # Go straight to the next tool decision after a pro
 revisioned_line_patches = true  # Let new Darwin writers patch numbered ranges at an exact file revision.
 complete_verified_draft = false  # Let a passing named check complete a required edit after an unmarked worker report.
 finish_after_verified_draft = false  # Finish after all named edits and their check pass, before another model request.
+finish_after_verified_cutoff = false  # Use the passing named check to finish after a verified output cutoff.
 edit_correction_excerpt_chars = 0  # Total source characters to include with an edit-only decision. Zero disables.
 edit_correction_max_paths = 4  # Share the excerpt allowance across these many files. Zero keeps single-page selection.
 edit_correction_anchor_windows = 3  # Cap windows near rejected anchors within one file's share. Zero uses ordinary saved windows.
