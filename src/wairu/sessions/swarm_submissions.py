@@ -747,7 +747,8 @@ def operator_admission(body, workspace):
             member_worktrees(body)
         elif body.keys() & {"required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
-                          "required_edit_count_uncapped_turns", "foreground_required_edit_paths", "required_edit_path_progress"}:
+                          "required_edit_count_uncapped_turns", "foreground_required_edit_paths", "required_edit_path_progress",
+                          "foreground_retained_path_edits"}:
             raise ValueError("A saved required edit needs an operator submission or a recorded foreground grant")
         if "foreground_draft_checks" in body:
             effect = body.get("parent_effect")
@@ -767,7 +768,7 @@ def operator_admission(body, workspace):
                 raise ValueError("Draft checks require an approved board writer or operator submission")
             _validate_fresh_draft_checks(body)
         return None
-    if {"foreground_required_edits", "foreground_required_edit_paths"} & body.keys():
+    if {"foreground_required_edits", "foreground_required_edit_paths", "foreground_retained_path_edits"} & body.keys():
         raise ValueError("Operator and foreground required edits use separate admission records")
     if "foreground_required_reads" in body:
         raise ValueError("Operator and foreground required reads use separate admission records")

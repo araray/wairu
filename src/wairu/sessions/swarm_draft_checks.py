@@ -448,7 +448,7 @@ def verified_draft_stop(turn, *, db=None, confirm_checkout=False):
     worker = turn.worker
     checkout = worker.checkout
     if (not (worker.engine or {}).get("finish_after_verified_draft") or not worker.draft_check or checkout is None
-            or not (paths := checkout.required_edit_paths) or turn.inflight is not None or turn.pending_provider_retry
+            or not checkout.required_edit_paths or turn.inflight is not None or turn.pending_provider_retry
             or turn.cancelled or turn.archive_request):
         return None
     step = max(turn.steps, default=-1)
@@ -467,7 +467,8 @@ def verified_draft_stop(turn, *, db=None, confirm_checkout=False):
     if db is not None:
         from wairu.sessions.swarm_required_paths import worker_net_path_edits_in
 
-        if set(worker_net_path_edits_in(db, worker, paths, turn.iteration + 1, latest=turn)) != set(paths):
+        outstanding = checkout.outstanding_edit_paths
+        if set(worker_net_path_edits_in(db, worker, outstanding, turn.iteration + 1, latest=turn)) != set(outstanding):
             return None
     return proof
 

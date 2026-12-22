@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sqlite3
@@ -376,6 +377,9 @@ def _summary(record: dict, *, include_output=True) -> str:
             from wairu.sessions.required_edits import required_edit_notice
 
             lines.append(required_edit_notice(edits))
+            if retained := edits.get("retained"):
+                lines.append("Verified edits retained from the previous assignment · "
+                             + json.dumps([edit["path"] for edit in retained], ensure_ascii=True))
         elif record.get("required_edit"):
             lines.append("Delivery requires a recorded worktree edit")
         if (writes := result.get("worktree_writes")) is not None:

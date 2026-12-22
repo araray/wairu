@@ -437,6 +437,13 @@ The worker must deliver a verified edit to every file. An interrupted
 turn keeps its original requirements. A new headless `--swarm` prompt
 uses `--swarm-worktree ASSIGNMENT --swarm-require-edit-path ASSIGNMENT=feed.py`.
 
+When a delegated Lite writer finishes only part of its assignment,
+keep the worktree and its required file grant. Ask the assistant to
+continue the saved writer with the remaining files. Approve the
+continuation in the same conversation. Wairu seals the earlier edits
+for the repair and checks both the retained files and the new edits
+before reporting completion.
+
 ## 3. Hand swarm evidence to the council
 
 Preview first. Nothing is sent to a model:

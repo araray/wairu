@@ -175,8 +175,8 @@ from wairu.sessions.swarm_submissions import (
     worker_generation_budget_from_config,
 )
 from wairu.sessions.swarm_required_paths import (
-    HOSTED_REQUIRED_PATH_PROGRESS, admitted_required_paths, require_owned_edit_paths, validate_required_worktree_paths,
-    worktree_paths_by_member,
+    HOSTED_REQUIRED_PATH_PROGRESS, admitted_required_paths, partial_writer_edits, require_owned_edit_paths,
+    validate_required_worktree_paths, worktree_paths_by_member,
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
 from wairu.sessions.swarm_worktrees import (
@@ -310,6 +310,15 @@ class TerminalSwarmGrant:
     scope: dict = field(repr=False)
     accept_attached_retries: bool = False
     accept_worker_wakes: bool = False
+
+
+@dataclass(frozen=True)
+class ContinuedWriter:
+    binding: dict
+    checkpoint: dict
+    manifest: dict
+    exact_checkpoint: bool
+    retained_edits: list[dict] | None
 
 
 class LocalSwarm:
@@ -784,11 +793,16 @@ class LocalSwarm:
         if enabled and callable(support) and support() is True:
             self._tool.parameters["required"] = ["description"]
             properties["items"]["minItems"] = 0
+            continuation = ("Map worker agent IDs to new instructions. Continued workers see their own prior conversation "
+                            "and precede fresh items.")
+            if self.required_worktree_paths:
+                continuation += (" A saved Lite writer can finish missing file edits under its original required file grant. "
+                                 "Wairu preserves the already verified edits for that repair.")
             properties["resume_agent_ids"] = {
                 "type": "object",
                 "maxProperties": MAX_MEMBERS,
                 "additionalProperties": {"type": "string", "minLength": 1},
-                "description": "Map worker agent IDs to new instructions. Continued workers see their own prior conversation and precede fresh items.",
+                "description": continuation,
             }
         else:
             self._tool.parameters["required"] = ["description", "prompt_template", "items"]
@@ -1792,12 +1806,17 @@ class LocalSwarm:
                 if roster.get("budget_id") != budget_id or bool(roster.get("worker_transport")) != self.guarded_streams:
                     raise ValueError("Continue a writer under its original transport and budget")
                 draft = (verifications or {}).get(str(position), {}).get("draft_failure")
+                retained_edits = None if operator else partial_writer_edits(
+                    manifest, ordinal, result, self.required_worktree_paths.get(binding["assignment"], ()),
+                )
                 checkpoint = worker_settlement(
-                    binding, result, draft_failure=draft, allow_incomplete=operator,
+                    binding, result, draft_failure=draft, allow_incomplete=operator or retained_edits is not None,
                     edit_baseline=required_edit_baseline(manifest, ordinal, binding)
                     if operator or "foreground_required_edits" in manifest else None,
                 )
-                writers[position] = (binding, checkpoint, manifest, requires_exact_continuation(result, manifest))
+                writers[position] = ContinuedWriter(
+                    binding, checkpoint, manifest, requires_exact_continuation(result, manifest), retained_edits,
+                )
             resolved, authority = await asyncio.to_thread(
                 self._continuation_route, member, manifest, ordinal, budget_id,
             )
@@ -1834,21 +1853,21 @@ class LocalSwarm:
         manager = await asyncio.to_thread(Worktrees, self.journal, Path(receipt.workspace))
         prior = next(iter(writers.values()), None)
         worktree_scope = await asyncio.to_thread(
-            self.plugin.worktree_scope, admitted=prior[2]["worktree_catalog"] if prior else None,
+            self.plugin.worktree_scope, admitted=prior.manifest["worktree_catalog"] if prior else None,
             admitted_digest=self._worktree_catalog_digest,
         )
         catalog = worktree_scope[1]
         bindings = [None] * count
-        for ordinal, (binding, previous, manifest, incomplete) in writers.items():
-            if catalog != manifest["worktree_catalog"]:
+        for ordinal, writer in writers.items():
+            if catalog != writer.manifest["worktree_catalog"]:
                 raise ValueError("The continued writer's worktree tool catalog changed")
-            if manifest.get("worker_checkpoint", {}).get("store") != worker_store:
+            if writer.manifest.get("worker_checkpoint", {}).get("store") != worker_store:
                 raise ValueError("The continued writer's session store changed")
             continued_binding = await asyncio.to_thread(
-                manager.continue_worker, binding, previous,
-                source=operator_sources[ordinal - 1] if operator_sources and not incomplete else None,
+                manager.continue_worker, writer.binding, writer.checkpoint,
+                source=operator_sources[ordinal - 1] if operator_sources and not writer.exact_checkpoint else None,
             )
-            if incomplete and continued_binding["checkpoint"] != previous:
+            if writer.exact_checkpoint and continued_binding["checkpoint"] != writer.checkpoint:
                 raise ValueError("The incomplete draft changed before the follow-up")
             bindings[ordinal - 1] = continued_binding
         for ordinal, assignment in enumerate(fresh, continued + 1):
@@ -1885,6 +1904,10 @@ class LocalSwarm:
             **({"foreground_required_edits": list(foreground_required_edits)} if foreground_required_edits else {}),
             **({"foreground_required_edit_paths": foreground_required_paths} if foreground_required_paths else {}),
         }
+        retained = {str(position): writer.retained_edits for position, writer in writers.items()
+                    if writer.retained_edits is not None}
+        if retained:
+            manifest["foreground_retained_path_edits"] = retained
         manifest["worktree_binding"] = worktree_binding_digest(manifest)
         return checkouts, worktree_scope, manifest
 
@@ -2321,7 +2344,7 @@ class LocalSwarm:
                 foreground_required_edits, foreground_required_paths = (), {}
                 if (self.required_edit_worktrees or self.required_worktree_paths) and not _operator_submission:
                     continued_ids = [
-                        writers[position][0]["assignment"] if position in writers else None
+                        writers[position].binding["assignment"] if position in writers else None
                         for position in range(1, len(sources) + 1)
                     ]
                     selected_worktrees = [*continued_ids, *fresh_checkouts]
@@ -2355,7 +2378,14 @@ class LocalSwarm:
                     from wairu.sessions.required_edits import edit_requirement
 
                     for position, paths in required_paths.items():
-                        prompts[int(position) - 1] += "\n\n" + edit_requirement(paths)
+                        prior_writer = writers.get(int(position))
+                        retained = [edit["path"] for edit in prior_writer.retained_edits or ()] if prior_writer else []
+                        if retained:
+                            prompts[int(position) - 1] += (
+                                "\n\nVerified edits from your partial draft remain in these files: "
+                                + json.dumps(retained, ensure_ascii=True) + ". Preserve them and finish the remaining files."
+                            )
+                        prompts[int(position) - 1] += "\n\n" + edit_requirement([path for path in paths if path not in retained])
                 if (_operator_submission
                         and (_operator_submission.source_pins is not None or _operator_submission.destinations is not None)
                         and continued_source_pins(sources) != (_operator_submission.source_pins or [])):
@@ -2508,7 +2538,7 @@ class LocalSwarm:
                 if _operator_submission and writers:
                     from wairu.sessions.worktree_verifiers import continue_profile_draft_pin, select_continued_draft_check
 
-                    for ordinal, (_, _, previous, _) in writers.items():
+                    for ordinal, writer in writers.items():
                         position = str(ordinal)
                         if position in verifications:
                             continue
@@ -2519,7 +2549,7 @@ class LocalSwarm:
                             )
                             continue
                         _, prior_ordinal = member_ref(sources[ordinal - 1]["source_id"])
-                        prior_pin = admitted_draft_check(previous, prior_ordinal)
+                        prior_pin = admitted_draft_check(writer.manifest, prior_ordinal)
                         pin = continue_profile_draft_pin(prior_pin, checkout.binding)
                         if pin:
                             continued_draft_checks[position] = pin
@@ -2741,7 +2771,7 @@ class LocalSwarm:
                             source = sources[ordinal - 1]
                             _, prior_member = member_ref(source["source_id"])
                             writer = writers.get(ordinal)
-                            prior_engine = member_engine(writer[2], prior_member) if writer else None
+                            prior_engine = member_engine(writer.manifest, prior_member) if writer else None
                             if prior_engine is None:
                                 raise ValueError("A Darwin follow-up needs a saved Darwin worktree result")
                             engine = {
@@ -3016,6 +3046,7 @@ class LocalSwarm:
                     continued_draft_checks=continued_draft_checks,
                     required_edits=required_edits,
                     required_paths=required_paths,
+                    retained_path_edits=worktree_manifest.get("foreground_retained_path_edits"),
                     required_edit_retry_turns=edit_retries,
                     required_edit_read_limit_turns=read_limit_turns,
                     required_edit_count_uncapped_turns=count_uncapped_turns,
@@ -3577,6 +3608,7 @@ class LocalSwarm:
                     continued_draft_checks=manifest.get("continued_draft_checks"),
                     required_edits=required_edit_members(manifest),
                     required_paths=admitted_required_paths(manifest),
+                    retained_path_edits=manifest.get("foreground_retained_path_edits"),
                     required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0),
                     required_edit_read_limit_turns=manifest.get("required_edit_read_limit_turns", 0),
                     required_edit_count_uncapped_turns=manifest.get("required_edit_count_uncapped_turns", False),
@@ -3938,6 +3970,7 @@ class LocalSwarm:
         continued_draft_checks: dict | None = None,
         required_edits: tuple[int, ...] = (),
         required_paths: dict | None = None,
+        retained_path_edits: dict | None = None,
         required_edit_retry_turns: int = 0,
         required_edit_read_limit_turns: int = 0,
         required_edit_count_uncapped_turns: bool = False,
@@ -3953,6 +3986,7 @@ class LocalSwarm:
         for position, paths in (required_paths or {}).items():
             if checkout := (checkouts or {}).get(int(position)):
                 checkout.required_edit_paths = tuple(paths)
+                checkout.retained_edits = tuple((retained_path_edits or {}).get(position, ()))
                 checkout.required_edit_path_progress = required_edit_path_progress
         memories = {
             ordinal: binding for ordinal in ordinals

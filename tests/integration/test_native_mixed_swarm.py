@@ -360,32 +360,68 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
         assert roles[1]["id"] == model.expected_roles[1] and roles[1]["worktree_assignment"] == model.assignment
 
 
-def test_classic_foreground_swarm_keeps_the_partial_draft_and_missing_path(tmp_path, monkeypatch):
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
+def test_foreground_swarm_finishes_the_saved_partial_draft(tmp_path, monkeypatch, launcher):
+    cut_after_edit = launcher == "wairu-next"
+    if cut_after_edit:
+        pytest.importorskip("avui")
+    from wairu.sessions.coding_receipts import pending_interactive
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.swarm_parent import coding_parent_start
-    from wairu.sessions.swarm_worktrees import worktree_binding_digest
+    from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+    from wairu.sessions.swarm_view import _summary
+    from wairu.sessions.swarm_worktrees import _settled_worktree, worktree_binding_digest
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
     workspace, checkout = create_workspace(tmp_path)
     prompt = "Delegate the source and its regression file to one worker."
+    follow = "Finish the missing regression without repeating the source edit."
+    assignment_follow = "Continue the saved draft and add its missing regression file."
     paths = ["answer.txt", "regression check.txt"]
 
     class PartialWriter(Script):
         assignment = None
+        writer_id = None
 
         def answer(self, body):
             messages = body["messages"]
+            users = [row["content"] for row in messages if row["role"] == "user"]
+            if follow in users:
+                if feedback := fixture.native_feedback(messages, "follow"):
+                    [writer] = json.loads(feedback[-1][1])["members"]
+                    assert writer["ok"] and writer["agent_id"] == self.writer_id
+                    assert [edit["path"] for edit in writer["required_edits"]["edits"]] == paths[1:]
+                    assert [edit["path"] for edit in writer["required_edits"]["retained"]] == paths[:1]
+                    return "FINISHED_PARTIAL_DRAFT"
+                return "follow", "agent_swarm", {
+                    "description": "Finish the saved partial draft", "resume_agent_ids": {self.writer_id: assignment_follow},
+                }
             if any(row["role"] == "user" and row["content"] == prompt for row in messages):
                 if feedback := fixture.native_feedback(messages, "swarm"):
                     reader, writer = json.loads(feedback[-1][1])["members"]
                     assert reader["ok"] and not writer["ok"] and writer["required_edits"]["missing"] == paths[1:]
+                    self.writer_id = writer["agent_id"]
                     return "RETAINED_PARTIAL_DRAFT"
                 return "swarm", "agent_swarm", {
                     "description": "Edit and verify both files", "prompt_template": "{{item}}",
                     "items": ["Confirm the original source is unchanged", "Write changes in the managed checkout"],
                     "member_worktrees": [None, self.assignment],
+                }
+            if any(assignment_follow in message for message in users):
+                if feedback := fixture.native_feedback(messages, "regression"):
+                    assert 'error' not in json.loads(feedback[-1][1])
+                    return "Added the missing regression. GOAL_COMPLETE"
+                if feedback := fixture.native_feedback(messages, "rewrite"):
+                    assert "preserves the file edit" in feedback[-1][1]
+                    return "regression", "patch_file", {
+                        "path": paths[1], "old_string": "", "new_string": "covers done\n", "expected_revision": "absent",
+                    }
+                assert "Verified edits from your partial draft" in users[-1]
+                return "rewrite", "patch_file", {
+                    "path": paths[0], "old_string": "state=done", "new_string": "state=pending",
+                    "expected_revision": byte_revision(b"state=done\n"),
                 }
             if any(row["role"] == "user" and "Confirm the original source is unchanged" in row["content"] for row in messages):
                 return "The original source is unchanged. GOAL_COMPLETE"
@@ -402,7 +438,7 @@ def test_classic_foreground_swarm_keeps_the_partial_draft_and_missing_path(tmp_p
     with fixture.serve(model := PartialWriter()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PROMPT_TOOLKIT_NO_CPR"] = "1"
-        entry = Path(sys.executable).with_name("wairu")
+        entry = Path(sys.executable).with_name(launcher)
         profile = Path(flags[1])
         pinned = profile.read_text().replace("[providers.deepseek]", '[providers.deepseek]\ntype="vllm"\ntransport="httpx"')
         profile.write_text(pinned.replace('thinking="disabled"\n', "")
@@ -413,36 +449,108 @@ def test_classic_foreground_swarm_keeps_the_partial_draft_and_missing_path(tmp_p
         )
         assert status == 0 and not expired, err
         model.assignment = json.loads(output)["assignment"]
-        args = [str(entry), *flags[:2], "run", "--engine", "lite", "--record-turns", "--session", "owner",
-                "--no-tui", "--provider", "deepseek", "--model", fixture.MODEL]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        command = [str(entry)]
+        marker = tmp_path / "successor-edit-saved"
+        if cut_after_edit:
+            command = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+
+async def hold_after_edit(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if kind == 'tool.result' and body['result'].get('call_id') == 'regression' and body['result'].get('success'):
+        Path({str(marker)!r}).touch()
+        await asyncio.Event().wait()
+
+RecordedWorkerTurn.add = hold_after_edit
+next_main()
+"""]
+        common = [*flags[:2], "run", "--engine", "lite", "--record-turns", "--provider", "deepseek", "--model", fixture.MODEL]
+        args = [*command, *common, "--session", "owner"]
+        if launcher == "wairu":
+            args.append("--no-tui")
         grant = (f'/swarm on --worktree {model.assignment} --require-edit-path {model.assignment}={paths[0]} '
                  f'--require-edit-path="{model.assignment}={paths[1]}"')
-        with Peer(args, env, workspace, 150, tmp_path / "classic.log") as peer:
-            peer.terminal(b"wairu [")
+        def approve(peer, number):
+            if launcher == "wairu":
+                peer.terminal(b"Approve agent_swarm? [y/N]")
+                peer.send(b"y\r")
+            else:
+                peer.terminal(f"/deny {number}".encode())
+                peer.send(f"/allow {number}\r".encode())
+
+        with Peer(args, env, workspace, 210, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"wairu [" if launcher == "wairu" else b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
             peer.send((prompt + "\r").encode())
-            peer.terminal(b"'regression check.txt'")
-            peer.terminal(b"Approve agent_swarm? [y/N]")
-            peer.send(b"y\r")
+            peer.terminal(b"regression check.txt")
+            approve(peer, 1)
             peer.terminal(b"RETAINED_PARTIAL_DRAFT")
-            peer.send(b"/quit\r")
+            assert (checkout / paths[0]).read_text() == "state=done\n" and not (checkout / paths[1]).exists()
+            previous_id = model.writer_id.partition("/")[0]
+            plan = read_swarm_recovery(journal, str(workspace), previous_id, [2], conversation="owner")
+            [pending] = plan["workers"]
+            assert pending["worker_id"] == model.writer_id and pending["required_edit_paths"] == paths[1:]
+            peer.send((follow + "\r").encode())
+            approve(peer, 2)
+            if cut_after_edit:
+                while not marker.is_file():
+                    assert peer.process.poll() is None and time.monotonic() < peer.deadline, model.failures
+                    if select.select([peer.output], [], [], 0.05)[0]:
+                        peer.read("a saved edit in the continued worker")
+                peer.kill()
+            else:
+                outcome = peer.terminal(b"FINISHED_PARTIAL_DRAFT", b"Check the route and whether")
+                assert outcome == b"FINISHED_PARTIAL_DRAFT", model.failures
+                peer.send(b"/quit\r")
 
-    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-    [batch] = journal.streams(str(workspace), "swarm")
-    reader, writer = read_swarm(journal, str(workspace), batch["id"])["members"]
+        if cut_after_edit:
+            turn = pending_interactive(journal, str(workspace), "owner")
+            assert turn and (checkout / paths[1]).read_text() == "covers done\n"
+            previous_id = model.writer_id.partition("/")[0]
+            [batch] = [row["id"] for row in journal.streams(str(workspace), "swarm") if row["id"] != previous_id]
+            with Peer([str(entry), *common, "--resume-turn", turn], env, workspace, 150,
+                      tmp_path / "reopened.log") as peer:
+                peer.terminal(b"swarm_pending")
+                peer.send(f"/swarm recover {batch} --generation 1 --member 1\r".encode())
+                outcome = peer.terminal(b"FINISHED_PARTIAL_DRAFT", b"Check the route and whether", b"contract_changed")
+                assert outcome == b"FINISHED_PARTIAL_DRAFT", model.failures
+                peer.send(b"/quit\r")
+
+    previous_id = model.writer_id.partition("/")[0]
+    [successor_id] = [row["id"] for row in journal.streams(str(workspace), "swarm") if row["id"] != previous_id]
+    reader, writer = read_swarm(journal, str(workspace), previous_id)["members"]
     assert reader["state"] == "completed" and "required_edit" not in reader
     assert writer["state"] == "failed" and writer["result"]["worktree_writes"] == 1
     assert writer["result"]["required_edits"]["missing"] == paths[1:]
     assert (workspace / paths[0]).read_text() == "state=pending\n"
-    assert (checkout / paths[0]).read_text() == "state=done\n" and not (checkout / paths[1]).exists()
+    assert not (workspace / paths[1]).exists()
+    assert (checkout / paths[0]).read_text() == "state=done\n"
+    assert (checkout / paths[1]).read_text() == "covers done\n"
     assert not model.failures
-    [opening] = journal.events(str(workspace), "swarm", batch["id"], limit=1)
+    [continued] = read_swarm(journal, str(workspace), successor_id)["members"]
+    assert continued["state"] == "completed" and continued["agent_id"] == model.writer_id
+    assert continued["result"]["worktree_writes"] == 1
+    delivered = continued["result"]["required_edits"]
+    assert delivered["retained"] == writer["result"]["required_edits"]["edits"]
+    assert delivered["edits"][0]["path"] == paths[1] and delivered["edits"][0]["turn_id"] != delivered["retained"][0]["turn_id"]
+    assert 'Verified edits retained from the previous assignment · ["answer.txt"]' in _summary(continued)
+    [opening] = journal.events(str(workspace), "swarm", previous_id, limit=1)
     altered = {**opening["body"], "foreground_required_edit_paths": {"2": paths[:1]}}
     altered["worktree_binding"] = worktree_binding_digest(altered)
-    owner = JournalWriter(journal, str(workspace), altered["session_id"], "swarm", batch["id"])
+    owner = JournalWriter(journal, str(workspace), altered["session_id"], "swarm", previous_id)
     with journal.transaction() as db, pytest.raises(ValueError, match="Required file edits differ"):
         coding_parent_start(db, owner, altered["parent_effect"], opened=altered)
+    [new_opening] = journal.events(str(workspace), "swarm", successor_id, limit=1)
+    [source] = new_opening["body"]["continuations"]
+    with journal.transaction() as db, pytest.raises(ValueError, match="Retained file edits differ"):
+        _settled_worktree(db, source, continued_paths=(paths, delivered["edits"]))
 
 
 @pytest.mark.parametrize(("engine", "boundary", "route"), [

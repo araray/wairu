@@ -10339,7 +10339,10 @@ class ToolDispatcher:
                     if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
                         checkout = receipts.worker.checkout
                         error = "Worktree edit denied by the assigned path or revision policy"
-                        if preview and preview.revision and checkout.owns(Path(preview.path)):
+                        if (isinstance(path := call["arguments"].get("path"), str)
+                                and checkout.preserves_edit_at(checkout.root / path)):
+                            error = "This continuation preserves the file edit delivered by the source worker"
+                        elif preview and preview.revision and checkout.owns(Path(preview.path)):
                             if call["name"] in {"patch_file", "edit_file"} and preview.revision == "absent":
                                 error = (
                                     'To create this assigned file, use patch_file with old_string="", '

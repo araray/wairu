@@ -324,7 +324,7 @@ class SwarmReceipts(JournalWriter):
                 if kind == "batch.closed":
                     supersede_queued_retries(db, self.id)
             if worktrees:
-                reserve_worktrees(db, self.id, worktrees, body.get("continuations", []),
+                reserve_worktrees(db, self.id, worktrees, body.get("continuations", []), body,
                                   goal_handoff=body.get("goal_worktree_handoff"),
                                   verifications=verifications,
                                   operator=body.get("operator_submission", {}).get("version") == 4)
@@ -1255,7 +1255,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
 
 def recorded_worker_for_inspection(journal, workspace, batch, opened, member, route, source_count, compaction, binding):
     """Restore the immutable worker admission for reading a recorded turn."""
-    from wairu.sessions.swarm_required_paths import assigned_required_paths
+    from wairu.sessions.swarm_required_paths import assigned_required_paths, retained_path_edits
     from wairu.sessions.tower_surveys import worker_context
 
     ordinal = member["ordinal"]
@@ -1264,6 +1264,7 @@ def recorded_worker_for_inspection(journal, workspace, batch, opened, member, ro
     checkout = WorkerCheckout(
         None, binding, edit_baseline=required_edit_baseline(opened, ordinal, binding),
         required_edit_paths=assigned_required_paths(opened, ordinal),
+        retained_edits=retained_path_edits(opened, ordinal),
     ) if binding else None
     return RecordedWorker(
         journal, workspace, opened["session_id"], batch, ordinal,

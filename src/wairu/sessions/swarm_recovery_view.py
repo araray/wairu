@@ -125,6 +125,12 @@ def _worker_action(roster, member, *, findings_required=False):
                     **({"required_edit_paths": missing_paths} if missing_paths else {}),
                     **({"verification_run": seal["failure"]["run"]} if seal else {}),
                     "reason": reason}
+    if (missing_paths and not roster.get("submission") and member.get("engine", "lite") == "lite"
+            and not member.get("continued_as") and not member.get("stop_requested_at")
+            and result.get("worktree_checkpoint") and result.get("transcript") and member.get("agent_id")):
+        return {**row, "action": None, "worker_id": member["agent_id"], "required_edit_paths": missing_paths,
+                "reason": (f"In the original conversation, ask the assistant to continue worker {member['agent_id']} "
+                           "with the remaining edits. Keep its original worktree and required file grant.")}
     if result.get("recovery_state") == WORKER_OPENING_OVER_BUDGET:
         return {**row, "action": None,
                 "reason": "The saved opening exceeds the pinned model window. A fresh assignment can use a larger window."}

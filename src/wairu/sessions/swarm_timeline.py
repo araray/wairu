@@ -328,7 +328,7 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     """Restore the recorded worker policy for a journal read without opening its checkout."""
     from wairu.sessions.deferred_tools import member_tool_schema
     from wairu.sessions.swarm_memory import member_memory
-    from wairu.sessions.swarm_required_paths import assigned_required_paths
+    from wairu.sessions.swarm_required_paths import assigned_required_paths, retained_path_edits
 
     worktrees = member_worktrees(manifest)
     binding = worktrees[worker.member - 1] if worktrees else None
@@ -339,6 +339,7 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     checkout = WorkerCheckout(
         None, binding, edit_baseline=required_edit_baseline(manifest, worker.member, binding),
         required_edit_paths=assigned_required_paths(manifest, worker.member),
+        retained_edits=retained_path_edits(manifest, worker.member),
     ) if binding else None
     return replace(
         worker, generation=generation, checkout=checkout,

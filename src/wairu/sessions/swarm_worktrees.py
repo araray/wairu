@@ -10,7 +10,7 @@ from pathlib import Path
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.journal import JournalConflict, contract_digest
-from wairu.sessions.swarm_continuations import member_ref
+from wairu.sessions.swarm_continuations import continuation_records, member_ref
 from wairu.sessions.tool_outcomes import TOOL_REJECTED
 from wairu.sessions.worktree_handoffs import handoff_progress
 from wairu.sessions.worktree_retirement import (
@@ -30,6 +30,9 @@ from wairu.sessions.worktree_verifiers import (
 from wairu.sessions.swarm_required_paths import (
     MISSING_REQUIRED_PATH_EDITS,
     assigned_required_paths,
+    partial_writer_edits,
+    retained_path_edits,
+    valid_path_edit_receipts,
     validate_required_path_grants,
     validate_required_path_progress,
     validate_worker_path_edits,
@@ -201,7 +204,7 @@ def validate_required_edit_policy(opened, *, has_required_edits):
 
 
 def validate_required_edit_result(opened, ordinal, binding, result, *, restart_checkpoint=None):
-    validate_worker_path_edits(assigned_required_paths(opened, ordinal), result)
+    validate_worker_path_edits(assigned_required_paths(opened, ordinal), result, retained_path_edits(opened, ordinal))
     baseline = required_edit_baseline(opened, ordinal, binding)
     if baseline is not None and restart_checkpoint is not None:
         baseline = restart_checkpoint
@@ -311,6 +314,8 @@ def worktree_binding_digest(manifest):
                       required_edit_baselines=manifest.get("required_edit_baselines", {}))
     if "foreground_required_edit_paths" in manifest:
         packet["foreground_required_edit_paths"] = manifest["foreground_required_edit_paths"]
+    if "foreground_retained_path_edits" in manifest:
+        packet["foreground_retained_path_edits"] = manifest["foreground_retained_path_edits"]
     if "foreground_draft_checks" in manifest:
         packet.update(foreground_draft_checks=manifest["foreground_draft_checks"],
                       fresh_draft_checks=manifest.get("fresh_draft_checks", {}),
@@ -325,7 +330,7 @@ def member_worktrees(manifest):
     if bindings is None:
         if any(key in manifest for key in ("worktree_binding", "goal_worktree_handoff", "goal_worktree_baseline",
                                            "foreground_required_edits", "foreground_required_edit_paths",
-                                           "foreground_draft_checks")):
+                                           "foreground_retained_path_edits", "foreground_draft_checks")):
             raise ValueError("Missing worktree assignments")
         return []
     if (
@@ -404,10 +409,19 @@ def _validate_foreground_required_edits(manifest, bindings):
     validate_required_edit_policy(manifest, has_required_edits=True)
     if "foreground_required_edit_paths" in manifest:
         validate_required_path_grants(manifest["foreground_required_edit_paths"], bindings, positions)
+    if "foreground_retained_path_edits" in manifest:
+        retained = manifest["foreground_retained_path_edits"]
+        continued = len(continuation_records(manifest))
+        allowed = {str(n): assigned_required_paths(manifest, n) for n in positions if n <= continued}
+        if not isinstance(retained, dict) or not retained or any(
+            not allowed.get(position) or not valid_path_edit_receipts(edits, allowed[position])
+            for position, edits in retained.items()
+        ):
+            raise ValueError("Retained file edits need a continued writer with required paths")
     validate_required_path_progress(manifest)
 
 
-def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifications=None, operator=False):
+def reserve_worktrees(db, batch, bindings, sources, opened, *, goal_handoff=None, verifications=None, operator=False):
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_worktree_owners (
         assignment TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL
     )""")
@@ -417,8 +431,10 @@ def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifi
         if binding and "checkpoint" in binding:
             source = goal_handoff if goal_handoff is not None else sources[member - 1]
             draft = (verifications or {}).get(str(member), {}).get("draft_failure")
+            continued_paths = (assigned_required_paths(opened, member), retained_path_edits(opened, member))
             _transfer_worktree(
                 db, batch, member, binding, source, fresh=goal_handoff is not None, draft_failure=draft, operator=operator,
+                continued_paths=continued_paths if str(member) in opened.get("foreground_retained_path_edits", {}) else None,
             )
         elif binding and not db.execute(
             "INSERT INTO swarm_worktree_owners VALUES (?,?,?) ON CONFLICT DO NOTHING",
@@ -432,7 +448,7 @@ def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifi
         BEGIN SELECT RAISE(ABORT,'This batch requires its original worktree binding'); END""")
 
 
-def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False):
+def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False, continued_paths=None):
     prior_batch, prior_member = member_ref(source["source_id"])
     opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (prior_batch,)).fetchone()
     settled = db.execute(
@@ -447,6 +463,11 @@ def _settled_worktree(db, source, *, draft_failure=None, allow_incomplete=False)
     if not previous:
         raise ValueError("The original writer has no settled assignment")
     result = json.loads(settled["body"])["result"]
+    if continued_paths is not None:
+        required, retained = continued_paths
+        if partial_writer_edits(manifest, prior_member, result, required) != retained:
+            raise ValueError("Retained file edits differ from the exact source writer's result")
+        allow_incomplete = True
     checkpoint = worker_settlement(
         previous, result, draft_failure=draft_failure, allow_incomplete=allow_incomplete,
         edit_baseline=required_edit_baseline(manifest, prior_member, previous)
@@ -471,10 +492,11 @@ def bind_goal_handoff(manager, workspace, parent, assignment, source, catalog):
     return result
 
 
-def _transfer_worktree(db, batch, member, binding, source, *, fresh=False, draft_failure=None, operator=False):
+def _transfer_worktree(db, batch, member, binding, source, *, fresh=False, draft_failure=None, operator=False,
+                       continued_paths=None):
     prior_batch, prior_member = member_ref(source["source_id"])
     previous, checkpoint, _, incomplete = _settled_worktree(
-        db, source, draft_failure=draft_failure, allow_incomplete=operator and not fresh,
+        db, source, draft_failure=draft_failure, allow_incomplete=operator and not fresh, continued_paths=continued_paths,
     )
     if {k: v for k, v in previous.items() if k != "checkpoint"} != {k: v for k, v in binding.items() if k != "checkpoint"}:
         raise ValueError("The continued writer's worktree assignment changed")
@@ -561,16 +583,22 @@ class WorkerCheckout:
     """Resolve tools within the original assignment without changing process cwd."""
 
     def __init__(self, worktrees, binding, *, baseline=None, edit_baseline=None, required_edit_paths=(),
-                 restart_checkpoint=None):
+                 retained_edits=(), restart_checkpoint=None):
         self.worktrees = worktrees
         self.binding = binding
         self.baseline = baseline
         self.edit_baseline = (restart_checkpoint or edit_baseline) if edit_baseline else None
         self.restart_checkpoint = restart_checkpoint
         self.required_edit_paths = tuple(required_edit_paths)
+        self.retained_edits = tuple(retained_edits)
         self.required_edit_path_progress = False
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]
+
+    @property
+    def outstanding_edit_paths(self):
+        retained = {edit["path"] for edit in self.retained_edits}
+        return tuple(path for path in self.required_edit_paths if path not in retained)
 
     def matches_required_edit_baseline(self):
         baseline = self.edit_baseline or self.binding.get("checkpoint")
@@ -648,6 +676,11 @@ class WorkerCheckout:
         return (bool(relative.parts) and not any(part.lower() in {".git", ".."} for part in relative.parts)
                 and any(relative.is_relative_to(scope) for scope in self.owned))
 
+    def preserves_edit_at(self, path: Path) -> bool:
+        return path.is_relative_to(self.root) and any(
+            (self.root / edit["path"]).is_relative_to(path) for edit in self.retained_edits
+        )
+
     def resolve(self, path: str, allowed_dirs: list[str], *, write: bool = False, inspect_entry: bool = False) -> Path:
         try:
             self.worktrees.check_worker_checkout(self.binding)
@@ -669,4 +702,6 @@ class WorkerCheckout:
                         raise ValueError
         except (OSError, ValueError, RuntimeError) as exc:
             raise PermissionError("Path is outside the admitted worktree scope or the checkout changed") from exc
+        if write and self.preserves_edit_at(resolved):
+            raise PermissionError("This continuation preserves the file edit delivered by the source worker")
         return resolved
