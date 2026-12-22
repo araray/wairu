@@ -2976,8 +2976,8 @@ class REPLCommandHandler:
             operation = tokens[0].lower()
             if len(tokens) != 2:
                 console.print(f"Usage: /swarm {operation} REQUEST", markup=False)
-            elif self.session.active_engine != "lite":
-                console.print("Local review workers require /engine lite.")
+            elif self.session.active_engine != "lite" and getattr(self.session, "recorded_auto", False) is not True:
+                console.print("Local review workers require Lite or recorded Auto.")
             else:
                 try:
                     handler = swarm.accept_wake if operation == "activate" else self.session.accept_swarm_retry
@@ -2990,26 +2990,35 @@ class REPLCommandHandler:
 
             tokens = args.split()
             recovering = tokens[0].lower() == "recover"
+            automatic = getattr(self.session, "recorded_auto", False) is True
             if len(tokens) < 2:
                 generation = "--generation G" if recovering else "[--generation G]"
                 console.print(f"Usage: /swarm {tokens[0]} BATCH_ID {generation} [--member N] "
                               "[--at CURSOR] [--retry-unknown | --retry-unknown-member N] "
                               "[--restart | --restart-member N ...]", markup=False)
-            elif self.session.active_engine != "lite" and not (recovering and self.session._recorded_darwin_swarm()):
+            elif (self.session.active_engine != "lite" and not automatic
+                  and not (recovering and self.session._recorded_darwin_swarm())):
                 console.print("Local review workers require /engine lite.")
             else:
                 try:
                     options = parse_retry_options(tokens[2:], allow_cursor=True, allow_restart_members=True,
                                                   allow_unknown_members=recovering)
-                    if recovering and self.session.active_engine == "darwin":
+                    pending = None
+                    darwin = recovering and self.session.active_engine == "darwin"
+                    if recovering and automatic:
+                        from wairu.sessions.darwin_recording import find_darwin_recording
+
+                        pending = await self.session._pending_recorded_turn()
+                        darwin = bool(pending and await asyncio.to_thread(find_darwin_recording, pending, include_interactive=True))
+                    if darwin:
                         from wairu.repl.darwin_recovery import recover_recorded_darwin_swarm
 
-                        result = await recover_recorded_darwin_swarm(self.session, tokens[1], **options)
+                        result = await recover_recorded_darwin_swarm(self.session, tokens[1], expected_turn=pending, **options)
                         console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
                     elif recovering:
                         if "generation" not in options:
                             raise ValueError("/swarm recover requires the inspected --generation G")
-                        await self.session.recover_recorded_swarm(tokens[1], **options)
+                        await self.session.recover_recorded_swarm(tokens[1], expected_turn=pending, **options)
                     else:
                         result = await swarm.resume(tokens[1], **options)
                         console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
@@ -3022,8 +3031,9 @@ class REPLCommandHandler:
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
         elif (choice.split()[:1] == ["on"] and self.session.active_engine != "lite"
+              and getattr(self.session, "recorded_auto", False) is not True
               and not self.session._recorded_darwin_swarm()):
-            console.print("Local workers require Lite or Darwin with repl_record_turns enabled.")
+            console.print("Local workers require Lite, recorded Auto, or recorded Darwin.")
         else:
             if choice.split()[:1] == ["on"]:
                 from wairu.sessions.swarm_member_limits import parse_member_timeout
@@ -3185,6 +3195,8 @@ class REPLCommandHandler:
                 return True
             if swarm.enabled and swarm.budget_id:
                 console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)
+            if getattr(self.session, "recorded_auto", False) is True and self.session._swarm_needs_lite():
+                console.print("Auto uses recorded Lite for this Swarm grant.", markup=False)
             if swarm.enabled and getattr(swarm, "guarded_streams", False) is True:
                 console.print("Guarded native streaming is enabled for new worker batches.", markup=False)
             if swarm.enabled and getattr(swarm, "require_reads", False) is True:

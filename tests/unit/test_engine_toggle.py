@@ -124,6 +124,21 @@ class TestSetEngine:
         assert not changed and "budgeted run" in message
         assert session.active_engine == "lite" and session._record_coding_turns
 
+    @pytest.mark.parametrize(("allow_fork", "task_board"), [(True, None), (False, {"id": "work"})])
+    async def test_recorded_auto_keeps_lite_swarm_authority(self, allow_fork, task_board):
+        session = make_session()
+        session._lite_recording = True
+        session._swarm = swarm = SimpleNamespace(enabled=True, allow_fork=allow_fork, task_board=task_board,
+                                                 set_enabled=MagicMock())
+
+        assert session.set_engine("auto")[0]
+        assert await session._recorded_auto_engine("A complex task", {}) == "lite"
+        changed, message = session.set_engine("darwin")
+        assert not changed and "Swarm grant requires Lite" in message
+        assert session.active_engine == "auto"
+        assert session.set_engine("lite")[0]
+        swarm.set_enabled.assert_not_called()
+
     def test_saved_darwin_turn_keeps_recording_after_resume(self):
         session = REPLSession(engine="darwin", resume_darwin_turn=SimpleNamespace())
         session._llmcore = MagicMock()

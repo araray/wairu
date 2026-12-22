@@ -42,16 +42,17 @@ async def resume_unopened_council(session, pending, **trace_options):
     from wairu.sessions.private_council import DARWIN_COUNCIL_EFFECT, restore_private_launch
 
     engine = "darwin" if pending.call.effect["schema"] == DARWIN_COUNCIL_EFFECT else "lite"
-    if session.active_engine != engine:
-        raise ValueError(f"Switch to {engine} to resume this private Council in its original conversation")
-    preset, seat_seconds, generation = restore_private_launch(pending.launch)
-    members = (*preset.seats, *([preset.facilitator] if preset.facilitator else []))
-    return await consult_options(
-        **_consultation_options(session, pending.question, pending.options, pending.admission.budget_id,
-                                preset, seat_seconds, members, consultation=pending.admission.consultation(pending.options)),
-        expected_roster=pending.admission.roster_sha256, private_call=pending.call,
-        private_source_packet=pending.launch.get("source_packet"), private_generation_policy=generation, **trace_options,
-    )
+    with session.use_recorded_engine(engine):
+        if session.active_engine != engine:
+            raise ValueError(f"Switch to {engine} to resume this private Council in its original conversation")
+        preset, seat_seconds, generation = restore_private_launch(pending.launch)
+        members = (*preset.seats, *([preset.facilitator] if preset.facilitator else []))
+        return await consult_options(
+            **_consultation_options(session, pending.question, pending.options, pending.admission.budget_id,
+                                    preset, seat_seconds, members, consultation=pending.admission.consultation(pending.options)),
+            expected_roster=pending.admission.roster_sha256, private_call=pending.call,
+            private_source_packet=pending.launch.get("source_packet"), private_generation_policy=generation, **trace_options,
+        )
 
 
 async def launch_reviewed_lite_council(session, receipts, effect):
@@ -105,8 +106,11 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
             grant = prior.admission
             consent = "automatic" if grant.automatic else "approve each call"
             seconds = max(0, round(grant.expires_at - time.monotonic()))
+            engines = {"lite": "Lite", "darwin": "Darwin", "auto": "Lite and Darwin"}
+            engine = engines.get(getattr(session, "_agent_council_engine", None))
             return (f"Private Council tool · {grant.mode} · {remaining} calls left · {seconds}s "
                     f"· budget {grant.budget_id} · {consent}."
+                    + (f" Available in {engine}." if engine else "")
                     + (" Each finding requires a verified citation." if grant.require_source_citations else "")
                     + (f" Parent excerpts up to {grant.parent_evidence_bytes} bytes." if grant.parent_evidence_bytes else "")
                     + (" Findings stay in the owner's Council report." if grant.owner_memory else ""))
@@ -200,10 +204,13 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
     dispatcher = session._tool_dispatcher
     client = session._llmcore
     engine = session.active_engine
-    if dispatcher is None or client is None or engine not in {"lite", "darwin"}:
+    if dispatcher is None or client is None or (engine not in {"lite", "darwin"} and not session.recorded_auto):
         raise ValueError("Select a working Lite or Darwin model before enabling the private Council tool.")
     if engine == "darwin" and not session.darwin_recording_enabled:
         raise ValueError("Enable recorded Darwin turns for the private Council tool.")
+    if engine == "auto" and not session.darwin_recording_enabled:
+        engine = "lite"
+    engines = {"lite", "darwin"} if engine == "auto" else {engine}
     source_session = session.session_id
     workspace = Path.cwd().resolve()
     proposal_reference = None
@@ -356,8 +363,10 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
     async def consult(grant, question, options, effect=None, authorize=None):
         if (session.session_id != grant.session_id or Path.cwd().resolve() != workspace
                 or session._tool_dispatcher is not dispatcher or session._llmcore is not client
-                or session.active_engine != engine):
+                or session.active_engine not in engines):
             raise ValueError("The private Council admission belongs to a different session or workspace.")
+        if engine == "auto" and effect is None:
+            raise ValueError("The Auto Council grant requires a recorded parent turn.")
         invocation = await run_options(question, options, grant.consultation(options), recorded=effect is not None)
         return await consult_options(
             **invocation,
@@ -374,7 +383,7 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
         dispatcher.remove_source(prior)
     session._agent_council = source
     session._agent_council_engine = engine
-    if engine == "lite":
+    if "lite" in engines:
         dispatcher.add_source(source)
     consent = "automatic within this named budget" if automatic else "approve each consultation"
     source_note = ""

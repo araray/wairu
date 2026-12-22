@@ -717,7 +717,7 @@ def test_terminal_schema_command_publishes_only_valid_darwin_json(tmp_path, monk
 
 @pytest.mark.parametrize("cut", [
     "live", "one-turn", "decision", "review", "parent", "partial", "seal", "worker-failure", "failed-post-hook",
-    "failed-skip-hook", "structured-decision", "archive-proposal", "archive-group",
+    "failed-skip-hook", "structured-decision", "archive-proposal", "archive-group", "auto-parent",
 ])
 def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -739,7 +739,12 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
     for path, value in values.items():
         (workspace / path).write_text(value + "\n")
     provider = Script()
+    auto_engine = cut == "auto-parent"
+    if auto_engine:
+        cut = "parent"
     prompt = "Delegate the two independent checks and report the results."
+    if auto_engine:
+        prompt = "Analyze both data sources and create a comprehensive report with recommendations. " + prompt
     structured = cut == "structured-decision"
     if structured:
         cut = "decision"
@@ -856,12 +861,18 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         with profile.open("a") as stream:
             stream.write("repl_record_turns = true\nrepl_max_iterations = 6\nrepl_share_approvals = true\n"
                          f"[wairu.subagents]\nmax_parallel = {2 if cut in {'live', 'one-turn'} else 1}\n")
+            if auto_engine:
+                stream.write("[wairu.interactive]\nnext_motion = false\n")
         if with_hook:
             ran_hook = _capture_post_tool(tmp_path, workspace, profile)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
-        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
-                   "--session", "darwin-swarm"]
+        options = ["--config", str(profile), "run", "--session", "darwin-swarm"]
+        if auto_engine:
+            entry = [str(Path(sys.executable).with_name("wairu-next"))]
+            options += ["--engine", "auto"]
+        else:
+            options += ["--engine", "darwin", "--tui-backend", "avui"]
         if structured:
             schema = tmp_path / "answer.schema.json"
             schema.write_text('{"type":"string"}')
@@ -869,7 +880,7 @@ def test_recorded_darwin_launches_and_recovers_native_swarm(tmp_path, monkeypatc
         fault = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
-from wairu.cli.main import main
+from wairu.cli.main import main, next_main
 from wairu.sessions.journal import JournalWriter
 
 append = JournalWriter.record
@@ -893,7 +904,7 @@ async def record(self, command, kind, body, **kwargs):
     return sequence
 
 JournalWriter.record = record
-main()
+(next_main if {auto_engine!r} else main)()
 """]
         live = cut in {"live", "one-turn", "worker-failure"}
         before_approval = cut in {"decision", "review"}
@@ -991,6 +1002,10 @@ main()
                     peer.send(b"/resume-turn\r")
                     peer.terminal(b"has no sealed result")
                     assert list(worker_calls.values()) == expected[cut]
+                    if auto_engine:
+                        peer.send(b"/swarm recover different-batch\r")
+                        peer.terminal(b"This Swarm is not pending in the recorded Darwin turn.")
+                        assert not any(worker_calls.values())
                     generation = " --generation 1" if cut == "partial" else ""
                     peer.send(f"/swarm recover {batch}{generation}\r".encode())
                     peer.terminal(values["beta.txt"].encode())
@@ -1048,7 +1063,7 @@ main()
 
 @pytest.mark.parametrize("cut", [
     "live", "review", "deny", "parent", "seat", "memo", "automatic-memo",
-    "before-post-hook", "during-post-hook", "post-hook", "skip-hook-repl", "skip-hook-cli",
+    "before-post-hook", "during-post-hook", "post-hook", "skip-hook-repl", "skip-hook-cli", "auto-parent",
 ])
 def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -1063,9 +1078,14 @@ def test_recorded_darwin_consults_a_private_council(tmp_path, monkeypatch, cut):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     provider = Script()
+    auto_engine = cut == "auto-parent"
+    if auto_engine:
+        cut = "parent"
     seats = ("council-analyst", "council-reviewer")
     reviewed = set()
     prompt = "Use private Council advice to decide how to store the recovery journal."
+    if auto_engine:
+        prompt = "Analyze the storage alternatives and create a comprehensive report with recommendations. " + prompt
     question = "Which journal format tolerates interrupted writes?"
     recommendation = "Stable transactional writes."
     final = "The verified Council recommends SQLite."
@@ -1149,9 +1169,15 @@ revision = 1
 order = "fixed"
 seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
 """)
+            if auto_engine:
+                stream.write("[wairu.interactive]\nnext_motion = false\n")
         entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
-        options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
-                   "--session", "private-darwin-council"]
+        options = ["--config", str(profile), "run", "--session", "private-darwin-council"]
+        if auto_engine:
+            entry = [str(Path(sys.executable).with_name("wairu-next"))]
+            options += ["--engine", "auto"]
+        else:
+            options += ["--engine", "darwin", "--tui-backend", "avui"]
         if with_hook:
             ran_hook = _capture_post_tool(tmp_path, workspace, profile)
         barrier = tmp_path / "council-barrier"
@@ -1159,7 +1185,7 @@ seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
         instrumented = [sys.executable, "-c", f"""
 import asyncio
 from pathlib import Path
-from wairu.cli.main import main
+from wairu.cli.main import main, next_main
 from wairu.sessions.journal import JournalWriter
 
 append = JournalWriter.record
@@ -1186,7 +1212,7 @@ async def record(self, command, kind, body, **kwargs):
     return sequence
 
 JournalWriter.record = record
-main()
+(next_main if {auto_engine!r} else main)()
 """]
         with Peer([*(instrumented if cut != "live" else entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
                   tmp_path / "owner.log") as peer:

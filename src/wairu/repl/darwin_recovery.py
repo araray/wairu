@@ -181,7 +181,7 @@ async def _settle_shared_pause(recording, monitor, trace):
 
 
 def _live_council(session):
-    if getattr(session, "_agent_council_engine", None) == "darwin":
+    if getattr(session, "_agent_council_engine", None) in ("darwin", "auto"):
         return getattr(session, "_agent_council", None)
     return None
 
@@ -531,7 +531,8 @@ async def start_recorded_darwin(
 
             council_scope = await asyncio.to_thread(admit_private_council_scope, session, source)
         swarm = getattr(session, "_swarm", None)
-        swarm_scope = await asyncio.to_thread(swarm.admit_recorded_scope) if swarm is not None else None
+        swarm_scope = (await asyncio.to_thread(swarm.admit_recorded_scope)
+                       if swarm is not None and not session._swarm_needs_lite() else None)
         if darwin_findings and darwin_findings.get("from_swarm"):
             from wairu.sessions.darwin_findings import bind_nested_swarm_findings, nested_swarm_findings_enabled
 
@@ -676,6 +677,7 @@ async def resume_recorded_darwin(
 
     keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
     async with AsyncExitStack() as turn_scope:
+        turn_scope.enter_context(session.use_recorded_engine("darwin"))
         turn_scope.enter_context(DarwinVerifierReceipts(session.session_id).writer.claim())
         latest = await asyncio.to_thread(latest_interactive_darwin, session.session_id, prefer_pending=True)
         if (latest is None or latest.writer.id != recording.writer.id
@@ -816,13 +818,15 @@ async def _finish_recovered_darwin(session, recording, payload):
     return await _render(session, recording, payload)
 
 
-async def recover_recorded_darwin_swarm(session, batch, **options):
+async def recover_recorded_darwin_swarm(session, batch, *, expected_turn=None, **options):
     from wairu.sessions.darwin_swarm import recover_darwin_swarm
 
-    with DarwinVerifierReceipts(session.session_id).writer.claim():
+    with session.use_recorded_engine("darwin"), DarwinVerifierReceipts(session.session_id).writer.claim():
         recording = await asyncio.to_thread(latest_interactive_darwin, session.session_id, prefer_pending=True)
         if recording is None or not recording.pending or session._swarm is None or session._llmcore is None:
             raise ValueError("Reopen the original pending Darwin conversation to recover its Swarm.")
+        if expected_turn is not None and recording.writer.id != expected_turn:
+            raise ValueError("The pending Darwin turn changed. Use /recovery before retrying the Swarm.")
         if (recording.opening["authority"] != _authority(session)
                 or recording.opening.get("swarm_session_id") != session._swarm.dispatcher.session_id):
             raise ValueError("The recorded Darwin Swarm conversation or tool policy changed.")

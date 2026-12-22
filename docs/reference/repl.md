@@ -58,6 +58,15 @@ help refer to project milestones. They do not assign keys to these commands.
 | Shorten a long conversation | `/compact --preview --keep-recent 6` → review → `/compact --commit PROPOSAL --keep-recent 6` |
 | Find a pending decision | `/recovery` → inspect the request → `/resume-turn` when appropriate |
 
+Classic `wairu run --record-turns` and AVUI `wairu-next` support the
+same coordination commands in recorded `/engine auto` mode. Use
+`/swarm on` to grant worker access or `/council tool on PRESET --budget ID`
+to grant private consultations. Lite and Darwin draw from the same Council
+call limit. `/council tool status` shows the engines covered by the grant.
+Swarm history forks and specification boards keep the parent on Lite.
+For interrupted work, `/recovery` identifies the pending batch or
+consultation and the action to continue it on its saved engine.
+
 ## Alphabetical index
 
 

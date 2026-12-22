@@ -4123,7 +4123,8 @@ class WairuAvui:
                         background_tasks = store
             swarm = getattr(self.session, "_swarm", None)
             parent = getattr(self.session, "llmcore_session_id", None)
-            lite = getattr(self.session, "active_engine", None) == "lite"
+            lite = (getattr(self.session, "active_engine", None) == "lite"
+                    or getattr(self.session, "recorded_auto", False) is True)
             if owner is None and background_tasks is None and swarm is not None and parent:
                 operation = await asyncio.to_thread(foreground_retry_mode, *scope, parent)
                 recorded_darwin = getattr(self.session, "_recorded_darwin_swarm", None)
@@ -5690,7 +5691,7 @@ class WairuAvui:
             swarm is not None
             and getattr(swarm, grant, False) is True
             and swarm.enabled
-            and self.session.active_engine == "lite"
+            and (self.session.active_engine == "lite" or getattr(self.session, "recorded_auto", False) is True)
             and self.picker is None
             and self.recovery_view is None
             and self.council_retry_view is None

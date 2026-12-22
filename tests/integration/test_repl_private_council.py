@@ -10,11 +10,120 @@ import pytest
 
 import wairu
 from benchmarks import replacement as fixture
+from tests.integration.test_recorded_darwin import profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.council_presets import forget_council_preset, save_council_preset
+from wairu.sessions.darwin_dialogue import read_dialogue
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
+
+
+def test_classic_auto_spends_one_council_grant_across_lite_and_darwin(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    parent = "classic-council"
+    seats = ("council-analyst", "council-reviewer")
+    prompts = ("Ask the Council about journaling.",
+               "Analyze the alternatives and create a comprehensive report with recommendations from the Council.")
+    questions = ("Which format has atomic commits?", "How do we verify the rollback?")
+    recommendations = ("Use an atomic store.", "Interrupt a commit during the test.")
+    replies = ("The Council selected SQLite.", "The Council selected a crash test.")
+    visited = []
+    phase = 0
+    provider = Script()
+
+    def answer(body):
+        messages = body["messages"]
+        context = json.dumps(messages)
+        if body["model"] in seats:
+            assert questions[phase] in context and all(prompt not in context for prompt in prompts)
+            visited.append((phase, body["model"]))
+            return json.dumps({"choice": "SQLite", "rationale": recommendations[phase],
+                               "strongest_objection": "An extra dependency.", "verification": "Test rollback."})
+        assert prompts[phase] in context
+        if "strategic planning agent" in context:
+            assert phase == 1
+            return "1. Ask the qualified Council.\n2. Report the result."
+        call = f"consult-{phase}"
+        if phase == 0 and (feedback := fixture.native_feedback(messages, call)):
+            assert recommendations[0] in feedback[-1][1]
+            return replies[0]
+        if phase == 1 and "Executed agent_council" in context:
+            assert recommendations[1] in context
+            if "You are a reflective AI agent" in context:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+            return "Final Answer: " + replies[1]
+        assert any(tool["function"]["name"] == "agent_council" for tool in body["tools"])
+        return call, "agent_council", {"question": questions[phase], "options": ["SQLite", "JSON"]}
+
+    provider.answer = answer
+    with fixture.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(1_000_000, 256)
+        cards = tmp_path / "cards"
+        (cards / "deepseek").mkdir(parents=True)
+        for seat in seats:
+            (cards / "deepseek" / f"{seat}.json").write_text(json.dumps({
+                "provider": "deepseek", "model_id": seat, "model_type": "chat",
+                "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
+        with profile.open("a") as stream:
+            stream.write(f'''repl_record_turns = true
+repl_max_iterations = 6
+[model_cards]
+user_cards_path = {json.dumps(str(cards))}
+[wairu.coordination]
+council_tool_calls = 2
+[wairu.council]
+max_output_tokens = 256
+[wairu.council.presets.recovery]
+revision = 1
+max_rounds = 1
+order = "fixed"
+seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
+''')
+        command = [str(Path(sys.executable).with_name("wairu")), "--config", str(profile), "run",
+                   "--engine", "auto", "--record-turns", "--no-tui", "--session", parent]
+        with Peer(command, env, workspace, 75, tmp_path / "classic-auto.log", dimensions=(24, 80)) as peer:
+            peer.terminal(b"wairu [classic-council]>")
+            peer.send(f"/council tool on recovery --budget {budget} --automatic\r".encode())
+            peer.terminal(b"Private Council tool enabled")
+            peer.send(b"/council tool status\r")
+            peer.terminal(b"Available in Lite and Darwin.")
+            for phase, engine in enumerate(("lite", "darwin")):
+                peer.send(f"{prompts[phase]}\r".encode())
+                peer.terminal(replies[phase].encode())
+                while time.monotonic() < peer.deadline and peer.process.poll() is None:
+                    rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                    if rows and rows[0]["response"] == replies[phase]:
+                        assert rows[0]["engine"] == engine
+                        break
+                    time.sleep(0.025)
+                else:
+                    pytest.fail(f"The {engine} turn did not settle")
+            peer.send(b"/council tool status\r")
+            peer.terminal(b"No private Council calls available.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+        assert not provider.failures
+        assert sorted(visited) == [(step, seat) for step in range(2) for seat in seats]
+        councils = journal.streams(str(workspace), "council")
+        assert len(councils) == 2
+        for council in councils:
+            opened, *_, closed = journal.replay(str(workspace), "council", council["id"])
+            assert opened["body"]["private_council"]["parent"] == parent
+            assert closed["body"]["private_delivery"] == "authorized"
+            attempts = ledger.status(budget, attempts=True, owner_prefix=f"council/{council['id']}/")["attempts"]
+            assert [attempt["state"] for attempt in attempts] == ["settled", "settled"]
 
 
 @pytest.mark.parametrize(("approve", "legacy", "edit_preset"), [

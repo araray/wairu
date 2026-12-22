@@ -1001,14 +1001,11 @@ class REPLSession:
         return True
 
     async def _chat(self, message: str, **options: Any) -> bool:
-        if self.active_engine != "auto" or not self._lite_recording:
+        if not self.recorded_auto:
             return await self._chat_turn(message, **options)
         engine = await self._recorded_auto_engine(message, options)
-        selected = self._turn_engine.set(engine)
-        try:
+        with self.use_recorded_engine(engine):
             return await self._chat_turn(message, **options)
-        finally:
-            self._turn_engine.reset(selected)
 
     async def _recorded_auto_engine(self, message: str, options: dict[str, Any]) -> str:
         from wairu.sessions.background_questions import BackgroundFollowup
@@ -1021,9 +1018,14 @@ class REPLSession:
             return "darwin"
         if (isinstance(submission, TurnSubmission) or options.get("draft_images") or self._has_classic_images()
                 or options.get("participant_guidance") or options.get("spec_workflow_scope")
-                or options.get("swarm_task") or self.required_check or self._required_edit_paths):
+                or self.required_check or self._required_edit_paths or self._swarm_needs_lite()):
             return "lite"
-        if not (self.darwin_recording_enabled and self.darwin_available and self._is_complex_goal(message)):
+        council = getattr(self, "_agent_council", None)
+        council_engine = getattr(self, "_agent_council_engine", None) if council and council.remaining_calls else None
+        if council_engine == "lite":
+            return "lite"
+        if not (self.darwin_recording_enabled and self.darwin_available
+                and (council_engine == "darwin" or self._is_complex_goal(message))):
             return "lite"
         plan = await self._session_plan(execution=True)
         if plan_pin(plan) or plan.get("execution"):
@@ -2558,7 +2560,7 @@ class REPLSession:
             if self._swarm is not None and not planning and not restricted:
                 swarm_scope = await asyncio.to_thread(self._swarm.admit_recorded_scope)
             council = getattr(self, "_agent_council", None)
-            if getattr(self, "_agent_council_engine", "lite") != "lite":
+            if getattr(self, "_agent_council_engine", "lite") not in ("lite", "auto"):
                 council = None
             private_council_scope = None
             if council is not None and not planning and not restricted:
@@ -3464,6 +3466,10 @@ class REPLSession:
             self.guarded_darwin or self._wairu_config_section("darwin").get("repl_record_turns", self._lite_recording) is True
         )
 
+    def _swarm_needs_lite(self) -> bool:
+        swarm = self._swarm
+        return bool(swarm is not None and swarm.enabled and (swarm.allow_fork or swarm.task_board))
+
     async def _resume_recorded_turn(self, receipts: CodingReceipts, *, swarm_retry=None) -> bool:
         previous_attempt = self._provider_attempts.latest
         try:
@@ -3473,6 +3479,7 @@ class REPLSession:
                 receipts.closed or receipts.archived or receipts.saved_answer_only
             )
             async with AsyncExitStack() as capture, receipts.coordinate_interactive(keep_wal=keep_wal):
+                capture.enter_context(self.use_recorded_engine("lite"))
                 if callback := getattr(self._ui, "recorded_turn_preparing", None):
                     callback(receipts)
                 await asyncio.to_thread(receipts.load)
@@ -4458,6 +4465,22 @@ class REPLSession:
         return self._lite_recording and self.active_engine != "darwin"
 
     @property
+    def recorded_auto(self) -> bool:
+        return self.active_engine == "auto" and self._lite_recording
+
+    @contextmanager
+    def use_recorded_engine(self, engine: str):
+        """Use the concrete engine of an Auto turn in this task and its tools."""
+        if not self.recorded_auto:
+            yield
+            return
+        token = self._turn_engine.set(engine)
+        try:
+            yield
+        finally:
+            self._turn_engine.reset(token)
+
+    @property
     def darwin_available(self) -> bool:
         """Whether the Darwin engine can be used this session (task).
 
@@ -4516,6 +4539,12 @@ class REPLSession:
         if self._recorded_budget is not None:
             return False, "Open a new conversation to change engines for this budgeted run."
         recorded = self._lite_recording and normalized != "darwin"
+        auto_switch = self._lite_recording and "auto" in (self.active_engine, normalized)
+        if auto_switch and normalized == "darwin" and self._swarm is not None and self._swarm.enabled:
+            if self._swarm_needs_lite():
+                return False, "The active Swarm grant requires Lite. Use /swarm off before selecting Darwin."
+            if not self.darwin_recording_enabled:
+                return False, "Enable Darwin recording or use /swarm off before selecting Darwin."
         if self._required_edit_paths and not recorded:
             return False, "The named edit requirements are bound to Lite for this conversation."
         if self.required_check is not None and (recorded != self._record_coding_turns
@@ -4545,7 +4574,7 @@ class REPLSession:
                 return False, str(exc)
             self._tool_dispatcher.max_tool_rounds = round_limit
             self._tool_dispatcher.coding_loop = coding_loop
-        if self._swarm is not None:
+        if self._swarm is not None and not auto_switch:
             self._swarm.set_enabled(False)
         self._engine_override = normalized
         return True, f"Engine switched to '{normalized}'."
