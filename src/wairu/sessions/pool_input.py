@@ -10,6 +10,8 @@ FOCUSED_EDIT_WORKER_TURN_VERSION = 61
 MARKERLESS_FINDINGS_WORKER_TURN_VERSION = 62
 READ_STALL_FINDINGS_WORKER_TURN_VERSION = 63
 DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION = 64
+VERIFIED_LITE_CUTOFF_TURN_VERSION = 67
+VERIFIED_DRAFT_WORKER_VERSIONS = (VERIFIED_DRAFT_WORKER_TURN_VERSION, VERIFIED_LITE_CUTOFF_TURN_VERSION)
 MODEL_WINDOW_INPUT_LIMIT = "model-window"
 
 
@@ -35,7 +37,7 @@ def coding_wire_profile_version(opening):
 
 def coding_opening_profile_version(opening):
     version = coding_wire_profile_version(opening)
-    if version == VERIFIED_DRAFT_WORKER_TURN_VERSION:
+    if version in VERIFIED_DRAFT_WORKER_VERSIONS:
         return opening.get("verified_draft_profile_version")
     return version
 

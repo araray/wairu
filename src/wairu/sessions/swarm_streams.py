@@ -44,6 +44,8 @@ from wairu.sessions.pool_input import (
     MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
     READ_STALL_FINDINGS_WORKER_TURN_VERSION,
     VERIFIED_DRAFT_WORKER_TURN_VERSION,
+    VERIFIED_DRAFT_WORKER_VERSIONS,
+    VERIFIED_LITE_CUTOFF_TURN_VERSION,
     coding_opening_profile_version,
     coding_schema_profile_version,
     coding_wire_profile_version,
@@ -706,13 +708,22 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("The worker opening has an invalid findings carry")
             version = guarded_worker_context_version(body)
             profile_version = coding_opening_profile_version(body)
-            if coding_wire_profile_version(body) == VERIFIED_DRAFT_WORKER_TURN_VERSION:
+            wire_version = coding_wire_profile_version(body)
+            if wire_version in VERIFIED_DRAFT_WORKER_VERSIONS:
                 if (self.worker.engine is not None or self.worker.checkout is None or self.worker.draft_check is None
                         or type(body.get("verified_draft_profile_version")) is not int
                         or not _valid_checkpoint(body.get("verified_draft_baseline"))):
                     raise ValueError("Verified draft completion requires an admitted Lite writer and check")
             elif {"verified_draft_profile_version", "verified_draft_baseline"} & body.keys():
                 raise ValueError("Unsupported Lite verified draft completion policy")
+            if wire_version == VERIFIED_LITE_CUTOFF_TURN_VERSION and (
+                not self.worker.checkout.required_edit_paths or self.worker.required_reads or self.worker.finding_policy is not None
+            ):
+                raise ValueError("Finishing a Lite cutoff needs required file edits and a pinned draft check")
+            if "complete_verified_lite_draft" in body and (
+                wire_version != VERIFIED_LITE_CUTOFF_TURN_VERSION or body["complete_verified_lite_draft"] is not True
+            ):
+                raise ValueError("Invalid Lite draft completion policy")
             tool_schema = {key: body[key] for key in TOOL_SCHEMA_FIELDS & body.keys()}
             if self.worker.tool_schema is not None and tool_schema != self.worker.tool_schema:
                 raise ValueError("The recorded turn's tool schema budget differs from its Swarm")
@@ -1044,6 +1055,11 @@ class RecordedWorkerTurn(CodingReceipts):
         ):
             raise ValueError("An unchanged checkout needs a settled required Lite edit or completion")
         if kind == "turn.closed":
+            if "lite_verified_draft_cutoff" in body and (
+                body["lite_verified_draft_cutoff"] is not True or not self.finish_after_verified_cutoff
+                or not body.get("verified_draft_completion")
+            ):
+                raise ValueError("A host cutoff report requires a verified Lite draft")
             if self.worker.engine is not None:
                 validate_darwin_close(self, body)
             elif {"darwin_host_handoff", "darwin_limit_reason", "darwin_argument_stop_at",
@@ -1127,7 +1143,7 @@ class RecordedWorkerTurn(CodingReceipts):
             draft_completion_proof, verified_draft_stop, verified_draft_stop_response,
         )
 
-        if body.get("darwin_verified_draft_stop") is True:
+        if body.get("darwin_verified_draft_stop") is True or body.get("lite_verified_draft_cutoff") is True:
             proof = verified_draft_stop(self, db=db)
             if proof is None or body["response"] != verified_draft_stop_response(proof):
                 raise ValueError("The host report differs from its verified draft result")
@@ -1247,10 +1263,14 @@ class RecordedWorkerTurn(CodingReceipts):
 
     @property
     def checked_summary_finish(self) -> str | None:
-        if self.checked_summary is None:
+        if self.checked_summary is None or (self.closed or {}).get("lite_verified_draft_cutoff"):
             return None
         reply = self.steps.get(self.checked_summary[0], {})
         return reply.get("stream_finish_reason") or reply.get("buffered_finish_reason", "unknown")
+
+    @property
+    def finish_after_verified_cutoff(self) -> bool:
+        return coding_wire_profile_version(self.opened) == VERIFIED_LITE_CUTOFF_TURN_VERSION
 
     def recovered_tool_cutoff(self, step, reply) -> bool:
         if self.checked_summary is not None and self.checked_summary[0] == step + 1:
@@ -1941,6 +1961,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, repair_failed_draft_after_cutoff=True,
                    repair_timed_out_draft=True, complete_verified_lite_draft=False,
+                   finish_after_verified_lite_cutoff=False,
                    native_argument_repair_hint=True,
                    native_argument_nested_repair_hint=True,
                    native_argument_repair_scope="selected", retry_buffered_once=False, retry_unsent_once=False,
@@ -1989,6 +2010,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
         if type(complete_verified_lite_draft) is not bool:
             raise ValueError("wairu.protocol.complete_verified_lite_draft must be a boolean")
+        if type(finish_after_verified_lite_cutoff) is not bool:
+            raise ValueError("wairu.protocol.finish_after_verified_lite_cutoff must be a boolean")
         if type(repair_failed_draft_after_cutoff) is not bool:
             raise ValueError("wairu.protocol.repair_failed_draft_after_cutoff must be a boolean")
         if type(repair_timed_out_draft) is not bool:
@@ -2071,11 +2094,15 @@ class RecordedWorkerTurn(CodingReceipts):
         if not guarded_context:
             version = self._receipt_version()
         checkout = self.worker.checkout
-        if (complete_verified_lite_draft and self.worker.engine is None and self.worker.draft_check is not None
+        finish_cutoff = finish_after_verified_lite_cutoff and checkout is not None and checkout.required_edit_paths
+        if ((complete_verified_lite_draft or finish_cutoff)
+                and self.worker.engine is None and self.worker.draft_check is not None
                 and checkout is not None and checkout.edit_baseline is not None
                 and not self.worker.required_reads and self.worker.finding_policy is None):
             context.update(verified_draft_profile_version=version, verified_draft_baseline=checkout.edit_baseline)
-            version = VERIFIED_DRAFT_WORKER_TURN_VERSION
+            version = VERIFIED_LITE_CUTOFF_TURN_VERSION if finish_cutoff else VERIFIED_DRAFT_WORKER_TURN_VERSION
+            if finish_cutoff and complete_verified_lite_draft:
+                context["complete_verified_lite_draft"] = True
         if self.worker.tool_schema:
             context.update(self.worker.tool_schema, tool_schema_profile_version=version)
             version = SWARM_TOOL_SCHEMA_TURN_VERSION
@@ -2340,7 +2367,8 @@ class RecordedWorkerTurn(CodingReceipts):
             if kind == "turn.closed" and "read_evidence" in body and body["read_evidence"] != self._read_evidence_in(db):
                 raise JournalConflict("Required read evidence changed before worker settlement")
             if kind == "turn.closed":
-                if (body.get("darwin_verified_draft_stop") and self.worker.steering
+                if ((body.get("darwin_verified_draft_stop") or body.get("lite_verified_draft_cutoff"))
+                        and self.worker.steering
                         and next_queued_message(db, self.worker.batch, self.worker.member) is not None):
                     raise UnsettledTurn("worker_input_changed", "A new operator instruction arrived before draft completion")
                 self._check_verified_draft_completion(db, body)

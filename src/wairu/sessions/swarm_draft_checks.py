@@ -18,6 +18,7 @@ from wairu.sessions.pool_input import DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION
 from wairu.sessions.required_edits import approved_native_images, native_edit_images
 from wairu.sessions.signals import (
     GOAL_COMPLETE,
+    NEEDS_CLARIFICATION,
     NEEDS_ESCALATION,
     strip_think_blocks,
     token_regex,
@@ -417,8 +418,12 @@ def draft_completion_proof(turn, response, *, db=None, confirm_checkout=False, h
         terminal = turn.steps.get(max(turn.steps, default=-1), {})
         finish = terminal.get("stream_finish_reason") or terminal.get("buffered_finish_reason")
         visible = strip_think_blocks(response)
-        if (finish != "stop" or terminal.get("calls") or terminal.get("text") != response
-                or not visible or token_regex(NEEDS_ESCALATION).search(visible)):
+        if host_completed:
+            if not turn.finish_after_verified_cutoff or not output_limited_answer(terminal):
+                return None
+        elif ((turn.finish_after_verified_cutoff and not turn.opened.get("complete_verified_lite_draft"))
+              or finish != "stop" or terminal.get("calls") or terminal.get("text") != response
+              or not visible or token_regex(NEEDS_ESCALATION).search(visible)):
             return None
     else:
         terminal = turn.steps.get(max(turn.steps, default=-1), {})
@@ -463,14 +468,23 @@ def verified_draft_stop(turn, *, db=None, confirm_checkout=False):
     terminal = turn.steps.get(step, {})
     cutoff = output_limited_answer(terminal)
     setting = "finish_after_verified_cutoff" if cutoff else "finish_after_verified_draft"
-    if (not (worker.engine or {}).get(setting) or not worker.draft_check or checkout is None
+    lite = worker.engine is None
+    admitted = cutoff and turn.finish_after_verified_cutoff if lite else worker.engine.get(setting)
+    if (not admitted or not worker.draft_check or checkout is None
             or not checkout.required_edit_paths or turn.inflight is not None or turn.pending_provider_retry
             or turn.cancelled or turn.archive_request):
         return None
     calls = terminal.get("calls", ())
     if cutoff:
-        if (terminal.get("darwin_input", {}).get("operation") not in {"cognitive.think", "cognitive.finalize"}
-                or token_regex(NEEDS_ESCALATION).search(strip_think_blocks(terminal["text"]))
+        if lite:
+            invalid_boundary = turn.truncated_tool_stream and not (
+                turn.guarded_tool_cutoff_scope and terminal.get("truncated_tool_stream") is True and "spend" in terminal
+            )
+        else:
+            invalid_boundary = terminal.get("darwin_input", {}).get("operation") not in {"cognitive.think", "cognitive.finalize"}
+        visible = strip_think_blocks(terminal["text"])
+        if (invalid_boundary or token_regex(NEEDS_ESCALATION).search(visible)
+                or (lite and token_regex(NEEDS_CLARIFICATION).search(visible))
                 or turn.effects.keys() - turn.results.keys()
                 or any(turn.call_key(index, call["id"]) not in turn.results
                        for index, phase in turn.steps.items() for call in phase["calls"])):
@@ -486,6 +500,15 @@ def verified_draft_stop(turn, *, db=None, confirm_checkout=False):
     )
     if proof is None or (not cutoff and proof["edit_receipt"] != turn.result_sequences[turn.call_key(step, calls[-1]["id"])]):
         return None
+    if lite and any(sequence > proof["edit_receipt"] and turn.has_step_input(index)
+                    for index, sequence in turn.step_sequences.items()):
+        return None
+    if lite and confirm_checkout and worker.steering:
+        from wairu.sessions.swarm_inbox import next_queued_message
+
+        with worker.journal.transaction() as observer:
+            if next_queued_message(observer, worker.batch, worker.member) is not None:
+                return None
     if db is not None:
         from wairu.sessions.swarm_required_paths import worker_net_path_edits_in
 

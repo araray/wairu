@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -62,6 +63,10 @@ async def add(self, kind, key, **body):
         and body["prompt"].startswith("Continue the task. The host has no settled net edit for")):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_CHECKED_SUMMARY") and body.get("checked_draft_summary"):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    if os.getenv("CUT_BUFFERED_LENGTH") and kind == "attempt.settled" and body.get("buffered_finish_reason") == "length":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    if os.getenv("CUT_VERIFIED_LITE_CLOSE") and kind == "turn.closed" and body.get("lite_verified_draft_cutoff"):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_TOOL_CORRECTION") and (body.get("tool_rejection") or {}).get("repair"):
         os.killpg(os.getpid(), signal.SIGKILL)
@@ -2702,12 +2707,19 @@ main()
 @pytest.mark.parametrize("case", [
     "restart", "steered", "exhausted", "disabled", "failed-check", "tool-offer", "follow-cutoff",
     "guarded-restart", "guarded-tool-restart", "guarded-tool-drift", "guarded-tool-exhausted",
+    "host-restart", "host-close", "host-no-retry-restart", "guarded-tool-host-restart", "guarded-tool-host-drift", "host-steered",
+    "host-failed-check", "host-missing-file",
 ])
 def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
 
     guarded = case.startswith("guarded-")
     clipped_tool = case.startswith("guarded-tool-")
+    host_policy = "host-" in case
+    host_completed = case in {"host-restart", "host-close", "host-no-retry-restart", "guarded-tool-host-restart"}
+    steered = case in {"steered", "host-steered"}
+    drifted = case.endswith("drift")
+    missing_file = case == "host-missing-file"
     if guarded:
         from llmcore import LLMCore
 
@@ -2726,7 +2738,7 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
     truncated = "An incomplete reply. GOAL_COMPLETE"
     clip_id = "clipped-duplicate-edit"
     steering = "Confirm the existing check result in a fresh reply."
-    failed_check = case in {"failed-check", "follow-cutoff"}
+    failed_check = case in {"failed-check", "follow-cutoff", "host-failed-check"}
     original_completion = fixture.completion
     command_timeout = 180
 
@@ -2755,6 +2767,11 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
 
         def answer(self, body):
             messages = body["messages"]
+            if "Confirm the saved native edit." in messages[-1]["content"]:
+                assert fixture.native_feedback(messages, "edit")
+                assert any(message.get("role") == "assistant" and "named draft check `sdk-values` passed"
+                           in (message.get("content") or "") for message in messages)
+                return "The archived edit is verified. GOAL_COMPLETE"
             if case == "follow-cutoff" and len(self.requests) == 1:
                 return "Inspected the assignment. GOAL_COMPLETE"
             proposal = {"path": "assigned.txt", "old_string": "", "new_string": "verified output\n",
@@ -2769,7 +2786,7 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
                     return "duplicate-edit", "patch_file", proposal
                 return truncated if case.endswith("exhausted") else "The verified edit is ready. GOAL_COMPLETE"
             if steering in messages[-1]["content"]:
-                assert case == "steered" and body.get("tools")
+                assert steered and body.get("tools")
                 return "The existing check passed. GOAL_COMPLETE"
             if edit := fixture.native_feedback(messages, "edit"):
                 assert json.loads(edit[-1][1])["draft_check"]["state"] == ("failed" if failed_check else "passed")
@@ -2784,10 +2801,11 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         env, _ = fixture.configure("wairu", tmp_path, base)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
-        retry_setting = "false" if case == "disabled" else "true"
-        iterations = 2 if case == "steered" else 1
+        retry_setting = "false" if case in {"disabled", "host-no-retry-restart"} else "true"
+        iterations = 2 if steered else 1
         config.write_text(config.read_text().replace('tool_loop="coding"',
-                                                     f'tool_loop="coding"\nchecked_draft_summary_retry={retry_setting}') +
+                                                     f'tool_loop="coding"\nchecked_draft_summary_retry={retry_setting}\n'
+                                                     f'finish_after_verified_lite_cutoff={str(host_policy).lower()}') +
                           f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
                           f'\n[wairu.subagents]\nmax_iterations_per_child={iterations}\n'
                           f'max_tool_rounds_per_iteration={2 if clipped_tool else 1}\n')
@@ -2803,36 +2821,47 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
             assert not expired and code == expected, (out + err).decode(errors="replace")
             return json.loads(out)
 
-        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt",
+        extra_ownership = ("--owns", "second.txt") if missing_file else ()
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "assigned.txt", *extra_ownership,
                              "--require-verification", "--verifier-profile", str(checks))["assignment"]
         launch = ("swarm", "run", "--task", "Write assigned.txt.", "--model", f"deepseek:{fixture.MODEL}",
                   "--worktree", f"1={assignment}", "--require-edit", "1", "--draft-check", "1=sdk-values")
+        if guarded or host_policy:
+            launch += ("--require-edit-path", "1=assigned.txt")
+        if missing_file:
+            launch += ("--require-edit-path", "1=second.txt")
         if guarded:
             budget = command("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
-            launch += ("--budget", budget, "--require-edit-path", "1=assigned.txt")
-        if case.endswith(("restart", "drift")) or case == "steered":
+            launch += ("--budget", budget)
+        if case.endswith(("restart", "drift")) or steered or case == "host-close":
+            cut = {
+                "host-close": "CUT_VERIFIED_LITE_CLOSE", "host-no-retry-restart": "CUT_BUFFERED_LENGTH",
+            }.get(case, "CUT_CHECKED_SUMMARY")
             code, expired, out, err = fixture.invoke(
-                host, ["--config", str(config), *launch], {**env, "CUT_CHECKED_SUMMARY": "1"}, origin, command_timeout,
+                host, ["--config", str(config), *launch], {**env, cut: "1"}, origin, command_timeout,
             )
             assert not expired and code == -signal.SIGKILL, (out + err).decode(errors="replace")
             assert len(script.requests) == 2 and check_log.read_text().splitlines() == ["checked"]
             if guarded:
                 saved_charges = command("budget", "show", budget, "--attempts")["attempts"]
                 assert len(saved_charges) == 2 and all(row["state"] == "settled" for row in saved_charges)
-            config.write_text(config.read_text().replace("checked_draft_summary_retry=true", "checked_draft_summary_retry=false"))
+            config.write_text(config.read_text()
+                              .replace("checked_draft_summary_retry=true", "checked_draft_summary_retry=false")
+                              .replace("finish_after_verified_lite_cutoff=true", "finish_after_verified_lite_cutoff=false"))
             [batch] = command("swarm", "list")
             [recovery] = command("swarm", "recovery", batch["id"])["workers"]
             assert recovery["retry_unknown"] is False
-            if guarded:
-                assert recovery["action"] == "resume" and "summary" in recovery["reason"]
-            if case == "steered":
+            if guarded or case == "host-no-retry-restart":
+                expected_reason = "saved draft" if host_policy else "summary"
+                assert recovery["action"] == "resume" and expected_reason in recovery["reason"]
+            if steered:
                 existing = command("swarm", "status", batch["id"])
                 command("swarm", "steer", batch["id"], steering, "--member", "1", "--generation", "1",
                         "--parent", existing["session_id"])
-            if case == "guarded-tool-drift":
+            if drifted:
                 (checkout / "assigned.txt").write_text("owner edit\n")
             report = command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1",
-                             expected=1 if case == "guarded-tool-drift" else 0)
+                             expected=1 if drifted else 0)
         elif case == "follow-cutoff":
             seed = command("swarm", "run", "--task", "Inspect the assignment.", "--model", f"deepseek:{fixture.MODEL}",
                            "--worktree", f"1={assignment}")
@@ -2844,34 +2873,84 @@ def test_checked_writer_retries_only_the_truncated_summary(tmp_path, monkeypatch
         else:
             report = command(*launch)
         result = report["members"][0]["result"]
-        if case == "guarded-tool-drift":
+        if drifted:
             assert not result["ok"] and "draft_check_changed" in result["error"]
             assert len(script.requests) == 2 and not script.failures
             assert (checkout / "assigned.txt").read_text() == "owner edit\n"
             assert check_log.read_text().splitlines() == ["checked"]
             assert command("budget", "show", budget, "--attempts")["attempts"] == saved_charges
             return
-        retried = guarded or case in {"restart", "steered", "exhausted", "tool-offer"}
-        assert len(script.requests) == 2 + int(retried) + int(case == "steered") + int(case == "follow-cutoff")
+        retried = not host_completed and (guarded or steered or missing_file or case in {"restart", "exhausted", "tool-offer"})
+        assert len(script.requests) == 2 + int(retried) + int(steered) + int(case == "follow-cutoff")
         assert not script.failures
         assert result["iterations"] == iterations and result["worktree_writes"] == 1
         assert check_log.read_text().splitlines() == ["checked"]
         assert (checkout / "assigned.txt").read_text() == "verified output\n"
         assert not (origin / "assigned.txt").exists()
-        timeline = command("swarm", "timeline", report["batch_id"])
+        timeline = command("swarm", "timeline", report["batch_id"], "--member", "1")
         followups = [row for row in timeline["worker_events"] if row.get("worker_synthesis") == "checked_draft_summary"]
         assert len(followups) == int(retried)
+        verified_cutoffs = [row for row in timeline["worker_events"] if row.get("lite_verified_draft_cutoff")]
+        assert len(verified_cutoffs) == int(host_completed)
         if guarded:
             charges = command("budget", "show", budget, "--attempts")["attempts"]
-            assert len(charges) == 3 and all(row["state"] == "settled" for row in charges)
+            assert len(charges) == 2 + int(retried) and all(row["state"] == "settled" for row in charges)
             if case.endswith("restart"):
                 by_id = {row["id"]: row for row in charges}
                 assert all(by_id[row["id"]] == row for row in saved_charges)
             assert clip_id not in json.dumps(timeline)
-        if case.endswith("restart") or case == "steered":
+        if host_completed:
+            [close] = verified_cutoffs
             assert result["ok"] and result["verified_draft"]["state"] == "passed"
-            assert result["summary"] == ("The existing check passed." if case == "steered" else "The verified edit is ready.")
+            assert close["verified_draft_completion"]["run"] == result["verified_draft"]["run"]
+            assert result["summary"] == "Wairu verified the required file edits. The named draft check `sdk-values` passed."
             assert not result.get("output_truncated")
+            assert result["lite_verified_draft_cutoff"] is True
+            assert result["transcript"]["session_id"] == result["session_id"]
+            if case == "host-close":
+                from tests.unit.test_avui_app import run_terminal_case
+
+                config_before = config.read_bytes()
+                lookup = f"/swarm timeline {report['batch_id']} --member 1"
+                receipt = "Completed from passing draft check"
+                classic = subprocess.run(
+                    [str(Path(sys.executable).with_name("wairu")), "--config", str(config)],
+                    cwd=origin, env={**env, "COLUMNS": "80"}, input=f"{lookup}\n/quit\n",
+                    text=True, capture_output=True, timeout=25,
+                )
+                assert classic.returncode == 0, classic.stderr
+                classic_text = " ".join(classic.stdout.split())
+                assert receipt in classic_text and "after output cutoff" in classic_text
+
+                import importlib.util
+
+                if importlib.util.find_spec("avui") is not None:
+                    row = len(timeline["captures"]) + len(timeline["batch_events"]) + timeline["worker_events"].index(close)
+                    terminal_env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+                    terminal_env.pop("NO_COLOR", None)
+                    run_terminal_case(
+                        [str(Path(sys.executable).with_name("wairu-next")), "--config", str(config)],
+                        terminal_env,
+                        [("Enter sends", f"{lookup}\r".encode()),
+                         ("Swarm timeline · member 1", b"\x1b[B" * row + b"\r"),
+                         (receipt, b"\x1b"), ("Enter sends", b"/quit\r")],
+                        cwd=origin, dimensions=(24, 80), visible=True, line_input=False,
+                    )
+                assert config.read_bytes() == config_before
+                assert len(script.requests) == 2
+                [worker] = report["members"]
+                followed = command("swarm", "follow", worker["agent_id"], "Confirm the saved native edit.")
+                [follow] = followed["members"]
+                assert follow["result"]["ok"] and follow["result"]["worktree_writes"] == 0
+                assert follow["result"]["summary"] == "The archived edit is verified."
+                assert len(script.requests) == 3 and check_log.read_text().splitlines() == ["checked"]
+        elif case.endswith("restart") or steered:
+            assert result["ok"] and result["verified_draft"]["state"] == "passed"
+            assert result["summary"] == ("The existing check passed." if steered else "The verified edit is ready.")
+            assert not result.get("output_truncated")
+        elif missing_file:
+            assert not result["ok"] and result["required_edits"]["missing"] == ["second.txt"]
+            assert not (checkout / "second.txt").exists()
         else:
             assert not result["ok"] and "verified_draft" not in result
             if failed_check:

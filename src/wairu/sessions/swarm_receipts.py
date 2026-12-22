@@ -1026,8 +1026,9 @@ def _settled_read_feedback(turn):
 def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, preflight_only=False):
     from wairu.sessions.signals import worker_can_continue_after_hosted_limit
     from wairu.sessions.swarm_draft_checks import (
-        draft_repair_for_turn, draft_repair_pin, settled_draft_edit_calls, settled_draft_feedback_in,
+        draft_repair_for_turn, draft_repair_pin, settled_draft_edit_calls, settled_draft_feedback_in, verified_draft_stop,
     )
+    from wairu.sessions.swarm_inbox import next_queued_message
     from wairu.sessions.swarm_streams import FOCUSED_EDIT_REMINDER
 
     pending = None
@@ -1042,6 +1043,9 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                       json_type(e.body,'$.draft_repair') AS draft_repair,
                       json_extract(e.body,'$.state') AS blocked_state,
                       json_type(e.body,'$.checked_draft_summary') AS checked_draft_summary,
+                      coalesce(json_extract(e.body,'$.stream_finish_reason'),
+                               json_extract(e.body,'$.buffered_finish_reason')) AS finish_reason,
+                      json_type(o.body,'$.verified_draft_baseline') AS verified_draft_baseline,
                       json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason,
                       coalesce(json_extract(o.body,'$.draft_verifier_block_profile_version'),
                                json_extract(o.body,'$.version')) AS opening_version,
@@ -1097,6 +1101,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             "tools.stalled", "attempt.settled", "attempt.reconciled",
         }
         checked_summary = last["kind"] in {"attempt.settled", "attempt.reconciled"} and last["checked_draft_summary"] == "object"
+        checked_cutoff = (not worker.engine and last["kind"] in {"attempt.settled", "attempt.reconciled"}
+                          and last["finish_reason"] == "length" and last["verified_draft_baseline"] == "object")
         draft_check_refused = (worker.draft_check and last["kind"] == "recovery.blocked"
                                and last["blocked_state"] == "draft_check_changed")
         draft_snapshot_refused = (worker.draft_check and last["kind"] == "recovery.blocked"
@@ -1117,7 +1123,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                                 **({"source_refusal": source} if (source := refusal.get("source_refusal")) else {})}
                     if worker.draft_check and reason == "draft_check_changed":
                         return {"dispatch_state": SAVED_CAPACITY_REQUEST, "draft_dispatch_refused": True}
-        if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary
+        if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary or checked_cutoff
                                    or draft_check_refused or draft_snapshot_refused) and (
             worker.engine is not None or last["kind"] != "context.retry.stopped"
         ):
@@ -1201,6 +1207,13 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": input_refusal_status(refusal)}
         if read_feedback and _settled_read_feedback(turn):
             return {"dispatch_state": SAVED_READ_FEEDBACK}
+        if checked_cutoff and turn.finish_after_verified_cutoff:
+            try:
+                proof = verified_draft_stop(turn, db=db)
+            except (KeyError, OSError, sqlite3.Error, TypeError, ValueError):
+                proof = None
+            if proof and not (worker.steering and next_queued_message(db, worker.batch, worker.member)):
+                return {"dispatch_state": SAVED_SYNTHESIS, "saved_verified_draft_cutoff": True}
         if (draft_snapshot_refused and turn.inflight is None and not (turn.effects.keys() - turn.results.keys())
                 and not (turn.closed or turn.cancelled or turn.pending_provider_retry or turn.archive_request)):
             step = max(turn.steps, default=-1)

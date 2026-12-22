@@ -262,7 +262,7 @@ from wairu.sessions.pool_input import (
     MARKERLESS_FINDINGS_WORKER_TURN_VERSION,
     MODEL_WINDOW_INPUT_LIMIT,
     READ_STALL_FINDINGS_WORKER_TURN_VERSION,
-    VERIFIED_DRAFT_WORKER_TURN_VERSION,
+    VERIFIED_DRAFT_WORKER_VERSIONS,
     coding_opening_profile_version,
     coding_opening_version,
     coding_schema_profile_version,
@@ -937,7 +937,7 @@ class CodingReceipts(JournalWriter):
             if self.stream_category != "swarm-turn" and body.get("version") == READ_STALL_FINDINGS_WORKER_TURN_VERSION:
                 raise ValueError("Read-stall findings require a recorded Swarm reviewer")
             if (self.stream_category != "swarm-turn"
-                    and coding_wire_profile_version(body) == VERIFIED_DRAFT_WORKER_TURN_VERSION):
+                    and coding_wire_profile_version(body) in VERIFIED_DRAFT_WORKER_VERSIONS):
                 raise ValueError("Verified draft completion is a Swarm worker profile")
             if "numbered_read_guidance" in body:
                 from wairu.sessions.numbered_read_guidance import NUMBERED_READ_GUIDANCE_VERSIONS
@@ -4359,10 +4359,11 @@ class CodingReceipts(JournalWriter):
         structured_cutoff = (self.structured_reports_output_limit
                              and (body.get("response_validation") or {}).get("reason") == OUTPUT_LIMIT_REASON)
         host_report = self.stream_category == "swarm-turn" and body.get("darwin_verified_draft_stop") is True
-        truncated = truncated_tools or structured_cutoff or (
+        lite_host_report = self.stream_category == "swarm-turn" and body.get("lite_verified_draft_cutoff") is True
+        truncated = not lite_host_report and (truncated_tools or structured_cutoff or (
             self.reports_output_limit and report_output_limit and final != "stop" and not host_report
             and any(map(output_limited_answer, self.steps.values()))
-        )
+        ))
         if body.get("output_truncated") is not (True if truncated else None):
             raise ValueError("The closed result differs from the saved output limit")
         reached = body.get("tool_round_limit_reached")

@@ -543,6 +543,7 @@ interactive_native_response_repair = false
 # worker_feedback_guidance_after_bytes = 512  # Keep extra native continuation guidance request-local above this size. Zero disables it.
 # checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
 # complete_verified_lite_draft = false  # let a passing named check and a settled report complete a required edit
+# finish_after_verified_lite_cutoff = false  # use a passing check and verified required edits after a recorded Lite cutoff
 # repair_failed_draft_after_cutoff = true  # use the failed check in the next admitted worker iteration
 # repair_timed_out_draft = true  # allow repair when a settled timeout identifies exact edited source
 # native_argument_repair_hint = true  # show the active tool's argument names when a recorded Lite turn retries

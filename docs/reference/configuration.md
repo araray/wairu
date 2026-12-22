@@ -343,6 +343,15 @@ saved failure after verified reads. An edit or an unverified effect
 ends that reminder. Set it to `false` to disable the reminder after
 reads. Reopening a turn uses the policy saved when it began.
 
+Set `wairu.protocol.finish_after_verified_lite_cutoff = true` when a
+managed Lite Swarm writer can deliver as soon as its named draft check
+passes and every required file has a verified edit. If the provider cuts
+off the final reply, Wairu can confirm the saved draft and supply a
+local report without another model request. The timeline keeps the
+provider cutoff and records the passing check behind the host report.
+The setting defaults to `false`. An already opened turn keeps its
+recorded setting on resume.
+
 Focused managed writers can reopen the numbered reader after a
 literal replacement is rejected. Set
 `wairu.protocol.focused_anchor_read_retry = false` to disable all

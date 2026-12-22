@@ -320,8 +320,11 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = "Worker turn is settled. Resume from its saved result."
     elif member.get("dispatch_state") == SAVED_SYNTHESIS:
         action = "resume"
-        reason = ("The named draft check passed. Resume for the pending tools-disabled summary."
-                  if member.get("worktree") else "The final reply is saved. Recover its pending tools-disabled summary retry.")
+        if member.get("saved_verified_draft_cutoff"):
+            reason = "The model reply was cut off after the draft passed. Resume to verify and deliver the saved draft."
+        else:
+            reason = ("The named draft check passed. Resume for the pending tools-disabled summary."
+                      if member.get("worktree") else "The final reply is saved. Recover its pending tools-disabled summary retry.")
     elif member.get("dispatch_state") == SAVED_ARGUMENT_REPAIR:
         action = "resume"
         reason = "The previous proposal was rejected without effects. Resume for its saved argument correction."

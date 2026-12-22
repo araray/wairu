@@ -204,6 +204,7 @@ class SubagentResult:
     read_evidence: dict[str, Any] | None = None
     finding_evidence: dict[str, Any] | None = None
     output_truncated: bool = False
+    lite_verified_draft_cutoff: bool = False
     terminal_output_pin: dict | None = field(default=None, repr=False, compare=False)
     priced_calls: int = 0
     reported_fees_usd: float = 0.0
@@ -221,6 +222,8 @@ class SubagentResult:
         }
         if self.transcript is not None:
             payload["transcript"] = self.transcript
+            if self.lite_verified_draft_cutoff:
+                payload["lite_verified_draft_cutoff"] = True
         if self.read_evidence is not None:
             payload["read_evidence"] = self.read_evidence
         if self.finding_evidence is not None:
@@ -1226,6 +1229,7 @@ class SubagentRunner:
                     result.ok = True
                     result.error = None
                     result.finding_evidence = turn.finding_evidence
+                    result.lite_verified_draft_cutoff = turn.lite_verified_draft_cutoff
                 break
             if escalate:
                 result.ok = False
@@ -1411,6 +1415,7 @@ class SubagentRunner:
                         darwin_limit_reason=receipts.closed.get("darwin_limit_reason"),
                         darwin_argument_stop_at=receipts.closed.get("darwin_argument_stop_at"),
                         darwin_verified_draft_stop=receipts.closed.get("darwin_verified_draft_stop", False),
+                        lite_verified_draft_cutoff=receipts.closed.get("lite_verified_draft_cutoff", False),
                     ), receipts.closed["output_pin"], receipts.opened, path_images())
             if require_unchanged_checkout and not receipts.effects:
                 if not await asyncio.to_thread(self._checkout.matches_required_edit_baseline):
@@ -1552,6 +1557,7 @@ class SubagentRunner:
                     **guarded_context,
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     complete_verified_lite_draft=(protocol or {}).get("complete_verified_lite_draft", False),
+                    finish_after_verified_lite_cutoff=(protocol or {}).get("finish_after_verified_lite_cutoff", False),
                     repair_failed_draft_after_cutoff=(protocol or {}).get("repair_failed_draft_after_cutoff", True),
                     repair_timed_out_draft=(protocol or {}).get("repair_timed_out_draft", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),
@@ -1677,6 +1683,7 @@ class SubagentRunner:
                                    **({"darwin_argument_stop_at": result.darwin_argument_stop_at}
                                       if result.darwin_argument_stop_at is not None else {}),
                                    **({"darwin_verified_draft_stop": True} if result.darwin_verified_draft_stop else {}),
+                                   **({"lite_verified_draft_cutoff": True} if result.lite_verified_draft_cutoff else {}),
                                    **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"required_edit_reverted": True} if result.required_edit_reverted else {}),
                                    **({"verified_draft_completion": proof} if (proof := result.verified_draft_completion) else {}),

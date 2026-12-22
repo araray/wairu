@@ -4144,6 +4144,10 @@ class LocalSwarm:
                         from wairu.sessions.swarm_rejected_proposal import publish_rejected_transcript
 
                         session_id = await publish_rejected_transcript(self.dispatcher._llmcore, worker, result)
+                    elif result.lite_verified_draft_cutoff:
+                        from wairu.sessions.swarm_rejected_proposal import publish_lite_cutoff_transcript
+
+                        session_id = await publish_lite_cutoff_transcript(self.dispatcher._llmcore, worker, result)
                     result.transcript = await self.plugin.review_transcript(
                         {**result.to_dict(), "session_id": session_id}, output_pin=output_pin,
                     )

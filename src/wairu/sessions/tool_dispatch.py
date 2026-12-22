@@ -2646,6 +2646,7 @@ class ToolTurnResult:
     darwin_limit_reason: str | None = None
     darwin_argument_stop_at: int | None = None
     darwin_verified_draft_stop: bool = False
+    lite_verified_draft_cutoff: bool = False
     tool_rejection_code: str | None = None
     boundary_argument_issue: dict[str, Any] | None = None
 
@@ -5913,6 +5914,21 @@ class ToolDispatcher:
             if opening_repair_read:
                 llmcore_tools = ordinary_tools
             if not tool_calls:
+                if (worker_turn and worker_turn.finish_after_verified_cutoff and not tool_stall
+                        and _round == max(worker_turn.steps) and output_limited_answer(candidate)
+                        and getattr(self._llmcore, "supports_portable_session_imports", False)):
+                    from wairu.sessions.swarm_draft_checks import verified_draft_stop, verified_draft_stop_response
+
+                    try:
+                        proof = await asyncio.to_thread(verified_draft_stop, worker_turn, confirm_checkout=True)
+                    except (OSError, sqlite3.Error, ValueError):
+                        proof = None
+                    if proof is not None:
+                        return ToolTurnResult(
+                            response_text=verified_draft_stop_response(proof), tools_executed=tools_executed,
+                            verified_draft_completion=proof, lite_verified_draft_cutoff=True,
+                            tool_round_limit_reached=limit_reached,
+                        )
                 if repair_catalog is not None:
                     llmcore_tools = repair_catalog
                 if tool_rejection:

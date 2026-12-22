@@ -758,6 +758,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         replayed = replay_worker_turn(worker, worker_turn.iteration, manifest, generation)
         replayed.load_in(db, through=draft_completion_at)
         entries[draft_completion_at]["verified_draft_completion"] = replayed.closed["verified_draft_completion"]
+        if replayed.closed.get("lite_verified_draft_cutoff") is True:
+            entries[draft_completion_at]["lite_verified_draft_cutoff"] = True
         if replayed.closed.get("darwin_verified_draft_stop") is True:
             entries[draft_completion_at]["darwin_verified_draft_stop"] = True
             phase = replayed.steps.get(max(replayed.steps, default=-1), {})
@@ -1309,8 +1311,10 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Correct {editor['tool']} from prior turn proposal #{editor['rejection']}"
     if proof := entry.get("verified_draft_completion"):
         details += ("\n" if details else "") + f"  Completed from passing draft check · {proof['check']} · edit #{proof['edit_receipt']}"
-        if entry.get("darwin_verified_draft_stop"):
-            details += (" · after output cutoff" if entry.get("darwin_verified_draft_cutoff") else "") + " · no further model request"
+        if entry.get("darwin_verified_draft_stop") or entry.get("lite_verified_draft_cutoff"):
+            if entry.get("darwin_verified_draft_cutoff") or entry.get("lite_verified_draft_cutoff"):
+                details += " · after output cutoff"
+            details += " · no further model request"
     if budget := entry.get("darwin_budget"):
         details += ("\n" if details else "") + (
             f"  Allowance at dispatch · {budget['tool_positions']} tool positions · "
