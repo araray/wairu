@@ -231,7 +231,7 @@ def test_council_picker_sets_up_a_provider_from_an_unconfigured_chat(tmp_path, c
     authorization = "Bearer " + key.decode()
     log = tmp_path / "setup-terminal.log"
     down = b"\x1b[B"
-    with Peer(command, council_http.env, tmp_path, 60, log) as peer:
+    with Peer(command, council_http.env, tmp_path, 60, log, screen=True) as peer:
         peer.terminal(b"Enter sends", b"Enter opens model picker")
         peer.send(b"/council\r")
         for marker, keys in (
@@ -264,8 +264,7 @@ def test_council_picker_sets_up_a_provider_from_an_unconfigured_chat(tmp_path, c
         peer.send(down + b"\r")
         peer.terminal(b"Recommendation")
         peer.send(b"/model show\r")
-        peer.terminal(b"Current route")
-        peer.terminal(b"offline-startup")
+        peer.visible("Current route · offline-startup")
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
 
