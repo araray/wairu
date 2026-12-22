@@ -1483,11 +1483,12 @@ class REPLSession:
         return self._goal_driver.view if self._goal_driver else {"state": "idle"}
 
     def _conversation_goal(self):
-        from wairu.sessions.conversation_goals import ConversationGoal
+        from wairu.sessions.conversation_goals import ROUNDS_PER_RUN, ConversationGoal
 
-        return ConversationGoal(default_journal(), str(Path.cwd().resolve()), self.session_id)
+        rounds = self._wairu_config_section("goals").get("conversation_rounds_per_run", ROUNDS_PER_RUN)
+        return ConversationGoal(default_journal(), str(Path.cwd().resolve()), self.session_id, rounds_per_run=rounds)
 
-    async def conversation_goal_command(self, action, objective=""):
+    async def conversation_goal_command(self, action, objective="", *, rounds=None):
         from wairu.sessions.conversation_goals import format_conversation_goal
 
         store = self._conversation_goal()
@@ -1498,7 +1499,7 @@ class REPLSession:
                 raise ValueError("Conversation goal rounds require recorded Lite or Auto.")
             if action in {"start", "resume"} and self.response_schema is not None:
                 raise ValueError("Use an ordinary text conversation for goal rounds.")
-            goal = await asyncio.to_thread(store.control, action, objective, promote=self.response_schema is None)
+            goal = await asyncio.to_thread(store.control, action, objective, promote=self.response_schema is None, rounds=rounds)
             self.conversation_goal_armed = goal["id"] if action in {"start", "resume"} or goal.get("promoted") else None
         text = format_conversation_goal(goal, armed=bool(goal and goal["id"] == self.conversation_goal_armed))
         return "Previous conversation goal completed.\n" + text if goal and goal.get("promoted") else text

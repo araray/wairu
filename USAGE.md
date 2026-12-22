@@ -14307,16 +14307,24 @@ In recorded Lite or Auto, type `/goal OBJECTIVE` to start working in the
 current checkout and conversation. For example, `/goal Fix the parser
 regression and run the relevant checks`. Goal rounds use Lite with the
 active model, tools, and approval settings. In Auto, they can use settled
-Darwin findings from the same conversation. A run admits up to four
-rounds. Ready follow-ups take precedence. NEXT also waits while you have
-an unsent draft or an open inspector.
+Darwin findings from the same conversation. The default allowance is four
+rounds per start or resume. Set `conversation_rounds_per_run` under
+`[wairu.goals]` to change that default. Ready follow-ups take precedence.
+NEXT also waits while you have an unsent draft or an open inspector.
+
+```text
+/goal start --rounds 2 Fix the parser regression and verify the change
+/goal resume --rounds 1
+```
 
 Use `/goal status` to inspect the objective and round count. In AVUI,
 `/goal pause` lets the current round settle and holds the next one. Closing
 Wairu saves the goal. Reopen the same conversation and use `/goal resume`
-to authorize up to four more rounds. Recover an interrupted turn through
-`/recovery` first. When the assistant says the work is ready, inspect its
-results and use `/goal complete` or `/goal resume`. Use `/goal cancel` to stop
+to authorize a fresh allowance based on the rounds already admitted. Use
+`--rounds N` for an override on a start or resume. Reopening and recovering an
+interrupted round preserve the recorded allowance. Recover an interrupted
+turn through `/recovery` first. When the assistant says the work is ready,
+inspect its results and use `/goal complete` or `/goal resume`. Use `/goal cancel` to stop
 continuation while keeping the recorded conversation. Switching to explicit
 Darwin disarms continuation. Switch back to recorded Lite or Auto and use
 `/goal resume` when you want the objective to continue.
@@ -14326,7 +14334,8 @@ require a pinned worktree verifier. `/goal set TEXT` retains its legacy behavior
 
 Use `/goal next OBJECTIVE` to line up another goal in the recorded conversation.
 The first objective starts immediately in an idle conversation with no current
-goal. When you confirm `/goal complete`, Wairu starts the first waiting goal.
+goal. When you confirm `/goal complete`, Wairu starts the first waiting goal with
+the configured allowance for the owner who admits it.
 Queued objectives stay out of the running goal's model requests. Pausing or
 cancelling the current goal leaves the queue saved. After a cancellation, use
 `/goal next start` when you're ready to work on the first waiting goal.

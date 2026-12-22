@@ -11,6 +11,7 @@ from wairu.sessions.journal import JournalConflict, UninitializedJournal
 from wairu.sessions.required_check import required_check_failed
 
 ROUNDS_PER_RUN = 4
+_MAX_EXACT_ROUND_COUNT = (1 << 53) - 1
 MAX_OBJECTIVE_BYTES = 4096
 MAX_UPCOMING_GOALS = 32
 _CATEGORY = "conversation-goal"
@@ -26,6 +27,7 @@ class GoalRound:
     ordinal: int
     at: int
     queued: bool = False
+    initial_limit: int | None = None
 
 
 def _objective(text):
@@ -34,9 +36,34 @@ def _objective(text):
     return text.strip()
 
 
-def _new_goal(identifier, objective):
+def _validate_round_count(value, name):
+    if type(value) is not int or not 1 <= value <= _MAX_EXACT_ROUND_COUNT:
+        raise ValueError(f"{name} must be a positive integer up to {_MAX_EXACT_ROUND_COUNT}.")
+    return value
+
+
+def parse_conversation_goal_rounds(arguments):
+    """Pull an optional round count from the start without re-parsing the objective."""
+    fields = arguments.split(maxsplit=2)
+    if not fields:
+        return None, arguments
+    flag, separator, number = fields[0].partition("=")
+    if flag != "--rounds":
+        return None, arguments
+    if separator:
+        remaining = arguments.split(maxsplit=1)[1:]
+        objective = remaining[0] if remaining else ""
+    else:
+        number = fields[1] if len(fields) > 1 else ""
+        objective = fields[2] if len(fields) == 3 else ""
+    if not number.isascii() or not number.isdecimal() or len(number) > len(str(_MAX_EXACT_ROUND_COUNT)):
+        raise ValueError("Supply a positive integer for --rounds.")
+    return _validate_round_count(int(number), "--rounds"), objective
+
+
+def _new_goal(identifier, objective, rounds):
     return {"id": identifier, "objective": objective, "resumed_at_round": 0, "rounds": 0,
-            "limit": ROUNDS_PER_RUN, "turn": None, "state": "active"}
+            "limit": rounds, "turn": None, "state": "active"}
 
 
 def _open(goal):
@@ -63,8 +90,9 @@ def parse_upcoming_goal(arguments):
 
 
 class ConversationGoal:
-    def __init__(self, journal, workspace, parent):
+    def __init__(self, journal, workspace, parent, *, rounds_per_run=ROUNDS_PER_RUN):
         self.journal, self.workspace, self.parent = journal, workspace, parent
+        self.rounds_per_run = rounds_per_run
         self.stream = uuid5(NAMESPACE_URL, f"wairu:{_CATEGORY}:{workspace}\0{parent}").hex
         self.queue_stream = uuid5(NAMESPACE_URL, f"wairu:{_QUEUE}:{workspace}\0{parent}").hex
 
@@ -143,9 +171,15 @@ class ConversationGoal:
                 self._change_upcoming(db, queue, action, selector, value, can_start=False)
             return self._view(db)
 
-    def _promote(self, db, previous, queue, entries):
+    def _run_round_count(self, override=None):
+        if override is not None:
+            return _validate_round_count(override, "--rounds")
+        return _validate_round_count(self.rounds_per_run, "[wairu.goals].conversation_rounds_per_run")
+
+    def _promote(self, db, previous, queue, entries, *, rounds=None):
         first, *waiting = entries
-        goal = self._write(db, previous, "promote", **_new_goal(first["id"], first["objective"]))
+        initial = _new_goal(first["id"], first["objective"], self._run_round_count(rounds))
+        goal = self._write(db, previous, "promote", **initial)
         self._write_queue(db, queue, waiting, "promote")
         return waiting, goal
 
@@ -232,7 +266,7 @@ class ConversationGoal:
         except (FileNotFoundError, UninitializedJournal):
             return None
 
-    def control(self, action, objective="", *, promote=True):
+    def control(self, action, objective="", *, promote=True, rounds=None):
         with self.journal.transaction(write=True) as db:
             previous = self._read(db)
             if action in {"start", "resume", "complete"} and (
@@ -244,13 +278,15 @@ class ConversationGoal:
                     raise ValueError("Complete or cancel the current conversation goal first.")
                 if self._queue(db).get("start_requested"):
                     raise ValueError("Withdraw the pending start with /goal next withdraw before opening another goal.")
-                return self._write(db, previous, action, **_new_goal(uuid4().hex, _objective(objective)))
+                initial = _new_goal(uuid4().hex, _objective(objective), self._run_round_count(rounds))
+                return self._write(db, previous, action, **initial)
             if not _open(previous):
                 raise ValueError("There is no open conversation goal.")
             body = {key: value for key, value in previous.items() if key != "at"}
             if action == "resume":
-                body.update(state="active", resumed_at_round=previous["rounds"],
-                            limit=previous["rounds"] + ROUNDS_PER_RUN)
+                admitted = previous["rounds"]
+                limit = _validate_round_count(admitted + self._run_round_count(rounds), "Total authorized rounds")
+                body.update(state="active", resumed_at_round=admitted, limit=limit)
             elif action == "pause":
                 body["state"] = "paused"
             elif action == "cancel":
@@ -280,6 +316,7 @@ class ConversationGoal:
         ordinal = goal["rounds"] + 1
         text = (
             f"Work on this goal:\n{goal['objective']}\n\n"
+            f"This is round {ordinal} of {goal['limit']} authorized rounds. "
             "Use the conversation and check the actual results. Make the next useful change or verification. "
             "If the objective is ready for the owner's review, summarize the evidence and end with "
             f"{_READY} on its own line. Otherwise report remaining work."
@@ -296,16 +333,17 @@ class ConversationGoal:
                 return self._next(db, goal)
         return None
 
-    def _queued_round(self, db, queue, previous):
+    def _queued_round(self, db, queue, previous, *, rounds=None):
         from wairu.sessions.turn_submissions import queued_submission_in
 
         if (not queue.get("start_requested") or _open(previous)
                 or queued_submission_in(db, self.workspace, self.parent)):
             return None
         first = queue["entries"][0]
-        goal = {**_new_goal(first["id"], first["objective"]), "at": queue["at"]}
+        limit = self._run_round_count(rounds)
+        goal = {**_new_goal(first["id"], first["objective"], limit), "at": queue["at"]}
         turn_id = uuid5(NAMESPACE_URL, f"wairu:queued-goal-round:{first['id']}:{queue['at']}").hex
-        return replace(self._next(db, goal), turn_id=turn_id, queued=True)
+        return replace(self._next(db, goal), turn_id=turn_id, queued=True, initial_limit=limit)
 
     def next_queued_round(self):
         try:
@@ -324,13 +362,13 @@ class ConversationGoal:
         goal = self._read(db)
         if round_.queued:
             queue = self._queue(db)
-            candidate = self._queued_round(db, queue, goal)
+            candidate = self._queued_round(db, queue, goal, rounds=round_.initial_limit)
         else:
             candidate = self._next(db, goal)
         if candidate != round_ or (round_.turn_id, round_.text) != (turn_id, display_prompt):
             raise JournalConflict("The conversation goal changed before the round opened.")
         if round_.queued:
-            _, goal = self._promote(db, goal, queue, queue["entries"])
+            _, goal = self._promote(db, goal, queue, queue["entries"], rounds=round_.initial_limit)
         body = {key: value for key, value in goal.items() if key != "at"}
         self._write(db, goal, "round", **{**body, "rounds": round_.ordinal, "turn": turn_id})
 
@@ -347,7 +385,10 @@ def format_conversation_goal(goal, *, armed):
         "limit": "round limit reached",
     }.get(phase, phase)
     objective = "".join(char if char.isprintable() or char == "\n" else " " for char in goal["objective"])
-    return f"Conversation goal · {label} · {goal['rounds']}/{goal['limit']} rounds\n{objective}"
+    text = f"Conversation goal · {label} · {goal['rounds']}/{goal['limit']} rounds\n{objective}"
+    if phase == "limit":
+        text += "\nUse /goal resume or /goal resume --rounds N to authorize more rounds."
+    return text
 
 
 def format_upcoming_goals(entries, *, start_requested=False):

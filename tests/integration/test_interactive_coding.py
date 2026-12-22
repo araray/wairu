@@ -3506,10 +3506,14 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
             number = len(self.requests) - earlier_requests
             if number == 5:
                 assert upcoming in body["messages"][-1]["content"]
+                if engine == "auto":
+                    assert "round 1 of 6 authorized rounds" in wire
                 return "The verifier is available.\nGOAL_READY_FOR_REVIEW"
             assert upcoming not in wire
             if number == 1:
                 assert objective in body["messages"][-1]["content"]
+                if engine == "auto":
+                    assert "round 1 of 1 authorized rounds" in wire
                 return "goal-read", "read_file_lines", {"path": "answer.py", "offset": 1, "limit": 1}
             if number == 2:
                 def finish():
@@ -3522,6 +3526,8 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
                 return finish
             assert objective in body["messages"][-1]["content"]
             if number == 3:
+                if engine == "auto":
+                    assert "round 2 of 2 authorized rounds" in body["messages"][-1]["content"]
                 return "The retained result still shows 17. I will summarize next."
             assert number == 4 and "value = 17" in wire
             return "The recorded source read verifies value 17.\nGOAL_READY_FOR_REVIEW"
@@ -3532,6 +3538,8 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
         config = tmp_path / "wairu.toml"
         with config.open("a") as profile:
             profile.write("\n[wairu.interactive]\nnext_motion=false\n")
+            if engine == "auto":
+                profile.write("\n[wairu.goals]\nconversation_rounds_per_run=7\n")
         journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
         goal = ConversationGoal(journal, str(tmp_path), "owner")
         args = ["--config", str(config), "run", "--session", "owner", "--engine", engine, "--record-turns"]
@@ -3547,7 +3555,8 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
                         time.sleep(0.02)
                     assert rows[0]["engine"] == "darwin" and rows[0]["response"] == prior
                     earlier_requests = len(script.requests)
-                peer.send(f"/goal {objective}\r".encode())
+                start = "/goal start --rounds 1" if engine == "auto" else "/goal"
+                peer.send(f"{start} {objective}\r".encode())
                 assert first_inflight.wait(25)
                 peer.send(f"/goal next {upcoming}\r".encode())
                 peer.terminal(b"Upcoming conversation goals")
@@ -3569,11 +3578,14 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
                     assert peer.process.poll() is None and time.monotonic() < peer.deadline
                     time.sleep(0.02)
                 assert first["state"] == "paused" and first["rounds"] == 1
+                if engine == "auto":
+                    assert first["limit"] == 1
                 peer.kill()
             finally:
                 release.set()
 
         if engine == "auto":
+            config.write_text(config.read_text().replace("conversation_rounds_per_run=7", "conversation_rounds_per_run=6"))
             command = [str(entry.with_name("wairu")), *args, "--no-tui"]
         ready = b"wairu [owner]>" if engine == "auto" else b"Enter sends"
         with Peer(command, env, tmp_path, 55, tmp_path / "goal-resume.log", dimensions=(24, 80)) as peer:
@@ -3583,14 +3595,29 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
             [queued] = goal.upcoming()
             assert queued["objective"] == upcoming
             assert len(script.requests) == earlier_requests + 2
-            peer.send(b"/goal resume\r")
+            if engine == "auto":
+                assert goal.read()["limit"] == 1
+                peer.send(b"/goal resume --rounds 0\r")
+                peer.terminal(b"must be a positive integer")
+                assert len(script.requests) == earlier_requests + 2 and goal.read()["limit"] == 1
+                peer.send(b"/goal resume --rounds=1\r")
+                peer.terminal(b"round limit reached")
+                peer.terminal(b"authorize more rounds")
+                assert len(script.requests) == earlier_requests + 3 and goal.read()["limit"] == 2
+                peer.send(b"/goal resume --rounds 1\r")
+            else:
+                peer.send(b"/goal resume\r")
             peer.terminal(b"for your review")
             snapshot = goal.read()
             assert snapshot["phase"] == "review" and snapshot["rounds"] == 3
+            if engine == "auto":
+                assert snapshot["limit"] == 3
             peer.send(b"/goal complete\r")
             peer.terminal(b"The verifier is available.")
             peer.terminal(b"for your review")
             assert goal.read()["id"] == queued["id"] and goal.upcoming() == []
+            if engine == "auto":
+                assert goal.read()["limit"] == 6
             peer.send(b"/goal complete\r")
             deadline = time.monotonic() + 5
             while (settled := goal.read())["state"] != "completed":
@@ -3632,6 +3659,7 @@ def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_pat
             assert len(self.requests) == anchor_requests + 1 and edited in body["messages"][-1]["content"]
             if engine == "auto":
                 assert "Owner anchor settled." in json.dumps(body["messages"])
+                assert "round 1 of 3 authorized rounds" in body["messages"][-1]["content"]
             return "Companion objective verified.\nGOAL_READY_FOR_REVIEW"
 
     with replacement.serve(script := GoalScript()) as base, TemporaryDirectory(prefix="wairu-goal-") as directory:
@@ -3641,6 +3669,8 @@ def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_pat
         config = tmp_path / "wairu.toml"
         with config.open("a") as profile:
             profile.write("accept_attached_prompts=true\n")
+            if engine == "auto":
+                profile.write("\n[wairu.goals]\nconversation_rounds_per_run=2\n")
         journal = SessionJournal(home / ".local/share/wairu/journal")
         goal = ConversationGoal(journal, str(tmp_path), "owner")
         endpoint = Path(directory) / "host.sock"
@@ -3694,12 +3724,16 @@ def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_pat
                 assert len(script.requests) == anchor_requests and goal.queue_view()["start_requested"]
             terminal.kill()
 
+        if engine == "auto":
+            config.write_text(config.read_text().replace("conversation_rounds_per_run=2", "conversation_rounds_per_run=3"))
         with Peer(owner, env, tmp_path, 35, tmp_path / "goal-reopened.log") as terminal:
             terminal.terminal(b"Companion objective verified.")
             terminal.terminal(b"for your review")
             snapshot = goal.queue_view()
             assert not snapshot["start_requested"] and snapshot["entries"] == []
             assert snapshot["goal"]["phase"] == "review" and snapshot["goal"]["id"] == queued["entries"][0]["id"]
+            if engine == "auto":
+                assert snapshot["goal"]["limit"] == 3
             turn = CodingReceipts(journal, str(tmp_path), snapshot["goal"]["turn"], parent="owner")
             turn.load()
             assert turn.opened["goal_round"] == {"goal_id": snapshot["goal"]["id"], "ordinal": 1}

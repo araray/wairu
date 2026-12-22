@@ -590,6 +590,57 @@ async def test_goal_round_admission_fences_pause_and_stops_at_the_round_limit(tm
     assert goal.next_round(started["id"]) is None and goal.read()["phase"] == "limit"
 
 
+async def test_goal_round_allowance_is_pinned_until_an_explicit_resume(tmp_path):
+    from wairu.sessions.conversation_goals import ConversationGoal, format_conversation_goal
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent = str(tmp_path), "owner"
+    store = ConversationGoal(journal, workspace, parent, rounds_per_run=5)
+    started = store.control("start", "Find the current value.", rounds=1)
+    selection = store.next_round(started["id"])
+    turn = CodingReceipts(journal, workspace, selection.turn_id, parent=parent)
+    await turn.open_interactive(submission=selection, display_prompt=selection.text, llmcore_session_id=parent)
+    reopened = ConversationGoal(journal, workspace, parent, rounds_per_run=6)
+    pending = reopened.read()
+    assert pending["phase"] == "pending" and pending["limit"] == 1 and pending["turn"] == turn.id
+    with pytest.raises(ValueError, match=f"Recover recorded turn {turn.id}"):
+        reopened.control("resume", rounds=2)
+    assert reopened.read() == pending
+    await turn.add("turn.closed", "", response="One check remains.")
+
+    current = reopened.read()
+    assert current["limit"] == 1 and current["rounds"] == 1 and current["phase"] == "limit"
+    assert "/goal resume --rounds N" in format_conversation_goal(current, armed=False)
+    assert reopened.next_round(started["id"]) is None
+    with pytest.raises(ValueError, match="positive integer"):
+        reopened.control("resume", rounds=0)
+    assert reopened.read() == current
+    resumed = reopened.control("resume", rounds=2)
+    assert resumed["rounds"] == 1 and resumed["limit"] == 3 and resumed["turn"] == turn.id
+    assert reopened.next_round(started["id"]).ordinal == 2
+    assert reopened.control("resume")["limit"] == 7
+
+    invalid_config = ConversationGoal(journal, workspace, parent, rounds_per_run=True)
+    assert invalid_config.control("pause")["state"] == "paused"
+    with pytest.raises(ValueError, match="conversation_rounds_per_run"):
+        invalid_config.control("resume")
+    assert invalid_config.control("resume", rounds=1)["limit"] == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "rounds", "objective"),
+    [
+        ("Check the parser's behavior.", None, "Check the parser's behavior."),
+        ("--rounds 12 Check the parser's behavior.\nKeep the output.", 12, "Check the parser's behavior.\nKeep the output."),
+        ("--rounds=3", 3, ""),
+    ],
+)
+def test_conversation_goal_round_option_preserves_the_objective(text, rounds, objective):
+    from wairu.sessions.conversation_goals import parse_conversation_goal_rounds
+
+    assert parse_conversation_goal_rounds(text) == (rounds, objective)
+
+
 async def test_conversation_goal_waits_for_a_pending_darwin_turn(tmp_path):
     from wairu.sessions.conversation_goals import ConversationGoal
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
@@ -598,7 +649,7 @@ async def test_conversation_goal_waits_for_a_pending_darwin_turn(tmp_path):
 
     journal = SessionJournal(tmp_path / "journal")
     workspace, parent = str(tmp_path), "owner"
-    goal = ConversationGoal(journal, workspace, parent)
+    goal = ConversationGoal(journal, workspace, parent, rounds_per_run=2)
     writer = JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING)
     pending = DarwinRecording(writer)
     await pending.open({"prompt": "Review the current source."}, FlyDarwinRoute("fixture", "model", "0" * 64), None)
@@ -618,6 +669,7 @@ async def test_conversation_goal_waits_for_a_pending_darwin_turn(tmp_path):
     round_ = CodingReceipts(journal, workspace, selection.turn_id, parent=parent)
     await round_.open_interactive(submission=selection, display_prompt=selection.text, llmcore_session_id=parent)
     assert round_.opened["goal_round"] == {"goal_id": entries[0]["id"], "ordinal": 1}
+    assert goal.read()["limit"] == 2
     await round_.add("turn.closed", "", response="Work remains.")
 
     writer = JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING)

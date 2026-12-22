@@ -84,6 +84,11 @@ max_history = 1000
 # full: "wairu [session_id]> "
 prompt_style = "full"
 
+[wairu.goals]
+# Default allowance for a conversation goal start, resume, or queue admission.
+# Override a start or resume with /goal start --rounds N or /goal resume --rounds N.
+conversation_rounds_per_run = 4
+
 # Optional next-prompt suggestions in AVUI, after a completed local chat turn.
 [wairu.prompt_prediction]
 enabled = false

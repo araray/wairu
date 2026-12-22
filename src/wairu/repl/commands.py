@@ -612,12 +612,14 @@ class REPLCommandHandler:
         "goal",
         aliases=("g",),
         options=("cancel", "clear", "complete", "history", "next", "next list", "next manage", "next start",
-                 "next edit", "next move", "next remove", "pause", "resume", "run", "set", "start", "status", "track"),
+                 "next edit", "next move", "next remove", "pause", "resume", "resume --rounds", "run", "set", "start",
+                 "start --rounds", "status", "track"),
         help=(
             "Manage goals\n"
             "/goal            Show current goal\n"
-            "/goal OBJECTIVE  Start a conversation goal with up to four recorded rounds\n"
-            "/goal pause|resume|cancel|complete   Control the conversation goal\n"
+            "/goal [start] [--rounds N] OBJECTIVE  Start a conversation goal\n"
+            "/goal resume [--rounds N]            Authorize more rounds\n"
+            "/goal pause|cancel|complete          Control the conversation goal\n"
             "/goal next OBJECTIVE                Queue an upcoming conversation goal\n"
             "/goal next [list|manage|start|edit ID TEXT|move ID POSITION|remove ID]\n"
             "/goal set <text> Set a goal for the legacy goal manager\n"
@@ -634,6 +636,7 @@ class REPLCommandHandler:
     )
     async def _cmd_goal(self, args: str) -> bool:
         """Manage goals."""
+        from wairu.sessions.conversation_goals import parse_conversation_goal_rounds
         from wairu.sessions.foreground_goals import format_goal_driver
         from wairu.sessions.goal_run_requests import (
             control_goal_run, format_goal_run_request, goal_run_status, parse_goal_run_control,
@@ -645,6 +648,7 @@ class REPLCommandHandler:
         parts = args.split(maxsplit=1)
         action = parts[0] if parts else ""
         rest = parts[1] if len(parts) > 1 else ""
+        resume_with_rounds = action == "resume" and rest and rest.split(maxsplit=1)[0].partition("=")[0] == "--rounds"
         if not args:
             text = await self.session.conversation_goal_command("status")
             if text == "No conversation goal.":
@@ -664,9 +668,12 @@ class REPLCommandHandler:
                 console.print(await self.session.upcoming_goal_command(rest), markup=False)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
-        elif action in {"pause", "resume", "complete", "cancel"} and not rest.strip():
+        elif resume_with_rounds or (action in {"pause", "resume", "complete", "cancel"} and not rest):
             try:
-                console.print(await self.session.conversation_goal_command(action), markup=False)
+                rounds, remaining = parse_conversation_goal_rounds(rest)
+                if remaining:
+                    raise ValueError("Use /goal resume [--rounds N] to continue the conversation goal.")
+                console.print(await self.session.conversation_goal_command(action, rounds=rounds), markup=False)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif action == "run" or action in VERIFIED_GOAL_ACTIONS:
@@ -698,7 +705,8 @@ class REPLCommandHandler:
         else:
             objective = args if action not in {"start", "--"} else rest.strip()
             try:
-                console.print(await self.session.conversation_goal_command("start", objective), markup=False)
+                rounds, objective = (None, objective) if action == "--" else parse_conversation_goal_rounds(objective)
+                console.print(await self.session.conversation_goal_command("start", objective, rounds=rounds), markup=False)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         return True
