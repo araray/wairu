@@ -652,12 +652,17 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
                 from wairu.sessions.darwin_tool_receipts import read_darwin_tool_receipt_in
 
                 return read_darwin_tool_receipt_in(connection, journal, workspace, stream["id"], sequence,
-                                                   parent=parent, output=output)
+                                                   parent=parent, output=output, offset=offset, limit=limit)
             turn = CodingReceipts(journal, workspace, stream["id"], parent=stream["parent"])
             return read_tool_receipt_in(connection, turn, sequence, output=output, offset=offset, limit=limit,
                                         research_scope="session" if parent is not None else None)
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError(f"No matching recorded turn in this {scope}.") from None
+
+
+def validate_tool_output_range(offset, limit):
+    if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
+        raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
 
 
 def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TOOL_OUTPUT_PAGE, research_scope=None):
@@ -667,8 +672,7 @@ def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TO
         operator_research_batch,
     )
 
-    if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
-        raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
+    validate_tool_output_range(offset, limit)
     report, step, call, result = verified_tool_result_in(db, turn, sequence)
     if call["name"] in RESEARCH_RECEIPT_TOOLS:
         scope = research_scope if (
@@ -839,7 +843,9 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
     lines.extend(format_test_output_rows(report))
     if error := report.get("error_code"):
         lines.append("Error · " + error.replace("_", " "))
-    if not command or darwin:
+    if report.get("numbered_output"):
+        lines.append("Source · Historical numbered file read")
+    if not command or (darwin and not report.get("numbered_output")):
         open_output = None
     elif coordinate is not None:
         open_output = f"{command} {coordinate} --output"

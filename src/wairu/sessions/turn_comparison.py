@@ -134,11 +134,17 @@ def read_tool_profile(journal, workspace, parent, *, tool=None, limit=TURN_HISTO
             raise ValueError("The history cursor must be a closed turn from this conversation.") from None
     tools = []
     for name, calls in groups.items():
+        outputs = [(turn_id, call["receipts"]["result"]) for turn_id, call in calls if call.get("numbered_output")]
+        latest_output = None
+        if outputs:
+            newest_turn = outputs[0][0]
+            latest_output = {"turn_id": newest_turn, "receipt": max(seq for turn, seq in outputs if turn == newest_turn)}
         tools.append({
             "tool": name, "calls": len(calls),
             "outcomes": dict(Counter(call["state"] for _, call in calls)),
             "approval_wait": _tool_timing(calls, "approval_wait_us", "approval_request", "approval_decision"),
             "effect_to_result": _tool_timing(calls, "effect_to_result_us", "effect_start", "result"),
+            **({"latest_numbered_output": latest_output} if latest_output else {}),
             **({"approvals": approvals} if (approvals := approval_activity(call for _, call in calls)) else {}),
         })
     tools.sort(key=lambda row: (-(row["effect_to_result"]["sum_us"] or 0), -row["calls"], row["tool"]))
@@ -196,6 +202,8 @@ def tool_profile_rows(report, *, tool=None, limit=TURN_HISTORY_MAX):
         counts = " · ".join(f"{count:,} {state}" for state, count in sorted(summary["outcomes"].items()))
         count = summary["calls"]
         rows.append((summary["tool"], f"{count:,} {'call' if count == 1 else 'calls'} · {counts}"))
+        if source := summary.get("latest_numbered_output"):
+            rows.append(("Saved file read", f"/tools receipt {source['receipt']} --turn {source['turn_id']} --output"))
         for key, label in (("effect_to_result", "Effect to result"), ("approval_wait", "Approval wait")):
             timing = summary[key]
             if not (timing["paired"] or timing["open"]):

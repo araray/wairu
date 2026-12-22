@@ -2,6 +2,7 @@
 
 import re
 
+from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT, numbered_page_handoff
 from wairu.sessions.darwin_read_observation import (
     READ_OBSERVATION,
     SOURCE_READERS,
@@ -22,9 +23,13 @@ from wairu.sessions.process_jobs import SWARM_ARCHIVE_READERS
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_inventory_receipts import (
     DARWIN_TOOL_RECEIPT,
+    TOOL_OUTPUT_PAGE,
     ToolReceiptNotFound,
     ToolReceiptOutputUnavailable,
+    _event_body,
+    _tool_output_page,
     add_tool_timings,
+    validate_tool_output_range,
 )
 
 _EFFECT_ID = re.compile(r"[0-9a-f]{32}")
@@ -37,12 +42,14 @@ _SAVED_READERS = SOURCE_READERS | WORKSPACE_SEARCH_READERS | SWARM_ARCHIVE_READE
 
 
 class DarwinToolHistory:
-    def __init__(self, *, include_source_reads=True):
+    def __init__(self, *, include_source_reads=True, output_sequence=None):
         self.effects = {}
         self.reviews = {}
         self.reads = {}
         self.stamps = {}
         self.include_source_reads = include_source_reads
+        self.output_sequence = output_sequence
+        self.numbered_output = None
 
     def observe(self, event, recording):
         sequence, kind, body = event["seq"], event["kind"], event["body"]
@@ -106,10 +113,18 @@ class DarwinToolHistory:
             recording, limit, {}, None, workspace_searches=observe_workspace_searches(config),
             swarm_result_bytes=swarm_result_observation_limit(config),
         ).load(saved, _SAVED_READERS)
-        self.reads.setdefault((observation.iteration, observation.action.id), {
+        key = observation.iteration, observation.action.id
+        if key in self.reads:
+            return
+        row = {
             "tool": observation.action.name, "state": "succeeded", "source_read": True,
             "receipts": {"result": sequence},
-        })
+        }
+        if (page := _numbered_payload(observation)) is not None:
+            row["numbered_output"] = True
+            if sequence == self.output_sequence:
+                self.numbered_output = page
+        self.reads[key] = row
 
     def rows(self, recording):
         used_reviews = set()
@@ -144,30 +159,60 @@ def _valid_label(value, pattern):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def darwin_tool_calls_in(db, journal, workspace, turn_id, *, parent=None, closed=False):
-    history = DarwinToolHistory()
+def _numbered_payload(observation):
+    from wairu.sessions.darwin_source_history import decode_read_payload
+
+    tool = observation.action.name
+    if tool not in SOURCE_READERS:
+        return None
+    if (payload := decode_read_payload(observation.result.content)) is None:
+        return None
+    if tool == "read_file_lines":
+        return payload if numbered_page_handoff(payload) is not None else None
+    ranges = payload.get("results")
+    if not isinstance(ranges, list) or not 1 <= len(ranges) <= READ_FILE_RANGES_LIMIT:
+        return None
+    pages = [page if numbered_page_handoff(page) is not None else None for page in ranges]
+    if all(page is None for page in pages):
+        return None
+    return {"results": [page if page is not None else {"status": "no retained numbered page"} for page in pages]}
+
+
+def darwin_tool_calls_in(db, journal, workspace, turn_id, *, parent=None, closed=False, history=None):
+    if history is None:
+        history = DarwinToolHistory()
     recording = load_darwin_turn_in(db, journal, workspace, turn_id, parent=parent, on_receipt=history.observe)
     if recording is None or (closed and recording.completed is None):
         raise ValueError("Missing recorded Darwin turn.")
     return recording, history.calls(db, recording)
 
 
-def read_darwin_tool_receipt_in(db, journal, workspace, turn_id, sequence, *, parent, output):
-    recording, rows = darwin_tool_calls_in(db, journal, workspace, turn_id, parent=parent)
+def read_darwin_tool_receipt_in(db, journal, workspace, turn_id, sequence, *, parent, output, offset=0, limit=TOOL_OUTPUT_PAGE):
+    validate_tool_output_range(offset, limit)
+    history = DarwinToolHistory(output_sequence=sequence if output else None)
+    recording, rows = darwin_tool_calls_in(db, journal, workspace, turn_id, parent=parent, history=history)
     matches = [row for row in rows if type(sequence) is int and row["receipts"].get("result") == sequence]
     if not matches:
         raise ToolReceiptNotFound(f"Receipt #{sequence} is not a tool result in turn {turn_id}.")
     if len(matches) != 1:
         raise ValueError("This Darwin receipt settles multiple tools and has no single result.")
-    if output:
-        raise ToolReceiptOutputUnavailable("Darwin tool receipts contain metadata only. Omit --output.")
     row, = matches
-    return {**row, "tool": redact_known_secrets(row["tool"]), "schema": DARWIN_TOOL_RECEIPT,
-            "turn_id": turn_id, "receipt": sequence, "through_seq": recording.writer.tail}
+    report = {**row, "tool": redact_known_secrets(row["tool"]), "schema": DARWIN_TOOL_RECEIPT,
+              "turn_id": turn_id, "receipt": sequence, "through_seq": recording.writer.tail}
+    if output:
+        if history.numbered_output is None:
+            raise ToolReceiptOutputUnavailable("This Darwin receipt contains metadata only. Output requires a retained numbered file read.")
+        event = db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='darwin.checkpoint'",
+                           (turn_id, sequence)).fetchone()
+        if event is None:
+            raise ToolReceiptNotFound("The recorded Darwin read checkpoint is unavailable.")
+        _event_body(event, label="Darwin read observation")
+        report["output"] = _tool_output_page({"result": history.numbered_output}, offset, limit)
+    return report
 
 
 def valid_darwin_tool_receipt(report):
-    """Validate the metadata-only result variant returned over the local host."""
+    """Validate a Darwin result envelope before validating any paged output."""
     receipt, links = report["receipt"], report["receipts"]
     tool = report["tool"]
     if (not 1 <= len(tool) <= 160 or not tool.isprintable()
@@ -175,6 +220,12 @@ def valid_darwin_tool_receipt(report):
             or links.keys() - {"effect_start", "result", "approval_request", "approval_decision"}
             or any(type(value) is not int or not 0 < value < receipt
                    for key, value in links.items() if key != "result")):
+        return False
+    if "numbered_output" in report and (
+        report["numbered_output"] is not True or report.get("source_read") is not True or tool not in SOURCE_READERS
+    ):
+        return False
+    if "output" in report and report.get("numbered_output") is not True:
         return False
     if report.get("source_read") is True:
         return (report["state"] == "succeeded" and tool in _SAVED_READERS and links.keys() == {"result"}

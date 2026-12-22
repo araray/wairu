@@ -174,7 +174,7 @@ consultation and the action to continue it on its saved engine.
 | `/theme` | — | Choose the AVUI palette. `/theme` [list\|status\|NAME [--save]] |
 | `/title` | `/rename` | Show or change the conversation title. `/title` [TEXT] |
 | `/todos` | — | Inspect tasks and their linked criterion evidence |
-| `/tools` | — | Inspect the session tool catalog and explain availability |
+| `/tools` | — | Inspect the session tool catalog and explain availability. `/tools receipt SEQUENCE` opens a saved result |
 | `/tower` | — | Coordinate managed worktrees in this Git repository |
 | `/trace` | — | Inspect private or shareable traces |
 | `/undo` | — | Revert the most recent file mutation, or preview an exact recorded edit |
@@ -184,6 +184,18 @@ consultation and the action to continue it on its saved engine.
 | `/worktree` | — | Review and integrate committed changes in a managed worktree |
 
 [Index ↑](#alphabetical-index)
+
+### Inspect a saved file read
+
+In either launcher, run `/status tools read_file_lines` or
+`/status tools read_file_ranges`. If Darwin retained the result, its
+**Saved file read** row gives the exact command
+`/tools receipt SEQUENCE --turn TURN --output`. It shows the saved
+numbered lines under the normal receipt redaction policy even if the file
+has since changed. Use `--offset N` and `--limit N` for longer output.
+Interactive Darwin
+retains eligible reads when `repl_read_observation_bytes` in
+`[wairu.darwin]` is greater than zero at the time of the read.
 
 ## Workflow shortcuts
 

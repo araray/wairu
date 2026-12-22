@@ -90,7 +90,8 @@ def withhold_unverified_history(config, *, live_checks):
     return enabled
 
 
-def _decode(text):
+def decode_read_payload(text):
+    """Decode the JSON or Python-literal representation of native read output."""
     try:
         payload = json.loads(text)
     except (RecursionError, ValueError):
@@ -304,7 +305,7 @@ class DarwinSourceHistory:
         if action.name == PLAIN_READER:
             row = self._pending_plain
             return row if row and (row["iteration"], row["call"], row["digest"]) == (number, action.id, digest) else None
-        if (payload := _decode(result.content)) is None:
+        if (payload := decode_read_payload(result.content)) is None:
             return None
         search = {}
         if action.name == SEARCH:
@@ -463,7 +464,7 @@ class DarwinSourceHistory:
             if search is None:
                 return summary
             raw = self._search_results.get(read["iteration"], result.get("content", ""))
-            report = _decode(raw) if contract_digest(raw) == read["digest"] else None
+            report = decode_read_payload(raw) if contract_digest(raw) == read["digest"] else None
             return _project_summary(summary, result, render_search_update(search, report, bound), bound,
                                     source="workspace search")
         markers = [_cursor_marker(cursor, read["through"], current, live) if cursor else None for cursor in cursors]
@@ -476,7 +477,7 @@ class DarwinSourceHistory:
                                 for cursor, marker in zip(cursors, markers, strict=True)]}
         text = json_line(fallback)
         raw = result.get("content", "")
-        if contract_digest(raw) == read["digest"] and (payload := _decode(raw)) is not None:
+        if contract_digest(raw) == read["digest"] and (payload := decode_read_payload(raw)) is not None:
             projected = {**payload, "results": [marker or page for page, marker in zip(payload["results"], markers, strict=True)]}
             if len(rendered := json_line(projected)) <= bound:
                 text = rendered
@@ -499,7 +500,7 @@ def _cursor_marker(cursor, through, current, live):
 
 
 def _project_grep(summary, result, read, raw, current, bound, *, live=None):
-    payload = _decode(raw) if contract_digest(raw) == read["digest"] else None
+    payload = decode_read_payload(raw) if contract_digest(raw) == read["digest"] else None
     live = live or {}
     unverified = "unavailable" in live.values()
     projected = project_grep_sources(read["cursors"], payload, read["through"], current, live, bound=bound,

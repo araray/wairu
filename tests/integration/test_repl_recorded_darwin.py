@@ -3917,6 +3917,14 @@ main()
 
 @pytest.mark.parametrize("tool", ["read_file_lines", "read_file_ranges"])
 def test_avui_restores_a_saved_darwin_read_after_the_source_changes(tmp_path, monkeypatch, tool):
+    import tempfile
+
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from wairu.host.protocol import TURN_RECEIPT_DARWIN_READ_OUTPUT
+    from wairu.sessions.conversation_index import conversation_positions
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_inventory_receipts import read_tool_receipt
+
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -3970,8 +3978,9 @@ main()
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_read_observation_bytes = 4096\n")
-        if tool == "read_file_ranges":
-            with profile.open("a") as configured:
+        with profile.open("a") as configured:
+            configured.write("\n[wairu.interactive]\nnext_motion = false\n")
+            if tool == "read_file_ranges":
                 configured.write("\n[wairu.plugins.files]\nbatch_reads = true\n")
         post = _capture_post_tool(tmp_path, workspace, profile)
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "read-recovery",
@@ -3995,12 +4004,22 @@ main()
         profile.write_text(profile.read_text().replace("repl_read_observation_bytes = 4096",
                                                        "repl_read_observation_bytes = 0"))
         entry = Path(sys.executable).with_name("wairu")
-        with Peer([str(entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "resumed.log") as peer:
+        next_entry = entry.with_name("wairu-next")
+        with Peer([str(next_entry), *options], env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                  tmp_path / "resumed.log", dimensions=(24, 80)) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
             peer.terminal(f"Saved {tool} result".encode())
             peer.send(b"/resume-turn\r")
             peer.terminal(final.encode())
+            profile_reply = invoke(workspace, env, profile, "session", "tool-profile", "read-recovery")
+            assert profile_reply.returncode == 0, profile_reply.stderr
+            summary, = json.loads(profile_reply.stdout)["tools"]
+            saved = summary["latest_numbered_output"]
+            peer.send(f"/status tools {tool}\r".encode())
+            peer.terminal(b"Saved file read")
+            peer.send(f"/tools receipt {saved['receipt']} --turn {saved['turn_id']} --output\r".encode())
+            peer.terminal(original.encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
@@ -4009,10 +4028,6 @@ main()
         assert "pending_read_observation" not in status
         assert decisions == ["plan", "read", "answer"] and not provider.failures
         assert [json.loads(line)["tool"] for line in post.read_text().splitlines()] == [tool]
-        profile_reply = invoke(workspace, env, profile, "session", "tool-profile", "read-recovery")
-        assert profile_reply.returncode == 0, profile_reply.stderr
-        tool_profile = json.loads(profile_reply.stdout)
-        summary, = tool_profile["tools"]
         assert summary["tool"] == tool and summary["outcomes"] == {"succeeded": 1}
         assert summary["effect_to_result"]["measured"] == 0
         assert original not in profile_reply.stdout
@@ -4027,6 +4042,71 @@ main()
         [saved_at] = [row["sequence"] for row in frames if any(
             event["type"] == "darwin.read_observation_ready" for event in row.get("events", ())
         )]
+        assert summary["latest_numbered_output"] == {"turn_id": turn, "receipt": saved_at}
+        receipt = ["turn", "receipt", turn, str(saved_at)]
+        metadata = invoke(workspace, env, profile, *receipt, "--json")
+        assert metadata.returncode == 0, metadata.stderr
+        assert json.loads(metadata.stdout)["numbered_output"] is True and original not in metadata.stdout
+        plain = invoke(workspace, env, profile, *receipt, "--output", "--limit", "32")
+        assert plain.returncode == 0 and "Next page" in plain.stdout and "--offset 32" in plain.stdout
+
+        first = json.loads(invoke(workspace, env, profile, *receipt, "--output", "--limit", "32", "--json").stdout)
+        second = json.loads(invoke(workspace, env, profile, *receipt, "--output", "--offset", "32", "--json").stdout)
+        assert first["output"]["text_sha256"] == second["output"]["text_sha256"]
+        text = first["output"]["text"] + second["output"]["text"]
+        payload = json.loads(text)["result"]
+        page = payload if tool == "read_file_lines" else payload["results"][0]
+        assert page["lines"] == [f"1|{original}"]
+        assert page["revision"] == "sha256:[REDACTED]"
+        assert "VALUES_FROM_CHANGED_REVISION" not in text
+        assert len(provider.requests) == 3
+
+        if tool == "read_file_lines":
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            with journal.transaction() as db:
+                selection, scope = conversation_positions(db, str(workspace), "read-recovery", include_darwin=True)
+                position = db.execute(f"SELECT position FROM ({selection}) WHERE stream=? AND seq=?",
+                                      (*scope, turn, saved_at)).fetchone()["position"]
+
+            async def read_from_host(endpoint):
+                command = (str(entry), "--config", str(profile), "host")
+                with local_host(workspace, Path(env["HOME"]), endpoint, "--read-only", command=command, env=env) as process:
+                    async with ready_socket(process, endpoint, workspace, request_timeout=10) as client:
+                        assert TURN_RECEIPT_DARWIN_READ_OUTPUT in client.hello["capabilities"]
+                        scoped = {"conversation": True, "include_darwin": True, "output": True}
+                        start = await client.read_tool_receipt(turn, position, limit=32, **scoped)
+                        end = await client.read_tool_receipt(turn, position, offset=32, expected=start, **scoped)
+                        assert start["turn_id"] == end["turn_id"] == turn and end["receipt"] == saved_at
+                        assert start["output"]["text"] + end["output"]["text"] == text
+
+            with tempfile.TemporaryDirectory(prefix="source-host-") as directory:
+                asyncio.run(read_from_host(Path(directory) / "host.sock"))
+
+            classic = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--no-tui",
+                       "--session", "read-recovery"]
+            with Peer(classic, env, workspace, COORDINATION_TERMINAL_TIMEOUT,
+                      tmp_path / "classic-source.log", dimensions=(24, 80)) as peer:
+                peer.terminal(b"wairu [read-recovery]>")
+                peer.send(b"/status tools read_file_lines\r")
+                peer.terminal(b"Saved file read")
+                peer.send(f"/tools receipt {saved_at} --turn {turn} --output\r".encode())
+                peer.terminal(b"Historical numbered file read")
+                peer.terminal(original.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            assert len(provider.requests) == 3
+
+            with journal.transaction(write=True) as db:
+                digest = db.execute("SELECT digest FROM events WHERE stream=? AND seq=?",
+                                    (turn, saved_at)).fetchone()["digest"]
+                db.execute("UPDATE events SET digest=? WHERE stream=? AND seq=?", ("0" * 64, turn, saved_at))
+            try:
+                with pytest.raises(ValueError, match="Darwin read observation receipt failed verification"):
+                    read_tool_receipt(journal, str(workspace), saved_at, turn_id=turn, output=True)
+            finally:
+                with journal.transaction(write=True) as db:
+                    db.execute("UPDATE events SET digest=? WHERE stream=? AND seq=?", (digest, turn, saved_at))
+
         usage = invoke(workspace, env, profile, "turn", "usage", turn, "--json")
         assert usage.returncode == 0, usage.stderr
         stages = json.loads(usage.stdout)["request_transitions"]["stages"]

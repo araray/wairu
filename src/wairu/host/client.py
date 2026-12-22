@@ -35,6 +35,7 @@ from wairu.host.protocol import (
     TURN_PROVIDER_PHASES,
     TURN_PROVIDER_STREAM_DRAIN,
     TURN_RECEIPT_DARWIN,
+    TURN_RECEIPT_DARWIN_READ_OUTPUT,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
     TURN_TOOL_PROPOSAL_ISSUES,
@@ -667,13 +668,13 @@ class HostClient:
         if report.get("schema") != "wairu.tool.result.v1":
             from wairu.sessions.darwin_tool_receipts import valid_darwin_tool_receipt
 
-            if (method != "turn.receipt" or report.get("schema") != DARWIN_TOOL_RECEIPT or output
+            if (method != "turn.receipt" or report.get("schema") != DARWIN_TOOL_RECEIPT
+                    or (output and TURN_RECEIPT_DARWIN_READ_OUTPUT not in self.hello["capabilities"])
                     or TURN_RECEIPT_DARWIN not in self.hello["capabilities"] or not valid_darwin_tool_receipt(report)
                     or (expected is not None and any(report.get(key) != expected.get(key)
-                         for key in ("schema", "turn_id", "receipt", "effect", "receipts", "tool", "state")))):
+                         for key in ("schema", "turn_id", "receipt", "effect", "receipts", "tool", "state", "numbered_output")))):
                 raise HostConnectionError("The host returned a different tool receipt")
-            return report
-        if (type(report.get("proposal_sequence")) is not int or not 1 <= report["proposal_sequence"] < receipt
+        elif (type(report.get("proposal_sequence")) is not int or not 1 <= report["proposal_sequence"] < receipt
                 or type(report.get("tool_call")) is not int or report["tool_call"] < 1):
             raise HostConnectionError("The host returned a different tool receipt")
         if output:
@@ -691,6 +692,7 @@ class HostClient:
                     or (len(text) == length and hashlib.sha256(text.encode()).hexdigest() != digest)):
                 raise HostConnectionError("Invalid tool result output range")
         if expected is not None and ((turn, receipt) != (expected["turn_id"], expected["receipt"])
+                                     or report.get("schema") != expected.get("schema")
                                      or report.get("worker") != expected.get("worker")
                                      or report.get("research") != expected.get("research")
                                      or (output and "output" in expected and
