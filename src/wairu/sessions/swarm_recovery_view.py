@@ -272,7 +272,10 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = "Resume the original reviewer with one turn to correct the failed findings from its saved evidence."
     elif member.get("dispatch_state") == SAVED_DRAFT_CHECK:
         action = "resume"
-        reason = "The model reply is settled. Resume the isolated draft check and deliver its feedback."
+        if member.get("draft_snapshot_refused"):
+            reason = "The draft includes changes outside the approved repair. Restore the approved files and resume verification."
+        else:
+            reason = "The model reply is settled. Resume the isolated draft check and deliver its feedback."
     elif member.get("dispatch_state") == SAVED_DRAFT_FEEDBACK:
         action = "resume"
         reason = "The draft check settled before the worker sent its feedback to the provider."

@@ -79,7 +79,7 @@ from wairu.sessions.swarm_findings import (
 from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_retry import (
-    WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_DRAFT_VERIFIER_UNAVAILABLE,
+    WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_DRAFT_SNAPSHOT_CHANGED, WORKER_DRAFT_VERIFIER_UNAVAILABLE,
     WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING, WORKER_RESTART_CHECKOUT_CHANGED, WORKER_RETRY_SOURCE_CHANGED,
 )
 from wairu.sessions.coding_pool import CodingPool
@@ -911,7 +911,7 @@ class SubagentRunner:
                             not self._recorded_worker.guarded
                             or self._recorded_worker.engine is not None
                             or status in (WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING,
-                                          WORKER_DRAFT_VERIFIER_UNAVAILABLE, WORKER_RETRY_SOURCE_CHANGED,
+                                          WORKER_DRAFT_SNAPSHOT_CHANGED, WORKER_DRAFT_VERIFIER_UNAVAILABLE, WORKER_RETRY_SOURCE_CHANGED,
                                           "context_recovery_stopped")
                             or (self._delegation and status == "swarm_pending")
                             or (self._recorded_worker.workflow_review_file and status == "provider_outcome_unknown")

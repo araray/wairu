@@ -50,6 +50,7 @@ WORKER_REPLY_PENDING = "worker_reply_pending"
 WORKER_BUDGET_WAIT = "worker_budget_wait"
 WORKER_OPENING_OVER_BUDGET = "context_opening_over_budget"
 WORKER_DRAFT_VERIFIER_UNAVAILABLE = "draft_verifier_unavailable"
+WORKER_DRAFT_SNAPSHOT_CHANGED = "draft_snapshot_changed"
 WORKER_RETRY_SOURCE_CHANGED = "worker_retry_source_changed"
 WORKER_RESTART_CHECKOUT_CHANGED = "worker_restart_checkout_changed"
 MIXED_CHECKPOINT_RESUME = 2

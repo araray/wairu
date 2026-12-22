@@ -1,17 +1,21 @@
 """Run a writer's selected check against an unpublished copy of its edits."""
 
+import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.git_environment import git_blob_blocks
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, _is_contention, contract_digest
 from wairu.sessions.pool_input import DRAFT_VERIFIER_BLOCK_WORKER_TURN_VERSION
-from wairu.sessions.required_edits import native_edit_images
+from wairu.sessions.required_edits import approved_native_images, native_edit_images
 from wairu.sessions.signals import (
     GOAL_COMPLETE,
     NEEDS_ESCALATION,
@@ -28,7 +32,7 @@ from wairu.sessions.swarm_diagnostic_source import (
     fit_profile_source_excerpts,
     valid_diagnostic_source,
 )
-from wairu.sessions.swarm_retry import WORKER_DRAFT_VERIFIER_UNAVAILABLE
+from wairu.sessions.swarm_retry import WORKER_DRAFT_SNAPSHOT_CHANGED, WORKER_DRAFT_VERIFIER_UNAVAILABLE
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
 from wairu.sessions.tool_outcomes import output_limited_answer, tool_outcome_ok
 from wairu.sessions.tool_inventory_receipts import _event_body
@@ -56,7 +60,7 @@ from wairu.sessions.worktree_verifiers import (
     valid_verifier_diagnostic_streams,
     verifier_output,
 )
-from wairu.sessions.worktrees import WorkerCheckoutChanged, _OID, _check_committed_content, _exact_oid, _git
+from wairu.sessions.worktrees import WorkerCheckoutChanged, _OID, _PATH_DIFF, _check_committed_content, _exact_oid, _git, _tree_entries
 
 _CATEGORY = "swarm-draft-check"
 _BASE_STEP = -1
@@ -740,22 +744,26 @@ def _is_draft_edit(result):
             and isinstance(result.get("result"), dict) and not result["result"].get("error"))
 
 
-def settled_draft_feedback_in(db, turn, step):
-    """Check that the settled verdict covers the complete saved edit round."""
-    source = turn.worker.draft_check
-    if source is None or step not in turn.steps:
-        return False
+def settled_draft_edit_calls(turn, step):
+    if turn.worker.draft_check is None or step not in turn.steps:
+        return ()
     edits = []
     for call in turn.steps[step]["calls"]:
         saved = turn.results.get(turn.call_key(step, call["id"]))
         if saved is None or saved.get("pending") is not None:
-            return False
+            return ()
         if saved.get("executed") and _is_draft_edit(saved["result"]):
             edits.append(call["id"])
-    if not edits:
+    return tuple(edits)
+
+
+def settled_draft_feedback_in(db, turn, step):
+    """Check that the settled verdict covers the complete saved edit round."""
+    if not (edits := settled_draft_edit_calls(turn, step)):
         return False
     check = draft_check_at(
-        db, turn.worker.workspace, turn.id, step, edits[-1], source, output=True, expected_calls=edits,
+        db, turn.worker.workspace, turn.id, step, edits[-1], turn.worker.draft_check, output=True,
+        expected_calls=list(edits),
     )
     return (check is not None and "diagnostics" in check
             and (check["state"] != "unconfirmed" or unconfirmed_verifier_pipeline(check["diagnostics"])))
@@ -772,6 +780,8 @@ def with_draft_check(turn, step, calls, results, *, historical=False):
         verify_worktree_feedback(turn.worker.checkout, calls, results, ordered=turn.worker.engine is not None)
     try:
         check = _check_round(turn, step, [results[index]["call_id"] for index in edited], historical=historical)
+    except UnsettledTurn:
+        raise
     except (OSError, ValueError) as exc:
         raise UnsettledTurn("draft_check_unavailable", str(exc)) from exc
     if (check["state"] == "unavailable"
@@ -784,6 +794,66 @@ def with_draft_check(turn, step, calls, results, *, historical=False):
     index = edited[-1]
     result = results[index]
     return [*results[:index], {**result, "result": {**result["result"], "draft_check": check}}, *results[index + 1:]]
+
+
+def _blob_revision(root, name, entry):
+    if entry is None:
+        return "absent", None
+    mode, oid = entry
+    if mode not in {"100644", "100755"}:
+        raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The verifier sees a nonregular repair target at {name!r}")
+    size = int(_git(root, "cat-file", "-s", oid).stdout)
+    digest = hashlib.sha256()
+    with git_blob_blocks(root, oid, size) as blocks:
+        for block in blocks:
+            digest.update(block)
+    return f"sha256:{digest.hexdigest()}", mode
+
+
+def _git_file_mode(mode):
+    return "100755" if mode & stat.S_IXUSR else "100644"
+
+
+def _require_repair_tree(turn, step, calls, previous, tree):
+    """The verifier's Git tree may differ from its prior input only by the approved file images."""
+    checkout = turn.worker.checkout
+    root = checkout.root
+    check = previous["evidence"]
+    base = check["draft_commit"]
+    assignment = checkout.binding["assignment"]
+    check_ref = f"refs/wairu/worktrees/{assignment}/draft-checks/{check['run']}"
+    if checkout.worktrees._ref(check_ref) != base:
+        raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, "The previous checked draft is unavailable")
+
+    images = []
+    for call in calls:
+        key = turn.call_key(step, call)
+        approved = tuple(approved_native_images(turn.results[key], turn.approvals.get(key), turn.effects.get(key)))
+        if not approved:
+            raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, "The repair lacks an approved file image for verification")
+        images.extend((Path(image["path"]).relative_to(root).as_posix(), image) for image, _ in approved)
+
+    paths = tuple(dict.fromkeys(name for name, _ in images))
+    changed = _git(root, "diff", *_PATH_DIFF, base, tree, "--").stdout.split(b"\0")
+    if extras := {os.fsdecode(path) for path in changed if path}.difference(paths):
+        raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The verifier candidate includes an unapproved change at {min(extras)!r}")
+
+    original = _tree_entries(root, base, paths=paths)
+    expected = {name: _blob_revision(root, name, original.get(name)) for name in paths}
+    for name, image in images:
+        revision, mode = expected[name]
+        before_mode = image.get("mode")
+        if image["before"] != revision or (before_mode is not None and _git_file_mode(before_mode) != mode):
+            raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The approved edits do not match the checked source at {name!r}")
+        after_mode = image.get("post_mode", before_mode)
+        expected[name] = (image["after"], None if image["after"] == "absent" else (
+            _git_file_mode(after_mode) if after_mode is not None else mode or "100644"
+        ))
+
+    candidate = _tree_entries(root, tree, paths=paths)
+    for name, image in expected.items():
+        if _blob_revision(root, name, candidate.get(name)) != image:
+            raise UnsettledTurn(WORKER_DRAFT_SNAPSHOT_CHANGED, f"The verifier candidate differs from the approved edit at {name!r}")
 
 
 def _check_round(turn, step, calls, *, historical=False):
@@ -807,6 +877,7 @@ def _check_round(turn, step, calls, *, historical=False):
 
     with stream.claim():
         with manager.coordinator.claim(wait_seconds=10):
+            repair_base = None
             with worker.journal.transaction() as db:
                 db.execute("BEGIN")
                 run = authorize(db)
@@ -814,6 +885,9 @@ def _check_round(turn, step, calls, *, historical=False):
                     "SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category=?",
                     (run_id, worker.workspace, turn.id, _CATEGORY),
                 ).fetchone() else []
+                if not (base or saved or historical) and turn.repair_input is not None:
+                    previous = latest_draft_for_turn_in(db, turn)
+                    repair_base = previous[0] if previous else turn.repair_input
             names = [check["name"] for check in run["profile_checks"]] if "profile_checks" in run else None
             source_bytes = run["diagnostic_source_bytes"] if names is not None else None
             if saved:
@@ -842,6 +916,8 @@ def _check_round(turn, step, calls, *, historical=False):
                     raise ValueError("The checkout changed before the base check")
             else:
                 tree, _ = WorkerCommit(manager, run_id, "swarm-draft-check").candidate(binding, {"checkpoint": checkpoint})
+                if repair_base is not None:
+                    _require_repair_tree(turn, step, calls, repair_base, tree)
                 head = _exact_oid(_git(
                     Path(binding["path"]), "-c", "user.name=Wairu", "-c", "user.email=wairu@localhost",
                     "-c", "commit.gpgSign=false", "commit-tree", tree, "-p", checkpoint["head"],

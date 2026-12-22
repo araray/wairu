@@ -101,6 +101,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_WORKTREE_FEEDBACK,
     WORKER_ACCOUNTING_PENDING,
     WORKER_BUDGET_WAIT,
+    WORKER_DRAFT_SNAPSHOT_CHANGED,
     WORKER_RESTART_CHECKOUT_CHANGED,
     WORKER_RETRY_SOURCE_CHANGED,
     admit_retry,
@@ -997,7 +998,9 @@ def _settled_read_feedback(turn):
 
 def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, preflight_only=False):
     from wairu.sessions.signals import worker_can_continue_after_hosted_limit
-    from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
+    from wairu.sessions.swarm_draft_checks import (
+        draft_repair_for_turn, draft_repair_pin, settled_draft_edit_calls, settled_draft_feedback_in,
+    )
     from wairu.sessions.swarm_streams import FOCUSED_EDIT_REMINDER
 
     pending = None
@@ -1069,6 +1072,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         checked_summary = last["kind"] in {"attempt.settled", "attempt.reconciled"} and last["checked_draft_summary"] == "object"
         draft_check_refused = (worker.draft_check and last["kind"] == "recovery.blocked"
                                and last["blocked_state"] == "draft_check_changed")
+        draft_snapshot_refused = (worker.draft_check and last["kind"] == "recovery.blocked"
+                                  and last["blocked_state"] == WORKER_DRAFT_SNAPSHOT_CHANGED)
         if worker.draft_check and last["kind"] in {"attempt.started", "recovery.blocked"}:
             refused = refused_worker_dispatches_in(db, worker.workspace, worker.batch, worker.member, turn.id)
             if refused:
@@ -1077,7 +1082,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                 if latest_start is not None and tuple(latest_start) in refused:
                     return {"dispatch_state": SAVED_CAPACITY_REQUEST, "draft_dispatch_refused": True}
         if preflight_only and not (read_feedback or focused_reply or finding_opening or read_stall or checked_summary
-                                   or draft_check_refused) and (
+                                   or draft_check_refused or draft_snapshot_refused) and (
             worker.engine is not None or last["kind"] != "context.retry.stopped"
         ):
             # Check the request boundary before replaying a guarded worker's journal.
@@ -1157,6 +1162,11 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": input_refusal_status(refusal)}
         if read_feedback and _settled_read_feedback(turn):
             return {"dispatch_state": SAVED_READ_FEEDBACK}
+        if (draft_snapshot_refused and turn.inflight is None and not (turn.effects.keys() - turn.results.keys())
+                and not (turn.closed or turn.cancelled or turn.pending_provider_retry or turn.archive_request)):
+            step = max(turn.steps, default=-1)
+            if (attempt or {}).get("step") == step and settled_draft_edit_calls(turn, step):
+                return {"dispatch_state": SAVED_DRAFT_CHECK, "draft_snapshot_refused": True}
         if (draft_check_refused and turn.inflight is None and turn.draft_check_refused_at == turn.tail
                 and not (turn.closed or turn.cancelled or turn.pending_provider_retry or turn.archive_request)):
             step = max(turn.steps, default=-1)
@@ -1330,6 +1340,7 @@ def _mark_saved_worker_requests(
                               or (opened.get("budget_id") and member["result"].get("recovery_state") in accounting_states)
                               or member["result"].get("recovery_state") in context_states
                               or member["result"].get("recovery_state") == "context_recovery_stopped"
+                              or member["result"].get("recovery_state") == WORKER_DRAFT_SNAPSHOT_CHANGED
                               or (member["result"].get("error") or "").startswith("context_recovery_stopped:")
                               or (member["result"].get("error") or "").startswith("draft_check_changed:")
                           ))
@@ -1354,7 +1365,7 @@ def _mark_saved_worker_requests(
             ):
                 boundary = projection.get("dispatch_state")
                 if guarded_lite and boundary not in {
-                    SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
+                    SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_CHECK, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                     SAVED_FOCUSED_EDIT_REMINDER, SAVED_FINDING_CHECK, SAVED_SYNTHESIS,
                 } and not ("pool_input_preflight" in projection or projection.get("draft_dispatch_refused")):
@@ -1364,7 +1375,8 @@ def _mark_saved_worker_requests(
                 }
                 pending_reply = "pending_buffered_reply" in projection or "pending_guarded_reply" in projection
                 if pending_reply or member["state"] == "started" or boundary in {
-                    SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
+                    SAVED_ACCOUNTING_REPLY, SAVED_OPENAI_RESPONSE, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY,
+                    SAVED_DRAFT_REPAIR, SAVED_DRAFT_CHECK,
                     SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                     SAVED_FOCUSED_EDIT_REMINDER, SAVED_SYNTHESIS,
                 } or settled_at_cutoff:

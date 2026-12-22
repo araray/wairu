@@ -1665,7 +1665,9 @@ main()
 @pytest.mark.parametrize("case", ["phase", "handoff", "stale", "disabled", "escalated", "exhausted",
                                   "late-opening", "late-after-read", "late-after-edit", "late-lite-opening",
                                   "queued-darwin", "queued-lite", "queued-cut-darwin",
-                                  "effect-darwin", "effect-lite", "effect-reopened", "effect-patch"])
+                                  "effect-darwin", "effect-lite", "effect-reopened", "effect-patch",
+                                  "snapshot-darwin", "snapshot-lite", "snapshot-target", "snapshot-patch",
+                                  "repair-check-chain"])
 def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, monkeypatch, case):
     from llmcore import LLMCore
 
@@ -1677,16 +1679,21 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
     queued_change = case.startswith("queued-")
     queued_cut = case == "queued-cut-darwin"
     effect_change = case.startswith("effect-")
-    batch_patch = case == "effect-patch"
-    engine = "lite" if case in {"late-lite-opening", "queued-lite", "effect-lite"} else "darwin"
+    snapshot_change = case.startswith("snapshot-")
+    batch_patch = case in {"effect-patch", "snapshot-patch"}
+    check_chain = case == "repair-check-chain"
+    engine = "lite" if case in {"late-lite-opening", "queued-lite", "effect-lite", "snapshot-lite"} else "darwin"
     drift_step = int(case in {"late-after-read", "late-after-edit"})
     if clipped_tool and not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
         pytest.skip("Installed llmcore predates guarded DeepSeek tool cutoff receipts")
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
-    if effect_change:
+    if effect_change or snapshot_change:
         (origin / "context.txt").write_text("checked context\n")
+    if case == "snapshot-patch":
+        (origin / "run.sh").write_text("#!/bin/sh\nexit 0\n")
+        (origin / "run.sh").chmod(0o755)
     fixture.git(origin, "init", "-qb", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
@@ -1749,15 +1756,25 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
                 if late_change and not drift_step:
                     return "Final Answer: NEEDS_ESCALATION: The stale request reached the server."
                 if batch_patch:
-                    return "repair", "patch_files", {"files": [
+                    files = [
                         {"path": "source.txt", "expected_revision": byte_revision(b"incomplete\n"),
                          "edits": [{"old": "incomplete", "new": "verified"}]},
                         {"path": "notes/repair.txt", "expected_revision": "absent", "content": "Verified draft\n"},
-                    ]}
+                    ]
+                    if snapshot_change:
+                        files.append({"path": "run.sh", "expected_revision": byte_revision(b"#!/bin/sh\nexit 0\n"),
+                                      "move_to": "deliver.sh"})
+                    return "repair", "patch_files", {"files": files}
+                if check_chain:
+                    return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
+                                                    "new_string": "almost", "expected_revision": byte_revision(b"incomplete\n")}
                 return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                 "new_string": "another failed draft" if case == "exhausted" else "verified",
                                                 "expected_revision": byte_revision(b"incomplete\n")}
-            assert phase == 5
+            if check_chain and phase == 5:
+                return "repair-again", "patch_file", {"path": "source.txt", "old_string": "almost",
+                                                      "new_string": "verified", "expected_revision": byte_revision(b"almost\n")}
+            assert phase == (6 if check_chain else 5)
             if late_change:
                 return "Final Answer: NEEDS_ESCALATION: The stale feedback reached the server."
             if case == "exhausted":
@@ -1770,6 +1787,7 @@ def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
 import asyncio
 import os
 from wairu.cli.main import main
+from wairu.sessions import swarm_draft_checks
 from wairu.sessions.file_effect import FileEffectAdmission
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
@@ -1800,6 +1818,19 @@ def start(self):
     original_start(self)
 
 FileEffectAdmission._start = start
+
+original_check = swarm_draft_checks._check_round
+def check(self, step, calls, **options):
+    boundary = os.environ['CUT_BOUNDARY']
+    if boundary.startswith('snapshot-') and self.iteration == 1 and calls and not options.get('historical'):
+        root = self.worker.checkout.root
+        if boundary == 'snapshot-target':
+            (root / 'source.txt').write_text('verified\n\n')
+        else:
+            (root / 'context.txt').write_text('owner context change\n')
+    return original_check(self, step, calls, **options)
+
+swarm_draft_checks._check_round = check
 
 original_admit = RouteScheduler.admit
 async def admit(self, token, owner, provider, model):
@@ -1850,8 +1881,9 @@ main()
             return json.loads(out)
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt",
-                         *(("--owns", "context.txt") if effect_change else ()),
+                         *(("--owns", "context.txt") if effect_change or snapshot_change else ()),
                          *(("--owns", "notes/repair.txt") if batch_patch else ()),
+                         *(("--owns", "run.sh", "--owns", "deliver.sh") if case == "snapshot-patch" else ()),
                          "--verifier-profile", str(profile))["assignment"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(origin))
@@ -1894,6 +1926,40 @@ main()
                 report = run("swarm", "status", batch["id"])
             else:
                 report = json.loads(out)
+        elif snapshot_change:
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", interrupt, *flags[:2], *launch],
+                {**env, "CUT_BOUNDARY": case}, origin, 140,
+            )
+            assert code == 0 and not expired and not script.failures, (out, err, script.failures)
+            assert len(script.requests) == 4 and ran.read_text().splitlines() == ["incomplete"]
+            report = json.loads(out)
+            [member] = report["members"]
+            assert "draft_snapshot_changed" in member["result"]["error"]
+            before = ledger.status(budget, attempts=True)["attempts"]
+            assert len(before) == 4 and all(row["state"] == "settled" for row in before)
+            if case == "snapshot-target":
+                file, changed, restored = "source.txt", "verified\n\n", "verified\n"
+            else:
+                file, changed, restored = "context.txt", "owner context change\n", "checked context\n"
+            assert (checkout / file).read_text() == changed
+            assert (checkout / "source.txt").read_text().strip() == "verified"
+            batch = report["batch_id"]
+            [recovery] = run("swarm", "recovery", batch)["workers"]
+            assert recovery["action"] == "resume" and not recovery["retry_unknown"]
+            assert "resume verification" in recovery["reason"]
+            (checkout / file).write_text(restored)
+            saved = run("swarm", "resume", batch, "--generation", "1", "--member", "1")
+            assert saved["state"] == "completed" and len(script.requests) == 5
+            assert ran.read_text().splitlines() == ["incomplete", "verified"]
+            if batch_patch:
+                assert not (checkout / "run.sh").exists()
+                assert (checkout / "deliver.sh").read_text() == "#!/bin/sh\nexit 0\n"
+                if os.name == "posix":
+                    assert (checkout / "deliver.sh").stat().st_mode & 0o100
+            after = {row["id"]: row for row in ledger.status(budget, attempts=True)["attempts"]}
+            assert len(after) == 5 and all(after[row["id"]] == row for row in before)
+            return
         elif effect_change:
             reopened = case == "effect-reopened"
             command = launch
@@ -1949,6 +2015,11 @@ main()
             report = run(*launch)
         [member] = report["members"]
         result = member.get("result") or {}
+        if check_chain:
+            assert member["state"] == "completed" and len(script.requests) == 6
+            assert result["verified_draft"]["state"] == "passed" and result["worktree_writes"] == 3
+            assert ran.read_text().splitlines() == ["incomplete", "almost", "verified"]
+            return
         if queued_change:
             assert len(script.requests) == 3 and (checkout / "source.txt").read_text() == "owner change\n"
             if budget:
