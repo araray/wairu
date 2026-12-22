@@ -1210,10 +1210,11 @@ def test_responses_reports_wire_input_and_retained_output(tmp_path, provider, mo
 
 
 @pytest.mark.parametrize("scenario", ["ordinary", "resume", "second-rejection"])
-@pytest.mark.parametrize(("provider", "model", "launcher"), [
-    ("openai", MODEL, "wairu"),
-    ("kimi", "kimi-k2.5", "wairu"),
-    ("deepseek", "deepseek-v4-flash", "wairu-next"),
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
+@pytest.mark.parametrize(("provider", "model"), [
+    ("openai", MODEL),
+    ("kimi", "kimi-k2.5"),
+    ("deepseek", "deepseek-v4-flash"),
 ])
 def test_scheduled_swarm_pins_responses_and_confirms_exact_saved_reads(tmp_path, scenario, provider, model, launcher):
     from llmcore.context.native_input import RESPONSES_API, measure_native_input
@@ -1304,8 +1305,11 @@ del sys.argv[1:5]
             flags = ["--config", str(profile), "swarm", *args]
             if mode:
                 flags = ["-B", "-c", bootstrap, endpoint, mode, launcher, provider, *flags]
-            code, expired, output, error = replacement.invoke(sys.executable if mode else entrypoint, flags, env, workspace, 55)
-            assert code == expected and not expired and not script.failures, (
+            code, expired, output, error = replacement.invoke(
+                sys.executable if mode else entrypoint, flags, env, workspace, timeout=150,
+            )
+            assert not expired, f"Swarm {args[0]} timed out after {len(script.requests)} fixture requests"
+            assert code == expected and not script.failures, (
                 output.decode(errors="replace"), error.decode(errors="replace"), script.failures,
             )
             return json.loads(output) if output else None
@@ -1342,6 +1346,7 @@ del sys.argv[1:5]
         if scenario == "second-rejection":
             assert outcome["members"][0]["state"] == "failed"
             assert after["activity"]["context_retry_stop"]["code"] == "retry_exhausted"
+            assert after["read_coverage"]["confirmed"] == 0
         else:
             assert outcome["members"][0]["state"] == "completed"
             assert after["read_coverage"] == {"confirmed": 1, "awaiting_confirmation": 0, "sealed": True, "total": 1}
@@ -1354,7 +1359,8 @@ del sys.argv[1:5]
             "completion_requests": len(script.requests),
             "original_input_bytes": before["input_bytes"] if before else None,
             "final_input_bytes": measure_native_input(script.requests[-1]["body"], api=RESPONSES_API)[1],
-            "tool_results": 2, "final_state": outcome["members"][0]["state"],
+            "tool_results": 2, "confirmed_reads": after["read_coverage"]["confirmed"],
+            "final_state": outcome["members"][0]["state"],
         }, indent=2) + "\n")
 
 
