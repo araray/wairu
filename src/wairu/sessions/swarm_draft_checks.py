@@ -56,7 +56,7 @@ from wairu.sessions.worktree_verifiers import (
     valid_verifier_diagnostic_streams,
     verifier_output,
 )
-from wairu.sessions.worktrees import _OID, _check_committed_content, _exact_oid, _git
+from wairu.sessions.worktrees import WorkerCheckoutChanged, _OID, _check_committed_content, _exact_oid, _git
 
 _CATEGORY = "swarm-draft-check"
 _BASE_STEP = -1
@@ -531,8 +531,11 @@ def valid_draft_repair_pin(pin, *, allow_timeout=False):
 
 
 def require_repair_checkpoint(worker, repair):
-    """Fence a fresh repair request against changes since the failed check."""
-    require_draft_checkpoint(worker.checkout, repair["checkpoint"], repair["evidence"])
+    """Fence a fresh repair request against changes since its latest check."""
+    try:
+        require_draft_checkpoint(worker.checkout, repair["checkpoint"], repair["evidence"])
+    except WorkerCheckoutChanged as exc:
+        raise UnsettledTurn("draft_check_changed", str(exc)) from exc
 
 
 def require_draft_checkpoint(checkout, checkpoint, check):

@@ -1662,13 +1662,17 @@ main()
         assert "failed_draft" in member["result"]
 
 
-@pytest.mark.parametrize("case", ["phase", "handoff", "stale", "disabled", "escalated", "exhausted"])
-def test_guarded_darwin_repairs_a_failed_draft_after_output_cutoff(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize("case", ["phase", "handoff", "stale", "disabled", "escalated", "exhausted",
+                                  "late-opening", "late-after-read", "late-after-edit", "late-lite-opening"])
+def test_guarded_writer_repairs_a_failed_draft_after_output_cutoff(tmp_path, monkeypatch, case):
     from llmcore import LLMCore
 
     from wairu.sessions.spending import BudgetLedger
 
     clipped_tool = case == "phase"
+    late_change = case.startswith("late-")
+    engine = "lite" if case == "late-lite-opening" else "darwin"
+    drift_step = int(case in {"late-after-read", "late-after-edit"})
     if clipped_tool and not hasattr(LLMCore, "can_recover_guarded_tool_cutoff"):
         pytest.skip("Installed llmcore predates guarded DeepSeek tool cutoff receipts")
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
@@ -1717,7 +1721,9 @@ def test_guarded_darwin_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
                                                "expected_revision": byte_revision(b"original\n")}
             input_text = "\n".join(row["content"] or "" for row in wire["messages"])
             if phase == 3:
-                assert "expected verified" in input_text and bool(wire.get("tools")) is clipped_tool
+                assert "expected verified" in input_text
+                if engine == "darwin":
+                    assert bool(wire.get("tools")) is clipped_tool
                 if clipped_tool:
                     return "clipped-edit", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                           "new_string": "discarded", "expected_revision": byte_revision(b"incomplete\n")}
@@ -1726,30 +1732,39 @@ def test_guarded_darwin_repairs_a_failed_draft_after_output_cutoff(tmp_path, mon
             if phase == 4:
                 assert "still fails on the latest edited draft" in input_text and "expected verified" in input_text
                 assert byte_revision(b"incomplete\n") in input_text and "1|incomplete" in input_text
+                if case == "late-after-read":
+                    return "inspect-draft", "read_file_lines", {"path": "source.txt"}
+                if late_change and not drift_step:
+                    return "Final Answer: NEEDS_ESCALATION: The stale request reached the server."
                 return "repair", "patch_file", {"path": "source.txt", "old_string": "incomplete",
                                                 "new_string": "another failed draft" if case == "exhausted" else "verified",
                                                 "expected_revision": byte_revision(b"incomplete\n")}
             assert phase == 5
+            if late_change:
+                return "Final Answer: NEEDS_ESCALATION: The stale feedback reached the server."
             if case == "exhausted":
                 return clipped_text
             assert "passed" in input_text
             return "Final Answer: The corrected draft passes the named check. GOAL_COMPLETE"
 
     script = Writer()
-    cut = '''
+    interrupt = r'''
 import os
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 original = RecordedWorkerTurn.add
-async def after_save(self, kind, key, **body):
-    await original(self, kind, key, **body)
+async def at_boundary(self, kind, key, **body):
     boundary = os.environ['CUT_BOUNDARY']
+    if (boundary == 'late' and self.iteration == 1 and kind == 'attempt.started'
+            and body['step'] == int(os.environ['DRIFT_STEP'])):
+        (self.worker.checkout.root / 'source.txt').write_text('owner change\n')
+    await original(self, kind, key, **body)
     if (boundary == 'phase' and kind == 'attempt.settled' and body.get('stream_finish_reason') == 'length') or (
             boundary == 'handoff' and kind == 'turn.closed' and body.get('output_truncated') and body.get('draft_repair')):
         os._exit(74)
 
-RecordedWorkerTurn.add = after_save
+RecordedWorkerTurn.add = at_boundary
 main()
 '''
     with fixture.serve(script) as endpoint:
@@ -1776,11 +1791,11 @@ main()
         ledger = BudgetLedger(journal, str(origin))
         budget = ledger.create(50_000_000_000, 256)
         launch = ("swarm", "run", "--task", "Deliver the verified source", "--model", f"deepseek:{fixture.MODEL}",
-                  "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--budget", budget,
+                  "--worktree", f"1={assignment}", "--member-engine", f"1={engine}", "--budget", budget,
                   "--require-edit-path", "1=source.txt", "--draft-check", "1=candidate")
         if case in {"phase", "handoff", "stale"}:
             code, expired, out, err = fixture.invoke(
-                sys.executable, ["-B", "-c", cut, *flags[:2], *launch],
+                sys.executable, ["-B", "-c", interrupt, *flags[:2], *launch],
                 {**env, "CUT_BOUNDARY": "phase" if clipped_tool else "handoff"}, origin, 140,
             )
             assert not expired and code == 74 and not script.failures, (script.failures, out, err)
@@ -1800,6 +1815,13 @@ main()
                          expected=1 if case == "stale" else 0)
             after = {row["id"]: row for row in ledger.status(budget, attempts=True)["attempts"]}
             assert all(after[row["id"]] == row for row in before)
+        elif late_change:
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", interrupt, *flags[:2], *launch],
+                {**env, "CUT_BOUNDARY": "late", "DRIFT_STEP": str(drift_step)}, origin, 140,
+            )
+            assert not expired and code == 0 and not script.failures, (script.failures, out, err)
+            report = json.loads(out)
         else:
             report = run(*launch)
         [member] = report["members"]
@@ -1807,18 +1829,23 @@ main()
         repaired = case in {"phase", "handoff"}
         changed_again = repaired or case == "exhausted"
         assert (member["state"] == "completed") is repaired
-        assert len(script.requests) == (5 if changed_again else 3)
+        assert len(script.requests) == (5 if changed_again else 3 + drift_step)
         assert ran.read_text().splitlines() == ["incomplete"] + (
-            ["verified" if repaired else "another failed draft"] if changed_again else [])
+            ["verified"] if repaired or case == "late-after-edit"
+            else ["another failed draft"] if case == "exhausted" else [])
         assert (checkout / "source.txt").read_text() == (
-            "verified\n" if repaired else "another failed draft\n" if changed_again else "owner change\n" if case == "stale" else "incomplete\n")
+            "verified\n" if repaired else "another failed draft\n" if changed_again
+            else "owner change\n" if case == "stale" or late_change else "incomplete\n")
         charges = ledger.status(budget, attempts=True)["attempts"]
         assert len(charges) == len(script.requests) and all(row["state"] == "settled" for row in charges)
-        if case == "stale":
+        if case == "stale" or late_change:
             assert "draft_check_changed" in result["error"]
+            with journal.transaction() as db:
+                [started] = db.execute("SELECT count(*) FROM events WHERE kind='attempt.started'").fetchone()
+            assert started == len(charges)
         timeline = run("swarm", "timeline", report["batch_id"])
         handoffs = [row for row in timeline["worker_events"] if row.get("draft_repair")]
-        assert len(handoffs) == int(repaired or case in {"stale", "exhausted"})
+        assert len(handoffs) == int(repaired or late_change or case in {"stale", "exhausted"})
         if handoffs:
             assert handoffs[0]["output_truncated"] is True and handoffs[0]["draft_repair"]["state"] == "failed"
         if repaired:

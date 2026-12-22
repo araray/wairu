@@ -2626,6 +2626,9 @@ async def run_darwin_worker(dispatcher, receipts):
                     )
                 except (SteeringAdvanced, QueuedInstructionWithdrawn):
                     continue
+                except UnsettledTurn as exc:
+                    local_failure = exc
+                    raise AdviceModelRefused(exc.state) from None
                 break
             attempt = receipts.provider_attempt
         try:

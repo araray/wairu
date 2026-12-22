@@ -527,6 +527,7 @@ class RecordedWorkerTurn(CodingReceipts):
         self.worker = worker
         self.iteration = iteration
         self.prior_required_edit_images = ()
+        self.repair_input: dict | None = None
         observer = partial(worker.on_receipt, worker, iteration) if worker.on_receipt is not None else None
         super().__init__(
             worker.journal, worker.workspace, worker.turn_id(iteration), parent=worker.parent, on_receipt=observer,
@@ -1501,6 +1502,15 @@ class RecordedWorkerTurn(CodingReceipts):
             for saved in self.results.values()
         )
 
+    def _verify_repair_request_draft(self, repair: dict) -> None:
+        from wairu.sessions.swarm_draft_checks import (
+            latest_draft_for_turn,
+            require_repair_checkpoint,
+        )
+
+        current = latest_draft_for_turn(self) if self.has_settled_worktree_edit else None
+        require_repair_checkpoint(self.worker, current or repair)
+
     @property
     def focused_edit_read_rounds(self) -> int | None:
         return self.opened.get("edit_focus_read_rounds", self.opened.get("required_edit_opening_read_rounds"))
@@ -2224,6 +2234,8 @@ class RecordedWorkerTurn(CodingReceipts):
         if cutoff is not None and kind in {"turn.opened", "attempt.started", "effect.started"}:
             cutoff.admit()
         if kind == "attempt.started":
+            if self.repair_input is not None:
+                await asyncio.to_thread(self._verify_repair_request_draft, self.repair_input)
             body["worker_generation"] = self.worker.generation
             if self.worker.pin_goal_candidate and (checkout := self.worker.checkout) is not None:
                 body["goal_candidate_checkpoint"] = await asyncio.to_thread(
