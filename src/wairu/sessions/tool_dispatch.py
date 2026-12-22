@@ -3389,6 +3389,9 @@ class ToolDispatcher:
         reader, _ = self._resolve_tool(name, entries)
         return reader.handler.__self__.max_read_size
 
+    def dialogue_file_authority(self, workspace, entries):
+        return partial(self._allows_live_source_read, entries, Path(workspace))
+
     def _allows_worktree_live_read(self, entries, checkout, name, path):
         from wairu.subagents import ScopedToolSource
 
@@ -4267,6 +4270,7 @@ class ToolDispatcher:
             tool_entries.append((dialogue_lookup_definition(
                 receipts.journal, receipts.workspace, receipts.parent, before_turn=receipts.id,
                 client=self._llmcore, admission=lookup,
+                allow_file_read=self.dialogue_file_authority(receipts.workspace, tool_entries),
             ), None))
         if receipts and (scope := receipts.opened.get("private_council_scope")):
             live_council = next((source for _, source in tool_entries if type(source) is LocalCouncilConsult), None)

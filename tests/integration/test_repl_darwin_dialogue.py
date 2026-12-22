@@ -181,6 +181,9 @@ def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
 def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkeypatch, launcher):
+    from wairu.sessions.dialogue_file_reads import lookup_file_reads
+    from wairu.sessions.dialogue_lookup import DialogueLookupPolicy
+
     if launcher == "wairu-next":
         pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -189,7 +192,16 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     source = workspace / "handoff.txt"
-    source.write_text("Handoff notes propose using elder timber.\n")
+    detail = "Handoff notes propose using elder timber."
+    batch = launcher == "wairu-next"
+    extra = ["Wider history sample. " * 20, "Another numbered line. " * 19, "文" * 300]
+    source.write_text("\n".join([detail, *extra]) + "\n", encoding="utf-8")
+    blocked = workspace / "private-note.txt"
+    secret = "HISTORICAL-FIXTURE-ONLY-901"
+    blocked.write_text(secret + "\n")
+    foundation = workspace / "foundation.txt"
+    original = "FOUNDATION-CODE-042"
+    foundation.write_text(original + "\n")
     first_prompt = "Establish the handoff note location."
     first_answer = "The working notes are in handoff.txt."
     review_prompt = "Read the working notes and report the proposed material."
@@ -197,28 +209,70 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
     last_prompt = "Confirm the material from the review."
     last_answer = "The reviewed material is elder timber."
     phase = "first"
+    switches = {"review": [], "last": []}
     provider = Script()
 
     def answer(body):
         context = json.dumps(body["messages"])
         if phase == "first":
             assert first_prompt in context
+            if original not in context:
+                return "read-foundation", "read_file_lines", {"path": foundation.name, "limit": 1}
             return first_answer
         if phase == "review":
             assert review_prompt in context and first_answer in context
             if "strategic planning agent" in context:
-                return "1. Read the working notes.\n2. Report the material."
-            if "Handoff notes propose using elder timber." in context:
+                return "1. Recall the established foundation reference.\n2. Read the working notes.\n3. Report the material."
+            if "You are a reflective AI agent" in context and detail not in context:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.6"
+            if original not in context:
+                return recall(body, context, first_turn, foundation.name, "review")
+            if detail in context:
                 return f"Final Answer: {review_answer}"
+            if batch:
+                return "read-handoff", "read_file_ranges", {"ranges": [
+                    {"path": blocked.name, "limit": 1}, {"path": source.name, "limit": 1},
+                ]}
             assert any(tool["function"]["name"] == "read_file_lines" for tool in body["tools"])
-            return "read-handoff", "read_file_lines", {"path": source.name, "limit": 1}
+            return "read-handoff", "read_file_lines", {"path": source.name, "limit": 4}
         assert last_prompt in context and review_answer in context
         assert "strategic planning agent" not in context
+        assert secret not in context
+        if detail not in context:
+            return recall(body, context, review_turn, source.name, "last")
+        assert json.dumps(replacement.native_feedback(body["messages"], "open-last")).count(detail) == 1
         return last_answer
+
+    def recall(body, context, turn_id, path, stage):
+        schema = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "recall_conversation")
+        assert "file_reads" in schema["parameters"]["properties"]
+        assert "REPLACED_SOURCE" not in context
+        if not switches[stage]:
+            switches[stage].append("list")
+            return f"list-{stage}", "recall_conversation", {"turn_id": turn_id, "file_reads": {}}
+        assert switches[stage] == ["list"], context[-2000:]
+        with journal.transaction() as db:
+            if stage == "review":
+                sequence, = db.execute("SELECT seq FROM events WHERE stream=? AND kind='tool.result'", (turn_id,)).fetchone()
+            else:
+                sequence, = db.execute(
+                    "SELECT seq FROM events WHERE stream=? AND kind='darwin.checkpoint' "
+                    "AND json_type(body,'$.pending_read_observation')='object'", (turn_id,),
+                ).fetchone()
+        assert path in context and "saved_first_line" in context and str(sequence) in context
+        switches[stage].append("open")
+        selection = {"receipt": sequence}
+        if batch and stage == "last":
+            selection["batch_index"] = 2
+        return f"open-{stage}", "recall_conversation", {"turn_id": turn_id, "file_reads": selection}
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        with profile.open("a") as configured:
+            configured.write("repl_read_observation_bytes = 4096\n")
+            if batch:
+                configured.write("\n[wairu.plugins.files]\nbatch_reads = true\n")
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         entry = Path(sys.executable).with_name(launcher)
@@ -245,24 +299,57 @@ def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkey
                     rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
                     if rows and rows[0]["response"] == reply:
                         assert rows[0]["engine"] == engine
-                        return
+                        return rows[0]["turn_id"]
                     time.sleep(0.025)
                 pytest.fail(f"The {engine} turn did not settle after the switch")
 
-            exchange(first_prompt, first_answer, "lite")
+            first_turn = exchange(first_prompt, first_answer, "lite")
+            foundation.write_text("REPLACED_SOURCE\n")
             switch("darwin")
             phase = "review"
-            exchange(review_prompt, review_answer, "darwin")
+            review_turn = exchange(review_prompt, review_answer, "darwin")
+            source.write_text("REPLACED_SOURCE\n")
             switch("lite")
             phase = "last"
-            exchange(last_prompt, last_answer, "lite")
+            final_turn = exchange(last_prompt, last_answer, "lite")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 
         assert not provider.failures
-        assert source.read_text() == "Handoff notes propose using elder timber.\n"
+        assert source.read_text() == "REPLACED_SOURCE\n"
+        assert switches == {"review": ["list", "open"], "last": ["list", "open"]}
         rows = read_dialogue(journal, str(workspace), parent, limit=3, lite_session=parent)
         assert [row["response"] for row in rows] == [last_answer, review_answer, first_answer]
+        lookup_scope = {"lite_session": parent, "client": None, "policy": DialogueLookupPolicy(bytes=1024)}
+        if batch:
+            monkeypatch.setenv("LOOKUP_FIXTURE_TOKEN", secret)
+            saved = lookup_file_reads(journal, str(workspace), parent, review_turn, {}, before_turn=final_turn,
+                                      allowed=lambda *_: True, **lookup_scope)
+            [read] = saved["reads"]
+            assert [(row["batch_index"], row["path"]) for row in read["ranges"]] == [(2, source.name)]
+            with pytest.raises(ValueError, match="No accessible numbered file range"):
+                lookup_file_reads(journal, str(workspace), parent, review_turn,
+                                  {"receipt": read["receipt"], "batch_index": 1}, before_turn=final_turn,
+                                  allowed=lambda *_: True, **lookup_scope)
+        else:
+            denied = lookup_file_reads(journal, str(workspace), parent, review_turn, {}, before_turn=final_turn,
+                                       allowed=lambda *_: False, **lookup_scope)
+            assert denied["reads"] == []
+            with pytest.raises(ValueError, match="settled exchange"):
+                lookup_file_reads(journal, str(workspace), parent, review_turn, {}, before_turn=first_turn,
+                                  allowed=lambda *_: True, **lookup_scope)
+
+            def reopen(selection):
+                return lookup_file_reads(journal, str(workspace), parent, review_turn, selection,
+                                         before_turn=final_turn, allowed=lambda *_: True, **lookup_scope)
+
+            [read] = reopen({})["reads"]
+            selection = {"receipt": read["receipt"]}
+            start = reopen(selection)
+            assert start["lines"] == [f"1|{detail}", f"2|{extra[0]}"] and start["next_line"] == 3
+            end = reopen({**selection, "line": start["next_line"]})
+            assert end["lines"] == [f"3|{extra[1]}"] and end["next_line"] == 4
+            assert reopen({**selection, "line": 4})["status"] == "line_too_large"
         turns = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
         assert [row.get("engine", "lite") for row in turns[:3]] == ["lite", "darwin", "lite"]
 

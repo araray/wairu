@@ -1,4 +1,4 @@
-"""Read original Darwin tool observations without exposing saved arguments or results."""
+"""Project Darwin tool receipts and verified numbered reads from their journal."""
 
 import re
 
@@ -42,7 +42,7 @@ _SAVED_READERS = SOURCE_READERS | WORKSPACE_SEARCH_READERS | SWARM_ARCHIVE_READE
 
 
 class DarwinToolHistory:
-    def __init__(self, *, include_source_reads=True, output_sequence=None):
+    def __init__(self, *, include_source_reads=True, output_sequence=None, on_numbered_read=None):
         self.effects = {}
         self.reviews = {}
         self.reads = {}
@@ -50,6 +50,7 @@ class DarwinToolHistory:
         self.include_source_reads = include_source_reads
         self.output_sequence = output_sequence
         self.numbered_output = None
+        self.on_numbered_read = on_numbered_read
 
     def observe(self, event, recording):
         sequence, kind, body = event["seq"], event["kind"], event["body"]
@@ -124,6 +125,8 @@ class DarwinToolHistory:
             row["numbered_output"] = True
             if sequence == self.output_sequence:
                 self.numbered_output = page
+            if self.on_numbered_read is not None:
+                self.on_numbered_read(sequence, observation.action.name, page)
         self.reads[key] = row
 
     def rows(self, recording):
@@ -202,13 +205,17 @@ def read_darwin_tool_receipt_in(db, journal, workspace, turn_id, sequence, *, pa
     if output:
         if history.numbered_output is None:
             raise ToolReceiptOutputUnavailable("This Darwin receipt contains metadata only. Output requires a retained numbered file read.")
-        event = db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='darwin.checkpoint'",
-                           (turn_id, sequence)).fetchone()
-        if event is None:
-            raise ToolReceiptNotFound("The recorded Darwin read checkpoint is unavailable.")
-        _event_body(event, label="Darwin read observation")
+        verify_darwin_read_checkpoint(db, turn_id, sequence)
         report["output"] = _tool_output_page({"result": history.numbered_output}, offset, limit)
     return report
+
+
+def verify_darwin_read_checkpoint(db, turn_id, sequence):
+    event = db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='darwin.checkpoint'",
+                       (turn_id, sequence)).fetchone()
+    if event is None:
+        raise ToolReceiptNotFound("The recorded Darwin read checkpoint is unavailable.")
+    _event_body(event, label="Darwin read observation")
 
 
 def valid_darwin_tool_receipt(report):

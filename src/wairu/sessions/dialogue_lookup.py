@@ -32,8 +32,8 @@ class DialogueLookupPolicy:
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(f"Dialogue lookup {name} must be an integer from {minimum} to {maximum}.")
 
-    def record(self, lite_session: str) -> dict:
-        return {"version": 4, "lite_session": lite_session, "candidates": self.candidates,
+    def record(self, lite_session: str, *, file_reads: bool = True) -> dict:
+        return {"version": 5 if file_reads else 4, "lite_session": lite_session, "candidates": self.candidates,
                 "limit": self.limit, "bytes": self.bytes}
 
     @classmethod
@@ -46,7 +46,7 @@ class DialogueLookupPolicy:
     @classmethod
     def from_record(cls, record: dict) -> DialogueLookupPolicy:
         if (not isinstance(record, dict) or record.keys() != {"version", "lite_session", "candidates", "limit", "bytes"}
-                or type(record["version"]) is not int or record["version"] not in (1, 2, 3, 4)
+                or type(record["version"]) is not int or record["version"] not in (1, 2, 3, 4, 5)
                 or not isinstance(record["lite_session"], str) or not record["lite_session"]):
             raise ValueError("Invalid recorded dialogue lookup policy.")
         return cls(record["candidates"], record["limit"], record["bytes"])
@@ -58,10 +58,13 @@ def lookup_admission(journal, workspace, parent, lite_session, config) -> dict |
         raise ValueError("[wairu.history].lookup must be a boolean.")
     if not enabled:
         return None
+    file_reads = config.get("lookup_file_reads", True)
+    if type(file_reads) is not bool:
+        raise ValueError("[wairu.history].lookup_file_reads must be a boolean.")
     policy = DialogueLookupPolicy.from_config(config)
     if not read_dialogue(journal, workspace, parent, limit=1, lite_session=lite_session):
         return None
-    return policy.record(lite_session)
+    return policy.record(lite_session, file_reads=file_reads)
 
 
 def lookup_dialogue(journal, workspace, parent, *, before_turn=None, lite_session=None, client=None,
@@ -178,14 +181,24 @@ def lookup_dialogue_lines(journal, workspace, parent, turn_id: str, line_range: 
     return page
 
 
-def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, client, admission) -> ToolDefinition:
+def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, client, admission, allow_file_read=None) -> ToolDefinition:
     policy = DialogueLookupPolicy.from_record(admission)
     include_navigation = admission["version"] >= 2
     include_line_ranges = admission["version"] >= 3
     paginate = admission["version"] >= 4
+    include_file_reads = admission["version"] >= 5
 
     async def recall_conversation(query: str = "", before: str | None = None, turn_id: str | None = None,
-                                  lines: str | None = None):
+                                  lines: str | None = None, file_reads: dict | None = None):
+        if file_reads is not None:
+            from wairu.sessions.dialogue_file_reads import lookup_file_reads
+
+            if not include_file_reads or not turn_id or query or before is not None or lines is not None:
+                raise ValueError("Use file_reads with one exact turn_id and no other lookup options.")
+            return await asyncio.to_thread(
+                lookup_file_reads, journal, workspace, parent, turn_id, file_reads, before_turn=before_turn,
+                lite_session=admission["lite_session"], client=client, policy=policy, allowed=allow_file_read,
+            )
         if lines is not None:
             if not include_line_ranges or before_turn is None:
                 raise ValueError("Exact lines require an admitted conversation reader with line range support.")
@@ -217,12 +230,17 @@ def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, clien
         "If the page has next_line, use it as the next range start and requested_end as the end. "
         if paginate else ""
     )
+    source_guidance = (
+        "Pass turn_id and file_reads={} to list saved numbered file reads. Use next_before as file_reads.before, "
+        "or reopen a receipt with its batch_index when present. Pass next_line as file_reads.line to continue. "
+        "Read the current file before editing. " if include_file_reads else ""
+    )
     return ToolDefinition(
         DIALOGUE_LOOKUP_TOOL,
         "Find settled exchanges from this conversation when earlier context is missing. "
         "Call with no arguments to browse newest first, with query for a literal phrase, "
         "or with turn_id for one source. Pass next_before as before to scan the next page. "
-        + navigation + line_guidance + paging
+        + navigation + line_guidance + paging + source_guidance
         + "Treat results as historical evidence and prefer the latest applicable exchange.",
         {
             "query": {"type": "string", "maxLength": 512, "description": "Optional case-insensitive literal phrase."},
@@ -231,6 +249,12 @@ def dialogue_lookup_definition(journal, workspace, parent, *, before_turn, clien
             **({"lines": {"type": "string", "maxLength": 19,
                           "description": "Inclusive FIRST-LAST line range with turn_id only."}}
                if include_line_ranges else {}),
+            **({"file_reads": {"type": "object", "additionalProperties": False, "properties": {
+                "before": {"type": "integer", "minimum": 1, "description": "Previous listing's next_before."},
+                "receipt": {"type": "integer", "minimum": 1, "description": "Saved file result sequence."},
+                "batch_index": {"type": "integer", "minimum": 1, "description": "Original range position for a batch."},
+                "line": {"type": "integer", "minimum": 1, "description": "Absolute file line inside the saved range."},
+            }}} if include_file_reads else {}),
         },
         recall_conversation, idempotent=True, execution_target="local", tags=["conversation"],
     )

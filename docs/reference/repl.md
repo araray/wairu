@@ -193,9 +193,13 @@ In either launcher, run `/status tools read_file_lines` or
 `/tools receipt SEQUENCE --turn TURN --output`. It shows the saved
 numbered lines under the normal receipt redaction policy even if the file
 has since changed. Use `--offset N` and `--limit N` for longer output.
-Interactive Darwin
-retains eligible reads when `repl_read_observation_bytes` in
+Interactive Darwin retains eligible reads when `repl_read_observation_bytes` in
 `[wairu.darwin]` is greater than zero at the time of the read.
+
+The agent can also look up those numbered reads after switching engines
+in a recorded conversation. It uses `recall_conversation` with `turn_id`
+and `file_reads={}` to find receipts. Set `lookup_file_reads = false` in
+`[wairu.history]` to disable that option for new turns.
 
 ## Workflow shortcuts
 

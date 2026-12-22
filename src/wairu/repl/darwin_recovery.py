@@ -943,9 +943,13 @@ async def _drive(session, manager, recording, route, check) -> str:
                 raise ValueError("A plugin conflicts with the admitted conversation reader.")
 
             writer = recording.writer
+            dispatcher = session._tool_dispatcher
+            allowed = getattr(session._active_persona, "tool_allow", None)
+            readers = [(tool, None) for tool in tools if allowed is None or tool.name in allowed]
             definition = dialogue_lookup_definition(
                 writer.journal, writer.workspace, writer.parent, before_turn=writer.id,
                 client=session._llmcore, admission=lookup,
+                allow_file_read=dispatcher.dialogue_file_authority(writer.workspace, readers) if dispatcher else None,
             )
             if name := _register_repl_tool(session, manager, definition):
                 admitted_tools.add(name)
