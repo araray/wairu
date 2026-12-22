@@ -161,21 +161,42 @@ main()
             assert [attempt["state"] for attempt in ledger.status(budget, attempts=True)["attempts"]] == ["settled"] * 4
 
 
-def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_path):
+@pytest.mark.parametrize("failure", ["malformed", "cutoff", "overrun", "citation", "legacy-cutoff"])
+def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
     broken, peer, fresh = "gpuai/qwen3.8-flash", "gpuai/gpt-oss-120b", "gpuai/glm-5.3-flash"
+    rejected_text = "UNTRUSTED_BALLOT_TEXT"
+    complete = replacement.completion
+
+    cutoff = failure in {"cutoff", "legacy-cutoff"}
+
+    def completion(body, reply):
+        mime, content = complete(body, reply)
+        if cutoff and body["model"] == broken:
+            assert '"finish_reason": "stop"' in content
+            content = content.replace('"finish_reason": "stop"', '"finish_reason": "length"')
+        elif failure == "overrun" and body["model"] == broken:
+            reply = json.loads(content)
+            reported = body["max_tokens"] + 120
+            reply["usage"] = {"prompt_tokens": 20, "completion_tokens": reported, "total_tokens": 20 + reported}
+            content = json.dumps(reply)
+        return mime, content
+
+    monkeypatch.setattr(replacement, "completion", completion)
 
     def answer(body):
-        if body["model"] == broken:
-            return "incomplete response"
+        rejected = body["model"] == broken
+        if rejected and (failure == "malformed" or cutoff):
+            return rejected_text
         brief = json.loads(next(message["content"] for message in body["messages"] if message["role"] == "user"))
         [source] = brief["source_passages"]
         assert "previous_round" not in brief
         return json.dumps({
-            "choice": "A", "rationale": "The recorded line supports A.", "strongest_objection": "A has a cost.",
+            "choice": "A", "rationale": rejected_text if rejected else "The recorded line supports A.",
+            "strongest_objection": "A has a cost.",
             "verification": "Run the fixture.",
-            "citations": [{"field": "rationale", "entry_id": source["entry_id"], "line": 1}],
+            "citations": [{"field": "rationale", "entry_id": source["entry_id"], "line": 9 if rejected else 1}],
         })
 
     script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=answer)
@@ -199,9 +220,9 @@ def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_
                 + f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
             )
 
-        def invoke(*args, code=0):
+        def invoke(*args, code=0, launcher=None):
             result = subprocess.run(
-                [str(entry), "--config", str(profile), "council", *args], cwd=tmp_path, env=env,
+                [*(launcher or [str(entry)]), "--config", str(profile), "council", *args], cwd=tmp_path, env=env,
                 capture_output=True, text=True, timeout=35,
             )
             assert result.returncode == code, (result.stdout, result.stderr, script.failures)
@@ -213,7 +234,7 @@ def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_
             "--seat", f"reviewer=broken:{broken}", "--seat", f"peer=peer:{peer}",
             "--seat-role", "reviewer=wairu/council/roles/verifier", "--prompt-ballots", "--line-citations",
             "--source-workspace", "--require-cite", "reviewer=broken.txt:1-1", "--require-cite", "peer=peer.txt:1-1",
-            "--min-votes", "2", "--record",
+            "--min-votes", "2", "--record", "--prior-output-feedback", "--prior-citation-feedback",
         )
         assert original["status"] == "unresolved"
         bad, good = original["seats"]
@@ -223,8 +244,41 @@ def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_
         error = invoke("retry-ballots", parent, "--replace", f"peer=fresh:{fresh}", code=2)
         assert "distinct failed" in error
         args = ("retry-ballots", parent, "--replace", f"reviewer=fresh:{fresh}", "--max-output-tokens", "2048")
+        if failure == "legacy-cutoff":
+            legacy_cli = """
+from functools import partial
+from wairu.cli.main import main
+from wairu.sessions import council_ballot_retry
+
+council_ballot_retry.prepare_ballot_retry = partial(council_ballot_retry.prepare_ballot_retry, with_feedback=False)
+main()
+"""
+            old = invoke(*args, launcher=[sys.executable, "-B", "-c", legacy_cli])
+            assert old["seats"][0].get("previous_output_feedback") is None
+            assert invoke(*args, "--preview")["council_id"] == old["council_id"]
+            assert invoke(*args) == old
+            updated = invoke(*args, "--preview", "--prior-output-feedback")
+            assert updated["council_id"] != old["council_id"]
+            assert updated["ballot_retry"]["feedback"]["reviewer"]["previous_output_feedback"]["issue"] == "output_limit"
+            assert len(script.requests) == 3 and not script.failures
+            return
         preview = invoke(*args, "--preview")
         assert list(preview["ballot_retry"]["carried"]) == ["peer"]
+        key = {"cutoff": "previous_output_feedback", "overrun": "previous_output_feedback",
+               "citation": "previous_citation_feedback"}.get(failure)
+        hint = None
+        if key:
+            hint = preview["ballot_retry"]["feedback"]["reviewer"][key]
+            assert hint["issue"] == bad["completion_issue"] and hint["round"] == 1
+            if failure == "overrun":
+                assert hint["issue"] == "output_budget_exceeded"
+                assert bad["output_budget_overrun"]["reported_tokens"] == bad["output_budget_overrun"]["limit"] + 120
+            assert list(preview["ballot_retry"]["feedback"]) == ["reviewer"]
+            assert rejected_text not in json.dumps(preview)
+            disabled = invoke(*args, "--preview", "--no-prior-output-feedback", "--no-prior-citation-feedback")
+            assert "feedback" not in disabled["ballot_retry"] and disabled["council_id"] != preview["council_id"]
+        else:
+            assert "feedback" not in preview["ballot_retry"]
         assert len(script.requests) == 2
         (tmp_path / "broken.txt").write_text("Different live evidence\n")
         recovered = invoke(*args)
@@ -237,12 +291,50 @@ def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_
         [before] = [request["body"] for request in script.requests if request["body"]["model"] == broken]
         after = script.requests[-1]["body"]
         assert after["model"] == fresh and after["max_tokens"] == 2048
-        assert before["messages"] == after["messages"]
+        if key:
+            sent = deepcopy(after["messages"])
+            [user] = [message for message in sent if message["role"] == "user"]
+            prior = next(message["content"] for message in before["messages"] if message["role"] == "user")
+            brief = json.loads(user["content"])
+            assert brief.pop(key) == hint == completed[key]
+            assert brief == json.loads(prior)
+            user["content"] = prior
+            assert before["messages"] == sent and rejected_text not in json.dumps(after["messages"])
+            assert completed["feedback_source"] == {"council_id": parent, "seal_seq": preview["ballot_retry"]["seal_seq"]}
+        else:
+            assert before["messages"] == after["messages"]
         assert invoke("show", parent) == original
         timeline = invoke("timeline", recovered["council_id"])
         [carry] = [event for event in timeline["events"] if event["kind"] == "seat.carried"]
         assert carry["source_council"] == parent and carry["source_seal_sequence"] == carried["carried_from"]["seal_seq"]
         assert invoke(*args) == recovered and len(script.requests) == 3 and not script.failures
+        if failure == "cutoff":
+            from importlib.util import find_spec
+
+            from tests.unit.test_avui_app import run_terminal_case
+            from wairu.sessions.council_ballot_retry import load_ballot_retry_parent
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            invalid = deepcopy(preview["ballot_retry"])
+            invalid["feedback"]["reviewer"][key]["instruction"] = "A different instruction."
+            with journal.transaction() as db, pytest.raises(ValueError, match="feedback differs"):
+                load_ballot_retry_parent(db, str(tmp_path), invalid)
+            reason = f"Retry guidance from Council {parent}"
+            inspect = f"/council show {recovered['council_id']}"
+            classic = subprocess.run(
+                [str(entry), "--config", str(profile)], cwd=tmp_path, env={**env, "COLUMNS": "80"},
+                input=f"{inspect}\n/quit\n", capture_output=True, text=True, timeout=25,
+            )
+            assert classic.returncode == 0 and reason in " ".join(classic.stdout.split()), classic.stderr
+            if find_spec("avui") is not None:
+                terminal_env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+                terminal_env.pop("NO_COLOR", None)
+                run_terminal_case(
+                    [str(entry.with_name("wairu-next")), "--config", str(profile)], terminal_env,
+                    [("Enter sends", f"{inspect}\r".encode()), (reason, b"/quit\r")],
+                    cwd=tmp_path, dimensions=(24, 80), visible=True, line_input=False,
+                )
+            assert len(script.requests) == 3
 
 
 @pytest.mark.parametrize("override_timeout", [False, True])

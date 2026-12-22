@@ -1665,13 +1665,17 @@ def _previous_citation_feedback(record, packet, round_number, *, line_citations=
     return None
 
 
-def _previous_output_feedback(record, round_number, *, version=None, ballot_field_chars=0, ballot_max_citations=0):
+def _previous_output_feedback(record, round_number, *, version=None, ballot_field_chars=0, ballot_max_citations=0,
+                              replacement=False):
     issue = record.get("completion_issue")
     if record.get("status") != "invalid_ballot":
         return None
     if issue in ("output_limit", OUTPUT_BUDGET_EXCEEDED):
         reason = ("Your previous ballot reached the generation limit." if issue == "output_limit" else
                   "The provider reported generation beyond your allotted token budget in the previous round.")
+        if replacement:
+            reason = ("The previous ballot for this seat reached the generation limit." if issue == "output_limit" else
+                      "The provider reported generation beyond this seat's allotted token budget in the original Council.")
         instruction = (
             f"{reason} Start a new complete ballot in the required "
             "format. State your choice and keep each explanation to one short sentence. "
@@ -3549,6 +3553,8 @@ async def deliberate(
             for key in ("previous_citation_feedback", "previous_output_feedback"):
                 if feedback := seat_material[seat.name].get(key):
                     record[key] = feedback
+            if ballot_retry and seat.name in ballot_retry.get("feedback", {}):
+                record["feedback_source"] = {"council_id": ballot_retry["parent"], "seal_seq": ballot_retry["seal_seq"]}
             if memory:
                 record["findings_audience"] = "owner"
                 record["memory_admitted"] = pins if recovered or guard.admissions or (
@@ -3619,6 +3625,8 @@ async def deliberate(
         previous_by_seat = {record["seat"]: record for record in previous_records}
         for seat in current_seats:
             scoped = blind_material(material, blind_swarm, f"seat/{seat.name}")
+            if ballot_retry and (feedback := ballot_retry.get("feedback", {}).get(seat.name)):
+                scoped = {**scoped, **feedback}
             previous_ballot = previous_by_seat.get(seat.name)
             if (include_output_feedback and not consultation and previous_ballot
                     and (feedback := _previous_output_feedback(

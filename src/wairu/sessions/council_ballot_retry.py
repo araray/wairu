@@ -6,6 +6,8 @@ from uuid import UUID
 from wairu.sessions.journal import contract_digest
 
 _SCHEMA = "wairu.council.ballot-retry.v1"
+_FEEDBACK_SCHEMA = "wairu.council.ballot-retry.v2"
+_FEEDBACK_FIELDS = ("previous_output_feedback", "previous_citation_feedback")
 _RETRYABLE = {"failed", "timed_out", "invalid_ballot"}
 _EXCLUDED = {
     "private_council", "workflow", "finding_review", "poll", "decision_method", "blind_swarm",
@@ -61,7 +63,34 @@ def ballot_retry_id(plan):
     return contract_digest(plan)[:32]
 
 
-def prepare_ballot_retry(parent_id, rows, replacements, generation, seat_seconds):
+def _retry_feedback(opened, records, seats, generation):
+    from wairu.sessions.council import _previous_citation_feedback, _previous_output_feedback
+
+    packet = opened.get("source_packet")
+    feedback = {}
+    for name in seats:
+        notes = {}
+        if generation.get("include_prior_output_feedback"):
+            output = _previous_output_feedback(
+                records[name], 1, version=generation.get("output_feedback_version"),
+                ballot_field_chars=generation.get("ballot_field_chars", 0),
+                ballot_max_citations=generation.get("ballot_max_citations", 0), replacement=True,
+            )
+            if output:
+                notes["previous_output_feedback"] = output
+        if packet and generation.get("include_prior_citation_feedback"):
+            citation = _previous_citation_feedback(
+                records[name], packet, 1, line_citations=generation.get("line_citations", False),
+                version=generation.get("citation_feedback_version"),
+            )
+            if citation:
+                notes["previous_citation_feedback"] = citation
+        if notes:
+            feedback[name] = notes
+    return feedback
+
+
+def prepare_ballot_retry(parent_id, rows, replacements, generation, seat_seconds, *, with_feedback=True):
     opened, seal, records = _parent(rows)
     names = {seat.name for seat in replacements}
     if (not names or len(names) != len(replacements)
@@ -76,10 +105,14 @@ def prepare_ballot_retry(parent_id, rows, replacements, generation, seat_seconds
         "carried": {name: contract_digest(_carried(parent_id, seal, row))
                     for name, row in records.items() if name not in names},
     }
+    if with_feedback and (feedback := _retry_feedback(opened, records, plan["replacements"], generation)):
+        plan.update(schema=_FEEDBACK_SCHEMA, feedback=feedback)
     return plan
 
 
 def load_ballot_retry_parent(db, workspace, plan):
+    if not _valid_retry_feedback(plan):
+        raise ValueError("Invalid Council ballot retry feedback")
     records = db.execute("""
         SELECT event.seq,event.kind,event.body FROM streams AS stream
         JOIN events AS event ON event.stream=stream.id AND event.seq IN (1,?,stream.tail)
@@ -97,7 +130,27 @@ def load_ballot_retry_parent(db, workspace, plan):
         or {name: contract_digest(row) for name, row in carried.items()} != plan["carried"]
     ):
         raise ValueError("Ballot retry no longer matches the original sealed decision")
+    if plan.get("schema") == _FEEDBACK_SCHEMA and (
+        plan["feedback"] != _retry_feedback(opened, decisions, replacements, plan["generation"])
+    ):
+        raise ValueError("Ballot retry feedback differs from the original sealed decision")
     return opened, carried
+
+
+def _valid_retry_feedback(plan):
+    if plan.get("schema") == _SCHEMA:
+        return "feedback" not in plan
+    feedback = plan.get("feedback")
+    return bool(
+        plan.get("schema") == _FEEDBACK_SCHEMA and isinstance(feedback, dict) and feedback
+        and feedback.keys() <= plan["replacements"].keys()
+        and all(isinstance(notes, dict) and notes and set(notes) <= set(_FEEDBACK_FIELDS)
+                and all(isinstance(note, dict) and note.keys() == {"round", "issue", "instruction"}
+                        and type(note["round"]) is int and note["round"] == 1
+                        and isinstance(note["issue"], str) and isinstance(note["instruction"], str)
+                        for note in notes.values())
+                for notes in feedback.values())
+    )
 
 
 def verify_ballot_retry(identifier, rows):
@@ -115,7 +168,7 @@ def verify_ballot_retry(identifier, rows):
     dynamic = native_options if planned_generation.get("structured_ballots") == "auto" else set()
     seats = [Seat.from_record(row) for row in opened["pinned_seats"]]
     if (
-        plan.get("schema") != _SCHEMA or ballot_retry_id(plan) != identifier or UUID(plan["parent"]).hex != plan["parent"]
+        not _valid_retry_feedback(plan) or ballot_retry_id(plan) != identifier or UUID(plan["parent"]).hex != plan["parent"]
         or plan["parent"] == identifier or not replacements or not carried or replacements.keys() & carried.keys()
         or replacements.keys() | carried.keys() != targets.keys()
         or any(targets.get(name) != target for name, target in replacements.items())
@@ -141,6 +194,12 @@ def verify_ballot_retry(identifier, rows):
                 kind == "seat.returned" and record.get("requested") != replacements.get(name)
             ):
                 raise ValueError("Council ballot retry receipt differs from its admission")
+            if kind == "seat.returned" and plan.get("schema") == _FEEDBACK_SCHEMA:
+                expected = plan["feedback"].get(name, {})
+                source = {"council_id": plan["parent"], "seal_seq": plan["seal_seq"]} if expected else None
+                if ({key: record[key] for key in _FEEDBACK_FIELDS if key in record} != expected
+                        or record.get("feedback_source") != source):
+                    raise ValueError("Council replacement ballot feedback differs from its admission")
             receipts[name] = record
         if kind == "round.sealed" or (kind == "council.closed" and body.get("status") != "ended"):
             decision = body["decision"] if kind == "round.sealed" else body

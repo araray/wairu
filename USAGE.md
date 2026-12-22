@@ -7464,6 +7464,15 @@ Repeat `--replace` to select multiple failed, timed-out or invalid seats.
 reasoning-count switch apply to the new requests. Preview makes no model
 calls. Repeating the same accepted command reopens its saved result.
 
+The retry inherits the original Council's feedback settings. A replacement
+can receive a correction for an output cutoff, budget overrun, ballot size
+limit or rejected citation. The preview shows each diagnostic and its seat.
+Use `--prior-output-feedback` or `--prior-citation-feedback` to enable a
+setting for this retry. The corresponding `--no-` flags disable it. Run
+`/council show CHILD_ID` in Classic or NEXT to see the original seal.
+A command run before feedback support still reopens its saved child.
+Pass a feedback flag explicitly to preview the corresponding new plan.
+
 The default `[wairu.council] structured_ballots = "auto"` uses a JSON
 Schema for each direct voting route that declares native support. A mixed
 roster can also contain prompt-formatted seats, including pool routes and

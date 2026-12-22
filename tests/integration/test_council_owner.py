@@ -233,7 +233,10 @@ def test_retry_ballots_recovers_the_successor_without_redispatching_the_peer(wor
 
         async def with_bad_ballot(message, route, **options):
             text, usage = await reply(message, route, **options)
-            return ("unfinished" if route.model == "one" else text), usage
+            if route.model == "one":
+                usage.finish_reason = "length"
+                return "unfinished", usage
+            return text, usage
 
         client.reply = with_bad_ballot
         return client
@@ -242,10 +245,14 @@ def test_retry_ballots_recovers_the_successor_without_redispatching_the_peer(wor
     original = invoke([
         "council", "run", "--question", "Ship?", "--option", "A", "--option", "B", "--record", "--min-votes", "2",
         "--seat", "lead=alpha:one", "--seat", "reviewer=beta:two", "--prompt-ballots", "--require-recommendation",
+        "--prior-output-feedback",
     ], exit_code=1)
     retry = ["council", "retry-ballots", original["council_id"], "--replace", "lead=alpha:fallback",
              "--require-recommendation"]
-    child = invoke([*retry, "--preview"])["council_id"]
+    preview = invoke([*retry, "--preview"])
+    child = preview["council_id"]
+    hint = preview["ballot_retry"]["feedback"]["lead"]["previous_output_feedback"]
+    assert hint["issue"] == "output_limit"
     with stopped_command(workspace, retry, cut):
         pass
     show = invoke(["council", "show", child])
@@ -261,9 +268,14 @@ def test_retry_ballots_recovers_the_successor_without_redispatching_the_peer(wor
         resume.extend(["--retry-unknown-at", str(show["through_seq"]), "--retry-request", str(pending["started_seq"])])
     result = invoke(resume)
     assert result["recommendation"] == "A"
+    assert result["seats"][0]["previous_output_feedback"] == hint
+    assert result["seats"][0]["feedback_source"] == {"council_id": original["council_id"],
+                                                       "seal_seq": preview["ballot_retry"]["seal_seq"]}
     assert result["seats"][1]["carried_from"]["council_id"] == original["council_id"]
     assert sent(workspace).count("two") == 1
     assert sent(workspace).count("fallback") == (2 if cut == "first-fallback" else 1)
+    requests = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
+    assert all(json.loads(row[3])["previous_output_feedback"] == hint for row in requests if row[0] == "fallback")
     assert invoke(retry) == result
 
 

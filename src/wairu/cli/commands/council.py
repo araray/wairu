@@ -2542,6 +2542,8 @@ def retry_ballots(
         None, "--output-budget-fit", help="Allocate a constrained budget with answer_first or proportional."
     ),
     count_reasoning_tokens: bool | None = typer.Option(None, "--count-reasoning-tokens/--separate-reasoning-tokens"),
+    prior_output_feedback: bool | None = typer.Option(None, "--prior-output-feedback/--no-prior-output-feedback"),
+    prior_citation_feedback: bool | None = typer.Option(None, "--prior-citation-feedback/--no-prior-citation-feedback"),
     seat_timeout: int | None = typer.Option(None, "--seat-timeout", min=1),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     preview: bool = typer.Option(False, "--preview", help="Show the frozen retry plan without contacting providers."),
@@ -2565,13 +2567,31 @@ def retry_ballots(
             "max_output_tokens": max_output_tokens, "reasoning_tokens": reasoning_tokens,
             "count_reasoning_tokens": count_reasoning_tokens,
             "output_budget_fit": output_budget_fit,
+            "include_prior_output_feedback": prior_output_feedback,
+            "include_prior_citation_feedback": prior_citation_feedback,
         }.items() if value is not None})
+        if prior_output_feedback is False:
+            generation.pop("output_feedback_version", None)
+        elif prior_output_feedback and (generation.get("ballot_field_chars") or generation.get("ballot_max_citations")):
+            generation.setdefault("output_feedback_version", 2)
+        if prior_citation_feedback is False:
+            generation.pop("citation_feedback_version", None)
+        elif prior_citation_feedback:
+            generation.setdefault("citation_feedback_version", 2)
         generation.setdefault("enforce_output_budget", True)
         generation = council_generation_policy(**generation)
         seat_seconds = seat_timeout or opened["seat_seconds"]
         new_seats = [Seat.from_spec(spec) for spec in replacements]
         plan = prepare_ballot_retry(parent_id, original.events, new_seats, generation, seat_seconds)
         writer = JournalWriter(journal, workspace, "local-cli", "council", ballot_retry_id(plan))
+        if "feedback" in plan and prior_output_feedback is None and prior_citation_feedback is None:
+            # An unchanged command must reopen the child it could have sent before the upgrade.
+            legacy = prepare_ballot_retry(
+                parent_id, original.events, new_seats, generation, seat_seconds, with_feedback=False,
+            )
+            legacy_writer = JournalWriter(journal, workspace, "local-cli", "council", ballot_retry_id(legacy))
+            if await asyncio.to_thread(_has_council, legacy_writer):
+                plan, writer = legacy, legacy_writer
         if preview:
             return {"council_id": writer.id, "question": opened["question"], "ballot_retry": plan}
         routed = {seat.name: seat for seat in new_seats}
@@ -3512,6 +3532,10 @@ def format_memo(report: dict) -> str:
     if rows := report.get("evidence_requests"):
         lines.extend(["Evidence requests", format_evidence_requests(rows[:12]),
                       f"/council requests {report['council_id']} · Reopen requests and linked polls"])
+    retry_origin = next((row["feedback_source"] for row in report.get("seats", ())
+                         if row.get("feedback_source") and not row.get("carried_from")), None)
+    if retry_origin:
+        lines.append(f"Retry guidance from Council {retry_origin['council_id']} · seal #{retry_origin['seal_seq']}")
     return "\n".join(lines)
 
 
