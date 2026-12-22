@@ -818,6 +818,27 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
     }
 
 
+def entrypoint_digest(path):
+    """Hash the executable file, including the target of an executable symlink."""
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return None
+    try:
+        with path.open("rb") as executable:
+            return hashlib.file_digest(executable, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def save_suite_results(path, results):
+    staged = path.with_suffix(".json.tmp")
+    with staged.open("w") as stream:
+        json.dump(results, stream, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    staged.replace(path)
+
+
 def run_suite(runner, description, *, cuts=(), wairu_only_cuts=(),
               cut_help="Withhold this model response before killing the host"):
     parser = argparse.ArgumentParser(description=description)
@@ -825,7 +846,7 @@ def run_suite(runner, description, *, cuts=(), wairu_only_cuts=(),
     parser.add_argument("--timeout", type=float, default=90, help="Subprocess wall limit in seconds")
     for arm in TOOLS:
         parser.add_argument(f"--{arm}", nargs=2, metavar=("COMMAND", "BUILD"),
-                            help="Absolute executable path and exact revision or artifact label")
+                            help="Absolute executable path and revision, artifact label or sha256:<digest>")
     if cuts:
         parser.add_argument("--cut", choices=cuts, default=cuts[0], help=cut_help)
     options = parser.parse_args()
@@ -835,22 +856,53 @@ def run_suite(runner, description, *, cuts=(), wairu_only_cuts=(),
     if cuts and options.cut in (*RESTART_CUTS, *wairu_only_cuts) and set(selected) != {"wairu"}:
         parser.error(f"{options.cut} requires the recorded Wairu profile. Select --wairu alone.")
     for command, _ in selected.values():
-        path = Path(command)
-        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-            parser.error(f"Expected an absolute executable path for {command}")
+        if not Path(command).is_absolute():
+            parser.error(f"Expected an absolute path for {command}")
     options.output.mkdir(mode=0o700)
-    results = []
-    for arm, (command, build) in selected.items():
+    report = options.output / "results.json"
+    results = [
+        {"arm": arm, "build": build, "entrypoint": command, "entrypoint_sha256": None,
+         "requested_cut": options.cut if cuts else None, "status": "not_run", "pass": False, "total_requests": None}
+        for arm, (command, build) in selected.items()
+    ]
+    save_suite_results(report, results)
+    for record in results:
+        arm, build = record["arm"], record["build"]
+        command = Path(record["entrypoint"])
+        digest = entrypoint_digest(command)
+        record["entrypoint_sha256"] = digest
+        reason = None
+        if digest is None:
+            reason = "Executable is missing, unreadable or lacks execute permission."
+        elif build.startswith("sha256:") and build.removeprefix("sha256:").lower() != digest:
+            reason = "Executable digest differs from the supplied SHA-256 pin."
+        if reason is not None:
+            record.update(status="unavailable", unavailable_reason=reason)
+            save_suite_results(report, results)
+            print(f"{arm:8} UNAVAILABLE {reason}", flush=True)
+            continue
+
+        record["status"] = "started"
+        save_suite_results(report, results)
         result = runner(
-            arm, command, build, options.output.resolve() / arm, options.timeout,
+            arm, str(command), build, options.output.resolve() / arm, options.timeout,
             **({"cut": options.cut} if cuts else {}),
         )
-        results.append(result)
-        failed = [name for name, passed in result.get("checked", {}).items() if not passed]
+        record.update(result)
+        if entrypoint_digest(command) != digest:
+            record.update({"status": "unavailable", "pass": False, "unavailable_reason": "Executable changed during the trial."})
+        elif result["pass"]:
+            record["status"] = "passed"
+        elif result.get("total_requests") == 0:
+            record["status"] = "not_exercised"
+        else:
+            record["status"] = "failed"
+        save_suite_results(report, results)
+        failed = [name for name, passed in record.get("checked", {}).items() if not passed]
         detail = f" Failed checks: {', '.join(failed)}" if failed else ""
-        print(f"{arm:8} {'PASS' if result['pass'] else 'FAIL'} "
-              f"{result['total_requests']} requests {result['verified_steps']}{detail}", flush=True)
-    (options.output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+        label = {"passed": "PASS", "failed": "FAIL", "not_exercised": "NO MODEL REQUEST", "unavailable": "UNAVAILABLE"}
+        print(f"{arm:8} {label[record['status']]} "
+              f"{record['total_requests']} requests {record['verified_steps']}{detail}", flush=True)
     return 0 if all(result["pass"] for result in results) else 1
 
 
