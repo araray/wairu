@@ -503,12 +503,16 @@ class WairuAvui:
     def recorded_steering(self, row: dict) -> None:
         self._append_transcript_row(row)
 
-    def darwin_turn_started(self, recording: DarwinRecording) -> None:
+    def darwin_turn_preparing(self, recording: DarwinRecording) -> None:
         owner = asyncio.current_task()
         if owner is not None and owner is self.turn:
             self._darwin_turn = owner, recording
 
-    darwin_turn_preparing = darwin_turn_started
+    def darwin_turn_started(self, recording: DarwinRecording) -> None:
+        self.darwin_turn_preparing(recording)
+        if self.followups.opening_image is not None and recording.opening.get("terminal_images"):
+            self.followups.settle_image(admitted=True)
+            self._show_followups()
 
     def claim_darwin_interrupt(self) -> bool:
         owner = asyncio.current_task()
@@ -5654,11 +5658,16 @@ class WairuAvui:
             self.foreground_job_id = None
             self._running_tools.clear()
             if self._darwin_turn is not None and self._darwin_turn[0] is asyncio.current_task():
+                if self.followups.opening_image is not None and self._darwin_turn[1].writer.tail:
+                    self.followups.settle_image(admitted=True)
+                    self._show_followups()
                 self._darwin_turn = None
                 self._darwin_interrupt = None
             self._settle_stream(TranscriptStatus.COMPLETE)
 
     def restore_unsent_draft(self, draft: str) -> None:
+        if self.followups.opening_image is not None and asyncio.current_task() is self.turn:
+            return  # The queue still owns the caption and the images.
         if not self._closing and not self.composer.value and self.composer.paste(draft):
             self.notices.waiting("Draft kept in the composer.")
 
@@ -5814,11 +5823,17 @@ class WairuAvui:
             images = self.followups.live_images(request)
             if images:
                 self.session.check_draft_image_route(request.text)
-            if not await self.followups.take(request):
+            reserve_image = bool(images and getattr(self.session, "active_engine", None) == "darwin")
+            if not await self.followups.take(request, reserve_image=reserve_image):
                 return None
             self._show_followups()
             self._append(TranscriptRole.USER, request.text)
-            return await self._process(request.text, draft_images=images)
+            try:
+                return await self._process(request.text, draft_images=images)
+            finally:
+                if self.followups.opening_image is not None:
+                    self.followups.settle_image(admitted=False)
+                    self._show_followups()
         self._opening_followup = request.turn_id
         try:
             return await self.session.run_recorded_followup(request)

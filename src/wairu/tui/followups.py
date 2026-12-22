@@ -18,6 +18,7 @@ class TerminalFollowups:
     def __init__(self, store):
         self.store = store
         self.entries: list[Followup] = []
+        self.opening_image: Followup | None = None
         self._live_images = {}
         self._admitted = None
         self._held = False
@@ -39,7 +40,7 @@ class TerminalFollowups:
         async with self._lock:
             if self.store is not None:
                 self._refresh(await asyncio.to_thread(self.store.add, turn_id, text, images))
-            elif len(self.entries) >= MAX_FOLLOWUPS:
+            elif len(self.entries) + (self.opening_image is not None) >= MAX_FOLLOWUPS:
                 raise ValueError(f"The queue holds at most {MAX_FOLLOWUPS} follow-ups")
             else:
                 state = self.entries[0].state if self.entries else ("paused" if self._held else "queued")
@@ -92,13 +93,25 @@ class TerminalFollowups:
     async def held(self):
         return await asyncio.to_thread(self.store.held) if self.store is not None else self._held
 
-    async def take(self, selected):
+    async def take(self, selected, *, reserve_image=False):
         async with self._lock:
             if self.ready != selected:
                 return False
             self.entries.pop(0)
-            self._live_images.pop(selected.turn_id, None)
+            if reserve_image:
+                self.opening_image = selected
+            else:
+                self._live_images.pop(selected.turn_id, None)
             return True
+
+    def settle_image(self, *, admitted):
+        selected, self.opening_image = self.opening_image, None
+        if selected is None:
+            return
+        if admitted:
+            self._live_images.pop(selected.turn_id, None)
+        else:
+            self.entries = [replace(entry, state="paused") for entry in (selected, *self.entries)]
 
     def live_images(self, selected):
         return self._live_images.get(selected.turn_id, ())

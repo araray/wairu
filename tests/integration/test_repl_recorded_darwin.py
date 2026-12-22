@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import time
+from base64 import b64encode
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from threading import Event
@@ -41,6 +42,96 @@ def _capture_post_tool(tmp_path, workspace, profile):
 def _recorded_darwin_status(workspace, env, profile):
     [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
     return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
+
+
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
+def test_terminal_darwin_replays_staged_images_after_owner_exit(tmp_path, monkeypatch, launcher):
+    if launcher == "wairu-next":
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    png = b"\x89PNG\r\n\x1a\nterminal image fixture"
+    gif = b"GIF89asecond terminal image"
+    for name, content in (("draft.png", png), ("draft.gif", gif)):
+        (workspace / name).write_bytes(content)
+    expected = [
+        f"data:{mime};base64,{b64encode(content).decode()}"
+        for mime, content in (("image/png", png), ("image/gif", gif))
+    ]
+    caption = "Describe the attached example."
+    started, release = Event(), Event()
+    provider = Script()
+
+    def hold():
+        started.set()
+        release.wait(30)
+
+    def answer(body):
+        if len(provider.requests) == 1:
+            return hold
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Describe the fixture."
+        return "Final Answer: The recorded image draft arrived."
+
+    provider.answer = answer
+    entry = Path(sys.executable).with_name(launcher)
+    assert entry.is_file()
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + f'''
+[providers.openai]
+base_url = "{endpoint}/v1"
+api_key = "loopback-vision-fixture"
+default_model = "gpt-4o-mini"
+''')
+        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--session", "vision-fixture",
+                   "--provider", "openai", "--model", "gpt-4o-mini"]
+        classic = launcher == "wairu"
+        if classic:
+            command.append("--no-tui")
+        ready = b"wairu [vision-fixture]>" if classic else b"Enter sends"
+        try:
+            with Peer(command, env, workspace, 35, tmp_path / "original.log", dimensions=(24, 80)) as peer:
+                peer.terminal(ready)
+                peer.send(b"/image draft.png\r")
+                peer.terminal(b"Attached draft.png" if classic else b"1 staged image")
+                peer.send(f"/image draft.gif {caption}\r".encode())
+                assert started.wait(18), "Darwin did not send the image prompt"
+                peer.kill()
+        finally:
+            release.set()
+
+        for file in workspace.glob("draft.*"):
+            file.unlink()
+        status = _recorded_darwin_status(workspace, env, profile)
+        assert status["state"] == "open"
+        assert status["terminal_images"] == {"count": 2, "bytes": len(png) + len(gif)}
+        assert len(provider.requests) == 1
+
+        with Peer(command, env, workspace, 40, tmp_path / "resumed.log", dimensions=(24, 80)) as peer:
+            peer.terminal(ready)
+            peer.send(b"/recovery\r")
+            peer.terminal(b"Saved images 2")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Darwin model attempt 1 is unconfirmed")
+            assert len(provider.requests) == 1
+            peer.send(b"/resume-turn --retry-provider-at 1\r")
+            peer.terminal(b"The recorded image draft arrived.")
+
+        assert not provider.failures
+        assert _recorded_darwin_status(workspace, env, profile)["state"] == "completed"
+        for row in provider.requests[:2]:
+            request = row["body"]
+            parts = [part for message in request["messages"] if isinstance(message["content"], list)
+                     for part in message["content"]]
+            assert [part["image_url"]["url"] for part in parts if part["type"] == "image_url"] == expected
+            assert caption in json.dumps(parts)
+        for log in tmp_path.glob("*.log"):
+            assert all(data.encode() not in log.read_bytes() for data in expected)
 
 
 @pytest.mark.parametrize("boundary", ["settled-direct", "supervisor-exit"])

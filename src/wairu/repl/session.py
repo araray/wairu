@@ -843,9 +843,9 @@ class REPLSession:
             FileNotFoundError / ValueError: Propagated from image loading.
         """
         from wairu.plugins.builtin.media import load_inline_image
-        from wairu.sessions.handoff_images import validate_draft_images
+        from wairu.sessions.handoff_images import read_draft_image, validate_draft_images
 
-        image = load_inline_image(path)
+        image = read_draft_image(path) if self.active_engine == "darwin" else load_inline_image(path)
         validate_draft_images((*self.staged_images, image))
         self._pending_attachments.append(image)
         return {
@@ -981,7 +981,7 @@ class REPLSession:
             self._recorded_notice(str(exc))
             if self.can_edit_terminal_draft:
                 self._next_prompt_draft = message
-                if (self.active_engine == "lite" and self._recorded_budget is None
+                if (self.active_engine in ("lite", "darwin") and self._recorded_budget is None
                         and (self.needs_model_selection or isinstance(exc, VisionRouteUnavailable))):
                     try:
                         route = await choose_route(self, PromptSession().prompt_async, vision_required=True)
@@ -1119,6 +1119,8 @@ class REPLSession:
                 renderer.stop()
 
             # Display response
+            if isinstance(response, _UnavailableReply) and self._has_classic_images() and self.can_edit_terminal_draft:
+                self._next_prompt_draft = message
             if response:
                 if self._ui is not None:
                     self._ui.assistant_message(response)
@@ -1608,7 +1610,7 @@ class REPLSession:
             display_error("Could not persist the paused queue. Inspect it with /queue.")
 
     def _require_draft_image_route(self, route):
-        if self.active_engine == "darwin" and getattr(self._ui, "requires_recorded_darwin", False) is True:
+        if self.active_engine == "darwin" and self._recorded_budget is None:
             from wairu.sessions.handoff_images import require_vision_model
 
             if self._llmcore is None:
@@ -1617,7 +1619,7 @@ class REPLSession:
                                  route.model if route else self.model)
             return
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._recorded_budget is not None:
-            raise ValueError("Use a direct Lite vision route to send images")
+            raise ValueError("Use a direct Lite or Darwin vision route without a parent budget to send images")
         self._tool_dispatcher.require_attachment_route(
             route.provider if route else self.provider, route.model if route else self.model,
         )
@@ -3536,15 +3538,17 @@ class REPLSession:
             or draft_images or submission is not None or self.response_schema is not None
         ):
             return _UnavailableReply("A findings review requires a recorded Darwin terminal text turn.")
-        editor_darwin = getattr(self._ui, "requires_recorded_darwin", False) is True and self.active_engine == "darwin"
+        image_darwin = bool(draft_images and self.active_engine == "darwin")
         structured_darwin = self.active_engine == "darwin" and (
             self.response_schema is not None or getattr(darwin_submission, "response_schema", None) is not None
         )
-        if structured_darwin and (not self.can_admit_response_schema("darwin") or (draft_images and not editor_darwin)
+        if structured_darwin and (not (image_darwin or self.can_admit_response_schema("darwin"))
                                   or spec_workflow_scope is not None):
-            return _UnavailableReply("A Darwin response schema requires a recorded text turn.")
+            return _UnavailableReply("A Darwin response schema requires a recorded turn.")
         if draft_images:
             self._require_draft_image_route(route)
+        if image_darwin and any(set(image) != {"data", "media_type"} for image in draft_images):
+            return _UnavailableReply("Darwin needs local image bytes. Use /image to attach the original file.")
         if darwin_reply is None and listed_effort is None:
             from wairu.repl.route_picker import check_selected_effort
 
@@ -3559,12 +3563,13 @@ class REPLSession:
                 return _UnavailableReply(f"Could not prepare workspace guidance. {exc}")
             request_guidance = snapshot["text"] or None
         darwin_response = None
-        if not self._record_coding_turns and (not draft_images or editor_darwin) and spec_workflow_scope is None:
+        if not self._record_coding_turns and (not draft_images or image_darwin) and spec_workflow_scope is None:
             with self._one_turn_swarm() if swarm_task and self._recorded_darwin_swarm() else nullcontext():
                 darwin_response = await self._maybe_run_darwin_turn(
                     task, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
                     **({"display_prompt": user_message} if task != user_message else {}),
                     **({"inline_images": draft_images} if draft_images else {}),
+                    **({"staged_images": draft_images} if classic_images else {}),
                     **({"background_reply": darwin_reply} if darwin_reply else {}),
                     **({"attached_submission": darwin_submission} if darwin_submission else {}),
                     **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
@@ -3579,6 +3584,8 @@ class REPLSession:
             return _UnavailableReply("Restore a recorded Darwin route to admit the queued prompt.")
         if structured_darwin:
             return _UnavailableReply("Could not prepare the recorded Darwin turn with its response schema.")
+        if image_darwin:
+            return _UnavailableReply("Could not prepare the recorded Darwin image turn. Check the selected vision route.")
         if darwin_findings is not None:
             return _UnavailableReply("Could not prepare the recorded Darwin findings turn.")
         if self.guarded_darwin:
@@ -4466,7 +4473,7 @@ class REPLSession:
     async def _maybe_run_darwin_turn(
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
-        darwin_findings: dict | None = None,
+        darwin_findings: dict | None = None, staged_images=(),
     ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
@@ -4523,6 +4530,7 @@ class REPLSession:
             message, manager, route=route, listed_effort=listed_effort, request_guidance=request_guidance,
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
             **({"inline_images": inline_images} if inline_images else {}),
+            **({"staged_images": staged_images} if staged_images else {}),
             **({"background_reply": background_reply} if background_reply else {}),
             **({"attached_submission": attached_submission} if attached_submission else {}),
             **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),
@@ -4677,7 +4685,7 @@ class REPLSession:
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
         display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
-        darwin_findings: dict | None = None,
+        darwin_findings: dict | None = None, staged_images=(),
     ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
@@ -4727,7 +4735,8 @@ class REPLSession:
             input_limit = phase_input_limit(section)
         except ValueError as exc:
             return _UnavailableReply(str(exc))
-        record_turn = record_turn or self.guarded_darwin or getattr(self._ui, "requires_recorded_darwin", False) is True
+        record_turn = (record_turn or self.guarded_darwin or bool(inline_images)
+                       or getattr(self._ui, "requires_recorded_darwin", False) is True)
         if darwin_findings is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to run a findings review.")
         if background_reply is not None and not record_turn:
@@ -4787,6 +4796,7 @@ class REPLSession:
                     },
                     display_prompt=display_prompt,
                     **({"inline_images": inline_images} if inline_images else {}),
+                    **({"staged_images": staged_images} if staged_images else {}),
                     **({"background_reply": background_reply} if background_reply else {}),
                     **({"attached_submission": attached_submission} if attached_submission else {}),
                     **({"darwin_findings": darwin_findings} if darwin_findings is not None else {}),

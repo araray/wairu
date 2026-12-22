@@ -100,7 +100,7 @@ help refer to project milestones. They do not assign keys to these commands.
 | `/goal` | `/g` | Manage goals |
 | `/help` | `/h`, `/?` | List commands or use `/help` COMMAND for syntax |
 | `/history` | — | Browse or search settled exchanges, or use `/history` read TURN [--lines FIRST-LAST] |
-| `/image` | `/img` | Stage an image with `/image` PATH or submit it with `/image` PATH MESSAGE |
+| `/image` | `/img` | Stage an image with `/image` PATH or submit it with `/image` PATH MESSAGE. Use a Lite or Darwin vision route |
 | `/image-ref` | — | Reattach an image from the saved handoff. `/image-ref` REF [message] |
 | `/import-sessions` | — | Import settled conversation text with `/import-sessions` kimi\|deepseek PATH |
 | `/index` | — | Rebuild with `/index` [DIRECTORY] [--keyword-only] |

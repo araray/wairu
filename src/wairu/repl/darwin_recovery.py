@@ -259,7 +259,7 @@ async def start_recorded_darwin(
     session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
     display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
-    darwin_findings: dict | None = None,
+    darwin_findings: dict | None = None, staged_images=(),
 ) -> str:
     from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
 
@@ -444,8 +444,8 @@ async def start_recorded_darwin(
     if inline_images:
         from wairu.sessions.handoff_images import require_vision_model
 
-        if not editor:
-            raise ValueError("Use a recorded Darwin ACP session for inline images.")
+        if budget is not None:
+            raise ValueError("Select a Darwin vision route without a parent budget to send images.")
         model = require_vision_model(session._llmcore, provider, model)
     reserved = attached_submission or background_reply
     recording = DarwinRecording.create(interactive_parent=session.session_id, turn_id=reserved.turn_id if reserved else None)
@@ -566,7 +566,7 @@ async def start_recorded_darwin(
             )):
                 raise ValueError("The installed llmcore cannot recover recorded editor patch and handoff results.")
             version = DARWIN_EDITOR_HANDOFF_VERSION if handoff else DARWIN_EDITOR_PATCH_VERSION
-        if inline_images:
+        if editor and inline_images:
             version = DARWIN_EDITOR_IMAGES_VERSION
         if (coordination
                 and not all(getattr(cycle, capability, False) is True
@@ -624,6 +624,9 @@ async def start_recorded_darwin(
                 raise
             response, _ = await _operator_interrupt(session, recording)
             return response
+        finally:
+            if staged_images and writer.tail:
+                session.release_staged_images(staged_images)
         if background_reply:
             from wairu.sessions.background_questions import background_answer_text
 
@@ -961,11 +964,11 @@ async def _drive(session, manager, recording, route, check) -> str:
         ) if name is not None and replay is not None)
         if trace is not None:
             await asyncio.to_thread(index_capture, recording.writer, trace.path, trace)
-        images = ()
-        if opening.get("editor_images"):
-            from wairu.sessions.darwin_editor_images import restore_editor_images
+        from wairu.sessions.darwin_editor_images import restore_recorded_images
 
-            images = await asyncio.to_thread(restore_editor_images, recording)
+        images = await asyncio.to_thread(restore_recorded_images, recording) if (
+            "editor_images" in opening or "terminal_images" in opening
+        ) else ()
         with session._provider_attempts.tracking():
             result = await run_headless_darwin_turn(
                 llmcore=session._llmcore, session_id=recording.session_id, prompt=opening["prompt"],

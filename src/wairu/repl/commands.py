@@ -1715,7 +1715,7 @@ class REPLCommandHandler:
             "Stage an image with /image PATH or submit it with /image PATH MESSAGE.\n"
             "Use /image to list staged images, /image remove NUMBER to remove one, or /image clear. "
             "In AVUI, /image paste reads the clipboard. "
-            "Queued images require a direct Lite vision route."
+            "Queued images require a direct Lite or Darwin vision route."
         ),
     )
     async def _cmd_image(self, args: str) -> bool:

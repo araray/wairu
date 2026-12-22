@@ -16,6 +16,12 @@ The pictures show the actual AVUI cell grid with demonstration data, rasterized 
 
 The [live walkthrough](next-live-session.md) starts with a blank directory and a question about the last ferry. Watch two file reviews, two shell approvals and the usage dashboard in the [42-second recording](next-views/minuano-live/cais-live.gif). The screenshots in that walkthrough show an actual OpenAI session at 123 × 42. Cais is the name of the little program. Minuano stays active throughout.
 
+## Send a screenshot through Darwin
+
+In either `wairu` or `wairu-next`, select `/engine darwin` and use `/model` to choose a direct vision route without a parent budget. Use `/image "path to screenshot.png"` to stage a file. In NEXT, `/image paste` also stages an image from the clipboard. Enter your question to send the staged images in order.
+
+Darwin records the original image bytes when it admits the prompt. If the terminal stops mid-turn, reopen the same conversation and use `/recovery` then `/resume-turn`. A request whose outcome is unknown requires explicit resend approval. Recovery uses the saved bytes even if the original files moved. Before admission, Classic retains staged images and NEXT keeps a refused image submission in its paused live queue.
+
 ## Take a guided tour without a model account
 
 From the root of a source checkout with Wairu NEXT and AVUI installed in the active environment, choose one of the commands below. Each opens a new disposable project. You can leave your normal Wairu profile as it is.

@@ -936,12 +936,14 @@ async def test_clipboard_image_does_not_follow_a_moved_caret(tmp_path, monkeypat
         await run
 
 
-async def test_live_image_followup_waits_for_vision_and_preserves_the_next_draft():
+@pytest.mark.parametrize("darwin", [False, True])
+async def test_live_image_followup_waits_for_vision_and_preserves_the_next_draft(darwin):
     image = {"data": "YWJj", "media_type": "image/png"}
     later = {"data": "ZGVm", "media_type": "image/png"}
     chats = []
 
     class Session(ReviewSession):
+        active_engine = "darwin" if darwin else "lite"
         vision = False
         staged_images = ()
 
@@ -961,6 +963,13 @@ async def test_live_image_followup_waits_for_vision_and_preserves_the_next_draft
 
         async def _chat(self, prompt, *, draft_images=None):
             chats.append((prompt, draft_images))
+            if darwin:
+                if len(chats) == 1:
+                    self.ui.restore_unsent_draft(prompt)
+                    return False
+                self.ui.darwin_turn_started(SimpleNamespace(
+                    opening={"terminal_images": [{}]}, writer=SimpleNamespace(tail=1),
+                ))
             return True
 
     session = Session()
@@ -986,6 +995,14 @@ async def test_live_image_followup_waits_for_vision_and_preserves_the_next_draft
         session.vision = True
         await submit("/queue resume")
         await wait_for(lambda: host.turn is not None and host.turn.done() and chats)
+        if darwin:
+            [refused] = host.followups.entries
+            assert refused.text == "Let's inspect the screenshot." and refused.state == "paused"
+            assert host.followups.live_images(refused) == (image,)
+            assert not host.composer.value
+            await submit("/queue resume")
+            await wait_for(lambda: len(chats) == 2 and not host.followups.entries)
+            assert chats.pop() == ("Let's inspect the screenshot.", (image,))
         assert chats == [("Let's inspect the screenshot.", (image,))]
         assert session.staged_images == (later,) and "1 staged image" in host.image_status.text
     finally:

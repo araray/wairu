@@ -887,6 +887,8 @@ class TurnRecovery:
             f"{status['iterations']} completed iterations.",
             f"Model {status['provider']}:{status['model']} · {status['usage']['model_attempts']} recorded attempts.",
         ]
+        if images := status.get("terminal_images"):
+            lines.append(f"Saved images {images['count']} · {images['bytes']:,} bytes.")
         if budget := status.get("parent_budget_id"):
             pool = status.get("parent_pool")
             lines.append(f"Workspace budget {budget}" + (f" · pool {pool}." if pool else "."))

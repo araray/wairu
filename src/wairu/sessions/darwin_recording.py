@@ -135,6 +135,7 @@ _DARWIN_BUFFERED_RETRY_OFFSET = 34359738368
 _DARWIN_BUFFERED_SOURCE_OFFSET = 68719476736
 _DARWIN_STREAM_SOURCE_OFFSET = 137438953472
 _DARWIN_TERMINAL_RETRY_OFFSET = 274877906944
+_DARWIN_TERMINAL_IMAGES_OFFSET = 549755813888
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -156,6 +157,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET | _DARWIN_FINDINGS_OFFSET
     | _DARWIN_BUFFERED_RETRY_OFFSET | _DARWIN_BUFFERED_SOURCE_OFFSET | _DARWIN_STREAM_SOURCE_OFFSET
     | _DARWIN_TERMINAL_RETRY_OFFSET
+    | _DARWIN_TERMINAL_IMAGES_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -797,11 +799,20 @@ class DarwinRecording:
             if version not in (DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION) and "editor_handoff" in body:
                 raise ValueError("Unexpected editor handoff in a Darwin recording.")
             if version == DARWIN_EDITOR_IMAGES_VERSION:
-                from wairu.sessions.darwin_editor_images import validate_editor_images
+                from wairu.sessions.darwin_editor_images import validate_recorded_images
 
-                validate_editor_images(body.get("editor_images"))
+                validate_recorded_images(body.get("editor_images"), terminal=False)
             elif "editor_images" in body:
                 raise ValueError("Unexpected editor images in a Darwin recording.")
+            terminal_images = bool(body["version"] & _DARWIN_TERMINAL_IMAGES_OFFSET)
+            if terminal_images != ("terminal_images" in body) or (
+                terminal_images and (not interactive or editor or PARENT_SPEND in body)
+            ):
+                raise ValueError("Invalid terminal images in a Darwin recording.")
+            if terminal_images:
+                from wairu.sessions.darwin_editor_images import validate_recorded_images
+
+                validate_recorded_images(body["terminal_images"], terminal=True)
             if version == schema_version or (
                 (editor or version in (*_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION,
                                        *_GUARDED_VERSIONS))
@@ -1420,12 +1431,16 @@ class DarwinRecording:
             raise ValueError("Invalid companion submission in the Darwin opening.")
         blobs = ()
         if inline_images:
-            from wairu.sessions.darwin_editor_images import prepare_editor_images
+            from wairu.sessions.darwin_editor_images import prepare_recorded_images
 
-            if version != DARWIN_EDITOR_IMAGES_VERSION or self.writer.category != INTERACTIVE_DARWIN_RECORDING:
-                raise ValueError("Editor images require a recorded Darwin ACP session.")
-            manifest, blobs = await asyncio.to_thread(prepare_editor_images, inline_images)
-            body = {**body, "editor_images": manifest}
+            editor = body.get("editor_buffer_guard") is True
+            if (self.writer.category != INTERACTIVE_DARWIN_RECORDING or PARENT_SPEND in body
+                    or editor != (version == DARWIN_EDITOR_IMAGES_VERSION)):
+                raise ValueError("Images require a recorded Darwin terminal or ACP session without a parent budget.")
+            manifest, blobs = await asyncio.to_thread(prepare_recorded_images, inline_images, terminal=not editor)
+            body = {**body, ("editor_images" if editor else "terminal_images"): manifest}
+            if not editor:
+                version |= _DARWIN_TERMINAL_IMAGES_OFFSET
 
         def require_idle(db):
             from wairu.sessions.coding_receipts import require_current_dialogue, require_idle_recorded_conversation
@@ -1439,9 +1454,9 @@ class DarwinRecording:
                 response_schema=(body.get("response_contract") or {}).get("schema"),
             )
             if blobs:
-                from wairu.sessions.darwin_editor_images import insert_editor_images
+                from wairu.sessions.darwin_editor_images import insert_recorded_images
 
-                insert_editor_images(db, self.writer.id, blobs)
+                insert_recorded_images(db, self.writer.id, blobs)
             if body.get("darwin_questions", {}).get("background"):
                 from wairu.sessions.background_questions import install_background_questions
 
@@ -1997,8 +2012,8 @@ class DarwinRecording:
             **({"verifier_hook_due": True} if (job := self.extra.get(VERIFIER_POST_HOOK))
                and not self.has_skipped_verifier_hook(job) and not self.extra.get("pending_tool_hook") else {}),
             **({"checkpoint_verifier_job_id": checkpoint_job["id"]} if checkpoint_job else {}),
-            **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}
-               if (images := self.opening.get("editor_images")) else {}),
+            **{key: {"count": len(images), "bytes": sum(item["bytes"] for item in images)}
+               for key in ("editor_images", "terminal_images") if (images := self.opening.get(key))},
             **({"response_schema_sha256": self.response_contract.schema.digest} if self.response_contract is not None else {}),
             **({"response_repair_reason": repair["reason"]} if (repair := self.extra.get("response_repair")) else {}),
             **({"response_repair_format": "json_schema"}
