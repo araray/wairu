@@ -8979,6 +8979,17 @@ exits with code 1. The round stays open. Restore the listed providers and
 resume the same ID to collect the outstanding ballots. AVUI shows the
 deferred seats in the incomplete memo.
 
+For a budgeted recorded Lite Council, pinned OpenAI, Kimi and DeepSeek
+Responses SDK routes can retain a verified streamed ballot in the local
+workspace journal. Use `--guarded-stream --preview-roster` and admit the
+reported revision with `--guarded-stream --expect-roster`. If the process
+stops after saving the reply, run
+`council resume ID` with either launcher. Wairu validates the saved ballot
+and settles or confirms its original charge. The original provider can be
+unavailable during this recovery. The setting
+`[wairu.council] verified_reply_max_bytes` controls how much text can be
+saved per reply.
+
 For a standalone recorded Lite Council on official OpenAI Responses SDK
 routes, set `recover_openai_stored_responses = true` under `[wairu.protocol]`
 before opening it. This opts eligible requests into provider-side storage.

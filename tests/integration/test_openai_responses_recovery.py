@@ -167,6 +167,128 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk", provid
     return env, profile
 
 
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])
+@pytest.mark.parametrize("first", ["kimi", "deepseek"])
+def test_council_recovers_a_guarded_responses_ballot_without_the_original_provider(tmp_path, launcher, first):
+    from wairu.sessions.spending import BudgetLedger
+
+    pytest.importorskip("openai")
+    second = "deepseek" if first == "kimi" else "kimi"
+    structured = first == "deepseek"
+    models = {"kimi": "kimi-k2.5", "deepseek": "deepseek-v4-flash"}
+    ballot_data = {"choice": "A", "rationale": "The fixture supports A.",
+                   "strongest_objection": "A could go stale.", "verification": "Check the revision."}
+    ballot = json.dumps(ballot_data)
+    original_usage = {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25}
+    usage = {**original_usage, "input_tokens_details": {"cached_tokens": 7},
+             "output_tokens_details": {"reasoning_tokens": 2}}
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def answer(body):
+        position = len(script.requests) - 1
+        assert position < 2 and body["model"] == models[(first, second)[position]]
+        assert body["max_output_tokens"] == 64 and body["stream"] is True and body["store"] is False
+        assert not body.get("tools") and "messages" not in body
+        if structured:
+            schema = body["text"]["format"]
+            assert schema["type"] == "json_schema" and schema["name"] == "wairu_council_ballot_v1"
+            assert set(schema["schema"]["required"]) <= ballot_data.keys()
+        else:
+            assert not body.get("text", {}).get("format")
+        return ballot
+
+    def respond(body, text):
+        media, frames = responses_completion(body, text)
+        return media, frames.replace(json.dumps(original_usage), json.dumps(usage))
+
+    script.answer = answer
+    interrupt = """
+import os
+import sys
+from wairu.cli.main import main, next_main
+from wairu.sessions.spending import BudgetLedger
+
+launcher, settle = sys.argv[1:3]
+del sys.argv[1:3]
+finish = BudgetLedger.finish
+def stop(self, budget, owner, attempt, usage, model, **kwargs):
+    if owner.endswith('/seat/lead') and usage is not None:
+        if settle == 'after':
+            finish(self, budget, owner, attempt, usage, model, **kwargs)
+        os._exit(73)
+    return finish(self, budget, owner, attempt, usage, model, **kwargs)
+BudgetLedger.finish = stop
+(next_main if launcher == 'wairu-next' else main)()
+"""
+    with replacement.serve(script, responses=respond) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, provider=first, model=models[first], stream=True)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        cards = tmp_path / "cards"
+        cards.mkdir()
+        for provider, model in models.items():
+            (cards / f"{provider}.json").write_text(json.dumps({
+                "provider": provider, "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 32768, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+        profile.write_text(profile.read_text() + (
+            f'\n[providers.{second}]\napi_key="{replacement.KEY}"\nbase_url="{endpoint}/v1"\n'
+            f'default_model="{models[second]}"\nresponses_api="always"\nthinking="disabled"\n'
+            f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+            '\n[wairu.council]\nverified_reply_max_bytes=1024\n'
+        ))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(tmp_path))
+        budget = ledger.create(1_000_000_000, 64)
+        resume_launcher = "wairu-next" if launcher == "wairu" else "wairu"
+        after_charge = first == "deepseek"
+
+        def invoke(*args, app=launcher, cut=False, code=0):
+            executable = [str(Path(sys.executable).with_name(app))]
+            if cut:
+                executable = [sys.executable, "-B", "-c", interrupt, app, "after" if after_charge else "before"]
+            result = subprocess.run([*executable, "--config", str(profile), "council", *args], cwd=tmp_path,
+                                    env=env, capture_output=True, text=True, timeout=120)
+            assert result.returncode == code and not script.failures, (result.stdout, result.stderr, script.failures)
+            return json.loads(result.stdout) if result.stdout.strip() else None
+
+        options = ("run", "--question", "Which verified outcome?", "--option", "A", "--option", "B", "--min-votes", "2",
+                   "--seat", f"lead={first}:{models[first]}", "--seat", f"peer={second}:{models[second]}",
+                   "--record", "--structured-ballots" if structured else "--prompt-ballots",
+                   "--max-output-tokens", "64", "--order", "fixed", "--max-parallel", "1",
+                   "--budget", budget, "--guarded-stream")
+        preview = invoke(*options, "--preview-roster")["roster_preview"]
+        assert all(seat.get("destination_revision") for seat in preview["seats"])
+        invoke(*options, "--expect-roster", preview["sha256"], cut=True, code=73)
+        assert len(script.requests) == 1
+        [held] = ledger.status(budget, attempts=True)["attempts"]
+        assert held["state"] == ("settled" if after_charge else "started") and held["completion_saved"] is True
+        [council] = journal.streams(str(tmp_path), "council")
+        [pending] = invoke("show", council["id"])["unconfirmed"]
+        assert pending["seat"] == "lead" and pending["completion_saved"] is True
+        profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"\n', "", 1))
+
+        memo = invoke("resume", council["id"], app=resume_launcher)
+        assert len(script.requests) == 2 and memo["votes"]["A"] == 2
+        lead, peer = memo["seats"]
+        assert lead["completion_recovered"] is True and lead["spend_attempt"] == held["id"]
+        assert peer["status"] == "voted"
+        for seat in (lead, peer):
+            assert seat["usage"]["reasoning_tokens"] == 2 and seat["usage"]["cached_tokens"] == 7
+        final = ledger.status(budget, attempts=True)
+        assert final["held"] == 0 and [item["state"] for item in final["attempts"]] == ["settled", "settled"]
+        assert final["attempts"][0]["id"] == held["id"] and final["attempts"][0]["quote"] == held["quote"]
+        assert final["attempts"][0].get("completion_saved") is None
+        (tmp_path / "council-responses-grade.json").write_text(json.dumps({
+            "launcher": launcher, "resume_launcher": resume_launcher,
+            "recovered_provider": first, "pending_provider": second,
+            "state_at_cut": held["state"], "lead_requests": 1, "peer_requests": 1,
+            "structured": structured, "votes": memo["votes"], "reasoning_tokens": 4,
+            "cached_input_tokens": 14, "remaining_hold": final["held"],
+        }, indent=2) + "\n")
+
+
 STORED_RESPONSE_ENTRY = """
 import importlib
 import importlib.util
