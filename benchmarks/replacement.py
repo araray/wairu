@@ -78,18 +78,24 @@ def git(directory, *args):
     ).stdout
 
 
-def seed(workspace, *, verifier_counter=None):
+def seed(workspace, *, verifier_counter=None, verifier_starts=None):
     workspace.mkdir()
     (workspace / "quote.py").write_text(ORIGINAL)
     (workspace / "legacy.py").write_text(ORIGINAL.replace("def quote(", "def legacy_quote("))
-    verifier = (
+    verifier = "from pathlib import Path\n" if verifier_starts is not None or verifier_counter is not None else ""
+    if verifier_starts is not None:
+        counter = os.path.relpath(verifier_starts, workspace)
+        verifier += (
+            f"with Path({counter!r}).open('a') as counter:\n"
+            "    counter.write('started\\n')\n"
+        )
+    verifier += (
         "from quote import quote\n\n"
         "assert quote(12, 3, 2) == 30\n"
     )
     if verifier_counter is not None:
         counter = os.path.relpath(verifier_counter, workspace)
         verifier += (
-            "from pathlib import Path\n"
             f"with Path({counter!r}).open('a') as counter:\n"
             "    counter.write('verified\\n')\n"
         )
@@ -730,7 +736,12 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
     throttle_cut = cut.removesuffix("-restart")
     throttle = throttle_cut in RATE_LIMIT_CUTS
     counter = root / "verifier-runs"
-    seed(workspace, verifier_counter=counter if throttle else None)
+    starts = root / "verifier-starts"
+    seed(workspace, verifier_counter=counter, verifier_starts=starts)
+
+    def verifier_receipts():
+        return tuple(path.read_bytes() if path.is_file() else b"" for path in (starts, counter))
+
     before = snapshot(workspace)
     before_git = git_state(workspace)
     if grade(workspace, before)["held_out_pass"]:
@@ -757,8 +768,11 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
         exit_code, timed_out, stdout, stderr = outcome
         elapsed = time.monotonic() - script.started
         main_requests = len(script.requests)
+        verified = verifier_receipts()
+        verifier_once = verified == (b"started\n", b"verified\n")
         final = final_record(arm, stdout)
         replay = None
+        replay_preserved_verifier = None
         if arm == "wairu" and exit_code == 0 and final and final.get("turn_id"):
             replay_code, replay_timeout, replay_out, replay_err = invoke(
                 command,
@@ -768,9 +782,11 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
             )
             (root / "replay.stdout").write_bytes(replay_out)
             (root / "replay.stderr").write_bytes(replay_err)
+            replay_preserved_verifier = verifier_receipts() == verified
             replay = (
                 replay_code == 0 and not replay_timeout
                 and final_record(arm, replay_out) == final and len(script.requests) == main_requests
+                and replay_preserved_verifier
             )
 
     (root / "stdout").write_bytes(stdout)
@@ -782,33 +798,34 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
     except subprocess.CalledProcessError:
         git_unchanged = False
     coding_pass = (
-        not timed_out and exit_code == 0 and final is not None
+        not timed_out and exit_code == 0 and final is not None and verifier_once
         and tuple(script.checks) == MAIN_STEPS and not script.failures
         and result["scoped_exact_edit"] and result["held_out_pass"] and git_unchanged
     )
-    verdict, extra = coding_pass, {}
+    checked = {"coding_contract": coding_pass, "verifier_once": verifier_once}
+    if arm == "wairu":
+        checked["closed_turn_replay"] = replay is True
+    extra = {}
     if throttle:
         evidence = script.report()
-        checked = {
+        checked.update({
             **restart_checks,
-            "coding_contract": coding_pass,
             f"saved_{script.effect}_exchange": evidence[f"same_native_{script.effect}_exchange"],
             "retry_after_honored": evidence["retry_after_honored"],
             "refusal_at_expected_boundary": evidence["verifier_runs_at_refusal"] == (1 if script.effect == "verifier" else 0),
-            "verifier_once": evidence["verifier_runs"] == 1,
-        }
+        })
         if arm == "wairu":
-            checked["closed_turn_replay"] = replay is True
             checked["exact_wire_replay"] = evidence["same_wire_body"]
             checked["durable_retry_receipt"] = bool(final and recorded_rate_limit_retry(root, final["turn_id"], script.step))
-        verdict = all(checked.values())
-        extra = {"throttle": evidence, "checked": checked}
+        extra["throttle"] = evidence
     return {
         "scenario": f"Q01-{cut}" if throttle else "Q01", "track": "scripted", "arm": arm, "build": build,
         "profile": PROFILES[arm] + (", one local provider slot" if throttle and arm == "wairu" else ""),
         "closed_turn_replay": replay, "git_unchanged": git_unchanged,
+        "verifier_starts": len(verified[0].splitlines()), "verifier_passes": len(verified[1].splitlines()),
+        "replay_preserved_verifier": replay_preserved_verifier, "checked": checked,
         "model": MODEL, "usage": None, "paid_cost": None, "coding_pass": coding_pass,
-        "pass": verdict and (arm != "wairu" or replay is True),
+        "pass": all(checked.values()),
         "exit_code": exit_code, "timed_out": timed_out, "duration_s": round(elapsed, 3),
         "first_main_request_s": round(script.first_main, 3) if script.first_main is not None else None,
         "total_requests": len(script.requests), "title_requests": script.title_requests,

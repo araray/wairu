@@ -2,6 +2,8 @@
 
 import json
 import shutil
+import subprocess
+import sys
 from threading import Lock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -65,3 +67,19 @@ def test_live_quote_grade_rejects_changes_to_the_operators_note(tmp_path):
     assert grade["changed"] == ["operator-notes.txt", "quote.py"]
     assert not grade["within_edit_scope"] and not grade["held_out_pass"]
     assert not grade["large_quantity_pass"]
+
+
+def test_quote_verifier_records_a_failed_start_before_a_success(tmp_path):
+    workspace = tmp_path / "checkout"
+    starts = tmp_path / "starts"
+    passes = tmp_path / "passes"
+    replacement.seed(workspace, verifier_starts=starts, verifier_counter=passes)
+    command = [sys.executable, "-B", "verify.py"]
+
+    early = subprocess.run(command, cwd=workspace, check=False, capture_output=True, timeout=5)
+    assert early.returncode == 1 and starts.read_bytes() == b"started\n" and not passes.exists()
+
+    (workspace / "quote.py").write_text(replacement.EXPECTED)
+    confirmed = subprocess.run(command, cwd=workspace, check=True, capture_output=True, timeout=5)
+    assert replacement.VERIFIED.encode() in confirmed.stdout
+    assert starts.read_bytes() == b"started\nstarted\n" and passes.read_bytes() == b"verified\n"
