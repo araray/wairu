@@ -600,6 +600,28 @@ The migration receipt lists any checkpoint counters and the number of
 messages omitted after the last settled reply. Historical effects are
 unverified, and checkpoint token counts are independent of recorded spending.
 
+#### Park an unfinished prompt
+
+In Classic or NEXT, type the prompt and stage any images. Press **Alt+Z**
+to put a `/draft save -` line at the top, then press Enter to park it. Use
+`/draft save NAME TEXT` to name it directly, or put a multiline prompt below
+`/draft save NAME`. The save publishes a local snapshot and clears the
+composer once it commits.
+
+Reopen the same conversation in the same checkout and profile. A conversation
+without a settled turn can reopen with `run --session ID`, using the ID from
+the original prompt or session banner. `/draft list [QUERY]` filters by name.
+`/draft restore NAME` puts the saved prompt and images in the composer.
+Clear any currently staged images before restoring. Review and edit the
+prompt, then press Enter to send it using the current route. `/draft drop NAME`
+removes the saved copy. Restoring or sending leaves the copy available until
+you drop it.
+
+Saved drafts stay in the profile's private journal and are excluded from
+session exports and model history. Their text limit is 32 KiB. Use
+`[wairu.drafts]` to adjust the defaults of 16 snapshots and 96 MiB of encoded
+payload per conversation. [Limits](docs/reference/configuration.md#section-index)
+
 #### Move a conversation between profiles
 
 Run `/session export ./conversation.json` in an idle REPL or AVUI session.

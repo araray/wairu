@@ -227,6 +227,7 @@ instructions and each model attempt keeps the receipt digest.
 |---|---|
 | `[wairu]` | Default provider/model for Wairu, log level, data dir. |
 | `[wairu.interactive]` | Terminal: full-screen client, backend, theme, recording, trace capture. |
+| `[wairu.drafts]` | Parked prompts per conversation. `max_entries` defaults to 16 (range 1 to 128). `max_saved_bytes` defaults to 96 MiB (range 1 to 536870912 bytes) and counts the encoded snapshots. Lower limits affect new saves. |
 | `[wairu.protocol]` | Lite tool loop: rounds, output limits, streaming, checks and checkpoints, questions, feedback offload. |
 | `[wairu.compaction]` | Headless history compaction watermarks (`headless_threshold_tokens`, `headless_threshold_bytes`, `keep_recent`). |
 | `[wairu.swarm_compaction]` | Swarm history watermarks and the opening numbered source allowance for managed worktree continuations. |

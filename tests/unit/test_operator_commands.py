@@ -666,9 +666,11 @@ def test_file_history_ignores_potential_secret_input(tmp_path):
     history.append_string("/btw private side question")
     history.append_string("/side another private question")
     history.append_string('/dictate "unsubmitted recording.wav"\nAn unsent paragraph')
+    history.append_string("/draft save private\nPark this unsent caption")
     history.append_string("/auth list")
     assert "accidental-entry" not in path.read_text()
     assert "An unsent paragraph" not in path.read_text()
+    assert "Park this unsent caption" not in path.read_text()
     assert list(history.load_history_strings()) == ["Review the tests"]
 
 

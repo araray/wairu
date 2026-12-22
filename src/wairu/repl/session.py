@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+from prompt_toolkit.key_binding import KeyBindings
 from rich.console import Console
 from rich.markup import escape
 
@@ -43,7 +44,7 @@ from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import SessionError
 from wairu.plugins.line_reader import compact_numbered_feedback_from_config
 from wairu.project_context import ProjectContextSnapshot, capture_project_context
-from wairu.repl.command_input import OperatorHistory, SlashCompleter, is_credential_command
+from wairu.repl.command_input import DRAFT_PARK_PREFIX, OperatorHistory, SlashCompleter, is_credential_command
 from wairu.repl.commands import REPLCommandHandler
 from wairu.repl.provider_attempt import LastProviderAttempt, ProviderAttempt, provider_failure
 from wairu.sessions.stream_idle import stream_idle_seconds_from_config
@@ -661,10 +662,20 @@ class REPLSession:
         # default). Off by default; a bad name warns and leaves no persona.
         self._apply_initial_persona()
         # Initialize prompt toolkit session
+        editing = KeyBindings()
+
+        @editing.add("escape", "z")
+        def prepare_park(event):
+            buffer = event.current_buffer
+            if buffer.text.strip() and not buffer.text.lstrip().startswith(("/", "!")):
+                buffer.cursor_position = 0
+                buffer.insert_text(DRAFT_PARK_PREFIX)
+
         self._prompt_session = PromptSession(
             history=OperatorHistory(str(self._history_file)),
             auto_suggest=AutoSuggestFromHistory(),
             completer=SlashCompleter(self._command_handler.registry),
+            key_bindings=editing,
         )
 
         self._initialized = True
@@ -910,6 +921,46 @@ class REPLSession:
             self._pending_attachments.pop(position - 1)
         else:
             raise ValueError("Choose an image number from /image")
+
+    async def manage_saved_draft(self, arguments, *, accept=None):
+        from wairu.sessions.coding_handoff import restore_offloaded_images
+        from wairu.sessions.saved_drafts import ConversationDrafts, parse_saved_draft_command
+
+        action, name, text = parse_saved_draft_command(arguments)
+        journal, workspace, parent = default_journal(), str(Path.cwd().resolve()), self.session_id
+        store = ConversationDrafts(journal, workspace, parent, self._wairu_config_section("drafts"))
+        if action == "list":
+            rows = await asyncio.to_thread(store.list, name)
+            if not rows:
+                return "No matching saved drafts in this conversation."
+            return "\n".join(("Saved drafts · /draft restore NAME", *(
+                f"{row['name']} · {row['image_count']} images" for row in rows
+            )))
+        if action == "drop":
+            return await asyncio.to_thread(store.drop, name)
+        if action == "restore":
+            if self.staged_images:
+                raise ValueError("Clear the current staged images before restoring a draft")
+            saved = await asyncio.to_thread(store.restore, name)
+            if self.session_id != parent or str(Path.cwd().resolve()) != workspace or self.staged_images:
+                raise ValueError("The conversation or attachments changed. Restore the draft again")
+            return saved
+
+        images = self.staged_images
+        references = [image["saved_ref"] for image in images if "saved_ref" in image]
+        prepared = images
+        if references:
+            restored = iter(await restore_offloaded_images(
+                self._llmcore, journal, workspace, parent, self.llmcore_session_id, references,
+            ))
+            prepared = tuple(next(restored) if "saved_ref" in image else image for image in images)
+        name = await asyncio.to_thread(store.save, name, text, prepared)
+        message = f"Saved draft {name} · /draft restore {name}"
+        if (self.session_id != parent or str(Path.cwd().resolve()) != workspace
+                or self.staged_images != images or (accept is not None and not accept())):
+            return message + " · current draft kept"
+        self.release_staged_images(images)
+        return message
 
     async def stage_saved_image(self, reference: str) -> str:
         from wairu.sessions.coding_handoff import restore_offloaded_images

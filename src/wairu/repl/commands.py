@@ -474,9 +474,9 @@ class REPLCommandHandler:
         parts = command_line.split(maxsplit=1)
         cmd = parts[0].lower()
         args = parts[1] if len(parts) > 1 else ""
-        if cmd == "dictate":
+        if cmd in {"dictate", "draft"}:
             args = command_line[len(parts[0]):].lstrip(" \t")
-        if cmd != "shell":
+        if cmd not in {"draft", "shell"}:
             args = args.rstrip()
 
         # Look up command
@@ -2687,6 +2687,31 @@ class REPLCommandHandler:
     @command("quote", help="Stage numbered workspace lines in an unsent AVUI draft. /quote PATH FIRST [LAST]")
     def _cmd_quote(self, args: str) -> bool:
         console.print("Use /quote PATH FIRST [LAST] in the owning AVUI terminal.")
+        return True
+
+    @command("draft", options=("drop", "list", "restore", "save"),
+             help=("Park a chat draft and its images locally. Alt+Z prepares the save.\n"
+                   "/draft [list [QUERY]] | /draft save NAME TEXT | /draft restore NAME | /draft drop NAME\n"
+                   "Use - to generate a name. Restoration edits the composer. Enter sends separately."))
+    async def _cmd_draft(self, args: str) -> bool:
+        from wairu.sessions.saved_drafts import SavedDraft
+
+        if not self.session.can_edit_terminal_draft:
+            console.print("Use /draft in an owning terminal.")
+            return True
+        try:
+            result = await self.session.manage_saved_draft(args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if args.lstrip().casefold().startswith("save "):
+                self.session.stage_next_prompt(f"/draft {args}")
+            message = str(exc)
+        else:
+            message = result
+            if isinstance(result, SavedDraft):
+                self.session.stage_next_prompt(result.text)
+                self.session.append_prepared_draft_images(result.images)
+                message = f"Restored draft {result.name} · Enter sends"
+        console.print(message, markup=False, highlight=False)
         return True
 
     @command("dictate", help="Transcribe a workspace recording into an unsent draft. /dictate PATH")

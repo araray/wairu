@@ -44,6 +44,7 @@ from rich.text import Text
 from wairu.credentials import ProviderKeyStorage
 from wairu.host.job_access import JobNotices, LocalJobAccess, plain_output, run_job_command
 from wairu.repl.command_input import (
+    DRAFT_PARK_PREFIX,
     command_token,
     credential_command_has_extra_input,
     is_credential_command,
@@ -909,6 +910,14 @@ class WairuAvui:
             self._start_queue_action(self._attach_files_command, done, parts[1] if len(parts) == 2 else "",
                                      self._clipboard_draft())
             return
+        elif token == "draft":
+            if self._inspection_open() or self.pending or self.pending_question:
+                done(False, "Return to the conversation before managing saved drafts")
+                return
+            submitted = draft.lstrip()
+            args = submitted[len(submitted.split(maxsplit=1)[0]):]
+            self._start_queue_action(self._saved_draft_command, done, draft, args)
+            return
         elif token in {"btw", "side"}:
             parts = command.split(maxsplit=1)
             try:
@@ -1747,6 +1756,20 @@ class WairuAvui:
 
     def _staged_images(self):
         return getattr(self.session, "staged_images", ())
+
+    async def _saved_draft_command(self, draft, args):
+        from wairu.sessions.saved_drafts import SavedDraft
+
+        def same_draft():
+            return not self._closing and self.composer.value == draft and self.composer.submission_pending
+
+        result = await self.session.manage_saved_draft(args, accept=same_draft)
+        if isinstance(result, SavedDraft):
+            self._replace_submitted_draft(draft, result.text)
+            self.session.append_prepared_draft_images(result.images)
+            self.notices.announce(f"Restored draft {result.name} · Enter sends")
+        else:
+            self._show_report(result)
 
     async def _image_command(self, args, saved):
         if not callable(getattr(self.session, "stage_draft_image", None)):
@@ -3236,6 +3259,19 @@ class WairuAvui:
             self._terminal_file_paste(context)
             return
         key = context.event.payload.get("key")
+        if key == "Alt+Z" and self.surface.tree.focused_widget is self.composer:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if (not context.event.payload.get("repeat") and not self._inspection_open() and not self._queue_busy()
+                    and not self.pending and not self.pending_question and not self.composer.editor_active
+                    and not self.composer.submission_pending and not self._held_slash_command
+                    and self.composer.value.strip() and not self.composer.value.lstrip().startswith(("/", "!"))):
+                self._cancel_prediction()
+                self.composer.move_document_edge(False)
+                self.composer.insert(DRAFT_PARK_PREFIX)
+                self.notices.announce("Enter saves this draft · edit the name or keep -")
+            return
         if key in ("Alt+K", "Alt+U") and self.stage is not None and self.surface.tree.focused_widget is self.composer:
             context.mark_handled()
             context.prevent_default()

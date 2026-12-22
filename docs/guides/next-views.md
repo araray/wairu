@@ -26,6 +26,8 @@ Darwin records the original image bytes when it admits the prompt. If the termin
 
 Use `/image-ref list` to find images on settled Darwin replies. Run one of the listed commands to stage its image, then send a new prompt. `/session export --include-images PATH` carries these images into an imported conversation, where `/image-ref list` shows the destination references.
 
+To park the caption and its staged images, press **Alt+Z**, then Enter. Replace `-` on the first line with a memorable name if you want one. Reopen the same conversation in Classic or NEXT and run `/draft list` and `/draft restore NAME`. Review the restored text and attachments in the composer, including after an **Alt+V** view change. Enter sends separately. [Park an unfinished prompt](../../USAGE.md#park-an-unfinished-prompt)
+
 To save an image and question for later, use `/queue pause`, stage the image and run `/queue add QUESTION`. Reopen the same conversation in either launcher with Darwin or recorded Auto. Use `/queue list` to inspect the saved item, `/queue edit ID QUESTION` to change the caption, and `/queue resume` to send it. NEXT also exposes these actions in the queue inspector. A refusal leaves the item paused with its images.
 
 ## Take a guided tour without a model account

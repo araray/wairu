@@ -94,6 +94,7 @@ consultation and the action to continue it on its saved engine.
 | `/cost` | — | Show token usage and estimated cost |
 | `/council` | — | Consult selected models and inspect recorded decisions. Use `/council` for options |
 | `/dictate` | — | Transcribe a workspace recording into an unsent draft. `/dictate` PATH |
+| `/draft` | — | Park chat text and staged images. `/draft [list [QUERY]]`, `/draft save NAME TEXT`, `/draft restore NAME`, `/draft drop NAME`. Use `-` for a generated name or Alt+Z to prepare a save from the current composer. |
 | `/diff` | — | Review recorded edits or current Git changes |
 | `/findings` | — | Run and reopen a source-checked review in recorded Darwin |
 | `/editor` | — | Choose the editor launched by Ctrl+G in AVUI. `/editor` [COMMAND\|auto] |
