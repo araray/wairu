@@ -15028,8 +15028,9 @@ spending budget can recover a confirmed native tool cutoff after a restart.
 Resume with `--resume-turn TURN_ID` using either launcher. Wairu keeps the
 original charge and any completed tools, discards the clipped proposal, and
 reports the turn as incomplete. A terminal turn may request a short report
-with tools disabled if the saved budget allows. An unconfirmed provider
-reply follows the existing recovery flow.
+with tools disabled if the saved budget allows. Required checks and edits
+still follow their recorded policies. An unconfirmed provider reply follows
+the existing recovery flow.
 
 If the final answer is clipped, Wairu tries one shorter answer using the saved
 results with tools disabled. A still-incomplete answer exits with code 8
