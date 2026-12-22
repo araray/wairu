@@ -59,7 +59,9 @@ from wairu.sessions.swarm_darwin import (
 from wairu.sessions.swarm_darwin_live_sources import (
     ARCHIVE_SOURCE_REFRESH,
     OPENING_SOURCE_REVISIONS,
+    VERIFY_OPENING_ARCHIVES,
     can_refresh_archives,
+    can_verify_opening_archives,
     valid_opening_source_revisions,
 )
 from wairu.sessions.swarm_read_redirect import EDIT_ANCHOR_SOURCE, valid_edit_anchor_source
@@ -854,6 +856,11 @@ class RecordedWorkerTurn(CodingReceipts):
             if ARCHIVE_SOURCE_REFRESH in body and (body[ARCHIVE_SOURCE_REFRESH] is not True
                     or not can_refresh_archives(self.worker, body.get(OPENING_SOURCE_REVISIONS))):
                 raise ValueError("Archive refresh requires admitted Darwin worktree history")
+            if VERIFY_OPENING_ARCHIVES in body and (
+                body[VERIFY_OPENING_ARCHIVES] is not True or body.get(ARCHIVE_SOURCE_REFRESH) is not True
+                or not can_verify_opening_archives(self.worker)
+            ):
+                raise ValueError("Opening archive checks require admitted Darwin history projection and source verification")
             if "checked_draft_summary_retry" in body and (
                 body["checked_draft_summary_retry"] is not True or not self.can_retry_checked_summary()
                 or body.get("record_buffered_finish_reason") is not True
@@ -2093,6 +2100,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 register_capture(db)
 
             context["before_insert"] = admit_with_capture
+        archive_refresh = can_refresh_archives(self.worker, darwin_opening_sources)
         await self.add(
             "turn.opened", "", version=version,
             **({"guarded_worker_profile_version": self._receipt_version()} if guarded_context else {}),
@@ -2108,7 +2116,8 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"darwin_limit_edit_focus": True} if darwin_limit_edit_focus else {}),
             **({"darwin_argument_editor": darwin_argument_editor} if darwin_argument_editor else {}),
             **({OPENING_SOURCE_REVISIONS: darwin_opening_sources} if darwin_opening_sources is not None else {}),
-            **({ARCHIVE_SOURCE_REFRESH: True} if can_refresh_archives(self.worker, darwin_opening_sources) else {}),
+            **({ARCHIVE_SOURCE_REFRESH: True} if archive_refresh else {}),
+            **({VERIFY_OPENING_ARCHIVES: True} if archive_refresh and can_verify_opening_archives(self.worker) else {}),
             **({"darwin_continuation_admitted": True} if (
                 can_continue and self.worker.checkout is not None and (self.worker.engine or {}).get("continue_after_limit")
             ) else {}),

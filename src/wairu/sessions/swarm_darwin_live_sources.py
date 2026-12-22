@@ -25,6 +25,7 @@ LIVE_SOURCE_RECEIPT = "darwin_live_source_revisions"
 VERIFY_RETRY_SOURCES = "verify_retry_source_revisions"
 OPENING_SOURCE_REVISIONS = "darwin_opening_source_revisions"
 ARCHIVE_SOURCE_REFRESH = "darwin_archive_source_refresh"
+VERIFY_OPENING_ARCHIVES = "darwin_verify_opening_archives"
 ARCHIVED_GREP_SOURCE_POLICY = "retire_archived_grep_sources"
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 
@@ -111,7 +112,7 @@ def valid_live_source_receipt(turn, step, revisions, limits):
     if turn.worker.checkout is None:
         return False
     paths = {path for _, path in _recorded_paths(turn, step)}
-    if step:
+    if step or turn.opened.get(VERIFY_OPENING_ARCHIVES):
         paths.update(_admitted_archive_paths(turn))
     else:
         paths.update(_follow_grep_paths(turn))
@@ -139,6 +140,11 @@ def can_refresh_archives(worker, opening_revisions):
                 and (opening_revisions is not None or engine.get("follow_history")))
 
 
+def can_verify_opening_archives(worker):
+    engine = worker.engine or {}
+    return bool(engine.get(VERIFY_RETRY_SOURCES) and engine["descriptor"].get("project_history_context"))
+
+
 class WorktreeHistorySources:
     """Snapshot admitted readers in an executor, then render from a phase pin."""
 
@@ -147,6 +153,7 @@ class WorktreeHistorySources:
 
         self._turn = turn
         self._limits = limits
+        self._verify_archives_at_opening = turn.opened.get(VERIFY_OPENING_ARCHIVES) is True
         checkout = turn.worker.checkout
         self.root = checkout.root
         grep = turn.worker.engine.get(GREP_SOURCE_POLICY, False)
@@ -178,7 +185,7 @@ class WorktreeHistorySources:
                                                      if path in admitted))
 
     def archived_revisions(self, step):
-        if not step or not self._archives:
+        if not self._archives or not (step or self._verify_archives_at_opening):
             return {}
         revisions = self.revisions(step)
         return {self.root / path: (revisions.get(path, "unavailable"), True) for _, path in self._archives}
@@ -194,8 +201,9 @@ class WorktreeHistorySources:
     def _check(self, step, paths=None):
         checks = LiveSourceChecks(self.root, self._limits, self._allowed)
         revisions = {}
-        grep_paths = self._archived_grep if step else self._follow_grep
-        sources = chain(_recorded_paths(self._turn, step), self._archives if step else (),
+        check_archives = step or self._verify_archives_at_opening
+        grep_paths = self._archived_grep if check_archives else self._follow_grep
+        sources = chain(_recorded_paths(self._turn, step), self._archives if check_archives else (),
                         (("grep", path) for path in grep_paths))
         worker = self._turn.worker
         if worker.engine.get(LIVE_SOURCE_OWNED_FIRST):
@@ -219,13 +227,21 @@ class WorktreeHistorySources:
 
     async def prepare(self, ordinal):
         step = ordinal - 1
-        opening_prepared = step == 0 and self._prepared_step == 0 and bool(self._follow_grep)
-        if not opening_prepared and step not in self._turn.darwin_live_source_revisions:
+        if step in self._turn.darwin_live_source_revisions or (step == 0 and self._prepared_step == 0):
+            return
+        opening = self._turn.opened
+        if not step and self._verify_archives_at_opening and opening.get("darwin_limit_edit_focus"):
+            # The first edit-only decision has no reader. Keep its exact admitted
+            # page and let the dispatch guard stop if that page changes.
+            retained = {path for _, path in self._archives} | set(self._archived_grep)
+            self._prepared = {path: revision for path, revision in opening.get(OPENING_SOURCE_REVISIONS, {}).items()
+                              if path in retained}
+        else:
             self._prepared = await asyncio.to_thread(self._check, step)
-            self._prepared_step = step
+        self._prepared_step = step
 
     async def prepare_opening(self):
-        if self._follow_grep:
+        if self._follow_grep or self._verify_archives_at_opening:
             await self.prepare(1)
 
     def revisions(self, step):
@@ -237,7 +253,7 @@ class WorktreeHistorySources:
         if not self._turn.worker.engine.get(ARCHIVED_GREP_SOURCE_POLICY):
             return text
         revisions = self.revisions(step)
-        if not step:
+        if not step and not self._verify_archives_at_opening:
             revisions = (self._turn.opened or {}).get(OPENING_SOURCE_REVISIONS, {}) | revisions
         lines = text.split("\n")
         for position, quote, payload, cursors in _archived_grep_quotes(lines, self.root):

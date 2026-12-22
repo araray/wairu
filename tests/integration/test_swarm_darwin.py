@@ -2675,6 +2675,7 @@ def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(t
     cut = """
 import os
 import signal
+from pathlib import Path
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
@@ -2686,6 +2687,9 @@ async def add(self, kind, key, **options):
     if (self.iteration == 1 and kind == "attempt.started"
             and os.environ.get("CUT_AFTER_DARWIN_NEXT_START") == str(options["step"])):
         os.kill(os.getpid(), signal.SIGKILL)
+    if (self.iteration == 1 and kind == "attempt.settled" and options["step"] == 0
+            and (next_source := os.environ.get("DARWIN_TEST_SOURCE_AFTER_PLAN"))):
+        (Path(self.worker.checkout.root) / "source.txt").write_text(next_source + "\\n")
     if os.environ.get("CUT_AFTER_DARWIN_ARCHIVE") == "1" and kind == "tool.result":
         result = options["result"]
         if result["tool_name"] == "read_worker_history" and (result.get("result") or {}).get("scope") == "historical worker source":
@@ -2874,10 +2878,16 @@ main()
             env["CUT_AFTER_DARWIN_NEXT_START"] = "0"
             command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", interrupted=True)
             assert len(writer.requests) == 3
-            (checkout / "source.txt").write_text("state=revised-again\n")
+            if block_changed_retry:
+                # The planner now pins its source too. Change the file only after the
+                # saved plan settles so this case still isolates the next phase's resend.
+                env["DARWIN_TEST_SOURCE_AFTER_PLAN"] = "state=revised-again"
+            else:
+                (checkout / "source.txt").write_text("state=revised-again\n")
             env["CUT_AFTER_DARWIN_NEXT_START"] = "1"
             command("swarm", "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown", interrupted=True)
             env.pop("CUT_AFTER_DARWIN_NEXT_START")
+            env.pop("DARWIN_TEST_SOURCE_AFTER_PLAN", None)
             assert len(writer.requests) == 4
             (checkout / "source.txt").write_text("state=checked-after-retry\n")
             if block_changed_retry:
@@ -2907,6 +2917,8 @@ main()
                 assert first["darwin_live_source_revisions"] == second["darwin_live_source_revisions"]
                 if step:
                     assert first["darwin_live_source_revisions"]["source.txt"] == decision_revision
+                elif block_changed_retry:
+                    assert first["darwin_live_source_revisions"]["source.txt"] == revised_revision
             generation = None
         elif archive:
             env["CUT_AFTER_DARWIN_ARCHIVE"] = "1"

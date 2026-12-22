@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
@@ -13,6 +14,7 @@ import pytest
 
 import wairu
 from benchmarks import replacement
+from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -45,6 +47,32 @@ async def cut(self, token, state, *args, **kwargs):
 RouteScheduler.settle = cut
 main()
 """
+
+
+def _inspect_source_stop_in_terminals(cli, args, env, origin, report, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(replacement.__file__).parent))
+    from replacement_interactive import Peer
+
+    terminal_env = {**env, "TERM": "xterm-256color", "PROMPT_TOOLKIT_NO_CPR": "1"}
+    for launcher in (cli, cli.with_name("wairu-next")):
+        next_ui = launcher.name == "wairu-next"
+        if next_ui and (find_spec("avui") is None or not launcher.exists()):
+            continue
+        argv = [str(launcher), *args, "run", "--session", report["session_id"]]
+        with Peer(argv, terminal_env, origin, 30, tmp_path / f"{launcher.name}-recovery.log", screen=next_ui,
+                  dimensions=(24, 80)) as peer:
+            if next_ui:
+                peer.visible("Enter sends")
+            else:
+                peer.terminal(b"wairu [")
+            peer.send(f'/swarm recovery {report["batch_id"]}\r'.encode())
+            if next_ui:
+                peer.visible("Swarm recovery", "limits.txt")
+            else:
+                peer.terminal(b"Swarm recovery")
+                peer.terminal(b"limits.txt")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
 
 
 @pytest.mark.parametrize(("engine", "guarded", "cut_after_refusal"), [
@@ -146,29 +174,7 @@ def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch,
         assert unsent["reason"] == "worker_retry_source_changed" and unsent["usage"] is None
         assert (checkout / "limits.txt").read_text() == changed
         if not guarded:
-            monkeypatch.syspath_prepend(str(Path(replacement.__file__).parent))
-            from replacement_interactive import Peer
-
-            terminal_env = {**env, "TERM": "xterm-256color", "PROMPT_TOOLKIT_NO_CPR": "1"}
-            for launcher in ("wairu", "wairu-next"):
-                next_ui = launcher == "wairu-next"
-                if next_ui and (find_spec("avui") is None or not (cli.parent / launcher).exists()):
-                    continue
-                argv = [str(cli.parent / launcher), *flags[:2], "run", "--session", report["session_id"]]
-                with Peer(argv, terminal_env, origin, 30, tmp_path / f"{launcher}-recovery.log", screen=next_ui,
-                          dimensions=(24, 80)) as peer:
-                    if next_ui:
-                        peer.visible("Enter sends")
-                    else:
-                        peer.terminal(b"wairu [")
-                    peer.send(f'/swarm recovery {batch["id"]}\r'.encode())
-                    if next_ui:
-                        peer.visible("Swarm recovery", "limits.txt")
-                    else:
-                        peer.terminal(b"Swarm recovery")
-                        peer.terminal(b"limits.txt")
-                    peer.send(b"/quit\r")
-                    assert peer.process.wait(timeout=15) == 0
+            _inspect_source_stop_in_terminals(cli, flags[:2], env, origin, report, tmp_path, monkeypatch)
             assert run("swarm", "recovery", batch["id"]) == report
             assert len(worker.requests) == 1
 
@@ -177,4 +183,150 @@ def test_queued_worktree_source_is_checked_at_route_grant(tmp_path, monkeypatch,
         assert roster["members"][0]["state"] == "completed" and len(worker.requests) == 2
         if budget:
             assert [charge["state"] for charge in ledger.status(budget, attempts=True)["attempts"]] == ["settled", "settled"]
+    assert (origin / "limits.txt").read_text() == old
+
+
+@pytest.mark.parametrize("transition", ["follow", "settled-turn"])
+def test_darwin_checks_inherited_numbered_evidence_at_route_grant(tmp_path, monkeypatch, transition):
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    old, owner_edit = "saved limit 41\n", "owner changed limit to 73\n"
+    (origin / "limits.txt").write_text(old)
+    replacement.git(origin, "init", "-qb", "main")
+    replacement.git(origin, "add", ".")
+    replacement.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
+    file = checkout / "limits.txt"
+    settled_bytes = "saved limit 61\n" if transition == "follow" else old
+    revision = byte_revision(settled_bytes.encode())
+    cut = """
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+async def hold(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if kind == 'turn.closed' and self.iteration == 0:
+        Path('first-turn-settled').touch()
+        while not Path('allow-next-turn').exists():
+            await asyncio.sleep(.025)
+
+RecordedWorkerTurn.add = hold
+main()
+"""
+
+    class Worker:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            count = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in body["messages"])
+            if count == 1:
+                return "read", "read_file_lines", {"path": "limits.txt", "limit": 1}
+            if count == 2:
+                assert old.strip() in text
+                if transition == "follow":
+                    file.write_text(settled_bytes)
+                    return "Final Answer: The initial inspection is complete. GOAL_COMPLETE"
+                return "Final Answer: The initial inspection is complete. The edit is still pending."
+            assert "owner changed" not in text
+            if count == 3:
+                assert revision in text
+                if transition == "follow":
+                    assert "read_current" in text and old.strip() not in text
+                    return "Final Answer: The opening includes a revision-bound reread. GOAL_COMPLETE"
+                assert old.strip() in text
+                return "edit", "patch_file", {"path": "limits.txt", "old_string": old.strip(),
+                                              "new_string": "recorded limit 41", "expected_revision": revision}
+            assert transition == "settled-turn" and count == 4
+            return "Final Answer: The required edit is complete. GOAL_COMPLETE"
+
+    worker = Worker()
+    with replacement.serve(worker) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = os.environ.get("PYTHONPATH", str(Path(wairu.__file__).resolve().parents[1]))
+        env["TIKTOKEN_CACHE_DIR"] = str(Path(sys.prefix) / "share/tiktoken")
+        with Path(flags[1]).open("a") as profile:
+            profile.write('\n[wairu.swarm_darwin]\nplanning_mode="on_failure"\nreflection_mode="on_failure"\n'
+                          'turn_history_bytes=16384\nfollow_history_bytes=16384\n'
+                          '[wairu.subagents]\nmax_iterations_per_child=2\n')
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*args):
+            code, expired, output, error = replacement.invoke(cli, [*flags[:2], *args], env, origin, 50)
+            assert (code, expired, worker.failures) == (0, False, []), (output, error, worker.failures)
+            return json.loads(output)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "limits.txt")["assignment"]
+        launch = ["swarm", "run", "--task", "Inspect the limit and update it if an edit is required.", "--model",
+                  f"deepseek:{replacement.MODEL}", "--worktree", f"1={assignment}", "--member-engine", "1=darwin"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        scheduler = RouteScheduler(journal, str(origin))
+        scheduler.set_route_limit("deepseek", replacement.MODEL, 1)
+        holder = JournalWriter(journal, str(origin), "opening-source-fixture", "swarm")
+        token = "opening-source-slot"
+        with holder.claim(), ThreadPoolExecutor(max_workers=1) as executor:
+            deadline = time.monotonic() + 40
+
+            def wait_for(predicate):
+                while not predicate():
+                    assert not pending.done() and time.monotonic() < deadline
+                    time.sleep(.025)
+
+            if transition == "follow":
+                [first] = run(*launch)["members"]
+                assert first["state"] == "completed" and len(worker.requests) == 2
+            else:
+                pending = executor.submit(replacement.invoke, sys.executable,
+                                          ["-B", "-c", cut, *flags[:2], *launch, "--require-edit", "1"], env, origin, 50)
+                wait_for((origin / "first-turn-settled").exists)
+            scheduler.start_generation(holder.id, 1)
+            ticket = scheduler.bind(holder.id, 1, 1, time.time() + 50)
+            assert scheduler.poll(token, ticket, "deepseek", replacement.MODEL) == 0
+            try:
+                if transition == "follow":
+                    pending = executor.submit(replacement.invoke, cli, [*flags[:2], "swarm", "follow", first["agent_id"],
+                                              "Review the inherited numbered source.", "--engine", "darwin"], env, origin, 50)
+                else:
+                    (origin / "allow-next-turn").touch()
+                with journal.transaction() as db:
+                    wait_for(lambda: db.execute("SELECT 1 FROM swarm_slots WHERE batch!=? AND state='queued'",
+                                                (holder.id,)).fetchone())
+                file.write_text(owner_edit)
+            finally:
+                scheduler.finish(token, "completed")
+            code, expired, output, error = pending.result(timeout=50)
+        assert len(worker.requests) == 2, "The queued Darwin opening dispatched stale numbered evidence"
+        assert (code, expired, worker.failures) == (0, False, []), (output, error, worker.failures)
+        blocked = json.loads(output)
+        assert blocked["members"][0]["result"]["recovery_state"] == "worker_retry_source_changed"
+        batch = blocked["batch_id"]
+        report = run("swarm", "recovery", batch)
+        [recovery] = report["workers"]
+        assert recovery["action"] == "resume" and not recovery["retry_unknown"] and "limits.txt" in recovery["reason"]
+        [unsent] = [row for row in run("swarm", "usage", batch, "--attempts")["attempts"] if row["state"] == "not_sent"]
+        assert unsent["reason"] == "worker_retry_source_changed" and unsent["usage"] is None
+        assert file.read_text() == owner_edit
+        if transition == "follow":
+            _inspect_source_stop_in_terminals(cli, flags[:2], env, origin, report, tmp_path, monkeypatch)
+            assert run("swarm", "recovery", batch) == report and len(worker.requests) == 2
+        file.write_text(settled_bytes)
+        resumed = run("swarm", "resume", batch, "--generation", "1", "--member", "1")
+        assert resumed["members"][0]["state"] == "completed"
+        with journal.transaction() as db:
+            refused, replacement_attempt = db.execute("""
+                SELECT slot.state, event.body FROM swarm_slots slot
+                JOIN events event ON event.stream=slot.request_stream AND event.seq=slot.request_start_seq
+                WHERE slot.batch=? AND (slot.state='source_changed_before_dispatch' OR slot.generation=2)
+                  AND json_extract(event.body,'$.step')=0
+                ORDER BY slot.seq
+            """, (batch,)).fetchall()
+        assert (refused["state"], replacement_attempt["state"]) == ("source_changed_before_dispatch", "completed")
+        initial_pin, retried_pin = (json.loads(row["body"]) for row in (refused, replacement_attempt))
+        assert initial_pin["darwin_input"] == retried_pin["darwin_input"]
+        assert initial_pin["darwin_live_source_revisions"] == retried_pin["darwin_live_source_revisions"] == {"limits.txt": revision}
+    assert len(worker.requests) == (3 if transition == "follow" else 4)
     assert (origin / "limits.txt").read_text() == old

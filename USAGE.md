@@ -12798,6 +12798,12 @@ command from `swarm recovery BATCH` to queue the same input with its
 existing authorization. The same engine setting governs this check and
 the exact resend check.
 
+Darwin includes numbered pages and reread cursors that the opening
+inherits from settled rounds or a followed assignment. A fresh opening
+checks the displayed evidence before it records the request. If the
+opening is reserved for an edit, it keeps the admitted page and checks
+its revision at dispatch.
+
 Lite includes verified reads inherited by `swarm follow` and from
 earlier rounds in the same check. This covers native tool history and
 literal handoffs, including a current revision carried in a reread
