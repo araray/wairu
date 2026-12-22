@@ -3601,10 +3601,10 @@ class REPLCommandHandler:
 
     @command(
         "undo",
-        options=("--operation", "--apply"),
+        options=("--operation", "--all", "--apply"),
         help=(
-            "Revert the most recent file mutation, or preview an exact recorded edit\n"
-            "/undo TURN [--operation N] [--apply DIGEST]"
+            "Revert the most recent file mutation, or review recorded file edits\n"
+            "/undo TURN [--all | --operation N] [--apply DIGEST]"
         ),
     )
     async def _cmd_undo(self, args: str) -> bool:
@@ -3615,6 +3615,7 @@ class REPLCommandHandler:
             return True
         dispatcher = getattr(self.session, "_tool_dispatcher", None)
         if args.strip():
+            from wairu.sessions.settled_turn_undo import format_settled_turn_undo
             from wairu.sessions.turn_undo import format_turn_undo, parse_turn_undo
 
             try:
@@ -3625,7 +3626,8 @@ class REPLCommandHandler:
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                 console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
             else:
-                console.print(Text(_escape_terminal_controls(format_turn_undo(report))), soft_wrap=True)
+                format_report = format_settled_turn_undo if options.get("all_edits") else format_turn_undo
+                console.print(Text(_escape_terminal_controls(format_report(report))), soft_wrap=True)
             return True
         result = await dispatcher.undo_last() if dispatcher else await asyncio.to_thread(undo.undo_last)
         message = ("✓ " if result.ok else "") + result.message

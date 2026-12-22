@@ -14,13 +14,15 @@ _EDIT_TOOLS = MUTATING_FILE_TOOLS | {PATCH_FILES}
 _IMAGE_STATES = {"after": "post-image confirmed", "before": "pre-image observed", "diverged": "diverged"}
 
 
-def load_darwin_edit_history(db, journal, workspace: str, turn_id: str, stream, *, shared_only=False):
+def load_darwin_edit_history(db, journal, workspace: str, turn_id: str, stream, *, shared_only=False,
+                             include_unretained_proofs=False):
     from wairu.sessions.darwin_recording import DarwinRecording
 
     recording = DarwinRecording(JournalWriter(journal, workspace, stream["parent"], stream["category"], turn_id))
     sources = {} if shared_only else PatchUndo.darwin_sources(db, workspace)
     history = DarwinEditHistory(Path(workspace), shared_only=shared_only,
-                                undo_tokens={token for token, turn in sources.items() if turn == turn_id})
+                                undo_tokens={token for token, turn in sources.items() if turn == turn_id},
+                                include_unretained_proofs=include_unretained_proofs)
     recording.load_in(db, on_receipt=history.observe)
     return recording, history
 
@@ -45,10 +47,11 @@ def _within_workspace(files, workspace):
 
 
 class DarwinEditHistory:
-    def __init__(self, workspace, *, shared_only, undo_tokens):
+    def __init__(self, workspace, *, shared_only, undo_tokens, include_unretained_proofs=False):
         self.workspace = workspace
         self.shared_only = shared_only
         self.undo_tokens = undo_tokens
+        self.include_unretained_proofs = include_unretained_proofs
         self.operations = {}
         self.proofs = {}
 
@@ -143,9 +146,10 @@ class DarwinEditHistory:
             file.update(path=str(self.workspace / image["path"]), state="post-image confirmed")
             entry.update(files=[file], state="partially applied" if effect["state"] == "failed" else
                          "post-image observed" if recovered else "applied")
-            if effect["id"] in self.undo_tokens and entry["tool"] == effect["tool"] and _within_workspace([file], self.workspace):
+            retained = effect["id"] in self.undo_tokens
+            if (retained or self.include_unretained_proofs) and entry["tool"] == effect["tool"] and _within_workspace([file], self.workspace):
                 self.proofs[entry["operation"]] = {"token": effect["id"], "files": [file]}
-                entry["single_file_undo"] = True
+                entry["single_file_undo"] = retained
         elif observed := PUBLICATION_LABELS.keys() & evidence.keys():
             error, = observed
             entry["state"] = PUBLICATION_LABELS[error]

@@ -120,6 +120,30 @@ def test_repair_restoration_resumes_after_source_images_are_removed(history, mon
     assert first.read_bytes() == b"modified\r\n" and second.read_bytes() == b"later\r\n"
 
 
+def test_whole_turn_undo_refuses_an_untracked_intermediate_write(history, monkeypatch):
+    from wairu.sessions import settled_turn_undo
+
+    store, undo, resolve = history
+    target = undo.workspace / "changed.txt"
+    target.write_text("original")
+    turn = uuid4().hex
+    receipts = []
+    for operation, previous, updated in ((1, "original", "first"), (2, "external edit", "last")):
+        token = uuid4().hex
+        plan = prepare_files([replacement(target, previous, updated)], resolve)
+        assert store.apply(plan, token, resolve, Event())["status"] == "applied"
+        receipts.append(({"token": token, "files": [edit.receipt() for edit in plan]},
+                         {"turn": turn, "operation": operation, "effect": operation * 2,
+                          "result": operation * 2 + 1, "tool": "patch_files"}))
+        if operation == 1:
+            target.write_text("external edit")
+    monkeypatch.setattr(settled_turn_undo, "_settled_patches", lambda *_: receipts)
+    with pytest.raises(ValueError, match="intervening write"):
+        settled_turn_undo.undo_settled_turn(store.journal, undo.workspace, turn, expected=None,
+                                          resolve_tool=lambda _: resolve)
+    assert target.read_text() == "last"
+
+
 def test_native_write_undo_checks_the_installed_creation_mode(history):
     store, undo, resolve = history
     path = undo.workspace / "new"

@@ -27,9 +27,12 @@ _PATH_STATES = {
 
 def parse_turn_undo(args: str) -> tuple[str, dict]:
     fields = shlex.split(args)
-    options = dict(zip(fields[1::2], fields[2::2], strict=False))
-    if not fields or len(fields) != 1 + 2 * len(options) or options.keys() - {"--operation", "--apply"}:
-        raise ValueError("Use /undo TURN [--operation N] [--apply DIGEST]")
+    all_edits = fields[1:2] == ["--all"]
+    values = fields[2:] if all_edits else fields[1:]
+    options = dict(zip(values[::2], values[1::2], strict=False))
+    allowed = {"--apply"} if all_edits else {"--operation", "--apply"}
+    if not fields or len(values) != 2 * len(options) or options.keys() - allowed:
+        raise ValueError("Use /undo TURN [--all | --operation N] [--apply DIGEST]")
     try:
         turn_id = UUID(fields[0]).hex
         operation = int(options["--operation"]) if "--operation" in options else None
@@ -40,7 +43,12 @@ def parse_turn_undo(args: str) -> tuple[str, dict]:
     expected = options.get("--apply")
     if expected is not None and not _HASH.fullmatch(expected):
         raise ValueError("Use the digest from the undo preview")
-    return turn_id, {"operation": operation, "expected": expected}
+    return turn_id, {"operation": operation, "expected": expected, **({"all_edits": True} if all_edits else {})}
+
+
+def darwin_patch_receipt(turn_id, entry):
+    return {"turn": turn_id, "operation": entry["operation"], "effect": entry["effect_sequence"],
+            "result": entry["result_sequence"], "tool": entry["tool"]}
 
 
 def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
@@ -62,8 +70,7 @@ def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
             entry, _ = history.rows[selected - 1]
             if not (proof := history.proofs.get(selected)):
                 raise ValueError("Select a settled local Darwin edit with confirmed effects and saved undo images")
-            return proof, {"turn": turn_id, "operation": selected, "effect": entry["effect_sequence"],
-                           "result": entry["result_sequence"], "tool": entry["tool"]}
+            return proof, darwin_patch_receipt(turn_id, entry)
         turn = CodingReceipts(journal, str(workspace), turn_id)
         turn.load_in(db)
     edits = recorded_file_edits(turn)

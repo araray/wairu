@@ -5634,6 +5634,22 @@ line from a missing multiline match. These reads carry the original
 file revision. If the file changes, read the current version before
 proposing a new batch.
 
+### Restore a settled turn's recorded file edits
+
+In Classic or NEXT, run `/undo TURN_ID --all` with the full turn ID from
+`/diff` or the recorded session. Review the reverse diff and run the
+displayed `/undo TURN_ID --all --apply DIGEST` command. Wairu checks that
+every target still matches the recorded bytes and file mode before
+applying a fresh restoration. If an edit replaced the same file twice,
+the preview shows the change back to its original image.
+
+The command covers confirmed local file edits with saved undo images.
+Unrelated files and untracked shell effects stay outside the restoration.
+An unconfirmed file effect, unavailable image, or divergent target stops
+the operation. After an interrupted restoration, preview the same turn
+again and apply the remaining changes with its reviewed digest. The
+conversation and its original edit receipts stay available.
+
 ### Review several file edits together
 
 When a tool needs approval in AVUI, press **Alt+R** to open its review panel.

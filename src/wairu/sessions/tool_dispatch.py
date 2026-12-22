@@ -3683,10 +3683,10 @@ class ToolDispatcher:
             resolve_single=self._undo_resolver,
         )
 
-    async def undo_patch_at(self, turn_id, *, operation=None, expected=None):
+    async def undo_patch_at(self, turn_id, *, operation=None, expected=None, all_edits=False):
         return await asyncio.to_thread(
             self._undo_manager.undo_patch_at, turn_id, operation=operation, expected=expected,
-            resolve_tool=self._undo_resolver,
+            resolve_tool=self._undo_resolver, all_edits=all_edits,
         )
 
     def _undo_resolver(self, tool):

@@ -179,7 +179,7 @@ consultation and the action to continue it on its saved engine.
 | `/tools` | — | Inspect the session tool catalog and explain availability. `/tools receipt SEQUENCE` opens a saved result |
 | `/tower` | — | Coordinate managed worktrees in this Git repository |
 | `/trace` | — | Inspect private or shareable traces |
-| `/undo` | — | Revert the most recent file mutation, or preview an exact recorded edit |
+| `/undo` | — | Revert the most recent file mutation. `/undo TURN --operation N` previews one recorded edit. `/undo TURN --all` previews a settled turn's recorded file edits together. Apply with the exact `--apply DIGEST` from the preview. |
 | `/usage` | — | Show token, caching, context and cost coverage |
 | `/verify` | — | Choose the required shell check for new coding turns |
 | `/version` | — | Show the installed Wairu version |
