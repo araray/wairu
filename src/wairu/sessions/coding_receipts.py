@@ -1037,10 +1037,13 @@ class CodingReceipts(JournalWriter):
 
                 if (self.stream_category != "coding" or not body.get("parent_session")
                         or coding_opening_version(body) not in _INTERACTIVE_VERSIONS
+                        or (self.parent and self.parent != body["parent_session"])
                         or {"spec_workflow_scope", "swarm_scope", "private_council_scope", "program_profile",
                             "task_policy", "required_check"} & body.keys()):
                     raise ValueError("Participant guidance requires a recorded Lite conversation turn.")
-                validate_participant_guidance(body["participant_guidance"], workspace=self.workspace)
+                validate_participant_guidance(
+                    body["participant_guidance"], workspace=self.workspace, conversation=body["parent_session"],
+                )
                 if body["participant_guidance"].get("patch_paths") and any(body.get(key) for key in (
                     "editor_buffer_guard", "editor_edit_handoff", "editor_patch", "plan_policy",
                 )):
@@ -2381,15 +2384,15 @@ class CodingReceipts(JournalWriter):
                 new_sources = body.get("participant_sources", {})
                 if "participant_sources" in body:
                     if not limits.get("with_sources"):
-                        raise ValueError("Committed sources are unavailable for this live turn")
-                    validate_source_packets(new_sources)
+                        raise ValueError("Participant sources are unavailable for this live turn")
+                    validate_source_packets(new_sources, conversation=self.opened["parent_session"])
                 if step in self.participant_steps and (
                     current != self.participant_steps[step] or new_sources != self.participant_source_steps.get(step, {})
                 ):
                     raise ValueError("A replay changed its recorded participant input")
                 sources = self.participant_sources_before(step)
                 if sources.keys() & new_sources.keys():
-                    raise ValueError("A committed source packet was already admitted")
+                    raise ValueError("A participant source packet was already admitted")
                 sources.update(new_sources)
                 messages = [item for number, rows in self.participant_steps.items() if number < step for item in rows]
                 messages.extend(current)
@@ -6755,6 +6758,7 @@ class CodingReceipts(JournalWriter):
 
     def status(self) -> dict[str, Any]:
         from wairu.sessions.darwin_dialogue import dialogue_metadata
+        from wairu.sessions.participant_guidance import participant_source_status
 
         participant_guidance = self.opened.get("participant_guidance", {})
         participant_sources = participant_guidance.get("sources") or self.participant_sources_before()
@@ -6875,8 +6879,7 @@ class CodingReceipts(JournalWriter):
             ]} if "participant_guidance" in self.opened else {}),
             **({"participant_patch_paths": paths} if (paths := participant_guidance.get("patch_paths")) else {}),
             **({"participant_sources": [
-                {"sha256": digest, "commit": packet["commit"], "addresses": [row["address"] for row in packet["passages"]]}
-                for digest, packet in participant_sources.items()
+                participant_source_status(digest, packet) for digest, packet in participant_sources.items()
             ]} if participant_sources else {}),
             **({"program_capability": {
                 "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",

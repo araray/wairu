@@ -64,7 +64,9 @@ def enqueue_participant_input(db, host, turn, identifiers):
     combined = list(dict.fromkeys(existing_ids + identifiers))
     if len(combined) > limits["max_replies"]:
         raise ValueError("The live turn reached its participant reply allowance.")
-    selection = select_participant_replies(host._read(db), combined, with_sources=limits.get("with_sources", False))
+    selection = select_participant_replies(
+        host._read(db), combined, with_sources=limits.get("with_sources", False), conversation=host.conversation,
+    )
     replies = selection["replies"]
     if replies[:len(existing)] != existing:
         raise ValueError("A queued participant reply has different recorded content.")
@@ -101,7 +103,7 @@ def _pending_attempt_input(db, receipts, step):
 
         host = ConversationParticipants(receipts.journal, receipts.workspace, receipts.parent)
         selection = select_participant_replies(
-            host._read(db), [row["request_id"] for row in new], with_sources=True,
+            host._read(db), [row["request_id"] for row in new], with_sources=True, conversation=host.conversation,
         )
         if selection["replies"] != new:
             raise ValueError("A queued participant reply or its recorded source evidence changed.")

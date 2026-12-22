@@ -77,11 +77,23 @@ def test_participant_receives_only_the_owner_selected_exchange_lines(tmp_path, e
     secret = "synthetic-fixture-credential-value"
     question = "Which release requires a reader compatibility check?"
     advice = "Check the archive reader for release λ-19."
+    guided_question = "Verify the release against the selected dialogue."
+    guided_answer = "The recorded line supports the archive reader check."
     script = Script()
     delivered = []
 
     def answer(body):
         text = body["messages"][-1]["content"]
+        if guided_question in text:
+            start = text.index('{"dialogue_sources"')
+            guidance, _ = json.JSONDecoder().raw_decode(text[start:])
+            assert len(guidance["participant_replies"]) == 2
+            [digest] = guidance["dialogue_sources"]
+            assert guidance["dialogue_sources"][digest] == delivered[0]
+            assert all(reply["text"] == advice and reply["source_evidence_sha256"] == digest
+                       for reply in guidance["participant_replies"])
+            assert {tool["function"]["name"] for tool in body["tools"]} == {"list_dir", "glob", "grep", "read_file_lines"}
+            return guided_answer
         if '{"owner_question"' not in text:
             includes_secret = secret_prompt in text
             assert includes_secret or earlier in text
@@ -170,6 +182,25 @@ def test_participant_receives_only_the_owner_selected_exchange_lines(tmp_path, e
         assert len(script.requests) == requests and not script.failures
         assert advice in classic(ask)
         assert delivered == [call["dialogue_evidence"], call["dialogue_evidence"]] and not script.failures
+        reply_ids = ",".join(host.snapshot().outcomes)
+        use = f"/participants use --with-sources {reply_ids} {guided_question}"
+        requests = len(script.requests)
+        assert "configured 600-byte allowance" in classic(use)
+        assert len(script.requests) == requests and call["dialogue_limits"]["bytes"] == 600
+        config.write_text(config.read_text().replace("guidance_max_bytes=600", "guidance_max_bytes=4096"))
+        # The same owner can select both saved replies, with their exact shared packet, after reopening Classic.
+        assert guided_answer in classic(use)
+        turns = [CodingReceipts(journal, str(workspace), stream=row["id"], parent=row["parent"])
+                 for row in journal.streams(str(workspace), "coding") if row["parent"] == "owner"]
+        for turn in turns:
+            turn.load()
+        [guided] = [turn for turn in turns if "participant_guidance" in turn.opened]
+        reopened = CodingReceipts(journal, str(workspace), stream=guided.id)
+        reopened.load()
+        [status] = reopened.status()["participant_sources"]
+        assert status["addresses"] == [address] and status["dialogue"] == [proof]
+        assert "text" not in status["dialogue"][0] and guided.closed["response"] == guided_answer
+        assert not guided.effects and not script.failures
 
 
 @pytest.mark.parametrize(("mixed_engines", "interrupted", "share"),
@@ -1124,8 +1155,9 @@ main()
         assert not model.failures and len(model.requests) == 3
 
 
-@pytest.mark.parametrize("restart, with_sources", [(False, False), (True, False), (True, True)])
-def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatch, restart, with_sources):
+@pytest.mark.parametrize("restart, source_kind", [(False, None), (True, None), (True, "git"), (True, "dialogue")])
+def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatch, restart, source_kind):
+    with_sources = source_kind is not None
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     entered = threading.Event()
@@ -1135,6 +1167,7 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
     advice = "Compare the previous reader against the migrated schema."
     further_advice = "Verify the historical digest after rebuilding."
     excerpt = "The first migration preserved exchange identifiers."
+    outside = "The old conversation continued on a separate topic."
 
     class Model:
         def __init__(self):
@@ -1144,16 +1177,21 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
 
         def answer(self, body):
             query = body["messages"][-1]["content"]
-            if len(self.requests) == 1:
+            if source_kind == "dialogue" and query == outside:
+                return excerpt
+            attempt = len(self.requests) - (source_kind == "dialogue")
+            if attempt == 1:
                 assert advice not in query and excerpt not in query
                 entered.set()
                 assert release.wait(timeout=15)
                 return "Initial review without the pending advice."
-            if len(self.requests) == 2:
+            if attempt == 2:
                 assert query.count(advice) == 1 and '"actor": "persona"' in query
                 assert "newly delivered participant advice" in query
                 if with_sources:
                     assert query.count(excerpt) == 1 and "Uncommitted replacement" not in query
+                    if source_kind == "dialogue":
+                        assert outside not in query and '"dialogue_sources"' in query
                     assert further_advice not in query
                     assert {tool["function"]["name"] for tool in body["tools"]} == {
                         "list_dir", "glob", "grep", "read_file_lines",
@@ -1162,7 +1200,7 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
                     assert release_followup.wait(timeout=15)
                     return "Reviewed the first source-backed reply."
             else:
-                assert with_sources and len(self.requests) == 3
+                assert with_sources and attempt == 3
                 assert query.count(excerpt) == query.count(advice) == query.count(further_advice) == 1
             return "Revised review with the saved advice."
 
@@ -1175,7 +1213,7 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
         limits = {"max_members": 2, "ttl_seconds": 120, "calls": 3, "question_chars": 100, "response_chars": 500}
         member = host.invite("verifier", {"name": "Verifier", "revision": 1}, seat, "fixture", "Advice.", limits)
         question = "What should we verify?"
-        if with_sources:
+        if source_kind == "git":
             from wairu.sessions.participant_discussion import freeze_discussion_evidence, open_discussion
 
             source = workspace / "migration.txt"
@@ -1197,6 +1235,24 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
             call = host.start(member, question, discussion=(opening["id"], 1))
             later_call = host.start(reader, question, discussion=(opening["id"], 1))
             later = host.finish(reader, later_call, {"status": "returned", "response": further_advice})
+        elif source_kind == "dialogue":
+            import subprocess
+
+            from wairu.sessions.darwin_dialogue import read_dialogue
+
+            entry = Path(sys.executable).with_name("wairu")
+            source_reply = subprocess.run(
+                [str(entry), *flags[:2], "run", "--no-tui", "--engine", "lite", "--session", "owner", "--record-turns"],
+                cwd=workspace, env=env, input=f"{outside}\n/quit\n", capture_output=True, text=True, timeout=25,
+            )
+            assert source_reply.returncode == 0 and excerpt in source_reply.stdout
+            [exchange] = read_dialogue(journal, str(workspace), "owner", limit=1, all_native_sessions=True)
+            address = f"{exchange['turn_id']}@{exchange['sequence']}:5-5"
+            reader = host.invite("reader", {"name": "Reader", "revision": 1}, seat, "fixture", "Advice.", limits)
+            call = host.start(member, question, dialogue=[address])
+            later_call = host.start(reader, question, dialogue=[address])
+            later = host.finish(reader, later_call, {"status": "returned", "response": further_advice})
+            packet = {"dialogue": call["dialogue_evidence"]}
         else:
             call = host.start(member, question)
         reply = host.finish(member, call, {"status": "returned", "response": advice})
@@ -1213,6 +1269,8 @@ def test_avui_delivers_live_advice_after_an_inflight_answer(tmp_path, monkeypatc
         cli = str(Path(sys.executable).with_name("wairu"))
         run = [*flags[:2], "run", "--tui-backend", "avui", "--engine", "lite"]
         origin = [*run, "--session", "owner", "--record-turns"]
+        baseline = len(model.requests)
+        earlier = {row["id"] for row in journal.streams(str(workspace), "coding")}
         try:
             if restart:
                 monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
@@ -1243,10 +1301,11 @@ main()
                     peer.terminal(b"Queued 1 participant replies.")
                     release.set()
                     assert peer.process.wait(timeout=10) == -signal.SIGKILL
-                [interrupted] = journal.streams(str(workspace), "coding")
-                assert len(model.requests) == 1
+                [interrupted] = [row for row in journal.streams(str(workspace), "coding") if row["id"] not in earlier]
+                assert len(model.requests) == baseline + 1
                 if with_sources:
-                    source.write_text("Uncommitted replacement\n")
+                    if source_kind == "git":
+                        source.write_text("Uncommitted replacement\n")
                     pending = CodingReceipts(journal, str(workspace), stream=interrupted["id"], parent="owner")
                     pending.load()
                     assert pending.provider_retry_eligible
@@ -1266,8 +1325,9 @@ main()
                         (b"Queued 1 participant replies.", return_followup_answer),
                         *final,
                     ]
-                run_terminal_case([cli, *run, "--resume-turn", interrupted["id"]], env, final,
-                                  cwd=workspace, dimensions=(32, 132), line_input=False)
+                successor = str(Path(cli).with_name("wairu-next")) if source_kind == "dialogue" else cli
+                run_terminal_case([successor, *run, "--resume-turn", interrupted["id"]], env, final,
+                                  cwd=workspace, dimensions=(24, 80) if source_kind == "dialogue" else (32, 132), line_input=False)
             else:
                 run_terminal_case(
                     [cli, *origin], env,
@@ -1278,8 +1338,8 @@ main()
         finally:
             release.set()
             release_followup.set()
-        assert not model.failures and len(model.requests) == (3 if with_sources else 2)
-        [stream] = journal.streams(str(workspace), "coding")
+        assert not model.failures and len(model.requests) == baseline + (3 if with_sources else 2)
+        [stream] = [row for row in journal.streams(str(workspace), "coding") if row["id"] not in earlier]
         turn = CodingReceipts(journal, str(workspace), stream=stream["id"], parent="owner")
         turn.load()
         assert turn.closed["response"] == "Revised review with the saved advice."
@@ -1289,9 +1349,12 @@ main()
         if with_sources:
             digest = contract_digest(packet)
             assert turn.participant_source_steps == {1: {digest: packet}}
-            assert turn.status()["participant_sources"] == [
-                {"sha256": digest, "commit": packet["commit"], "addresses": ["migration.txt:1-1"]},
-            ]
+            [status] = turn.status()["participant_sources"]
+            assert status["sha256"] == digest
+            if source_kind == "git":
+                assert status == {"sha256": digest, "commit": packet["commit"], "addresses": ["migration.txt:1-1"]}
+            else:
+                assert status["addresses"] == [address] and status["dialogue"] == reply["dialogue_sources"]
             assert [row["reply_sources"] for row in turn.status()["participant_deliveries"]] == [
                 {reply["request_id"]: digest}, {later["request_id"]: digest},
             ]

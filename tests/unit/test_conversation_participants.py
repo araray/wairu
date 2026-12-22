@@ -308,6 +308,7 @@ def test_participant_admission_and_reply_are_fenced_to_the_live_membership(tmp_p
 def test_participant_dialogue_pins_evidence_and_allowance_for_an_older_invitation(tmp_path, monkeypatch):
     from wairu.config import load_default_config
     from wairu.sessions import participant_dialogue
+    from wairu.sessions.participant_guidance import validate_source_packets
 
     journal = SessionJournal(tmp_path / "journal")
     host = ConversationParticipants(journal, str(tmp_path), "owner")
@@ -330,6 +331,19 @@ def test_participant_dialogue_pins_evidence_and_allowance_for_an_older_invitatio
     with journal.transaction(write=True) as db, pytest.raises(ValueError, match="selected dialogue changed"):
         host.permit(db, member, call)
     assert json.loads(host._brief(call))["dialogue_evidence"][0]["text"] == "Chosen path A."
+    reply = host.finish(member, call, {"status": "returned", "response": "Verify path A."})
+    advice_only = prepare_participant_guidance(host, [reply["request_id"]], max_replies=2, max_bytes=8192)
+    assert "sources" not in advice_only and "Chosen path A." not in render_participant_guidance(advice_only)
+    selected = prepare_participant_guidance(host, [reply["request_id"]], max_replies=2, max_bytes=8192, with_sources=True)
+    validate_participant_guidance(selected, conversation="owner")
+    [digest] = selected["sources"]
+    assert selected["sources"][digest] == {"dialogue": call["dialogue_evidence"]}
+    assert selected["replies"][0]["source_evidence_sha256"] == digest
+    with pytest.raises(ValueError, match="Invalid recorded participant dialogue evidence"):
+        validate_participant_guidance(selected, conversation="other-owner")
+    forged = {"dialogue": [{**call["dialogue_evidence"][0], "text": "Chosen path B."}]}
+    with pytest.raises(ValueError, match="Invalid recorded participant dialogue evidence"):
+        validate_source_packets({contract_digest(forged): forged}, conversation="owner")
 
 
 def test_suspended_invitation_keeps_limits_across_reactivation(tmp_path):

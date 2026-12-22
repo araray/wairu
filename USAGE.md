@@ -8683,7 +8683,7 @@ select one or more reply IDs from `/participants history`.
 
 ```text
 /participants use REPLY_ID,ANOTHER_REPLY_ID Compare the two recommendations and verify the risky assumption.
-/participants use --with-sources REPLY_ID,ANOTHER_REPLY_ID Check the recommendations against their committed evidence.
+/participants use --with-sources REPLY_ID,ANOTHER_REPLY_ID Check the recommendations against their recorded evidence.
 ```
 
 The assistant receives the replies with their persona attribution and can
@@ -8693,11 +8693,11 @@ model requests. Enter a separate ordinary request when you want the assistant
 to make changes. Use `guidance_max_replies` and `guidance_max_bytes` under
 `[wairu.coordination.participants]` to adjust selection size.
 
-Use `--with-sources` when the selected advice came from a discussion
-with committed excerpts. Wairu attaches each original source packet once
-and links the replies to it. The excerpts and replies share the same
-byte allowance. `wairu turn show TURN_ID` lists the commits and admitted
-line ranges.
+Use `--with-sources` when the selected advice cites earlier dialogue or
+came from a discussion with committed excerpts. Wairu attaches each
+original source packet once and links its replies to it. The excerpts
+and replies share the byte allowance. `wairu turn show TURN_ID` lists
+the exact dialogue addresses or Git commits and line ranges.
 
 For advice that arrives while the assistant is working, start a live read-only
 turn. In AVUI, send a saved reply or ask a persona to contribute while that
@@ -8705,9 +8705,9 @@ turn is active.
 
 ```text
 /participants use --live Check whether we can roll this migration back.
-/participants use --live --with-sources Check the rollback advice against the committed migration.
+/participants use --live --with-sources Check the rollback advice against its recorded sources.
 /participants deliver REPLY_ID
-@auditor --deliver What compatibility check should the assistant run?
+@auditor --deliver --cite-dialogue TURN@SEQ:5-7 What compatibility check should the assistant run?
 /participants discuss --deliver @maintainer,@verifier 1 --cite tests/test_recovery.py:80-110 -- What should the assistant check?
 ```
 

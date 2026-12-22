@@ -2944,9 +2944,9 @@ class REPLSession:
                 names = ", ".join(f"@{row['alias']}" for row in participant_guidance["replies"])
                 label = f"Participant advice from {names}" if names else "Live participant advice enabled"
                 if "sources" in participant_guidance:
-                    label += " · committed sources attached"
+                    label += " · recorded sources attached"
                 elif participant_guidance.get("live", {}).get("with_sources"):
-                    label += " · committed sources enabled"
+                    label += " · recorded sources enabled"
                 access = (f"reviewed patches to {len(paths)} selected files only"
                           if (paths := participant_guidance.get("patch_paths")) else "read-only workspace review")
                 self._recorded_notice(f"{label} · {access}")

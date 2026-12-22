@@ -524,8 +524,9 @@ class ConversationParticipants:
             if "delivery_turn" in call:
                 message["delivery_turn"] = call["delivery_turn"]
             if evidence := call.get("dialogue_evidence"):
-                message["dialogue_sources"] = [{field: value for field, value in row.items() if field != "text"}
-                                               for row in evidence]
+                from wairu.sessions.participant_dialogue import dialogue_source_reference
+
+                message["dialogue_sources"] = [dialogue_source_reference(row) for row in evidence]
             if "memory_selection" in call:
                 message["memory_selection"] = call["memory_selection"]
                 message["memory_admitted"] = state.memory_admissions.get(key, [])
