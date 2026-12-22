@@ -46,7 +46,7 @@ from wairu.host.protocol import (
     VIEW_CHUNK,
     HostError,
 )
-from wairu.sessions.conversation_goals import MAX_OBJECTIVE_BYTES, MAX_UPCOMING_GOALS
+from wairu.sessions.conversation_goals import GOAL_ROUND_LABELS, MAX_OBJECTIVE_BYTES, MAX_UPCOMING_GOALS
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.live_process_usage import valid_process_sample
 from wairu.sessions.live_response import valid_mcp_progress
@@ -1095,6 +1095,14 @@ class HostClient:
                     and isinstance(entry.get("objective"), str)
                     and 1 <= len(entry["objective"].encode("utf-8", errors="replace")) <= MAX_OBJECTIVE_BYTES)
 
+        def valid_round(last_round):
+            return (isinstance(last_round, dict)
+                    and isinstance(last_round.get("turn_id"), str) and _HANDLE.fullmatch(last_round["turn_id"])
+                    and last_round["turn_id"] == goal.get("turn")
+                    and type(last_round.get("ordinal")) is int and last_round["ordinal"] == goal["rounds"] > 0
+                    and type(last_round.get("at")) is int and last_round["at"] > 0
+                    and isinstance(last_round.get("outcome"), str) and last_round["outcome"] in GOAL_ROUND_LABELS)
+
         if (
             view.get("anchor_turn_id") != anchor or type(view.get("at")) is not int or view["at"] < 0
             or not isinstance(entries, list) or len(entries) > MAX_UPCOMING_GOALS
@@ -1103,6 +1111,9 @@ class HostClient:
             or "goal" not in view or (goal is not None and (
                 not valid_entry(goal) or any(type(goal.get(key)) is not int or goal[key] < 0 for key in ("at", "rounds", "limit"))
                 or not isinstance(goal.get("state"), str) or not isinstance(goal.get("phase"), str)
+                or ("last_round" in goal and not valid_round(goal["last_round"]))
+                or ("waiting_turn" in goal and (not isinstance(goal["waiting_turn"], str)
+                                               or not _HANDLE.fullmatch(goal["waiting_turn"])))
             ))
         ):
             raise HostConnectionError("Invalid conversation goal queue snapshot")

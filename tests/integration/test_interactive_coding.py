@@ -3631,6 +3631,79 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
     assert len(journal.streams(str(tmp_path), "coding")) == 4
 
 
+def test_goal_status_recovers_the_same_pending_approval_from_next_in_classic(tmp_path, monkeypatch):
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.conversation_goals import ConversationGoal
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "answer.py"
+    target.write_text("value = 17\n")
+    final = "The exact edit is ready for review."
+    provider = Script()
+
+    def answer(body):
+        if feedback := replacement.native_feedback(body["messages"], "goal-edit"):
+            assert feedback[0] == ("call", "patch_file") and len(feedback) == 2
+            assert target.read_text() == "value = 18\n"
+            return f"{final}\nGOAL_READY_FOR_REVIEW"
+        return "goal-edit", "patch_file", {"path": "answer.py", "old_string": "value = 17", "new_string": "value = 18"}
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as profile:
+            profile.write("\n[wairu.interactive]\nnext_motion=false\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        goal = ConversationGoal(journal, str(workspace), "owner")
+        flags = ["--config", str(config), "run", "--session", "owner", "--engine", "auto", "--record-turns"]
+        entry = Path(sys.executable).with_name("wairu-next")
+        with Peer([str(entry), *flags], env, workspace, 60, tmp_path / "next.log", dimensions=(24, 80)) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/goal start --rounds 2 Update the value in answer.py to eighteen.\r")
+            peer.terminal(b"/allow 1")
+            pending = goal.read()
+            assert pending["last_round"]["outcome"] == "approval" and pending["waiting_turn"] == pending["turn"]
+            peer.send(b"/goal status")
+            peer.send(b"\x1bv")
+            peer.terminal(b"FAROL")
+            peer.send(b"\r")
+            peer.terminal(b"Tool approval pending")
+            peer.terminal(pending["turn"].encode())
+            assert goal.read() == pending and target.read_text() == "value = 17\n" and len(provider.requests) == 1
+            peer.kill()
+
+        with Peer([str(entry.with_name("wairu")), *flags, "--no-tui"], env, workspace, 65,
+                  tmp_path / "classic.log", dimensions=(24, 80)) as peer:
+            peer.terminal(b"wairu [owner]>")
+            peer.send(b"/goal status\r")
+            peer.terminal(b"Tool approval pending")
+            peer.terminal(pending["turn"].encode())
+            peer.send(b"/goal resume\r")
+            peer.terminal(b"Recover recorded turn")
+            assert goal.read() == pending and len(provider.requests) == 1
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Approve patch_file?")
+            assert target.read_text() == "value = 17\n"
+            peer.send(b"y\r")
+            peer.terminal(final.encode())
+            peer.send(b"/goal status\r")
+            peer.terminal(b"Evidence ready for review")
+            assert goal.read()["last_round"]["turn_id"] == pending["turn"] and goal.read()["rounds"] == 1
+            assert "waiting_turn" not in goal.read()
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        assert not provider.failures and len(provider.requests) == 2 and target.read_text() == "value = 18\n"
+
+
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 @pytest.mark.parametrize("engine", ["lite", "auto"])
 def test_installed_companion_goal_queue_starts_in_the_resumed_idle_owner(tmp_path, monkeypatch, engine):

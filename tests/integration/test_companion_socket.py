@@ -887,6 +887,9 @@ async def test_read_only_swarm_terminal_copies_exact_council_drafts(tmp_path):
 
 
 async def test_goal_queue_socket_pages_exact_revisions_and_preserves_read_only_scope(tmp_path):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.conversation_goals import ConversationGoal
+
     workspace, home = tmp_path / "project", tmp_path / "home"
     workspace.mkdir()
     journal = SessionJournal(home / ".local/share/wairu/journal")
@@ -932,6 +935,17 @@ async def test_goal_queue_socket_pages_exact_revisions_and_preserves_read_only_s
                 with pytest.raises(HostError) as forbidden:
                     await client.change_goal_queue(owner, "withdraw", at=queued["at"])
                 assert forbidden.value.error["code"] == "forbidden"
+
+                journal.append(stream=owner, workspace=str(workspace), parent="owner", category="coding",
+                               expected_tail=1, command="close", kind="turn.closed", body={"response": "Anchor settled."})
+                store = ConversationGoal(journal, str(workspace), "owner")
+                selection = store.next_queued_round()
+                turn = CodingReceipts(journal, str(workspace), selection.turn_id, parent="owner")
+                await turn.open_interactive(submission=selection, display_prompt=selection.text, llmcore_session_id="owner")
+                exposed = (await client.read_goal_queue(owner))["goal"]
+                assert exposed == store.read() and exposed["waiting_turn"] == turn.id
+                assert exposed["last_round"] == {"turn_id": turn.id, "ordinal": 1, "at": turn.tail, "outcome": "open"}
+                assert (await client.read_goal_queue(sibling))["goal"] is None
 
 
 async def test_attached_theme_picker_saves_and_reopens_the_explicit_profile(tmp_path, monkeypatch):

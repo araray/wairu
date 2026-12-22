@@ -641,6 +641,72 @@ def test_conversation_goal_round_option_preserves_the_objective(text, rounds, ob
     assert parse_conversation_goal_rounds(text) == (rounds, objective)
 
 
+async def test_goal_resume_stays_armed_while_another_turn_is_pending(tmp_path, monkeypatch):
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.conversation_goals import ConversationGoal, format_conversation_goal
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent = str(tmp_path), "owner"
+    goal = ConversationGoal(journal, workspace, parent)
+    started = goal.control("start", "Review the candidate.")
+    selection = goal.next_round(started["id"])
+    first = CodingReceipts(journal, workspace, selection.turn_id, parent=parent)
+    await first.open_interactive(submission=selection, display_prompt=selection.text, llmcore_session_id=parent)
+    await first.add("turn.closed", "", response="Candidate reviewed.\nGOAL_READY_FOR_REVIEW")
+    assert goal.read()["phase"] == "review"
+
+    goal.control("resume", rounds=1)
+    writer = JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING)
+    pending = DarwinRecording(writer)
+    await pending.open({"prompt": "Investigate the parent's open question."},
+                       FlyDarwinRoute("fixture", "model", "0" * 64), None)
+    session = REPLSession(engine="auto", record_turns=True)
+    session.conversation_goal_armed = started["id"]
+    monkeypatch.setattr(session, "_conversation_goal", lambda: goal)
+
+    status = goal.read()
+    assert status["phase"] == "active" and status["waiting_turn"] == writer.id
+    assert status["last_round"] == {"turn_id": first.id, "ordinal": 1, "at": first.tail, "outcome": "review"}
+    assert goal.queue_view()["goal"] == status
+    message = format_conversation_goal(status, armed=True)
+    assert writer.id in message and first.id in message and "/recovery" in message
+    assert await session.next_conversation_goal_round() is None
+    assert session.conversation_goal_armed == started["id"]
+
+    await pending.abandon(pending.cursor)
+    next_round = await session.next_conversation_goal_round()
+    assert next_round.ordinal == 2 and next_round.goal_id == started["id"]
+    assert "waiting_turn" not in goal.read()
+
+
+async def test_goal_reports_a_missing_required_check_even_with_a_ready_marker(tmp_path):
+    from wairu.sessions.conversation_goals import ConversationGoal, format_conversation_goal
+    from wairu.sessions.required_check import required_check_report
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent = str(tmp_path), "owner"
+    goal = ConversationGoal(journal, workspace, parent)
+    started = goal.control("start", "Verify the candidate.")
+    selection = goal.next_round(started["id"])
+    turn = CodingReceipts(journal, workspace, selection.turn_id, parent=parent)
+    await turn.open_interactive(submission=selection, display_prompt=selection.text, llmcore_session_id=parent,
+                                required_check="python -m pytest -q")
+    check = required_check_report(turn)
+    assert check["status"] == "missing"
+    await turn.add("turn.closed", "", response="Ready.\nGOAL_READY_FOR_REVIEW", required_check=check)
+
+    stopped = goal.read()
+    assert stopped["phase"] == "stopped" and stopped["last_round"]["outcome"] == "verification_unsatisfied"
+    assert goal.next_round(started["id"]) is None and "waiting_turn" not in stopped
+    report = format_conversation_goal(stopped, armed=False)
+    assert "Required verification did not pass" in report and f"wairu turn show {turn.id}" in report
+    with pytest.raises(ValueError, match="after reviewing a settled round"):
+        goal.control("complete")
+
+
 async def test_conversation_goal_waits_for_a_pending_darwin_turn(tmp_path):
     from wairu.sessions.conversation_goals import ConversationGoal
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording

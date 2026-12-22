@@ -14317,7 +14317,11 @@ NEXT also waits while you have an unsent draft or an open inspector.
 /goal resume --rounds 1
 ```
 
-Use `/goal status` to inspect the objective and round count. In AVUI,
+Use `/goal status` to inspect the objective, round count and latest
+recorded turn. It identifies the turn that blocks progress and points to
+`/recovery` when that turn is still open. A goal explicitly resumed before
+another recorded turn opens waits for that turn and keeps its authorization.
+In AVUI,
 `/goal pause` lets the current round settle and holds the next one. Closing
 Wairu saves the goal. Reopen the same conversation and use `/goal resume`
 to authorize a fresh allowance based on the rounds already admitted. Use

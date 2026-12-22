@@ -17,6 +17,21 @@ MAX_UPCOMING_GOALS = 32
 _CATEGORY = "conversation-goal"
 _QUEUE = "conversation-goal-queue"
 _READY = "GOAL_READY_FOR_REVIEW"
+_PENDING_OUTCOMES = frozenset({"open", "approval", "model_reply_pending", "context_recovery"})
+_SETTLED_OUTCOMES = frozenset({"settled", "review"})
+GOAL_ROUND_LABELS = {
+    "open": "Recorded turn open",
+    "approval": "Tool approval pending",
+    "model_reply_pending": "Model reply awaiting a verified receipt",
+    "context_recovery": "Context recovery needed",
+    "archived": "Turn archived",
+    "cancelled": "Turn cancelled",
+    "verification_unsatisfied": "Required verification did not pass",
+    "output_truncated": "Response truncated",
+    "tool_loop_stopped": "Tool loop stopped",
+    "settled": "Turn settled",
+    "review": "Evidence ready for review",
+}
 
 
 @dataclass(frozen=True)
@@ -68,6 +83,31 @@ def _new_goal(identifier, objective, rounds):
 
 def _open(goal):
     return bool(goal and goal["state"] in {"active", "paused"})
+
+
+def _round_outcome(turn):
+    if turn is None:
+        return None
+    if turn.archived:
+        return "archived"
+    if turn.cancelled:
+        return "cancelled"
+    if turn.closed is None:
+        if next(turn.pending_approval_requests(), None):
+            return "approval"
+        if turn.context_retry_stop:
+            return "context_recovery"
+        return "model_reply_pending" if turn.inflight is not None else "open"
+    if required_check_failed(turn.closed.get("required_check")):
+        return "verification_unsatisfied"
+    if turn.closed.get("output_truncated"):
+        return "output_truncated"
+    if turn.closed.get("tool_stop"):
+        return "tool_loop_stopped"
+    response = turn.closed.get("response")
+    if isinstance(response, str) and response.rstrip().splitlines()[-1:] == [_READY]:
+        return "review"
+    return "settled"
 
 
 def parse_upcoming_goal(arguments):
@@ -142,10 +182,9 @@ class ConversationGoal:
 
     def _view(self, db):
         queue = self._queue(db)
-        goal = self._read(db)
         return {"at": queue["at"], "entries": queue["entries"],
                 "start_requested": queue.get("start_requested", False),
-                "goal": {**goal, "phase": self._phase(goal, self._latest(db, goal))} if goal else None}
+                "goal": self._project(db)}
 
     def queue_view(self):
         try:
@@ -241,28 +280,38 @@ class ConversationGoal:
             raise JournalConflict("The goal round no longer matches its recorded turn")
         return turn
 
-    def _phase(self, goal, turn):
+    def _phase(self, goal, outcome):
         if goal["state"] != "active":
             return goal["state"]
-        if turn is not None:
-            if turn.cancelled or turn.archived or (
-                turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated")
-                                 or required_check_failed(turn.closed.get("required_check")))
-            ):
-                return "stopped"
-            if turn.closed is None:
-                return "pending"
-            response = turn.closed.get("response")
-            if isinstance(response, str) and response.rstrip().splitlines()[-1:] == [_READY]:
+        if outcome in _PENDING_OUTCOMES:
+            return "pending"
+        if outcome and goal["resumed_at_round"] != goal["rounds"]:
+            if outcome == "review":
                 return "review"
+            if outcome not in _SETTLED_OUTCOMES:
+                return "stopped"
         return "limit" if goal["rounds"] >= goal["limit"] else "active"
+
+    def _project(self, db):
+        goal = self._read(db)
+        if goal is None:
+            return None
+        turn = self._latest(db, goal)
+        outcome = _round_outcome(turn)
+        view = {**goal, "phase": self._phase(goal, outcome)}
+        if turn is not None:
+            view["last_round"] = {"turn_id": turn.id, "ordinal": goal["rounds"], "at": turn.tail, "outcome": outcome}
+        if _open(goal) or outcome in _PENDING_OUTCOMES:
+            pending = pending_interactive_in(db, self.workspace, self.parent, include_darwin=True)
+            if pending:
+                view["waiting_turn"] = pending
+        return view
 
     def read(self):
         try:
             with self.journal.transaction() as db:
                 db.execute("BEGIN")
-                goal = self._read(db)
-                return {**goal, "phase": self._phase(goal, self._latest(db, goal))} if goal else None
+                return self._project(db)
         except (FileNotFoundError, UninitializedJournal):
             return None
 
@@ -292,9 +341,7 @@ class ConversationGoal:
             elif action == "cancel":
                 body["state"] = "cancelled"
             elif action == "complete":
-                turn = self._latest(db, previous)
-                if (not turn or not turn.closed or turn.closed.get("tool_stop") or turn.closed.get("output_truncated")
-                        or required_check_failed(turn.closed.get("required_check"))):
+                if _round_outcome(self._latest(db, previous)) not in _SETTLED_OUTCOMES:
                     raise ValueError("Complete the goal after reviewing a settled round.")
                 body["state"] = "completed"
             else:
@@ -310,8 +357,7 @@ class ConversationGoal:
     def _next(self, db, goal):
         if not goal or goal["state"] != "active" or goal["rounds"] >= goal["limit"]:
             return None
-        phase = self._phase(goal, self._latest(db, goal))
-        if phase == "pending" or (phase != "active" and goal["resumed_at_round"] != goal["rounds"]):
+        if self._phase(goal, _round_outcome(self._latest(db, goal))) != "active":
             return None
         ordinal = goal["rounds"] + 1
         text = (
@@ -377,18 +423,33 @@ def format_conversation_goal(goal, *, armed):
     if goal is None:
         return "No conversation goal."
     phase = goal.get("phase", goal["state"])
+    waiting = goal.get("waiting_turn")
+    active_label = "active" if armed is None else "running" if armed else "ready to resume"
     label = {
-        "active": "active" if armed is None else "running" if armed else "ready to resume",
+        "active": "waiting for a recorded turn" if waiting else active_label,
         "pending": "round open",
         "review": "ready for your review",
-        "stopped": "stopped after an interrupted round",
+        "stopped": "stopped after the last round",
         "limit": "round limit reached",
     }.get(phase, phase)
     objective = "".join(char if char.isprintable() or char == "\n" else " " for char in goal["objective"])
-    text = f"Conversation goal · {label} · {goal['rounds']}/{goal['limit']} rounds\n{objective}"
-    if phase == "limit":
-        text += "\nUse /goal resume or /goal resume --rounds N to authorize more rounds."
-    return text
+    lines = [f"Conversation goal · {label} · {goal['rounds']}/{goal['limit']} rounds", objective]
+    last = goal.get("last_round")
+    if last:
+        outcome = GOAL_ROUND_LABELS[last["outcome"]]
+        lines.append(f"Round {last['ordinal']} · {outcome} · turn {last['turn_id']}")
+    use = "In the owner terminal, use" if armed is None else "Use"
+    if waiting:
+        if not last or waiting != last["turn_id"]:
+            lines.append(f"Waiting for recorded turn {waiting}.")
+        lines.append(f"{use} /recovery to inspect the open turn.")
+    elif phase in {"limit", "stopped"}:
+        if phase == "stopped" and last:
+            lines.append(f"Inspect the saved outcome with wairu turn show {last['turn_id']}.")
+        lines.append(f"{use} /goal resume or /goal resume --rounds N to authorize more rounds.")
+    elif phase == "review":
+        lines.append(f"{use} /goal complete after reviewing the result, or /goal resume to continue.")
+    return "\n".join(lines)
 
 
 def format_upcoming_goals(entries, *, start_requested=False):
