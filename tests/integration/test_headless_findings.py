@@ -11,6 +11,133 @@ from threading import Lock
 import pytest
 
 
+@pytest.mark.parametrize("mode", [
+    "intact", "beginning", "middle", "end", "synthesis", "disabled", "range-too-large", "stale",
+])
+def test_darwin_findings_verify_only_evidence_delivered_by_the_shorter_retry(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from llmcore.context.native_input import measure_native_input
+    from tests.integration.test_darwin_history_retry import hold_after_history_rejection
+    from tests.integration.test_recorded_darwin import cut, invoke, profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    lines = [f"# Unrelated detail {index} " + "x" * 50 for index in range(17)]
+    line = {"beginning": 1, "end": len(lines)}.get(mode, 9)
+    should_verify = mode not in {"disabled", "range-too-large", "stale"}
+    first, last = (1, len(lines)) if mode == "range-too-large" else (line, line)
+    reader = "read_file_ranges" if mode == "middle" else "read_file_lines"
+    retry_setting = "retry_finalize_history_iterations" if mode == "synthesis" else "retry_history_iterations"
+    excerpt_setting = "retry_finalize_excerpt_chars" if mode == "synthesis" else "retry_excerpt_chars"
+    lines[line - 1] = "answer = 42"
+    source = ("\n".join(lines) + "\n").encode()
+    (workspace / "source.py").write_bytes(source)
+    (workspace / "other.py").write_text("# An earlier read outside the findings scope.\n")
+    question = "Which integer is assigned to answer?"
+    manifest = tmp_path / "findings.json"
+    manifest.write_text(json.dumps({
+        "ranges": [{"path": "source.py", "revision": "sha256:" + sha256(source).hexdigest(),
+                    "start": first, "end": last}],
+        "checks": [{"id": "value", "question": question, "ranges": [1], "expected_value": 42}],
+    }))
+    report = {"findings": [{"id": "value", "claim": "The line assigns an integer.", "value": 42,
+                            "citation": {"range": 1, "line": line, "quote": "answer = 42"}}]}
+    task = "Audit the source assignment and report the finding."
+    barrier = tmp_path / "rejection-saved"
+    provider = Script()
+    proposals, rendered, projected_receipts = [], [], []
+
+    def respond(wire):
+        text = "\n".join(row["content"] or "" for row in wire["messages"])
+        assert task in text
+        if "strategic planning agent" in text:
+            return "1. Read both files.\n2. Report the assignment."
+        if "You are a reflective AI agent" in text:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.3"
+        if len(proposals) < 2:
+            path = "other.py" if not proposals else "source.py"
+            proposals.append(path)
+            arguments = {"path": path}
+            return f"read-{len(proposals)}", reader, {"ranges": [arguments]} if mode == "middle" else arguments
+        if not rendered:
+            assert f"{line}|answer = 42" in text and "An earlier read" in text
+            rendered.append(wire)
+            return fixture.HttpFailure(
+                400, {"code": "context_length_exceeded", "message": "The complete review evidence is too long."},
+            )
+        [original] = rendered
+        assert "older_iterations_omitted" in text and "An earlier read" not in text
+        assert all(new < old for new, old in zip(measure_native_input(wire), measure_native_input(original), strict=True))
+        assert wire["messages"][:-1] == original["messages"][:-1]
+        if mode == "intact":
+            assert f"{line}|answer = 42" in text
+        elif not should_verify:
+            assert f"{line}|answer = 42" not in text and "source_read" not in text
+        else:
+            assert "Unrelated detail" not in text
+            start = text.index('{"older_iterations_omitted":')
+            history, _ = json.JSONDecoder().raw_decode(text[start:])
+            [row] = history["recent_iterations"]
+            content = row["tool_result"]["content"]
+            projection = json.loads(content)
+            assert len(content.encode()) <= 192 and row["tool_result"]["tool_call_id"] == "read-2"
+            assert projection["lines"] == [{"range": 1, "line": line, "text": "answer = 42"}]
+            projected_receipts.append(projection["source_read"])
+        return json.dumps(report) if mode == "synthesis" else "Final Answer: " + json.dumps(report)
+
+    provider.answer = respond
+    with fixture.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        config = profile.read_text()
+        if mode == "synthesis":
+            config = config.replace("headless_max_iterations = 6", "headless_max_iterations = 3")
+            config = config.replace("finalize_when_remaining = 0", "finalize_when_remaining = 1")
+        config += f"{retry_setting} = 1\n"
+        if mode == "disabled":
+            config += "retry_preserve_finding_lines = false\n"
+        if mode != "intact":
+            config += f"[wairu.darwin.history_limits]\n{excerpt_setting} = 192\n"
+        if mode == "middle":
+            config += "\n[wairu.plugins.files]\nbatch_reads=true\n"
+        profile.write_text(config)
+        cli = [str(Path(sys.executable).with_name("wairu"))]
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--tool-scope", reader, "--allowed-tools", reader,
+            "--require-findings", str(manifest), "--findings-repairs", "0", "-p", task, "--output-format", "jsonl",
+        ], barrier.is_file, cli=hold_after_history_rejection(barrier))
+        assert not provider.failures
+        before = len(provider.requests)
+        changed = config.replace("retry_preserve_finding_lines = false\n", "").replace(f"{excerpt_setting} = 192\n", "")
+        next_policy = json.dumps(mode == "disabled")
+        profile.write_text(changed.replace(
+            f"{retry_setting} = 1\n", f"{retry_setting} = 0\nretry_preserve_finding_lines = {next_policy}\n",
+        ))
+        manifest.unlink()
+        if mode == "stale":
+            (workspace / "source.py").write_bytes(source.replace(b"answer = 42", b"answer = 21"))
+        result = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", cli=cli)
+        if mode == "stale":
+            assert result.returncode != 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
+            assert "history_retry_changed" in result.stdout and len(provider.requests) == before
+            return
+        assert result.returncode == (0 if should_verify else 12), (result.stdout, result.stderr, provider.failures)
+        assert not provider.failures and len(provider.requests) == before + 1
+        payload = json.loads(result.stdout)
+        assert payload["required_findings"]["observed_lines"] == int(should_verify)
+        assert payload["required_findings"]["status"] == ("verified" if should_verify else "incomplete")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        batches = [event["body"]["findings_feedback"] for event in journal.events(str(workspace), "darwin-headless", turn)
+                   if "findings_feedback" in event["body"]]
+        assert len(batches) == int(should_verify)
+        if projected_receipts:
+            assert batches[0]["reads"] == projected_receipts
+        replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", cli=cli)
+        assert replay.returncode == result.returncode and json.loads(replay.stdout) == payload
+        assert len(provider.requests) == before + 1
+
+
 @pytest.mark.parametrize("mode", ["verified", "no-read", "correction"])
 def test_darwin_requires_delivered_numbered_evidence_and_recovers_the_verdict(tmp_path, mode):
     from benchmarks import replacement as fixture

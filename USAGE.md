@@ -6798,6 +6798,13 @@ original result up to the excerpt limit. Set
 keep a strictly chronological retry window. Recorded turns keep the
 policy they started with.
 
+For a recorded Darwin findings review, retry excerpts give priority to
+the complete numbered lines in the review manifest. They carry the
+original read receipt and cite the same range and line as a full read.
+Set `retry_preserve_finding_lines = false` in `[wairu.darwin]` to use
+positional excerpts. `wairu turn show TURN_ID` reports the admitted
+setting.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

@@ -143,8 +143,10 @@ class DarwinHistoryRetry:
             if self.recording.preserves_repeated_retry_results else (rows[-iterations:], [])
         )
         omitted = len(rows) - len(retained) - len(repeats)
+        findings = self.recording.findings
+        kept_findings = findings.excerpt_retry_reads(retained, excerpt_chars) if findings is not None else False
         clipped = self._clip_history(retained, excerpt_chars, keep_tail=True) if excerpt_chars is not None else False
-        if not omitted and not repeats and not clipped:
+        if not omitted and not repeats and not clipped and not kept_findings:
             return
         alternate = registry.render_messages(template, {**variables, "history": json.dumps({
             **history,

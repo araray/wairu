@@ -544,7 +544,9 @@ class _MeteredDarwinProvider:
                                     extra[SYNTHESIS_REPLY] = {
                                         "attempt": number, "answer": answer, "truncated": self._usage.answer_truncated,
                                     }
-                            extra.update(self._usage.decision_evidence_checkpoint(number, self._phase, wire_kwargs))
+                            extra.update(self._usage.decision_evidence_checkpoint(
+                                number, self._phase, wire_kwargs, history_retry=prior is not None,
+                            ))
                         guard = steering.finish_request(number, record["outcome"]) if steering is not None else None
                         await checkpoint.finish(number, record, extra=extra, **({"before_insert": guard} if guard else {}))
                         self._usage.checkpointed = len(self._usage.records)
@@ -1111,9 +1113,11 @@ class DarwinUsage:
             return self.approvals.stage_response(state, response, attempt)
         return None
 
-    def decision_evidence_checkpoint(self, number, phase, wire):
+    def decision_evidence_checkpoint(self, number, phase, wire, *, history_retry=False):
         context = wire.get("context") or ()
-        evidence = self.findings.delivery_checkpoint(number, phase, context) if self.findings is not None else {}
+        evidence = self.findings.delivery_checkpoint(
+            number, phase, context, history_retry=history_retry,
+        ) if self.findings is not None else {}
         return {**evidence, **self.report_coverage_checkpoint(number, phase, context)}
 
     def report_coverage_checkpoint(self, number, phase, context):

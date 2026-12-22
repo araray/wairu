@@ -11,8 +11,10 @@ _HISTORY_FIELDS = {
 HISTORY_RETRY_OPTION = "retry_history_iterations"
 FINALIZE_RETRY_OPTION = "retry_finalize_history_iterations"
 RETRY_PRESERVE_REPEATED_RESULTS = "retry_preserve_repeated_results"
+RETRY_PRESERVE_FINDING_LINES = "retry_preserve_finding_lines"
 RETRY_HISTORY_EXCERPT = "retry_excerpt_chars"
 FINALIZE_RETRY_EXCERPT = "retry_finalize_excerpt_chars"
+RETRY_EXCERPT_FIELDS = frozenset({RETRY_HISTORY_EXCERPT, FINALIZE_RETRY_EXCERPT})
 
 
 def retry_history_iterations(config: dict, *, finalize: bool = False) -> int:
@@ -30,10 +32,17 @@ def preserve_repeated_retry_results(config: dict, *, default: bool = False) -> b
     return enabled
 
 
+def preserve_retry_finding_lines(config: dict) -> bool:
+    enabled = config.get(RETRY_PRESERVE_FINDING_LINES, True)
+    if type(enabled) is not bool:
+        raise ValueError(f"[wairu.darwin].{RETRY_PRESERVE_FINDING_LINES} must be a boolean.")
+    return enabled
+
+
 def darwin_history_limits(config: dict) -> dict[str, int]:
     limits = config.get("history_limits", {})
     if not isinstance(limits, dict) or not limits.keys() <= (
-        _HISTORY_FIELDS.keys() | {RETRY_HISTORY_EXCERPT, FINALIZE_RETRY_EXCERPT}
+        _HISTORY_FIELDS.keys() | RETRY_EXCERPT_FIELDS
     ):
         raise ValueError("[wairu.darwin].history_limits must contain recognized history limits.")
     for name, value in limits.items():

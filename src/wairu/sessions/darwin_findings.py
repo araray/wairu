@@ -8,6 +8,7 @@ from pathlib import Path
 
 from wairu.plugins.line_reader import complete_numbered_rows, numbered_row_fragments
 from wairu.sessions.darwin_findings_swarm import verified_swarm_finding_rows
+from wairu.sessions.darwin_history import RETRY_PRESERVE_FINDING_LINES
 from wairu.sessions.darwin_read_observation import SOURCE_READERS, DarwinReadObservation
 from wairu.sessions.findings_source_guidance import joined_finding_line
 from wairu.sessions.journal import contract_bytes
@@ -51,11 +52,12 @@ def bind_nested_swarm_findings(contract, scope, protocol, *, fenced_prose_settin
 def check_darwin_findings_contract(contract):
     required = {"manifest", "repairs", "excerpt_bytes", "synthesis_bytes"}
     optional = {"from_swarm", "from_nested_swarm", "swarm_only", "synthesize_when_covered", "include_partial_batches",
-                "target_missing", "target_nested_gaps", "allow_fenced_prose"}
+                "target_missing", "target_nested_gaps", "allow_fenced_prose", RETRY_PRESERVE_FINDING_LINES}
     if (not isinstance(contract, dict) or contract.keys() - optional != required
             or type(contract["repairs"]) is not int or not 0 <= contract["repairs"] < 2**63
             or not valid_findings_excerpt_bytes(contract["excerpt_bytes"])
             or not valid_findings_excerpt_bytes(contract["synthesis_bytes"])
+            or (RETRY_PRESERVE_FINDING_LINES in contract and contract[RETRY_PRESERVE_FINDING_LINES] is not True)
             or ("from_swarm" in contract and (contract["from_swarm"] is not True or not contract["synthesis_bytes"]))
             or ("from_nested_swarm" in contract and (
                 contract["from_nested_swarm"] is not True or contract.get("from_swarm") is not True
@@ -86,13 +88,25 @@ def darwin_history_rows(messages):
         content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
         if not isinstance(content, str):
             continue
-        for match in re.finditer(r'\{\s*"recent_iterations"\s*:', content):
+        for match in re.finditer(r'\{\s*"(?:recent_iterations|older_iterations_omitted)"\s*:', content):
             try:
                 history, _ = decoder.raw_decode(content, match.start())
             except (ValueError, RecursionError):
                 continue
             if isinstance(rows := history.get("recent_iterations"), list):
                 yield from (row for row in rows if isinstance(row, dict))
+
+
+def _numbered_read_key(row):
+    action, result = row.get("action"), row.get("tool_result")
+    if not (isinstance(action, dict) and isinstance(result, dict)):
+        return None
+    iteration, call, name = row.get("iteration_number"), action.get("id"), action.get("name")
+    content = result.get("content")
+    if (type(iteration) is int and all(isinstance(value, str) for value in (call, name, content))
+            and name in SOURCE_READERS and result.get("tool_call_id") == call):
+        return iteration, call, name, content
+    return None
 
 
 def _read_payload(content):
@@ -139,6 +153,7 @@ class DarwinFindings:
             self.policy["allow_fenced_prose"] = True
         self.repair_limit = contract["repairs"]
         self.synthesis_bytes = contract["synthesis_bytes"]
+        self.preserve_retry_lines = contract.get(RETRY_PRESERVE_FINDING_LINES, False)
         self.from_swarm = contract.get("from_swarm", False)
         self.from_nested_swarm = contract.get("from_nested_swarm", False)
         self.swarm_only = contract.get("swarm_only", False)
@@ -152,6 +167,7 @@ class DarwinFindings:
         self.join_fragments = self.manifest.get("join_numbered_fragments", True)
         self._observation = DarwinReadObservation(recording, read_limit, {}, None)
         self._reads = {}
+        self._retry_reads = {}
         self._parts = {}
         self._delivered = set()
         self._swarm_effects = {}
@@ -315,7 +331,32 @@ class DarwinFindings:
             self._reads[checkpoint.iteration, checkpoint.action.id, checkpoint.action.name, content] = sequence
             self._parts[sequence] = parts
 
-    def delivery_checkpoint(self, number, phase, messages):
+    def excerpt_retry_reads(self, rows, limit):
+        """Keep all scoped lines of an intact read together within one retry excerpt."""
+        self._retry_reads.clear()
+        if not self.preserve_retry_lines or limit is None:
+            return False
+        for row in rows:
+            key = _numbered_read_key(row) if isinstance(row, dict) else None
+            if key is None or len(key[-1]) <= limit or (receipt := self._reads.get(key)) is None:
+                continue
+            if excerpt := self._retry_read_excerpt(receipt, limit):
+                row["tool_result"].update(content=excerpt, truncated=True)
+                self._retry_reads[(*key[:-1], excerpt)] = receipt
+        return bool(self._retry_reads)
+
+    def _retry_read_excerpt(self, receipt, limit):
+        lines = {}
+        for location, (column, text, final, _) in self._parts[receipt]:
+            if column or not final or lines.setdefault(location, text) != text:
+                return None
+        excerpt = contract_bytes({
+            "source_read": receipt,
+            "lines": [{"range": index, "line": line, "text": text} for (index, line), text in sorted(lines.items())],
+        })
+        return excerpt.decode() if len(excerpt) <= limit else None
+
+    def delivery_checkpoint(self, number, phase, messages, *, history_retry=False):
         if phase not in FINDINGS_DECISION_PHASES or not (self._reads or self._swarm_projection):
             return {}
         delivered = set()
@@ -323,15 +364,12 @@ class DarwinFindings:
         for row in darwin_history_rows(messages):
             if self._swarm_projection is not None and row.get(FINDINGS_SWARM_EXCERPTS) == self._swarm_projection:
                 swarm_delivered = True
-            action, result = row.get("action"), row.get("tool_result")
-            if not (isinstance(action, dict) and isinstance(result, dict)):
+            if (key := _numbered_read_key(row)) is None:
                 continue
-            iteration, call, name = row.get("iteration_number"), action.get("id"), action.get("name")
-            content = result.get("content")
-            if (type(iteration) is not int or not all(isinstance(value, str) for value in (call, name, content))
-                    or name not in SOURCE_READERS or result.get("tool_call_id") != call):
-                continue
-            if receipt := self._reads.get((iteration, call, name, content)):
+            receipt = self._reads.get(key)
+            if receipt is None and history_retry:
+                receipt = self._retry_reads.get(key)
+            if receipt is not None:
                 delivered.add(receipt)
         new = delivered - self._delivered
         if new or swarm_delivered:

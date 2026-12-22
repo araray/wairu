@@ -32,9 +32,12 @@ from wairu.sessions.darwin_edit_gate import (
 from wairu.sessions.darwin_history import (
     FINALIZE_RETRY_OPTION,
     HISTORY_RETRY_OPTION,
+    RETRY_EXCERPT_FIELDS,
+    RETRY_PRESERVE_FINDING_LINES,
     RETRY_PRESERVE_REPEATED_RESULTS,
     darwin_history_limits,
     preserve_repeated_retry_results,
+    preserve_retry_finding_lines,
     retry_history_iterations,
 )
 from wairu.sessions.darwin_history_retry import (
@@ -910,6 +913,10 @@ class DarwinRecording:
                 if interactive and (body.get("editor_buffer_guard") or "response_contract" in body):
                     raise ValueError("Interactive Darwin findings require a terminal text turn without a response schema.")
                 self.findings = DarwinFindings(self, body[DARWIN_FINDINGS], read_limit)
+                if self.findings.preserve_retry_lines and (
+                    PARENT_SPEND in body or not RETRY_EXCERPT_FIELDS.intersection(darwin_history_limits(config))
+                ):
+                    raise ValueError("Preserving Darwin finding lines requires a recorded direct retry excerpt limit.")
                 scope = body.get("swarm_scope") or {}
                 if self.findings.from_nested_swarm and not nested_swarm_findings_enabled(scope):
                     raise ValueError("Nested worker findings require a recorded checked delegation grant.")
@@ -1611,9 +1618,10 @@ class DarwinRecording:
         if phase_input_limit(body.get("darwin_config", {})):
             # Older readers must fail closed instead of resuming without the pinned limit.
             version += _DARWIN_INPUT_LIMIT_OFFSET
-        if darwin_history_limits(body.get("darwin_config", {})):
-            version += _DARWIN_HISTORY_LIMITS_OFFSET
         config = body.get("darwin_config", {})
+        history_limits = darwin_history_limits(config)
+        if history_limits:
+            version += _DARWIN_HISTORY_LIMITS_OFFSET
         if retry_history_iterations(config):
             version += _DARWIN_HISTORY_RETRY_OFFSET
         if retry_history_iterations(config, finalize=True):
@@ -1661,6 +1669,9 @@ class DarwinRecording:
 
         if DARWIN_FINDINGS in body:
             version += _DARWIN_FINDINGS_OFFSET
+            if (preserve_retry_finding_lines(config) and PARENT_SPEND not in body
+                    and RETRY_EXCERPT_FIELDS.intersection(history_limits)):
+                body = {**body, DARWIN_FINDINGS: {**body[DARWIN_FINDINGS], RETRY_PRESERVE_FINDING_LINES: True}}
         if swarm_report_context_limit(body.get("darwin_config", {})):
             version += _DARWIN_SWARM_REPORT_CONTEXT_OFFSET
         if SWARM_REPORT_CARRY in body.get("darwin_config", {}):
@@ -2131,6 +2142,8 @@ class DarwinRecording:
             **({FINALIZE_RETRY_OPTION: iterations} if (iterations := self.synthesis_retry_iterations) else {}),
             **({RETRY_PRESERVE_REPEATED_RESULTS: self.preserves_repeated_retry_results}
                if self.history_retry_iterations or self.synthesis_retry_iterations else {}),
+            **({RETRY_PRESERVE_FINDING_LINES: self.findings.preserve_retry_lines}
+               if self.findings is not None and RETRY_EXCERPT_FIELDS.intersection(darwin_history_limits(config)) else {}),
             **({"history_retry": retry} if (retry := self.history_retry_status()) else {}),
             **({"required_findings": self.completed["required_findings"],
                 "findings_repair_attempts": self.completed["findings_repair_attempts"]}
