@@ -663,11 +663,12 @@ can open it as a text-only conversation in a new profile.
 
 #### Review a plan before allowing edits
 
-Use a recorded Lite session with native tool feedback. The default
+Use recorded Lite or Auto with native tool feedback. The default
 `[wairu.protocol]` setting `tool_role = "auto"` enables it on compatible routes.
 
 ```sh
-wairu run --engine lite --record-turns --tui-backend avui --session project-plan
+wairu run --engine auto --record-turns --session project-plan
+wairu-next run --engine auto --record-turns --session project-plan
 ```
 
 Send `/plan on`, then describe the task. The model can inspect files and
@@ -679,7 +680,10 @@ with your feedback. Then send a prompt asking the model to revise the plan.
 The plan and its review survive reopening the same recorded session. Once you
 accept, send a new prompt to begin implementation. The first execution turn
 receives the accepted plan, and tools that require approval still ask for it.
-The same `/plan` commands work in an ACP session.
+In Auto, planning and the first execution turn use recorded Lite. Auto
+routes later prompts as usual. If either engine has a pending turn, use
+`/recovery` before changing the plan. An ACP session with recorded Lite uses
+the same `/plan` commands.
 
 ##### Link acceptance criteria to verifier checks
 

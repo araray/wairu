@@ -36,7 +36,7 @@ from wairu.sessions.deferred_tools import (
     valid_tool_names, validate_worker_tool_schema,
 )
 from wairu.sessions.trace_context import context_pressure_fields
-from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
+from wairu.sessions.conversation_index import conversation_positions
 from wairu.sessions.conversation_index import pending_interactive_in as pending_interactive_in
 from wairu.sessions.provider_failure import unconfirmed_buffered_failure
 from wairu.sessions.editor_edit import valid_editor_apply
@@ -529,15 +529,13 @@ def valid_llmcore_bootstrap(value) -> bool:
 def pending_interactive(journal, workspace, parent, *, include_darwin=False):
     try:
         with journal.transaction() as db:
-            return pending_interactive_in(db, workspace, parent) or (
-                pending_interactive_darwin_in(db, workspace, parent) if include_darwin else None
-            )
+            return pending_interactive_in(db, workspace, parent, include_darwin=include_darwin)
     except (FileNotFoundError, UninitializedJournal):
         return None
 
 
 def require_idle_recorded_conversation(db, workspace, parent):
-    pending = pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent)
+    pending = pending_interactive_in(db, workspace, parent, include_darwin=True)
     if pending:
         raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}. Use /recovery to inspect it.")
 

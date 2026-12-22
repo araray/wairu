@@ -4,8 +4,9 @@ import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 import pytest
 
@@ -375,3 +376,153 @@ def test_review_an_existing_plan_from_an_avui_terminal(plan_host):
     accepted = read_plan(journal, str(workspace), "terminal-plan")
     assert accepted["digest"] == review["digest"] and accepted["state"] == "accepted"
     assert accepted["criteria"] == criteria
+
+
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
+def test_recorded_auto_reviews_and_executes_an_exact_plan(tmp_path, monkeypatch, launcher):
+    from benchmarks import replacement
+    from tests.integration.test_recorded_darwin import profile_for
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_dialogue import read_dialogue
+
+    classic = launcher == "wairu"
+    if not classic:
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "answer.py"
+    target.write_text("value = 1\n")
+    prompt = "Analyze the code and create a comprehensive report with recommendations."
+    finding = "The existing answer value needs review."
+    proposed = "The exact revision is ready."
+    completed = "The approved answer was changed."
+    phase = "open"
+    started, release = Event(), Event()
+    provider = Script()
+
+    def hold():
+        started.set()
+        release.wait(30)
+
+    def answer(body):
+        messages = body["messages"]
+        wire = json.dumps(messages)
+        names = {item["function"]["name"] for item in body.get("tools", [])}
+        if phase == "open":
+            if "strategic planning agent" in wire:
+                return hold if not started.is_set() else "1. Review the recorded conversation."
+            return f"Final Answer: {finding}"
+        if phase == "plan":
+            assert {"submit_plan", "read_file_lines"} <= names
+            assert not names & {"run_command", "patch_file", "write_file"}
+            assert finding in wire
+            if replacement.native_feedback(messages, "auto-plan"):
+                return proposed
+            return "auto-plan", "submit_plan", {"markdown": REVISED}
+        assert "patch_file" in names and "submit_plan" not in names
+        assert "Accepted plan revision" in wire and "Verify the value is exactly 2." in wire
+        if feedback := replacement.native_feedback(messages, "auto-edit"):
+            assert feedback[0] == ("call", "patch_file") and len(feedback) == 2
+            assert target.read_text() == "value = 2\n"
+            return completed
+        return "auto-edit", "patch_file", FORGED
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        with profile.open("a") as stream:
+            stream.write("\n[wairu.interactive]\nnext_motion = false\n")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        parent = "auto-plan-fixture"
+        flags = [str(Path(sys.executable).with_name(launcher)), "--config", str(profile), "run", "--session", parent,
+                 "--engine", "auto", "--record-turns"]
+        if classic:
+            flags.append("--no-tui")
+        ready = b"wairu [auto-plan-fixture]>" if classic else b"Enter sends"
+
+        def terminal(name):
+            return Peer(flags, env, workspace, 90, tmp_path / f"{name}.log", dimensions=(24, 80))
+
+        def settle(host, response, engine):
+            while time.monotonic() < host.deadline and host.process.poll() is None:
+                rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                if rows and rows[0]["response"] == response:
+                    assert rows[0]["engine"] == engine
+                    return rows[0]
+                time.sleep(0.025)
+            pytest.fail(f"The {engine} receipt for {response!r} did not settle")
+
+        try:
+            with terminal("pending-darwin") as peer:
+                peer.terminal(ready)
+                peer.send(f"{prompt}\r".encode())
+                assert started.wait(25)
+                peer.kill()
+        finally:
+            release.set()
+
+        with terminal("plan") as peer:
+            peer.terminal(ready)
+            peer.send(b"/plan on\r")
+            peer.terminal(b"Resume recorded turn")
+            assert read_plan(journal, str(workspace), parent)["state"] == "inactive"
+            assert len(provider.requests) == 1
+            peer.send(b"/resume-turn --retry-provider-at 1\r")
+            peer.terminal(finding.encode())
+            settle(peer, finding, "darwin")
+            requests = len(provider.requests)
+            peer.send(b"/plan on\r")
+            peer.terminal(b"Plan mode is active")
+            peer.send(f"/context {prompt}\r".encode())
+            peer.terminal("Auto preview · recorded Lite".encode())
+            assert len(provider.requests) == requests
+            phase = "plan"
+            peer.send(f"{prompt}\r".encode())
+            peer.terminal(proposed.encode())
+            settle(peer, proposed, "lite")
+            review = read_plan(journal, str(workspace), parent)
+            assert review["state"] == "review" and target.read_text() == "value = 1\n"
+            peer.kill()
+
+        with terminal("execute") as peer:
+            peer.terminal(ready)
+            peer.send(b"/plan show\r")
+            peer.terminal(b"Plan ready for review")
+            peer.terminal(b"Verify the value is exactly 2.")
+            requests = len(provider.requests)
+            peer.send(f"/plan accept {review['revision']} {'0' * 64}\r".encode())
+            peer.terminal(b"requires the current revision and digest")
+            assert read_plan(journal, str(workspace), parent) == review
+            peer.send(f"/plan accept {review['revision']} {review['digest']}".encode())
+            if not classic:
+                peer.send(b"\x1bv")
+                peer.terminal(b"FAROL")
+            peer.send(b"\r")
+            peer.terminal(b"Plan accepted")
+            assert len(provider.requests) == requests and target.read_text() == "value = 1\n"
+            accepted = read_plan(journal, str(workspace), parent, execution=True)
+            phase = "execute"
+            peer.send(f"{prompt} Implement the accepted plan.\r".encode())
+            peer.terminal(b"Approve patch_file?" if classic else b"/allow 1")
+            if not classic:
+                peer.send(b"\x1bv")
+                peer.terminal(b"REVOADA")
+            assert target.read_text() == "value = 1\n"
+            peer.send(b"y\r" if classic else b"/allow 1\r")
+            peer.terminal(completed.encode())
+            settle(peer, completed, "lite")
+            peer.send(f"/context {prompt}\r".encode())
+            peer.terminal("Auto preview · recorded Darwin".encode())
+
+        assert not provider.failures
+        assert target.read_text() == "value = 2\n"
+        [execution, draft] = journal.streams(str(workspace), "coding")
+        assert draft["id"] == review["turn"]
+        receipts = CodingReceipts(journal, str(workspace), execution["id"])
+        receipts.load()
+        assert receipts.status()["accepted_plan"] == accepted["execution"]

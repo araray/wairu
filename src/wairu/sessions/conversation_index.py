@@ -12,7 +12,7 @@ MIXED_INTERACTIVE_TURN = f"""(({INTERACTIVE_TURN}) OR (
 ))"""
 
 
-def pending_interactive_in(db, workspace, parent):
+def pending_interactive_in(db, workspace, parent, *, include_darwin=False):
     row = db.execute(
         """SELECT id FROM streams WHERE workspace=? AND parent=? AND category='coding'
            AND EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND kind='turn.opened')
@@ -21,7 +21,9 @@ def pending_interactive_in(db, workspace, parent):
            LIMIT 1""",
         (workspace, parent),
     ).fetchone()
-    return row["id"] if row else None
+    if row:
+        return row["id"]
+    return pending_interactive_darwin_in(db, workspace, parent) if include_darwin else None
 
 
 def pending_interactive_darwin_in(db, workspace, parent):

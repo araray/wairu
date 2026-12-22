@@ -299,7 +299,7 @@ def change_plan(journal, workspace, session, action, *, revision=None, digest=No
 
     with journal.transaction(write=True) as db:
         view = read_plan_in(db, workspace, session)
-        if pending := pending_interactive_in(db, workspace, session):
+        if pending := pending_interactive_in(db, workspace, session, include_darwin=True):
             raise JournalConflict(f"Resume recorded turn {pending} before changing the plan")
         if action == "on":
             if plan_pin(view):
@@ -362,7 +362,7 @@ def publish_council_plan_in(journal, db, workspace, session, view, *, markdown, 
         raise JournalConflict("The session already has a plan. Inspect it before replacing it with --plan-at CURSOR.")
     if plan_at is not None and plan_at != view["at"]:
         raise JournalConflict("The session plan changed. Use /plan show to inspect the current plan.")
-    if pending := pending_interactive_in(db, workspace, session):
+    if pending := pending_interactive_in(db, workspace, session, include_darwin=True):
         raise JournalConflict(f"Resume recorded turn {pending} before changing the plan")
     _protect_plan_mode(db)
     body = {"state": "review", "revision": view["at"] + 1, "digest": digest, **payload}

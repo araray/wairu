@@ -1469,8 +1469,8 @@ class REPLSession:
         )
 
     async def review_session_plan(self, arguments):
-        if not self._record_coding_turns or self.active_engine != "lite":
-            raise ValueError("Planning requires --engine lite --record-turns")
+        if not self._record_coding_turns or self.active_engine not in ("lite", "auto"):
+            raise ValueError("Planning requires recorded Lite or Auto. Start with --record-turns.")
         view = await plan_command(default_journal(), str(Path.cwd().resolve()), self.session_id, arguments)
         return format_plan(view)
 

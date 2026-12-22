@@ -190,6 +190,22 @@ async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(
     assert read_plan(journal, workspace, session, execution=True)["execution"] is None
 
 
+async def test_plan_cannot_start_during_a_pending_darwin_turn(tmp_path):
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, session = str(tmp_path), "owner"
+    writer = JournalWriter(journal, workspace, session, INTERACTIVE_DARWIN_RECORDING)
+    await DarwinRecording(writer).open({"prompt": "Finish the current review."}, FlyDarwinRoute("fixture", "model", "0" * 64), None)
+
+    with pytest.raises(JournalConflict, match=f"Resume recorded turn {writer.id}"):
+        change_plan(journal, workspace, session, "on")
+    assert read_plan(journal, workspace, session)["state"] == "inactive"
+    assert change_plan(journal, workspace, "another-conversation", "on")["state"] == "drafting"
+
+
 async def test_structured_planning_upgrades_the_fence_and_preserves_an_open_legacy_turn(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path / "journal")
     workspace, session = str(tmp_path), "owner"
