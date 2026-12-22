@@ -317,6 +317,7 @@ class DarwinRecording:
         self.opening: dict = {}
         self.opened_at = ""
         self.extra: dict = {}
+        self.settled_iteration_at = 0
         self.findings = None
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
@@ -927,6 +928,12 @@ class DarwinRecording:
                 )
 
                 if isinstance(snapshot := body.get("state"), dict):
+                    metrics = snapshot.get("metrics")
+                    self.settled_iteration_at = (
+                        sequence if type(body.get("iteration")) is int
+                        and isinstance(metrics, dict) and metrics.get("iteration_count") == body["iteration"]
+                        and snapshot.get("current_iteration") is None else 0
+                    )
                     for name in _DARWIN_STATE_FEATURES:
                         if snapshot.get(name, False) is not self.opening["darwin_config"].get(name, False):
                             raise ValueError(f"The Darwin snapshot and its {name} policy disagree.")

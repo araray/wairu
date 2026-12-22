@@ -878,6 +878,7 @@ class TurnRecovery:
 
     async def _describe_recorded_darwin(self, turn, status, owner_live, guard, *, actions) -> str:
         from wairu.sessions.darwin_attempts import format_input_refusal
+        from wairu.sessions.darwin_terminal_verifier import ready_named_edit_candidate
         from wairu.sessions.darwin_verifier_job import pending_verifier_job_status
         from wairu.sessions.foreground_jobs import format_foreground_job
         from wairu.sessions.trace_darwin_turn import format_darwin_shell_exit
@@ -990,6 +991,8 @@ class TurnRecovery:
                 lines.append('Use --unknown "REASON" in place of the result file if the exit is uncertain.')
             elif terminal_verifier_pending(turn):
                 lines.append("The final answer is saved. Use /resume-turn to run its required shell check.")
+            elif ready_named_edit_candidate(turn, allow_paused=True):
+                lines.append("The edits have saved revisions. Use /resume-turn to check them and run the required verifier.")
             elif turn.synthesis_reply_checkpoint() is not None:
                 lines.append("The synthesis reply is saved. Use /resume-turn to continue at its local completion checks.")
             elif budget:

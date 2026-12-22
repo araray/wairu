@@ -5,7 +5,8 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
+from wairu.sessions.darwin_edit_gate import DarwinEditGate
+from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK, pending_verifier_job, restore_verifier_job
 
 
 @asynccontextmanager
@@ -23,7 +24,8 @@ async def local_verifier_tool(check, *, shell_config, provider_config, catalog):
         await shell.shutdown()
 
 
-async def run_local_verifier(check, tool, *, session_id, make_handler, checkpoint, tool_calls, recording=None, trace=None):
+async def run_local_verifier(check, tool, *, session_id, make_handler, checkpoint, tool_calls, recording=None, trace=None,
+                             edit_candidate=None, post_hook=False):
     """Run one native shell verifier using the usual approval, hook and receipt path."""
     from llmcore.agents.tools import ToolManager
 
@@ -37,7 +39,13 @@ async def run_local_verifier(check, tool, *, session_id, make_handler, checkpoin
                                   metadata=darwin_tool_metadata(tool))
     try:
         with DarwinUsage(required_check=check, on_tool_outcome=tool_calls.append, trace=trace).track():
-            await check.run_recorded(manager, session_id, checkpoint=checkpoint, tool_calls=tool_calls, recording=recording)
+            if edit_candidate is None:
+                await check.run_recorded(manager, session_id, checkpoint=checkpoint, tool_calls=tool_calls, recording=recording)
+            else:
+                await DarwinEditGate(recording).verify(
+                    edit_candidate, check, manager, tool_calls, recording.extra["iteration"],
+                    post_hook=post_hook, complete_on_refusal=True,
+                )
     except DarwinStop as exc:
         raise ValueError(exc.detail or exc.reason) from None
 
@@ -65,12 +73,36 @@ def terminal_verifier_pending(recording, *, allow_paused=False) -> bool:
 
 def local_verifier_pending(recording, *, allow_paused=False) -> bool:
     if recording.opening.get("verify_after_edits"):
-        return bool(_ready_for_local_verifier(recording, allow_paused=allow_paused) and pending_verifier_job(recording))
+        return bool((_ready_for_local_verifier(recording, allow_paused=allow_paused) and pending_verifier_job(recording))
+                    or ready_named_edit_candidate(recording, allow_paused=allow_paused))
     return terminal_verifier_pending(recording, allow_paused=allow_paused)
 
 
-async def resume_local_verifier(recording, *, shell_config, provider_config, tool_policy, hooks, make_handler, trace=None):
-    """Recover an approved local job, or admit the final check, without a model client."""
+def ready_named_edit_candidate(recording, *, allow_paused=False) -> dict | None:
+    """Find a fresh verifier candidate whose edit observations have all settled."""
+    from wairu.sessions.darwin_effects import DUE_LOCAL_POST_HOOK, OBSERVATION_KEYS
+    from wairu.sessions.darwin_read_observation import READ_POST_HOOK
+
+    saved = recording.extra
+    if (not recording.opening.get("verify_after_edits") or not _ready_for_local_verifier(recording, allow_paused=allow_paused)
+            or not recording.settled_iteration_at or any(saved.get(key) for key in (
+                "pending_verifier", "pending_tool_hook", VERIFIER_PRE_HOOK, DUE_LOCAL_POST_HOOK,
+                READ_POST_HOOK, *OBSERVATION_KEYS,
+            ))):
+        return None
+    edit_gate = DarwinEditGate(recording)
+    if scope := edit_gate.verifier_scope():
+        candidate, plan = scope
+        if not edit_gate.attempted(candidate) and all(
+            row["result_sequence"] <= recording.settled_iteration_at for row in plan
+        ):
+            return candidate
+    return None
+
+
+async def resume_local_verifier(recording, *, shell_config, provider_config, tool_policy, hooks, make_handler,
+                                trace=None, on_checkpoint=None):
+    """Recover a saved job or admit its ready local verifier without a model client."""
     from wairu.plugins.rune_catalog import RuneCatalog
     from wairu.sessions.darwin_check import DarwinCompletionCheck
 
@@ -78,12 +110,21 @@ async def resume_local_verifier(recording, *, shell_config, provider_config, too
         raise ValueError("The turn has no local Darwin verifier to resume.")
     if Path.cwd().resolve() != Path(recording.writer.workspace):
         raise ValueError("Resume the required Darwin verifier from its original workspace.")
+    edit_gate = DarwinEditGate(recording) if recording.opening.get("verify_after_edits") else None
+    candidate = ready_named_edit_candidate(recording) if edit_gate is not None else None
+    if candidate is not None and not await edit_gate.confirm(candidate):
+        return  # The recorded route can inspect the changed files if it is available.
     deadline = recording.opening.get("deadline")
     remaining = deadline - time.time() if deadline is not None else None
     if remaining is not None and remaining <= 0:
         raise ValueError("The Darwin cycle deadline elapsed before the verifier could resume.")
 
-    check = DarwinCompletionCheck(recording.opening["verifier_arguments"], test_policy=recording.verifier_test_policy)
+    diagnostic_bytes = recording.opening["darwin_config"].get("headless_check_diagnostic_bytes") if candidate else None
+    config = {"headless_check_diagnostic_bytes": diagnostic_bytes} if diagnostic_bytes is not None else None
+    check = DarwinCompletionCheck(
+        recording.opening["verifier_arguments"], config=config, on_checkpoint=on_checkpoint,
+        test_policy=recording.verifier_test_policy,
+    )
     check.report.update(recording.extra.get("check_report", {}))
     catalog = RuneCatalog(None, tool_policy=tool_policy, register_runes=False)
     try:
@@ -94,13 +135,17 @@ async def resume_local_verifier(recording, *, shell_config, provider_config, too
                 await restore_verifier_job(recording, shell=tool.handler.__self__, hooks=hooks)
                 if trace is not None and not recording.extra.get("pending_verifier"):
                     trace.receipt("effect.reconciled", recording.writer.tail)
-                return
+            else:
+                async def checkpoint(extra):
+                    await recording.checkpoint(session_id=recording.session_id, extra=extra)
 
-            async def checkpoint(extra):
-                await recording.checkpoint(session_id=recording.session_id, extra=extra)
-
-            await run_local_verifier(check, tool, session_id=recording.session_id, make_handler=make_handler,
-                                     checkpoint=checkpoint, tool_calls=list(recording.extra.get("tool_calls", ())),
-                                     recording=recording, trace=trace)
+                await run_local_verifier(
+                    check, tool, session_id=recording.session_id, make_handler=make_handler,
+                    checkpoint=checkpoint, tool_calls=list(recording.extra.get("tool_calls", ())),
+                    recording=recording, trace=trace, edit_candidate=candidate,
+                    post_hook=getattr(hooks, "has_post_tool", False),
+                )
+            if edit_gate is not None:
+                await edit_gate.close_from_pass()
     except TimeoutError:
         raise ValueError("The Darwin cycle deadline elapsed while resuming the verifier.") from None

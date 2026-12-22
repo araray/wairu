@@ -271,6 +271,16 @@ class DarwinEditGate:
     def attempted(self, candidate: dict) -> bool:
         return self.verdict.get("candidate_sha256") == contract_digest(candidate)
 
+    def unverified_answer(self) -> str:
+        return "The required verifier did not confirm edits to " + ", ".join(self.paths) + "."
+
+    @staticmethod
+    def unverified_checkpoint(snapshot, report, iteration) -> dict:
+        return {
+            "state": snapshot, "iteration": iteration, "final_ready": True, "terminal_verified": True,
+            "check_report": dict(report),
+        }
+
     def repair_guidance(self, candidate: dict, *, limit: int, evidence_allowed) -> str:
         """Render exact replacements and revisions from the current failed candidate."""
         instruction = (
@@ -307,7 +317,7 @@ class DarwinEditGate:
         return {"candidate": candidate, "candidate_sha256": contract_digest(candidate),
                 "report": {**report, "command_sha256": command_sha256}}
 
-    async def verify(self, candidate, verifier, tools, tool_calls, iteration, *, post_hook=False) -> str:
+    async def verify(self, candidate, verifier, tools, tool_calls, iteration, *, post_hook=False, complete_on_refusal=False) -> str:
         from wairu.sessions.darwin_stream import DarwinStop
 
         deferred = None
@@ -327,6 +337,10 @@ class DarwinEditGate:
                     extra = {**extra, "pending_verifier": True}
                 else:
                     extra = {**extra, "edit_verdict": verdict}
+                    if complete_on_refusal and report["status"] in {"denied", "blocked"}:
+                        snapshot = {**self.recording.extra["state"], "is_finished": True,
+                                    "final_answer": self.unverified_answer(), "termination_reason": "unverified_edits"}
+                        extra.update(self.unverified_checkpoint(snapshot, verdict["report"], iteration))
             await self.recording.checkpoint(session_id=self.recording.session_id, extra=extra)
 
         await confirm()

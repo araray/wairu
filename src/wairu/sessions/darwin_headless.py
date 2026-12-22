@@ -1163,16 +1163,15 @@ async def run_headless_darwin_turn(
                 state.set_working_memory("last_failed_verifier_candidate", failed_candidate)
                 state.set_working_memory("last_action_failed", True)
         if final or verdict.get("status") in ("denied", "blocked"):
-            state.final_answer = "The required verifier did not confirm edits to " + ", ".join(edit_gate.paths) + "."
+            state.final_answer = edit_gate.unverified_answer()
             if interactive is None:
                 state.termination_reason = "unverified_edits"
             required_check.report = verdict or {"status": "missing", "command_sha256": required_check.report["command_sha256"]}
             snapshot = state.to_resume_snapshot(**checkpoint_limits)
             snapshot["final_answer"] = state.final_answer
-            await recording.checkpoint(session_id=session_id, extra={
-                "state": snapshot, "iteration": iteration, "final_ready": True, "terminal_verified": True,
-                "check_report": dict(required_check.report),
-            })
+            await recording.checkpoint(
+                session_id=session_id, extra=edit_gate.unverified_checkpoint(snapshot, required_check.report, iteration),
+            )
             return True
         return False
 

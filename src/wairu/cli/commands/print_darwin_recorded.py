@@ -5,6 +5,7 @@ import json
 import sqlite3
 import sys
 from contextlib import ExitStack
+from functools import partial
 
 from wairu.sessions.darwin_headless import DarwinHeadlessLimits
 from wairu.sessions.darwin_edit_gate import DarwinEditGate
@@ -183,7 +184,7 @@ def run_recorded_darwin(
 
                         index_capture(recording.writer, recorder.path, recorder)
                     asyncio.run(_resume_headless_verifier(recording, options, provider_config, approval, stream, recorder))
-                    if (ready := recover_verifier_completion()) is not None:
+                    if (ready := recording.recover_completion()) is not None:
                         exit_code = publish(ready)
                         return exit_code
                 if retry_provider_at is None and (ready := asyncio.run(recover_unpublished_darwin_response(
@@ -260,4 +261,5 @@ async def _resume_headless_verifier(recording, options, provider_config, approva
         recording, shell_config=(options.get("plugin_config") or {}).get("shell"), provider_config=provider_config,
         tool_policy=(options.get("grimoire_config") or {}).get("tool_policy"), hooks=options.get("hooks"),
         make_handler=make_handler, trace=trace,
+        on_checkpoint=partial(stream.emit, "check.checkpoint_result") if stream is not None else None,
     )

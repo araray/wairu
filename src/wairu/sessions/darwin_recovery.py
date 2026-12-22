@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from wairu.sessions.darwin_attempts import format_darwin_attempt_failure
-from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
+from wairu.sessions.darwin_terminal_verifier import ready_named_edit_candidate, terminal_verifier_pending
 from wairu.sessions.darwin_verifier_job import (
     VERIFIER_POST_HOOK,
     pending_verifier_job,
@@ -90,6 +90,8 @@ def _next_boundary(recording, snapshot):
 
     if terminal_verifier_pending(recording, allow_paused=True):
         return "recover_terminal_verifier", "The final answer is saved. Resume its required shell check.", resume
+    if ready_named_edit_candidate(recording, allow_paused=True):
+        return "recover_named_verifier", "Resume checks the saved edit revisions before running the required verifier.", resume
 
     if "parent_budget_id" in snapshot:
         from wairu.sessions.darwin_parent_spending import parent_recovery_status

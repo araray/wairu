@@ -3208,6 +3208,7 @@ main()
 
 @pytest.mark.parametrize("boundary", [
     "repair", "partial-edit", "queued", "guarded-queued", "passed-exit", "failed-exit", "stale-final", "missing", "bad-check",
+    "before-job", "guarded-before-job", "stale-before-job", "failure-before-job", "before-edit-observation",
 ])
 def test_headless_darwin_stops_at_the_named_edit_verifier(tmp_path, boundary):
     workspace = tmp_path / "checkout"
@@ -3225,9 +3226,11 @@ def test_headless_darwin_stops_at_the_named_edit_verifier(tmp_path, boundary):
         "    print('WRONG_SECOND_REVISION')\n"
         "    raise SystemExit(7)\n"
     )
-    repairing = boundary in {"repair", "failed-exit"}
+    repairing = boundary in {"repair", "failed-exit", "failure-before-job"}
     queued = boundary in {"queued", "guarded-queued"}
-    cut = queued or boundary in {"partial-edit", "passed-exit", "failed-exit", "stale-final"}
+    before_job = boundary.endswith("before-job")
+    before_observation = boundary == "before-edit-observation"
+    cut = queued or before_job or before_observation or boundary in {"partial-edit", "passed-exit", "failed-exit", "stale-final"}
     expected_exit = "failed" if repairing else "passed"
     provider = Script()
     decisions = []
@@ -3273,6 +3276,10 @@ async def stop(self, *, extra, **options):
     await saved(self, extra=extra, **options)
     if {boundary == "partial-edit"!r} and extra.get("iteration") == 1:
         os._exit(74)
+    if {before_job!r} and extra.get("iteration") == 2 and "state" in extra:
+        os._exit(74)
+    if {before_observation!r} and self.extra.get("iteration") == 1 and (extra.get("darwin_effect") or {{}}).get("state") == "succeeded":
+        os._exit(74)
     if {queued!r} and EDIT_VERIFIER_JOB in extra:
         os._exit(74)
     if {boundary == "stale-final"!r} and extra.get("final_ready") and extra["state"]["termination_reason"] == "verified_edits":
@@ -3286,7 +3293,7 @@ main()
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         budget = None
-        if boundary == "guarded-queued":
+        if boundary in {"guarded-queued", "guarded-before-job"}:
             from wairu.sessions.journal import SessionJournal
             from wairu.sessions.spending import BudgetLedger
 
@@ -3307,25 +3314,57 @@ main()
         turn = next(row["turn_id"] for row in rows if row["type"] == "turn.opened")
         if cut:
             assert decisions == (["first"] if boundary == "partial-edit" else ["first", "second"])
-            if queued or boundary == "partial-edit":
+            if queued or before_job or before_observation or boundary == "partial-edit":
                 assert not ledger.exists()
             else:
                 assert ledger.read_text() == ("WRONG\n" if repairing else "READY\n")
             if boundary == "stale-final":
                 (workspace / "second.txt").write_text("EXTERNAL\n")
             initial = len(provider.requests)
-            if queued or boundary in {"passed-exit", "stale-final"}:
+            config = profile.read_text()
+            if before_job or before_observation:
+                profile.write_text(config.replace(f'api_key="{replacement.KEY}"\n', ""))
+            elif queued or boundary in {"passed-exit", "stale-final"}:
                 profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
             elif boundary == "partial-edit":
                 profile.write_text(profile.read_text() + "headless_named_edit_progress = false\n")
-            continued = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=65)
+            if before_job or before_observation:
+                recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+                assert recovery.returncode == 0, recovery.stderr
+                offer = json.loads(recovery.stdout)["recovery"]
+                if before_observation:
+                    assert offer["kind"] != "recover_named_verifier"
+                    refused = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+                    assert refused.returncode and not ledger.exists()
+                    profile.write_text(config)
+                else:
+                    assert offer["kind"] == "recover_named_verifier"
+            if boundary == "stale-before-job":
+                (workspace / "second.txt").write_text("EXTERNAL\n")
+                refused = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+                assert refused.returncode and not ledger.exists()
+                assert (workspace / "second.txt").read_text() == "EXTERNAL\n"
+                (workspace / "second.txt").write_text("READY\n")
+            if boundary == "failure-before-job":
+                refused = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+                assert refused.returncode and ledger.read_text() == "WRONG\n"
+                assert len(provider.requests) == initial
+                profile.write_text(config)
+            resume_format = "jsonl" if boundary == "before-job" else "json"
+            continued = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", resume_format, timeout=65)
             if boundary == "stale-final":
                 assert continued.returncode and "verified edit images changed" in continued.stderr
                 assert len(provider.requests) == initial
                 assert ledger.read_text() == "READY\n" and (workspace / "second.txt").read_text() == "EXTERNAL\n"
                 return
             assert continued.returncode == 0, (provider.failures, continued.stdout, continued.stderr)
-            payload = json.loads(continued.stdout)
+            if resume_format == "jsonl":
+                logs = [json.loads(line) for line in continued.stdout.splitlines()]
+                [check_result] = [row for row in logs if row["type"] == "check.checkpoint_result"]
+                assert check_result["exit_code"] == 0 and check_result["iteration"] == 2
+                payload = next(row["result"] for row in logs if row["type"] == "result")
+            else:
+                payload = json.loads(continued.stdout)
             if not repairing and boundary != "partial-edit":
                 assert len(provider.requests) == initial
         else:

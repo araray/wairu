@@ -739,7 +739,7 @@ async def resume_recorded_darwin(
 
 async def _resume_darwin_turn(session, latest, retry_provider_at):
     from wairu.sessions.darwin_response import recover_unpublished_darwin_response
-    from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
+    from wairu.sessions.darwin_terminal_verifier import local_verifier_pending
     from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
 
     if latest.pending and latest.opening.get(SHARED_DARWIN_PAUSE) and not latest.paused:
@@ -764,10 +764,10 @@ async def _resume_darwin_turn(session, latest, retry_provider_at):
             await latest.checkpoint(session_id=latest.session_id, extra=extra)
             if (payload := latest.recover_completion()) is not None:
                 return await _finish_recovered_darwin(session, latest, payload)
-        terminal_check = terminal_verifier_pending(latest, allow_paused=True)
-        if terminal_check or latest.response_contract is not None and latest.final_response_snapshot() is not None:
+        local_check = local_verifier_pending(latest, allow_paused=True)
+        if local_check or latest.response_contract is not None and latest.final_response_snapshot() is not None:
             moderation = session._darwin_recovery_moderation()
-            if terminal_check:
+            if local_check:
                 if latest.paused:
                     await move_darwin_pause(latest, resume=True)
                 if (interrupted := await _resume_interactive_terminal_check(session, latest, moderation)) is not None:

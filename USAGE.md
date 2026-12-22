@@ -155,6 +155,13 @@ named files that still need confirmed edits. Set
 `[wairu.darwin].headless_named_edit_progress = false` to omit that
 guidance from new turns.
 
+When all named edit observations were saved before a restart,
+`wairu --resume-turn TURN_ID` can run the verifier even if the model key is
+unavailable. It compares the current files to their approved revisions
+and uses the recorded shell approval policy. Classic and NEXT use
+`/recovery` and `/resume-turn` for the same check. Repair after a failed
+verifier continues on the original model route with the saved diagnosis.
+
 To reserve a patch-only decision after one further iteration on a failed
 candidate, enable both settings in the profile used to start the turn.
 
