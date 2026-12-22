@@ -109,7 +109,7 @@ consultation and the action to continue it on its saved engine.
 |---|---|
 | `/goal` | `/g` | Manage goals |
 | `/help` | `/h`, `/?` | List commands or use `/help` COMMAND for syntax |
-| `/history` | — | Browse or search settled exchanges, or use `/history` read TURN [--lines FIRST-LAST] |
+| `/history` | — | Browse settled exchanges, read `TURN [--lines FIRST-LAST]`, or find saved file ranges with `/history files PATH [--line N] [--before TURN]` |
 | `/image` | `/img` | Stage an image with `/image` PATH or submit it with `/image` PATH MESSAGE. Use a Lite or Darwin vision route |
 | `/image-ref` | — | Reattach an image from the saved handoff. `/image-ref` REF [message] |
 | `/import-sessions` | — | Import settled conversation text with `/import-sessions` kimi\|deepseek PATH |

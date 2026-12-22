@@ -1065,8 +1065,8 @@ class REPLCommandHandler:
             console.print(Text(message))
         return True
 
-    @command("history", options=("browse", "find", "older", "read"),
-             help="Browse or search settled exchanges, or use /history read TURN [--lines FIRST-LAST]")
+    @command("history", options=("browse", "files", "find", "older", "read"),
+             help="Browse settled exchanges or find a saved file read with /history files PATH [--line N]")
     async def _cmd_history(self, args: str) -> bool:
         """Show conversation history (transcript), falling back to command history.
 
@@ -1131,6 +1131,8 @@ class REPLCommandHandler:
 
         try:
             action, *tokens = shlex.split(args)
+            if action == "files" or (action == "read" and tokens and "#" in tokens[0]):
+                return await self._lookup_file_history(action, tokens)
             before = turn_id = None
             if action in {"read", "older"} and tokens:
                 reference = tokens.pop(0)
@@ -1155,7 +1157,7 @@ class REPLCommandHandler:
                 pass
             elif action != "find" or not tokens:
                 raise ValueError("Use /history browse, /history find PHRASE, /history read TURN [PHRASE], "
-                                 "or /history older TURN [PHRASE].")
+                                 "/history older TURN [PHRASE], or /history files PATH [--line N].")
             page = await asyncio.to_thread(
                 lookup_dialogue, default_journal(), str(Path.cwd().resolve()), self.session.session_id,
                 client=self.session._llmcore, query=" ".join(tokens), older_than=before, turn_id=turn_id,
@@ -1180,6 +1182,55 @@ class REPLCommandHandler:
         if cursor := page["next_before"]:
             suffix = f" {shlex.quote(' '.join(tokens))}" if tokens else ""
             console.print(Text(f"Earlier page · /history older {cursor}{suffix}", style="dim"))
+        return True
+
+    async def _lookup_file_history(self, action, tokens):
+        from wairu.sessions.dialogue_file_reads import (
+            find_conversation_file_reads,
+            inspect_conversation_file_read,
+        )
+        from wairu.sessions.dialogue_lookup import DialogueLookupPolicy
+        from wairu.sessions.journal import default_journal
+
+        policy = DialogueLookupPolicy.from_config(self.session._wairu_config_section("history"))
+        scope = (default_journal(), str(Path.cwd().resolve()), self.session.session_id)
+        client = self.session._llmcore
+        if action == "read":
+            if len(tokens) != 1:
+                raise ValueError("Use /history read TURN#RECEIPT[.BATCH]:FIRST-LAST.")
+            page = await asyncio.to_thread(inspect_conversation_file_read, *scope, tokens[0],
+                                           max_bytes=policy.bytes, client=client)
+            path = _escape_terminal_controls(page["path"])
+            console.print(Text(f"Saved file read · {path} · {page['engine']}", style="bold"))
+            console.print(Text(f"Revision · {page['revision']}", style="dim"))
+            console.print(Text(f"Council source · {page['council_source']}", style="dim"))
+            for row in page["lines"]:
+                console.print(Text(f"{row['number']}  {_escape_terminal_controls(row['text'])}"))
+            return True
+        if not tokens or len(tokens[1:]) % 2:
+            raise ValueError("Use /history files PATH [--line N] [--before TURN].")
+        path, *arguments = tokens
+        options = dict(zip(arguments[::2], arguments[1::2], strict=True))
+        if options.keys() - {"--line", "--before"} or len(options) * 2 != len(arguments):
+            raise ValueError("Use /history files PATH [--line N] [--before TURN].")
+        try:
+            line = int(options["--line"]) if "--line" in options else None
+        except ValueError:
+            raise ValueError("Use --line with a positive file line number.") from None
+        page = await asyncio.to_thread(find_conversation_file_reads, *scope, path, client=client, policy=policy,
+                                       line=line, before=options.get("--before"))
+        for match in page["matches"]:
+            for extent in match["ranges"]:
+                console.print(Text(f"{extent['path']} · {match['engine']} · lines {extent['first_line']}-{extent['last_line']}",
+                                   style="bold"))
+                console.print(Text(f"Preview · /history read {extent['council_source']}", style="dim"))
+        if not page["matches"]:
+            console.print(Text("No matching saved file ranges in this page.", style="dim"))
+        if unavailable := page["unavailable_turns"]:
+            console.print(Text(f"Could not verify saved reads in {unavailable} turns.", style="yellow"))
+        if cursor := page["next_before_turn"]:
+            line_option = f" --line {line}" if line is not None else ""
+            console.print(Text(f"Earlier page · /history files {shlex.quote(path)}{line_option} --before {cursor}", style="dim"))
         return True
 
     @command("session", options=("export", "--include-images", "--redacted", "--redact-file"),

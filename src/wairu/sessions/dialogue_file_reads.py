@@ -1,15 +1,20 @@
-"""Reopen verified numbered pages from settled turns in an admitted conversation."""
+"""Read verified numbered pages from settled turns in a recorded conversation."""
 
+import re
 from collections import deque
 from pathlib import Path
 from uuid import UUID
 
 from wairu.plugins.line_reader import complete_numbered_rows, numbered_page_handoff
 from wairu.sessions.darwin_dialogue import _read_dialogue_in
-from wairu.sessions.journal import contract_bytes
+from wairu.sessions.journal import UninitializedJournal, contract_bytes
 from wairu.sessions.saved_commands import approval_evidence_allowed
 from wairu.sessions.saved_text_reads import valid_saved_text_source
 from wairu.sessions.tool_inventory_receipts import _event_body
+
+_FILE_SELECTOR = re.compile(
+    r"([0-9a-fA-F-]{32,36})#([1-9][0-9]{0,17})(?:\.([1-9][0-9]{0,8}))?:([1-9][0-9]{0,8})-([1-9][0-9]{0,8})"
+)
 
 
 def _selected_reads(db, journal, workspace, parent, turn_id, engine, closing, selector, candidates, *, wanted=None):
@@ -110,6 +115,40 @@ def _turn_id(value):
         raise ValueError("Use the full turn ID for saved file reads.") from None
 
 
+def parse_file_read_selector(value):
+    match = _FILE_SELECTOR.fullmatch(value)
+    if match is None:
+        raise ValueError("Use TURN#RECEIPT[.BATCH]:FIRST-LAST for a saved file range.")
+    turn, receipt, batch, first, last = match.groups()
+    return _turn_id(turn), int(receipt), int(batch) if batch else None, int(first), int(last)
+
+
+def _file_read_selector(turn, receipt, batch, first, last):
+    address = f"{turn}#{receipt}"
+    if batch is not None:
+        address += f".{batch}"
+    return f"{address}:{first}-{last}"
+
+
+def _complete_file_range(page, first=None, last=None):
+    if (complete := complete_numbered_rows(page)) is None:
+        return None
+    start, rows = complete
+    end = start + len(rows) - 1
+    first, last = start if first is None else first, end if last is None else last
+    if not start <= first <= last <= end:
+        return None
+    text = "".join(row.partition("|")[2] + "\n" for row in rows[first - start:last - start + 1])
+    if len(text.splitlines()) != last - first + 1 or not text.strip():
+        return None
+    return first, last, text
+
+
+def _operator_can_read(_tool, _path):
+    """The local operator can inspect the journal within the selected conversation."""
+    return True
+
+
 def _verified_source(db, exchange):
     turn_id, closing = exchange["turn_id"], exchange["sequence"]
     for event in db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (1,?)",
@@ -141,18 +180,22 @@ def read_conversation_file_range(journal, workspace, parent, turn_id, receipt, b
                 info = _visible_range(page, Path(workspace), tool, index, client, allowed)
                 if info is None:
                     break
-                complete = complete_numbered_rows(page)
-                if complete is None or not complete[0] <= first <= last < complete[0] + len(complete[1]):
-                    raise ValueError("Select complete file lines from this saved range.")
-                offset = complete[0]
-                text = "".join(row.partition("|")[2] + "\n" for row in complete[1][first - offset:last - offset + 1])
-                if len(text.splitlines()) != last - first + 1 or not text.strip():
-                    raise ValueError("Select file lines with visible text for the Council.")
+                if (complete := _complete_file_range(page, first, last)) is None:
+                    raise ValueError("Select complete file lines with visible text from this saved range.")
+                _, _, text = complete
                 if len(text.encode("utf-8")) > max_bytes:
-                    raise ValueError("The selected file lines exceed the configured Council source byte allowance.")
+                    raise ValueError("The selected file lines exceed the configured source byte allowance.")
                 return text, {**source, "receipt": sequence, "tool": tool, "batch_index": index,
                               "path": info["path"], "revision": info["revision"], "first_line": first, "last_line": last}
     raise ValueError("No accessible numbered file range at that receipt and batch index.")
+
+
+def inspect_conversation_file_read(journal, workspace, parent, selector, *, max_bytes, client=None):
+    coordinates = parse_file_read_selector(selector)
+    text, proof = read_conversation_file_range(journal, workspace, parent, *coordinates, client=client,
+                                               allowed=_operator_can_read, max_bytes=max_bytes)
+    return {**proof, "council_source": _file_read_selector(*coordinates),
+            "lines": [{"number": number, "text": row} for number, row in enumerate(text.splitlines(), proof["first_line"])]}
 
 
 def lookup_file_reads(journal, workspace, parent, turn_id, selector, *, before_turn, lite_session, client, policy, allowed):
@@ -239,15 +282,23 @@ def _possibly_read_path(db, exchange, target):
     return False
 
 
-def _newest_source_of_path(db, journal, workspace, parent, exchange, wanted, client, allowed, policy):
+def _newest_source_of_path(db, journal, workspace, parent, exchange, wanted, client, allowed, policy, *,
+                           operator_view=False, line=None):
     source = _verified_source(db, exchange)
     reads = _selected_reads(db, journal, workspace, parent, source["turn_id"], source["engine"],
                             source["closing_sequence"], {}, policy.candidates, wanted=wanted)
     for count, (receipt, tool, pages) in enumerate(reads):
         if count >= policy.candidates:
             break
-        ranges = [info for index, page in pages
-                  if (info := _visible_range(page, Path(workspace), tool, index, client, allowed)) is not None]
+        ranges = []
+        for index, page in pages:
+            if (info := _visible_range(page, Path(workspace), tool, index, client, allowed)) is None:
+                continue
+            if operator_view:
+                first, last, _ = _complete_file_range(page, line, line)
+                info.update(council_source=_file_read_selector(source["turn_id"], receipt, index, first, last),
+                            first_line=first, last_line=last)
+            ranges.append(info)
         if ranges:
             return {**source, "receipt": receipt, "tool": tool, "ranges": ranges}
     return None
@@ -255,14 +306,30 @@ def _newest_source_of_path(db, journal, workspace, parent, exchange, wanted, cli
 
 def find_dialogue_file_reads(journal, workspace, parent, selector, *, before_turn, lite_session, client, policy, allowed):
     """Find the most recent accessible numbered read of a path in each earlier turn."""
+    if not before_turn or allowed is None:
+        raise ValueError("Saved file reads require an admitted conversation and current file-read permission.")
+    scope = {"before_turn": before_turn, "lite_session": lite_session, "source_addresses_only": True}
+    return _find_file_reads(journal, workspace, parent, selector, scope=scope, client=client, policy=policy, allowed=allowed)
+
+
+def find_conversation_file_reads(journal, workspace, parent, path, *, policy, line=None, before=None, client=None):
+    selector = {"path": path}
+    if line is not None:
+        selector["line"] = line
+    if before is not None:
+        selector["before_turn"] = before
+    scope = {"all_native_sessions": True, "source_addresses_only": True}
+    return _find_file_reads(journal, workspace, parent, selector, scope=scope, client=client, policy=policy,
+                            allowed=_operator_can_read, operator_view=True)
+
+
+def _find_file_reads(journal, workspace, parent, selector, *, scope, client, policy, allowed, operator_view=False):
     path, line = selector.get("path"), selector.get("line")
     if (selector.keys() - {"path", "line", "before_turn"} or not valid_saved_text_source(path)
             or not path.isprintable() or "\\" in path or ":" in path or len(path) > 4096
             or ("line" in selector and (type(line) is not int or not 1 <= line < 2**53))):
         raise ValueError("Search with one exact workspace-relative file path, optional line and optional before_turn.")
     cursor = _turn_id(selector["before_turn"]) if "before_turn" in selector else None
-    if not before_turn or allowed is None:
-        raise ValueError("Saved file reads require an admitted conversation and current file-read permission.")
     report = {"historical": True, "next_before_turn": None, "scanned": 0, "unavailable_turns": 0, "matches": []}
     if not any(allowed(tool, path) for tool in ("read_file_lines", "read_file_ranges")):
         return report
@@ -271,32 +338,38 @@ def find_dialogue_file_reads(journal, workspace, parent, selector, *, before_tur
     def matches_path(page):
         if not isinstance(page, dict) or page.get("path") != target:
             return False
+        if operator_view:
+            return _complete_file_range(page, line, line) is not None
         if line is None:
             return True
         start, rows = page.get("offset"), page.get("lines")
         return type(start) is int and isinstance(rows, list) and start <= line < start + len(rows)
 
-    scope = {"before_turn": before_turn, "lite_session": lite_session, "source_addresses_only": True}
-    with journal.transaction() as db:
-        db.execute("BEGIN")
-        if cursor and not _read_dialogue_in(db, workspace, parent, limit=1, only_turn=cursor, **scope):
-            raise ValueError("Select an earlier cursor from this conversation and workspace.")
-        rows = _read_dialogue_in(db, workspace, parent, limit=policy.candidates + 1, older_than=cursor, **scope)
-        for exchange in rows:
-            if report["scanned"] >= policy.candidates or len(report["matches"]) >= policy.limit:
-                return report
-            try:
-                match = (_newest_source_of_path(db, journal, workspace, parent, exchange, matches_path, client, allowed, policy)
-                         if _possibly_read_path(db, exchange, target) else None)
-            except (ValueError, OSError):
-                match = None
-                report["unavailable_turns"] += 1
-            updated = {**report, "scanned": report["scanned"] + 1, "next_before_turn": exchange["turn_id"]}
-            if match:
-                page = {**updated, "matches": [*report["matches"], match]}
-                if len(contract_bytes(page)) <= policy.bytes:
-                    updated = page
-                elif report["matches"]:
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            if cursor and not _read_dialogue_in(db, workspace, parent, limit=1, only_turn=cursor, **scope):
+                raise ValueError("Select an earlier cursor from this conversation and workspace.")
+            rows = _read_dialogue_in(db, workspace, parent, limit=policy.candidates + 1, older_than=cursor, **scope)
+            for exchange in rows:
+                if report["scanned"] >= policy.candidates or len(report["matches"]) >= policy.limit:
                     return report
-            report = updated
+                try:
+                    match = (_newest_source_of_path(db, journal, workspace, parent, exchange, matches_path,
+                                                    client, allowed, policy, operator_view=operator_view, line=line)
+                             if _possibly_read_path(db, exchange, target) else None)
+                except (ValueError, OSError):
+                    match = None
+                    report["unavailable_turns"] += 1
+                updated = {**report, "scanned": report["scanned"] + 1, "next_before_turn": exchange["turn_id"]}
+                if match:
+                    page = {**updated, "matches": [*report["matches"], match]}
+                    if len(contract_bytes(page)) <= policy.bytes:
+                        updated = page
+                    elif report["matches"]:
+                        return report
+                report = updated
+    except (FileNotFoundError, UninitializedJournal):
+        if cursor is not None:
+            raise ValueError("Select an earlier cursor from this conversation and workspace.") from None
     return {**report, "next_before_turn": None}

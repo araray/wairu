@@ -143,14 +143,21 @@ def turn_text(
 def turn_dialogue(
     session: str = typer.Argument(..., help="Conversation ID in the current workspace."),
     query: str = typer.Argument("", help="Optional literal phrase."),
-    before: str | None = typer.Option(None, "--before", help="The next_before turn ID from a previous page."),
+    before: str | None = typer.Option(None, "--before", help="Turn ID from next_before or next_before_turn."),
     turn_id: str | None = typer.Option(None, "--turn", help="Read one exact turn."),
     lines: str | None = typer.Option(None, "--lines", help="Read an inclusive FIRST-LAST line range with --turn."),
+    file_path: str | None = typer.Option(None, "--file", help="Find saved numbered reads by exact workspace path."),
+    file_line: int | None = typer.Option(None, "--line", min=1, max=2**53 - 1, help="File line to locate with --file."),
+    file_read: str | None = typer.Option(None, "--file-read", help="Preview TURN#RECEIPT[.BATCH]:FIRST-LAST."),
     limit: int = typer.Option(4, min=1, max=20, help="Maximum results in this page."),
     scan: int = typer.Option(96, min=1, max=500, help="Maximum settled exchanges examined per page."),
     max_bytes: int = typer.Option(4096, "--max-bytes", min=1024, max=32768, help="Maximum encoded exchange bytes."),
 ) -> None:
-    """Search or page settled interactive exchanges in the current conversation."""
+    """Search settled exchanges and preview saved file reads in the current conversation."""
+    from wairu.sessions.dialogue_file_reads import (
+        find_conversation_file_reads,
+        inspect_conversation_file_read,
+    )
     from wairu.sessions.dialogue_lookup import (
         DialogueLookupPolicy,
         lookup_dialogue,
@@ -159,7 +166,18 @@ def turn_dialogue(
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        if lines is not None:
+        if file_read is not None:
+            if query or any(value is not None for value in (before, turn_id, lines, file_path, file_line)):
+                raise ValueError("Use --file-read without dialogue or file search options.")
+            page = inspect_conversation_file_read(journal, workspace, session, file_read, max_bytes=max_bytes)
+        elif file_path is not None:
+            if query or turn_id is not None or lines is not None:
+                raise ValueError("Use --file with optional --line and --before, without a dialogue query.")
+            page = find_conversation_file_reads(journal, workspace, session, file_path, before=before, line=file_line,
+                                                policy=DialogueLookupPolicy(scan, limit, max_bytes))
+        elif file_line is not None:
+            raise ValueError("Use --line with --file PATH.")
+        elif lines is not None:
             if not turn_id or before is not None or query:
                 raise ValueError("Use --lines FIRST-LAST with --turn TURN and no search query or earlier cursor.")
             page = lookup_dialogue_lines(journal, workspace, session, turn_id, lines, max_bytes=max_bytes)
@@ -168,7 +186,7 @@ def turn_dialogue(
                                    policy=DialogueLookupPolicy(scan, limit, max_bytes))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(page, ensure_ascii=False))
+    typer.echo(json.dumps(page, ensure_ascii=file_read is not None))
 
 
 @app.command("show")

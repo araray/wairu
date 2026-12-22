@@ -10,7 +10,7 @@ import pytest
 
 import wairu
 from benchmarks import replacement as fixture
-from tests.integration.test_recorded_darwin import profile_for
+from tests.integration.test_recorded_darwin import invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.council_presets import forget_council_preset, save_council_preset
@@ -31,12 +31,13 @@ def test_council_seat_receives_only_approved_saved_file_lines(tmp_path, monkeypa
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    source = workspace / "review.txt"
+    source = workspace / "review notes.txt"
     selected = "Archived retention rule λ-17."
     excluded = "Another line outside the grant."
     source.write_text(f"Start of the policy.\n{selected}\n{excluded}\n", encoding="utf-8")
     decoy = workspace / "decoy.txt"
-    decoy.write_text("A separate file in the batch.\n", encoding="utf-8")
+    withheld = "fixture-secret-553-later-configured"
+    decoy.write_text(withheld + "\n", encoding="utf-8")
     parent = "council-file"
     seats = ("council-analyst", "council-reviewer")
     source_engine, target_engine = ("darwin", "lite") if classic else ("lite", "darwin")
@@ -109,6 +110,8 @@ def test_council_seat_receives_only_approved_saved_file_lines(tmp_path, monkeypa
         with profile.open("a") as settings:
             settings.write(f'''repl_record_turns = true
 repl_read_observation_bytes = 4096
+[wairu.interactive]
+next_motion = false
 [model_cards]
 user_cards_path = {json.dumps(str(cards))}
 [wairu.plugins.files]
@@ -156,16 +159,55 @@ seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
                 peer.send(b"\r")
                 peer.terminal(changed)
             selector = f"{source_turn}#{source_receipt}" + ("" if classic else ".2")
+            exact = f"{selector}:2-2"
+            requests_before = len(provider.requests)
+            peer.send(f'/history files "{source.name}" --line 2\r'.encode())
+            found = f"/history read {exact}".encode()
+            peer.terminal(found)
+            peer.send(found + b"\r")
+            peer.terminal(f"Council source · {exact}".encode())
+            peer.terminal(selected.encode())
+            indexed = invoke(workspace, env, profile, "turn", "dialogue", parent, "--file", source.name, "--line", "2")
+            assert indexed.returncode == 0, indexed.stderr
+            [match] = json.loads(indexed.stdout)["matches"]
+            [extent] = match["ranges"]
+            assert extent["council_source"] == exact
+            displayed = invoke(workspace, env, profile, "turn", "dialogue", parent, "--file-read", exact)
+            assert displayed.returncode == 0, displayed.stderr
+            preview = json.loads(displayed.stdout)
+            assert preview["council_source"] == exact and preview["lines"] == [{"number": 2, "text": selected}]
+            assert preview["path"] == source.name and preview["revision"] == extent["revision"]
+            if classic:
+                other = invoke(workspace, env, profile, "turn", "dialogue", "different-conversation", "--file-read", exact)
+                assert other.returncode != 0 and selected not in other.stdout + other.stderr
+                assert "Select a settled file read from this conversation" in other.stderr
+            else:
+                credential_env = {**env, "PREVIEW_FIXTURE_TOKEN": withheld}
+                hidden = invoke(workspace, credential_env, profile, "turn", "dialogue", parent,
+                                "--file", decoy.name)
+                assert hidden.returncode == 0 and json.loads(hidden.stdout)["matches"] == []
+                blocked = invoke(workspace, credential_env, profile, "turn", "dialogue", parent,
+                                 "--file-read", f"{source_turn}#{source_receipt}.1:1-1")
+                assert blocked.returncode != 0 and withheld not in blocked.stderr + blocked.stdout
+                assert "No accessible numbered file range" in blocked.stderr
+            assert len(provider.requests) == requests_before
             grant = f"/council tool on recovery --budget {budget} --consultation --cite-file-read analyst={selector}"
             peer.send(f"{grant}:9-9\r".encode())
             peer.terminal(b"Select complete file lines")
-            peer.send(f"{grant}:2-2\r".encode())
+            peer.send(f"{grant}:2-2".encode())
+            if not classic:
+                peer.send(b"\x1bv")
+                peer.terminal(b"FAROL")
+            peer.send(b"\r")
             peer.terminal(b"Private Council tool enabled")
             phase = "review"
             peer.send(f"{review_prompt}\r".encode())
             approval = b"Approve agent_council?" if classic else b"/allow 1"
             assert peer.terminal(approval, b"HTTP 400") == approval, provider.failures
             assert not briefs
+            if not classic:
+                peer.send(b"\x1bv")
+                peer.terminal(b"REVOADA")
             peer.send(b"y\r" if classic else b"/allow 1\r")
             assert peer.terminal(final.encode(), b"HTTP 400") == final.encode(), provider.failures
             assert settled(final)["engine"] == target_engine
@@ -173,6 +215,17 @@ seats = ["analyst=deepseek:{seats[0]}", "reviewer=deepseek:{seats[1]}"]
             assert peer.process.wait(timeout=15) == 0
 
         assert sorted(briefs) == sorted(seats) and not provider.failures
+        calls_after_consulting = len(provider.requests)
+        search = ("turn", "dialogue", parent, "--file", source.name, "--line", "2", "--scan", "1")
+        first_page = invoke(workspace, env, profile, *search)
+        assert first_page.returncode == 0, first_page.stderr
+        recent = json.loads(first_page.stdout)
+        assert recent["matches"] == [] and recent["next_before_turn"]
+        next_page = invoke(workspace, env, profile, *search, "--before", recent["next_before_turn"])
+        assert next_page.returncode == 0, next_page.stderr
+        [found] = json.loads(next_page.stdout)["matches"]
+        assert found["turn_id"] == source_turn and found["ranges"][0]["council_source"] == exact
+        assert len(provider.requests) == calls_after_consulting
         [council] = journal.streams(str(workspace), "council")
         memo = read_council_memo(journal, str(workspace), council["id"])
         outcomes = {row["seat"]: row for row in memo["rounds"][0]["role_findings"]}

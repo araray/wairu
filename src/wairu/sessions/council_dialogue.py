@@ -19,9 +19,6 @@ CONVERSATION_SCHEMAS = frozenset({DIALOGUE_SCHEMA, CONVERSATION_FILE_SCHEMA})
 CONVERSATION_ORIGINS = frozenset({"dialogue", "conversation_file"})
 DIALOGUE_BASE_SHA256 = "dialogue_base_sha256"
 _SELECTOR = re.compile(r"([\w.-]+)=([0-9a-fA-F-]{32,36})@([1-9][0-9]{0,17})(?::([^:]+))?")
-_FILE_SELECTOR = re.compile(
-    r"([\w.-]+)=([0-9a-fA-F-]{32,36})#([1-9][0-9]{0,17})(?:\.([1-9][0-9]{0,8}))?:([1-9][0-9]{0,8})-([1-9][0-9]{0,8})"
-)
 _RANGE_FIELDS = ("first_exchange_line", "last_exchange_line")
 
 
@@ -107,19 +104,21 @@ def freeze_dialogue_sources(journal, workspace: str, conversation: str, specs: l
         grants[seat].append(key)
 
     if file_specs:
-        from wairu.sessions.dialogue_file_reads import read_conversation_file_range
+        from wairu.sessions.dialogue_file_reads import (
+            parse_file_read_selector,
+            read_conversation_file_range,
+        )
 
         scope = contract_digest({"conversation": conversation})
         for spec in file_specs:
-            match = _FILE_SELECTOR.fullmatch(spec)
-            if match is None:
+            seat, separator, selector = spec.partition("=")
+            if not separator or not selector:
                 raise ValueError("Use --cite-file-read SEAT=TURN#RECEIPT[.BATCH]:FIRST-LAST.")
-            seat, turn, receipt, batch, first, last = match.groups()
             if seat not in grants:
                 raise ValueError(f"File read grant names unknown Council seat {seat}.")
             text, proof = read_conversation_file_range(
-                journal, workspace, conversation, turn, int(receipt), int(batch) if batch else None,
-                int(first), int(last), client=client, allowed=allow_file_read, max_bytes=max_bytes,
+                journal, workspace, conversation, *parse_file_read_selector(selector),
+                client=client, allowed=allow_file_read, max_bytes=max_bytes,
             )
             entry = _file_read_entry(text, {**proof, "conversation_sha256": scope})
             key = entry["entry_id"]

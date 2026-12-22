@@ -76,9 +76,12 @@ Review each destination before sharing source with remote providers.
 
 ### Give a private seat a saved file read
 
-In Classic or NEXT, open a numbered result with
-`/tools receipt SEQUENCE --turn TURN --output`. In that same recorded
-conversation, select an exact file line range for one seat.
+In Classic or NEXT, use `/history files "notes/current policy.md" --line 12`
+to find earlier numbered reads in the current conversation. The result
+shows a `/history read` command that opens the original line and prints a
+**Council source** selector. Without `--line`, the search shows the complete
+saved ranges. Adjust the final `FIRST-LAST` in the preview command to
+select narrower bounds. Use the printed selector for one seat.
 
 ```text
 /council tool on PRESET --budget ID --consultation --cite-file-read reader=TURN#SEQUENCE:12-15
