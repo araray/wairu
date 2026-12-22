@@ -6560,7 +6560,9 @@ LLMCore.create = classmethod(create)
         assert runs.read_text().splitlines() == ["checked"] and (writer / "answer.txt").read_text() == "new\n"
 
 
-@pytest.mark.parametrize("resolution", ["restore", "withhold-classic", "withhold-next", "withhold-offline"])
+@pytest.mark.parametrize("resolution", [
+    "restore", "withhold-classic", "withhold-next", "withhold-offline", "withhold-closed-next", "withhold-closed-offline",
+])
 def test_darwin_resume_delivers_checked_workers_independently(tmp_path, monkeypatch, resolution):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -6595,6 +6597,7 @@ def test_darwin_resume_delivers_checked_workers_independently(tmp_path, monkeypa
     requested_workers = []
     proposed = False
     withhold = resolution != "restore"
+    closed_only = resolution.startswith("withhold-closed-")
     provider = Script()
 
     def answer(body):
@@ -6633,6 +6636,12 @@ from wairu.cli.main import main
 from wairu.sessions.swarm_receipts import SwarmReceipts
 
 record = SwarmReceipts.record
+member_event = SwarmReceipts.member_event
+
+async def hold_left(self, ordinal, result, **kwargs):
+    if os.getenv("FIXTURE_STOP_BEFORE_RETENTION") and ordinal == 1 and result is not None:
+        raise ValueError("fixture interruption after worker close and before result retention")
+    return await member_event(self, ordinal, result, **kwargs)
 
 async def hold(self, command, kind, body, **kwargs):
     if kind == "member.result":
@@ -6642,6 +6651,7 @@ async def hold(self, command, kind, body, **kwargs):
     return await record(self, command, kind, body, **kwargs)
 
 SwarmReceipts.record = hold
+SwarmReceipts.member_event = hold_left
 main()
 """]
     classic = Path(sys.executable).with_name("wairu")
@@ -6659,6 +6669,10 @@ main()
             return json.loads(output.stdout)
 
         grant = "/swarm on"
+        budget = None
+        if resolution == "withhold-closed-offline":
+            budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
+            grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
         for file in files:
             name = Path(file).stem
             assignment = cli("worktree", "create", str(tmp_path / name), "--target", "main", "--owns", file,
@@ -6666,7 +6680,8 @@ main()
             assignments.append(assignment)
             grant += f" --worktree {assignment} --require-edit-path {assignment}={file} --draft-check {assignment}={name}"
         launch = ["--config", str(config), "run", "--engine", "darwin", "--session", "owner"]
-        with Peer([*cut, *launch, "--tui-backend", "avui"], env, origin, 150, tmp_path / "owner.log") as peer:
+        launch_env = {**env, "FIXTURE_STOP_BEFORE_RETENTION": "1"} if closed_only else env
+        with Peer([*cut, *launch, "--tui-backend", "avui"], launch_env, origin, 150, tmp_path / "owner.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
@@ -6681,9 +6696,18 @@ main()
         batch = row["id"]
         [turn] = cli("turn", "list")
         roster = cli("swarm", "status", batch)
-        assert roster["generation"] == 1 and all(row.get("retained_completion") for row in roster["members"])
+        assert roster["generation"] == 1
+        left, right = roster["members"]
+        assert right["retained_completion"]
+        if closed_only:
+            assert left["saved_checked_draft"] and not left.get("retained_completion")
+        else:
+            assert left["retained_completion"]
         assert requested_workers == [files[0], files[0], files[1], files[1]]
         requests = len(provider.requests)
+        charges = cli("budget", "show", budget, "--attempts")["attempts"] if budget else []
+        if budget:
+            assert len(charges) == 4 and all(row["state"] == "settled" for row in charges)
         changed = tmp_path / "left" / files[0]
         changed.write_text("operator edit\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -6708,7 +6732,8 @@ main()
             peer.terminal(f"/swarm recovery {batch} --member 1".encode())
             partial = cli("swarm", "status", batch)
             assert partial["through_seq"] == roster["through_seq"] + 1
-            assert partial["members"][0]["retained_completion"] and partial["members"][1]["state"] == "completed"
+            assert partial["members"][0]["saved_checked_draft" if closed_only else "retained_completion"]
+            assert partial["members"][1]["state"] == "completed"
             if withhold:
                 command = withheld_command()
                 give_up = command.removeprefix("/").split()
@@ -6717,14 +6742,14 @@ main()
                 refused = invoke(origin, env, config, *wrong_at, timeout=60)
                 assert refused.returncode == 2 and "reviewed roster has changed" in refused.stderr.lower()
                 assert cli("swarm", "status", batch)["through_seq"] == partial["through_seq"]
-            if resolution == "withhold-next":
+            if resolution in {"withhold-next", "withhold-closed-next"}:
                 peer.send(command.encode() + b"\r")
                 peer.terminal(b"Member 1 report withheld")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         assert not partial.get("coding_result_sealed") and len(provider.requests) == requests
         assert cli("turn", "show", turn["id"])["state"] == "open" and changed.read_text() == "operator edit\n"
-        if resolution == "withhold-offline":
+        if resolution in {"withhold-offline", "withhold-closed-offline"}:
             from wairu.sessions.swarm_offline_settlement import withhold_saved_writer
 
             with pytest.raises(ValueError, match="original conversation"):
@@ -6741,8 +6766,14 @@ main()
 """]
             original = config.read_text()
             config.write_text(original.replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
-            receipt = invoke(origin, env, config, *give_up, cli=no_client, timeout=60)
-            config.write_text(original)
+            session_store = tmp_path / "sessions"
+            hidden_store = tmp_path / "offline-sessions"
+            session_store.rename(hidden_store)
+            try:
+                receipt = invoke(origin, env, config, *give_up, cli=no_client, timeout=60)
+            finally:
+                hidden_store.rename(session_store)
+                config.write_text(original)
             assert receipt.returncode == 0, (receipt.stdout, receipt.stderr)
             assert json.loads(receipt.stdout)["sequence"] == partial["through_seq"] + 1
             assert len(provider.requests) == requests
@@ -6775,6 +6806,15 @@ main()
             timeline = cli("swarm", "timeline", batch, "--member", "1")
             [event] = [item for item in timeline["batch_events"] if item.get("withheld_completion")]
             assert event["sequence"] == replay["sequence"] and event["withheld_completion"] == replay["withheld_completion"]
+            source = event["withheld_completion"]
+            if closed_only:
+                close = source["worker_close"]
+                [saved] = journal.events(str(origin), "swarm-turn", close["turn_id"], after=close["sequence"] - 1, limit=1)
+                assert saved["kind"] == "turn.closed" and f"Checked {files[0]}" in saved["body"]["response"]
+            else:
+                assert "worker_close" not in source
+        if budget:
+            assert cli("budget", "show", budget, "--attempts")["attempts"] == charges
         assert not provider.failures
 
 

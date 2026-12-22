@@ -2376,13 +2376,14 @@ parent receives the report in its original tool call when the roster
 settles. For workers that still need execution, `/swarm recovery BATCH_ID`
 offers the eligible retries.
 
-To keep the current checkout and continue without a retained checked
+To keep the current checkout and continue without a saved checked
 writer report, run `/swarm recovery BATCH_ID --member N` and use the
 offered `/swarm withhold BATCH_ID --generation G --at SEQ --member N`
 command. The journal records the owner's decision and preserves the
-original verification, worker history and usage. Resume the parent to
-deliver the other reports. The standalone `wairu swarm withhold` command
-accepts the same arguments.
+original verification, worker history and usage. It can use the saved
+worker turn if the Swarm coordinator stopped before retaining the report.
+Resume the parent to deliver the other reports. The standalone
+`wairu swarm withhold` command accepts the same arguments.
 
 If a managed writer stops before saving its file-tool result, recovery can
 show each affected path's current state once the coordinator has exited.

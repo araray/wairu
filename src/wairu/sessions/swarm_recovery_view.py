@@ -656,7 +656,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 })
             if parent_turn and len(positions) == 1:
                 [member] = positions
-                if member.get("retained_completion") and member.get("draft_check"):
+                if member.get("draft_check") and (member.get("retained_completion") or member["ordinal"] in checked_members):
                     command = "/swarm withhold" if settlement_conversation else "wairu swarm withhold"
                     ordinal = member["ordinal"]
                     choices.append({

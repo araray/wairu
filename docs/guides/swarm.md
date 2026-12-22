@@ -156,11 +156,12 @@ verified results can publish. The resume message names the member and
 shows the settled count. If siblings still have unfinished work, refresh
 recovery and select them using the new cursor.
 
-When the current checkout should win, inspect just the retained checked
+When the current checkout should win, inspect just the saved checked
 writer with `/swarm recovery BATCH --member N`. The offered `/swarm withhold`
 command records that choice for the original parent. It keeps the
-checkout and original verifier receipt. Use `/resume-turn` to deliver
-the remaining reports.
+checkout and original verifier receipt, including when the worker's
+turn closed before its report reached the roster. Use `/resume-turn`
+to deliver the remaining reports.
 
 ## 5. Scale the review deliberately
 

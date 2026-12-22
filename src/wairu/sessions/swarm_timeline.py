@@ -194,7 +194,7 @@ def _batch_timeline(rows, opening, batch):
                 if "withheld_completion" in body:
                     pin = body["withheld_completion"]
                     if (not isinstance(pin, dict)
-                            or pin.keys() != {"start_sequence", "reviewed_at", "source_sha256", "verification_run"}
+                            or set(pin) - {"worker_close"} != {"start_sequence", "reviewed_at", "source_sha256", "verification_run"}
                             or not start or start.get("origin") is None or pin["start_sequence"] != start["sequence"]
                             or type(pin["reviewed_at"]) is not int or pin["reviewed_at"] != sequence - 1
                             or not isinstance(pin["source_sha256"], str)
@@ -204,6 +204,12 @@ def _batch_timeline(rows, opening, batch):
                             or result.get("state") != "withheld" or result.get("cancelled") is not True
                             or result.get("ok") is not False or "retained_completion" in body):
                         raise ValueError("Invalid withheld Swarm completion")
+                    if "worker_close" in pin:
+                        close = pin["worker_close"]
+                        if (not isinstance(close, dict) or close.keys() != {"turn_id", "sequence"}
+                                or not isinstance(turn_id := close["turn_id"], str) or UUID(turn_id).hex != turn_id
+                                or type(close["sequence"]) is not int or close["sequence"] <= 1):
+                            raise ValueError("Invalid withheld worker turn reference")
                     entry["withheld_completion"] = pin
                 results[ordinal] = entry
         elif kind == "batch.closed":
@@ -962,6 +968,23 @@ def swarm_batch_events(db, receipt, member, *, through=None):
     if member is not None and (type(member) is not int or not 1 <= member <= size):
         raise ValueError("Unknown member in this swarm")
     roster, starts = _batch_timeline(rows, manifest, batch)
+    for entry in roster:
+        pin = entry.get("withheld_completion") or {}
+        if close := pin.get("worker_close"):
+            start = starts[entry["member"], entry["generation"]]
+            source = db.execute("""
+                SELECT saved.digest
+                  FROM streams s
+                  JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='turn.opened'
+                  JOIN events saved ON saved.stream=s.id AND saved.seq=? AND saved.kind='turn.closed'
+                  JOIN events withheld ON withheld.stream=? AND withheld.seq=? AND withheld.rowid>saved.rowid
+                 WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+                   AND json_extract(opening.body,'$.worker.batch')=?
+                   AND json_extract(opening.body,'$.worker.member')=? AND json_extract(opening.body,'$.worker.origin')=?
+            """, (close["sequence"], batch, entry["sequence"], close["turn_id"], workspace, receipt.parent,
+                  batch, entry["member"], start["origin"])).fetchone()
+            if source is None or source["digest"] != pin["source_sha256"]:
+                raise ValueError("The withheld worker turn differs from its saved close")
     marker = manifest.get("operator_submission", {})
     if checks := {**manifest.get("fresh_draft_checks", {}), **manifest.get("continued_draft_checks", {})}:
         operator_admission(manifest, workspace)
@@ -1209,6 +1232,8 @@ def format_swarm_batch_entry(entry, parent):
     if withheld := entry.get("withheld_completion"):
         lines.append(f"  Owner withheld the saved report · review #{withheld['reviewed_at']}")
         lines.append(f"  Original verification {withheld['verification_run']}")
+        if close := withheld.get("worker_close"):
+            lines.append(f"  Saved worker turn {close['turn_id']} · journal #{close['sequence']}")
     if cursor := entry.get("settled_from"):
         lines.append(f"  Settled offline from batch receipt #{cursor}")
     if cursor := entry.get("parent_sealed_from"):
