@@ -298,6 +298,7 @@ def print_command(
     swarm_worktrees: list[str] | None = None,
     swarm_worker_engine: str | None = None,
     swarm_required_edits: list[str] | None = None,
+    swarm_required_edit_paths: list[str] | None = None,
     swarm_roles: list[str] | None = None,
     swarm_retry: str | None = None,
     council_preset: str | None = None,
@@ -602,7 +603,7 @@ def print_command(
             if (not swarm or not record_turn or resume_turn is not None or preview_context
                     or (headless_tool_scope is not None and "agent_swarm" not in headless_tool_scope)):
                 raise ValueError("Use --swarm-nested-reviewers on a new recorded prompt with agent_swarm allowed.")
-            if swarm_require_reads or swarm_worktrees or swarm_required_edits:
+            if swarm_require_reads or swarm_worktrees or swarm_required_edits or swarm_required_edit_paths:
                 raise ValueError("Nested Swarm grants require read-only workers. Use --swarm-require-nested-reads for children.")
             settings = wairu_config.get("subagents", {})
             read_policy = validate_nested_read_policy(
@@ -619,7 +620,7 @@ def print_command(
                 policy = nested_findings_from_config(settings, read_policy, wairu_config.get("protocol", {}))
                 if policy:
                     nested_scope["nested_findings_policy"] = policy
-        if swarm_worktrees or swarm_required_edits or swarm_worker_engine is not None or swarm_roles:
+        if swarm_worktrees or swarm_required_edits or swarm_required_edit_paths or swarm_worker_engine is not None or swarm_roles:
             if not swarm or resume_turn is not None:
                 raise ValueError("Use Swarm grants with --swarm on a new --print prompt.")
             if swarm_worker_engine not in (None, "lite", "darwin"):
@@ -912,9 +913,13 @@ def print_command(
             max_batches_per_turn = swarm_batch_limit(
                 configured_batches if swarm_max_batches is None else swarm_max_batches,
             )
+            from wairu.sessions.swarm_required_paths import worktree_required_path_options
+
             swarm_scope = headless_swarm_scope(worker_budget, worker_route, compaction=compaction,
                                                worker_tool_schema=worker_tool_schema, worktrees=swarm_worktrees,
-                                               required_edits=swarm_required_edits, review_readers=reader_grant,
+                                               required_edits=swarm_required_edits,
+                                               required_worktree_paths=worktree_required_path_options(swarm_required_edit_paths or ()),
+                                               review_readers=reader_grant,
                                                require_reads=swarm_require_reads,
                                                max_batches_per_turn=max_batches_per_turn,
                                                nested=None if recorded_darwin else nested_scope)

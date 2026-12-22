@@ -713,7 +713,7 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if body.keys() & {"model_comparison", "required_edit_path_progress",
+        if body.keys() & {"model_comparison",
                           "worker_generation_budget", "opening_sources", "required_evidence_retry_turns",
                           "required_evidence_retry_findings_only"}:
             raise ValueError("This checked roster requires an operator swarm admission")
@@ -747,7 +747,7 @@ def operator_admission(body, workspace):
             member_worktrees(body)
         elif body.keys() & {"required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
-                          "required_edit_count_uncapped_turns"}:
+                          "required_edit_count_uncapped_turns", "foreground_required_edit_paths", "required_edit_path_progress"}:
             raise ValueError("A saved required edit needs an operator submission or a recorded foreground grant")
         if "foreground_draft_checks" in body:
             effect = body.get("parent_effect")
@@ -767,7 +767,7 @@ def operator_admission(body, workspace):
                 raise ValueError("Draft checks require an approved board writer or operator submission")
             _validate_fresh_draft_checks(body)
         return None
-    if "foreground_required_edits" in body:
+    if {"foreground_required_edits", "foreground_required_edit_paths"} & body.keys():
         raise ValueError("Operator and foreground required edits use separate admission records")
     if "foreground_required_reads" in body:
         raise ValueError("Operator and foreground required reads use separate admission records")
@@ -857,12 +857,9 @@ def operator_admission(body, workspace):
             raise ValueError("The writable swarm differs from its admitted worktree assignments")
     validate_required_edit_policy(body, has_required_edits=bool(marker.get("require_edit") or marker.get("member_required_edits")))
     if "required_edit_path_progress" in body:
-        from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS
+        from wairu.sessions.swarm_required_paths import validate_required_path_progress
 
-        progress = body["required_edit_path_progress"]
-        if ((progress is not True and not (type(progress) is int and progress == HOSTED_REQUIRED_PATH_PROGRESS))
-                or "required_edit_retry_turns" not in body or not marker.get("member_required_edit_paths")):
-            raise ValueError("Required-path progress needs a supported policy, named edits and an admitted writer retry")
+        validate_required_path_progress(body)
     if "require_edit" in marker:
         bindings = member_worktrees(body)
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1

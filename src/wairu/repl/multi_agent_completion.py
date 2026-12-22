@@ -240,6 +240,7 @@ def multi_agent_completions(session, command, suffix):
             options = _value_options(session, command, "--route", fragment)
         else:
             options = [("--require-reads", "Require numbered source evidence for every fresh reviewer"),
+                       ("--require-edit-path", "Require a verified edit as ASSIGNMENT=PATH"),
                        ("--route", "Grant a configured worker route")]
     elif (command, action) in {("swarm", "launch"), ("council", "run"), ("council", "ask")}:
         if command == "swarm":

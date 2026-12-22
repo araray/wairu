@@ -27,6 +27,9 @@ from wairu.sessions.swarm_nested import (
 )
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
 from wairu.sessions.swarm_continuations import continuation_records
+from wairu.sessions.swarm_required_paths import (
+    require_owned_edit_paths, validate_required_worktree_paths, worktree_paths_by_member,
+)
 from wairu.sessions.swarm_routes import (
     MemberRoute, manifest_routes, pinned_route, read_member_route, swarm_route_digest, worker_grant,
 )
@@ -65,7 +68,8 @@ def validate_review_readers(names):
 
 
 def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None, worktrees=None,
-                         required_edits=None, review_readers=None, require_reads=False, max_batches_per_turn=0,
+                         required_edits=None, required_worktree_paths=None, review_readers=None, require_reads=False,
+                         max_batches_per_turn=0,
                          nested=None):
     return {
         "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
@@ -74,6 +78,7 @@ def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_sch
         **({"worker_tool_schema": worker_tool_schema} if worker_tool_schema else {}),
         **({"worktree_grants": worktrees} if worktrees else {}),
         **({"required_edit_worktrees": required_edits} if required_edits else {}),
+        **({"required_worktree_paths": required_worktree_paths} if required_worktree_paths else {}),
         **({"review_readers": review_readers} if review_readers is not None else {}),
         **({"require_reads": True} if require_reads else {}),
         **({SWARM_BATCH_LIMIT: max_batches_per_turn} if max_batches_per_turn else {}),
@@ -89,7 +94,8 @@ def _headless_base_scope(scope, route):
         **headless_swarm_scope(
             scope["budget_id"], route, compaction=scope.get("worker_compaction"),
             worker_tool_schema=scope.get("worker_tool_schema"), worktrees=scope.get("worktree_grants"),
-            required_edits=scope.get("required_edit_worktrees"), review_readers=scope.get("review_readers"),
+            required_edits=scope.get("required_edit_worktrees"), required_worktree_paths=scope.get("required_worktree_paths"),
+            review_readers=scope.get("review_readers"),
             require_reads=scope.get("require_reads", False),
             max_batches_per_turn=scope.get(SWARM_BATCH_LIMIT, 0),
             nested={key: scope[key] for key in _HEADLESS_NESTED_FIELDS if key in scope},
@@ -138,7 +144,9 @@ def prepare_headless_swarm_scope(client, runtime, journal, workspace, scope, dar
     if grants := scope.get("worktree_grants"):
         assignments = Worktrees(journal, Path(workspace))
         for assignment in grants:
-            assignments.bind_worker(assignment)
+            binding = assignments.bind_worker(assignment)
+            if paths := scope.get("required_worktree_paths", {}).get(assignment):
+                require_owned_edit_paths(binding, paths)
     if darwin_config is not None:
         saved["darwin_worker_policy"] = admit_darwin_binding(
             client, darwin_config, runtime, guarded=scope["guarded_streams"],
@@ -159,7 +167,8 @@ def validate_swarm_scope(scope, session):
                 "nested_worker_system", "nested_read_policy", "nested_findings_policy", "nested_read_targets",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
-                "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
+                "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "required_worktree_paths",
+                "worker_tool_schema",
                 "darwin_worker_policy", "worker_role_bindings", "review_readers", "require_reads", SWARM_BATCH_LIMIT}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
@@ -195,6 +204,8 @@ def validate_swarm_scope(scope, session):
             raise ValueError("Invalid recorded worktree grants")
     if "required_edit_worktrees" in scope:
         validate_required_edit_worktrees(scope["required_edit_worktrees"], scope.get("worktree_grants", ()))
+    if "required_worktree_paths" in scope:
+        validate_required_worktree_paths(scope["required_worktree_paths"], scope.get("worktree_grants", ()))
     if any(type(scope[key]) is not bool for key in flags):
         raise ValueError("Invalid recorded swarm switches")
     if "code_index" in scope:
@@ -513,6 +524,7 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         check_launch = ("worker_tool_schema" in scope or "member_tool_schema_eager" in opened.get("worker_tool_schema", {})
                         or "darwin_worker_policy" in scope or "member_engines" in opened
                         or "worker_role_bindings" in scope
+                        or "required_worktree_paths" in scope
                         or "require_reads" in scope or "foreground_required_reads" in opened
                         or "nested_read_targets" in scope or "nested_read_targets" in opened)
         if inherited or check_launch:
@@ -540,7 +552,7 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             require_parent_worker_roles(scope, opened, call["arguments"])
             _require_foreground_reads(scope, opened, call["arguments"])
             _require_nested_read_targets(scope, opened, call["arguments"])
-        _require_scope_manifest(scope, receipt, effect, opened)
+        _require_scope_manifest(scope, receipt, effect, opened, call["arguments"] if check_launch else {})
     return started["seq"]
 
 
@@ -606,7 +618,7 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
                 for route in routes
             )):
                 raise ValueError("The opened reviewers differ from the recorded Darwin route or transport")
-        _require_scope_manifest(scope, receipt, effect, opened)
+        _require_scope_manifest(scope, receipt, effect, opened, arguments)
     return rows[1]["seq"]
 
 
@@ -681,7 +693,7 @@ def _require_worker_engines(scope, opened, arguments):
         raise ValueError("Swarm engines differ from the recorded parent proposal or grant")
 
 
-def _require_scope_manifest(scope, receipt, effect, opened):
+def _require_scope_manifest(scope, receipt, effect, opened, arguments):
     if opened.get("member_timeout_seconds") != scope.get("member_timeout_seconds"):
         raise ValueError("Reviewer time limit differs from the recorded parent grant")
     if names := scope.get("review_readers"):
@@ -693,13 +705,22 @@ def _require_scope_manifest(scope, receipt, effect, opened):
             for roots in readers.values()
         ):
             raise ValueError("Worker readers differ from the recorded workspace grant")
-    if "required_edit_worktrees" in scope or "foreground_required_edits" in opened:
-        positions = required_worktree_positions(
-            (binding["assignment"] if binding else None for binding in member_worktrees(opened)),
-            scope.get("required_edit_worktrees", ()),
-        )
+    required = scope.get("required_edit_worktrees", ())
+    selections = scope.get("required_worktree_paths", {})
+    if required or selections or {"foreground_required_edits", "foreground_required_edit_paths"} & opened.keys():
+        assignments = [binding["assignment"] if binding else None for binding in member_worktrees(opened)]
+        positions = required_worktree_positions(assignments, set(required) | selections.keys())
         if list(positions) != opened.get("foreground_required_edits", []):
             raise ValueError("Required writer positions differ from the recorded parent grant")
+        if worktree_paths_by_member(assignments, selections) != opened.get("foreground_required_edit_paths", {}):
+            raise ValueError("Required file edits differ from the recorded parent grant")
+        if selections:
+            continued = len(continuation_records(opened))
+            fresh = assignments[continued:] if assignments else [None] * (len(opened["items"]) - continued)
+            requested = arguments.get("member_worktrees", [None] * len(fresh))
+            if fresh != requested or any(assignment is not None and assignment not in scope["worktree_grants"]
+                                         for assignment in assignments):
+                raise ValueError("Worktree assignments differ from the recorded parent proposal or grant")
     if "foreground_draft_checks" in scope or "foreground_draft_checks" in opened:
         fresh, continued = foreground_draft_bindings(
             member_worktrees(opened), scope.get("foreground_draft_checks", {}),

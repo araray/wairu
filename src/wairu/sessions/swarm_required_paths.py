@@ -17,6 +17,33 @@ MISSING_REQUIRED_PATH_EDITS = "The writer did not settle every required file edi
 HOSTED_REQUIRED_PATH_PROGRESS = 2
 
 
+def worktree_required_path_options(options):
+    selections = {}
+    for option in options:
+        assignment, separator, path = option.partition("=")
+        if not separator or not assignment:
+            raise ValueError("Use --require-edit-path ASSIGNMENT=PATH with a managed worktree ID.")
+        selections.setdefault(assignment, []).append(path)
+    return selections
+
+
+def validate_required_worktree_paths(selections, grants):
+    if not isinstance(selections, dict) or not selections or any(
+        assignment not in grants or not valid_edit_paths(paths) for assignment, paths in selections.items()
+    ):
+        raise ValueError("Required file edits need a granted worktree and distinct literal worktree-relative paths.")
+
+
+def require_owned_edit_paths(binding, paths):
+    if any(not any(Path(path).is_relative_to(scope) for scope in binding["owned_paths"]) for path in paths):
+        raise ValueError("Required file edits must belong to the selected writer's owned paths")
+
+
+def worktree_paths_by_member(assignments, selections):
+    return {str(position): selections[assignment] for position, assignment in enumerate(assignments, 1)
+            if assignment in selections}
+
+
 def validate_required_paths(selections, count):
     if not isinstance(selections, dict) or not selections or any(
         not isinstance(position, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", position)
@@ -30,14 +57,28 @@ def validate_required_paths(selections, count):
 def validate_required_path_grants(selections, bindings, required):
     for position, paths in validate_required_paths(selections, len(bindings)).items():
         binding = bindings[int(position) - 1]
-        if (int(position) not in required or not binding or any(
-            not any(Path(path).is_relative_to(scope) for scope in binding["owned_paths"]) for path in paths
-        )):
+        if int(position) not in required or not binding:
             raise ValueError("Required file edits must belong to the selected writer's owned paths")
+        require_owned_edit_paths(binding, paths)
+
+
+def admitted_required_paths(opened):
+    if "operator_submission" in opened:
+        return opened["operator_submission"].get("member_required_edit_paths", {})
+    return opened.get("foreground_required_edit_paths", {})
 
 
 def assigned_required_paths(opened, ordinal):
-    return opened.get("operator_submission", {}).get("member_required_edit_paths", {}).get(str(ordinal), [])
+    return admitted_required_paths(opened).get(str(ordinal), [])
+
+
+def validate_required_path_progress(opened):
+    if "required_edit_path_progress" not in opened:
+        return
+    progress = opened["required_edit_path_progress"]
+    if ((progress is not True and not (type(progress) is int and progress == HOSTED_REQUIRED_PATH_PROGRESS))
+            or "required_edit_retry_turns" not in opened or not admitted_required_paths(opened)):
+        raise ValueError("Required-path progress needs a supported policy, named edits and an admitted writer retry")
 
 
 def worker_progress_paths(worker):

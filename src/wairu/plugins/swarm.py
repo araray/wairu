@@ -174,6 +174,10 @@ from wairu.sessions.swarm_submissions import (
     require_comparison_size,
     worker_generation_budget_from_config,
 )
+from wairu.sessions.swarm_required_paths import (
+    HOSTED_REQUIRED_PATH_PROGRESS, admitted_required_paths, require_owned_edit_paths, validate_required_worktree_paths,
+    worktree_paths_by_member,
+)
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
 from wairu.sessions.swarm_worktrees import (
     ASSIGNMENT_ID,
@@ -358,6 +362,7 @@ class LocalSwarm:
         self._preset_routes: dict[str, WorkerRoute] = {}
         self.worktree_grants: tuple[str, ...] = ()
         self.required_edit_worktrees: tuple[str, ...] = ()
+        self.required_worktree_paths: dict[str, list[str]] = {}
         self.review_readers: tuple[str, ...] = ()
         self.require_reads = False
         self._worker_tool_schema: dict = {}
@@ -450,6 +455,7 @@ class LocalSwarm:
         guarded_streams: bool = False,
         worktree_grants: list[str] | None = None,
         required_edit_worktrees: list[str] | None = None,
+        required_worktree_paths: dict[str, list[str]] | None = None,
         review_readers: list[str] | None = None,
         require_reads: bool = False,
         board_draft_checks: dict | None = None,
@@ -565,10 +571,16 @@ class LocalSwarm:
         if enabled and worktree_grants:
             if any(not isinstance(key, str) or not ASSIGNMENT_ID.fullmatch(key) for key in worktree_grants):
                 raise ValueError("Supply managed worktree assignment IDs")
-        if enabled and required_edit_worktrees is not None:
-            validate_required_edit_worktrees(required_edit_worktrees, worktree_grants or ())
+        if enabled and (required_edit_worktrees is not None or required_worktree_paths is not None):
             if not self.dispatcher.coding_loop:
                 raise ValueError("Required worktree edits need the recorded Lite coding loop")
+            if required_edit_worktrees is not None:
+                validate_required_edit_worktrees(required_edit_worktrees, worktree_grants or ())
+            if required_worktree_paths is not None:
+                validate_required_worktree_paths(required_worktree_paths, worktree_grants or ())
+                manager = Worktrees(self.journal, Path.cwd())
+                for assignment, paths in required_worktree_paths.items():
+                    require_owned_edit_paths(manager.show(assignment), paths)
         if enabled and guarded_streams:
             if not budget_id or not self._can_guard_workers() or not self._can_stop_members():
                 raise ValueError("Guarded workers require a workspace budget and saved scheduled native streaming support")
@@ -690,6 +702,7 @@ class LocalSwarm:
         self.guarded_streams = enabled and guarded_streams
         self.worktree_grants = tuple(dict.fromkeys(worktree_grants or [])) if enabled else ()
         self.required_edit_worktrees = tuple(required_edit_worktrees or ()) if enabled else ()
+        self.required_worktree_paths = deepcopy(required_worktree_paths or {}) if enabled else {}
         self.review_readers = tuple(review_readers or ()) if enabled else ()
         self.require_reads = enabled and require_reads
         self.board_draft_checks = deepcopy(board_draft_checks or {}) if enabled else {}
@@ -751,6 +764,9 @@ class LocalSwarm:
             if self.required_edit_worktrees:
                 description += (" These worktrees require a verified native edit before delivery: "
                                 + ", ".join(self.required_edit_worktrees) + ".")
+            if self.required_worktree_paths:
+                description += (" A writer must edit every file named for its assigned worktree: "
+                                + json.dumps(self.required_worktree_paths, ensure_ascii=True) + ".")
             properties["member_worktrees"] = {
                 "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
                 "items": {"enum": [None, *self.worktree_grants]},
@@ -979,6 +995,9 @@ class LocalSwarm:
             lines.append("Darwin engine available for assignments with a granted worktree.")
         if self.required_edit_worktrees:
             lines.append("Required edits for worktrees " + ", ".join(self.required_edit_worktrees))
+        if self.required_worktree_paths:
+            lines.extend(f"Required files · {assignment} · {json.dumps(paths, ensure_ascii=True)}"
+                         for assignment, paths in self.required_worktree_paths.items())
         if self.foreground_draft_checks:
             checks = ", ".join(f"{assignment}={pin['check']}" for assignment, pin in self.foreground_draft_checks.items())
             lines.append(f"Worktree draft checks {checks}")
@@ -1217,6 +1236,7 @@ class LocalSwarm:
             **({"worker_default": self.worker_default.record()} if self.worker_default else {}),
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
             **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {}),
+            **({"required_worktree_paths": deepcopy(self.required_worktree_paths)} if self.required_worktree_paths else {}),
             **({"review_readers": list(self.review_readers)} if self.review_readers else {}),
             **({"require_reads": True} if self.require_reads else {}),
             **({"board_draft_checks": deepcopy(self.board_draft_checks)} if self.board_draft_checks else {}),
@@ -1325,6 +1345,11 @@ class LocalSwarm:
 
     def review_proposal(self, arguments: dict[str, Any]) -> dict | None:
         """Check fresh and continued inputs before asking the owner to approve."""
+        edit_grants = {}
+        if self.required_edit_worktrees:
+            edit_grants["required_edit_worktrees"] = list(self.required_edit_worktrees)
+        if self.required_worktree_paths:
+            edit_grants["required_worktree_paths"] = deepcopy(self.required_worktree_paths)
         if "nested_read_targets" in arguments:
             self._review_nested_read_targets(arguments["nested_read_targets"], arguments.get("resume_agent_ids", _OMITTED))
         if "board_tasks" in arguments:
@@ -1338,7 +1363,7 @@ class LocalSwarm:
                       if key in self.board_draft_checks}
             return {**arguments, "board": binding["id"], "assignments": prompts,
                     **({"draft_checks": checks} if checks else {}),
-                    **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {})}
+                    **edit_grants}
         items, _, continued = _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
                                              arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
                                              minimum=1)
@@ -1349,10 +1374,10 @@ class LocalSwarm:
         elif "member_required_reads" in arguments:
             raise ValueError("The foreground Swarm grant must enable required source ranges")
         self._review_member_options(arguments, len(items))
-        if self.required_edit_worktrees or self.foreground_draft_checks:
+        if edit_grants or self.foreground_draft_checks:
             return {
                 **arguments,
-                **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {}),
+                **edit_grants,
                 **({"draft_checks": deepcopy(self.foreground_draft_checks)} if self.foreground_draft_checks else {}),
             }
         return None
@@ -1801,7 +1826,7 @@ class LocalSwarm:
 
     async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store, *, target=None,
                                     goal_handoff=None, goal_baseline=None, operator_sources=None, required_edits=(),
-                                    foreground_required_edits=()):
+                                    foreground_required_edits=(), foreground_required_paths=None):
         from wairu.subagents import subagent_system_prompt
 
         if not (self.guarded_streams or worker_store):
@@ -1858,6 +1883,7 @@ class LocalSwarm:
             **({"goal_worktree_baseline": goal_baseline} if goal_baseline else {}),
             **({"required_edit_baselines": baselines, "required_edit_guidance": FRESH_EDIT_GUIDANCE} if baselines else {}),
             **({"foreground_required_edits": list(foreground_required_edits)} if foreground_required_edits else {}),
+            **({"foreground_required_edit_paths": foreground_required_paths} if foreground_required_paths else {}),
         }
         manifest["worktree_binding"] = worktree_binding_digest(manifest)
         return checkouts, worktree_scope, manifest
@@ -2292,29 +2318,27 @@ class LocalSwarm:
                     items = prior_items + items
                     prompts = list(requests.values()) + prompts
                 operator_marker = _operator_submission.record() if _operator_submission else {}
-                foreground_required_edits = ()
-                if self.required_edit_worktrees and not _operator_submission:
+                foreground_required_edits, foreground_required_paths = (), {}
+                if (self.required_edit_worktrees or self.required_worktree_paths) and not _operator_submission:
                     continued_ids = [
                         writers[position][0]["assignment"] if position in writers else None
                         for position in range(1, len(sources) + 1)
                     ]
+                    selected_worktrees = [*continued_ids, *fresh_checkouts]
                     foreground_required_edits = required_worktree_positions(
-                        [*continued_ids, *fresh_checkouts], self.required_edit_worktrees,
+                        selected_worktrees, set(self.required_edit_worktrees) | self.required_worktree_paths.keys(),
                     )
+                    foreground_required_paths = worktree_paths_by_member(selected_worktrees, self.required_worktree_paths)
                     if foreground_required_edits and (
                         not _parent_effect or "turn" not in _parent_effect or workflow_review or goal_round or nested_parent
                     ):
                         raise ValueError("Required worktree edits need a recorded foreground Lite call")
                 required_edits = foreground_required_edits or required_edit_members({"operator_submission": operator_marker})
-                required_paths = operator_marker.get("member_required_edit_paths", {})
+                required_paths = operator_marker.get("member_required_edit_paths", foreground_required_paths)
                 edit_retries = (
                     min(self.plugin.required_edit_retry_turns, policy["iterations"] - 1) if required_edits else 0
                 )
-                path_progress_policy = False
-                if required_paths and edit_retries:
-                    from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS
-
-                    path_progress_policy = HOSTED_REQUIRED_PATH_PROGRESS
+                path_progress_policy = HOSTED_REQUIRED_PATH_PROGRESS if required_paths and edit_retries else False
                 read_limit_turns = self.plugin.required_edit_read_limit_turns if edit_retries else 0
                 focus_read_rounds = self.plugin.required_edit_focus_read_rounds if edit_retries else None
                 if read_limit_turns >= policy["iterations"]:
@@ -2413,6 +2437,7 @@ class LocalSwarm:
                         operator_sources=sources if _operator_submission and not tower_launch else None,
                         required_edits=tuple(ordinal for ordinal in required_edits if ordinal > len(sources)),
                         foreground_required_edits=foreground_required_edits,
+                        foreground_required_paths=foreground_required_paths,
                     )
                 if required_paths:
                     from wairu.sessions.swarm_required_paths import validate_required_path_grants
@@ -3551,7 +3576,7 @@ class LocalSwarm:
                     fresh_draft_checks=manifest.get("fresh_draft_checks"),
                     continued_draft_checks=manifest.get("continued_draft_checks"),
                     required_edits=required_edit_members(manifest),
-                    required_paths=manifest.get("operator_submission", {}).get("member_required_edit_paths"),
+                    required_paths=admitted_required_paths(manifest),
                     required_edit_retry_turns=manifest.get("required_edit_retry_turns", 0),
                     required_edit_read_limit_turns=manifest.get("required_edit_read_limit_turns", 0),
                     required_edit_count_uncapped_turns=manifest.get("required_edit_count_uncapped_turns", False),

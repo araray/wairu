@@ -30,6 +30,8 @@ from wairu.sessions.worktree_verifiers import (
 from wairu.sessions.swarm_required_paths import (
     MISSING_REQUIRED_PATH_EDITS,
     assigned_required_paths,
+    validate_required_path_grants,
+    validate_required_path_progress,
     validate_worker_path_edits,
 )
 from wairu.sessions.worktrees import (
@@ -307,6 +309,8 @@ def worktree_binding_digest(manifest):
     if "foreground_required_edits" in manifest:
         packet.update(foreground_required_edits=manifest["foreground_required_edits"],
                       required_edit_baselines=manifest.get("required_edit_baselines", {}))
+    if "foreground_required_edit_paths" in manifest:
+        packet["foreground_required_edit_paths"] = manifest["foreground_required_edit_paths"]
     if "foreground_draft_checks" in manifest:
         packet.update(foreground_draft_checks=manifest["foreground_draft_checks"],
                       fresh_draft_checks=manifest.get("fresh_draft_checks", {}),
@@ -320,7 +324,8 @@ def member_worktrees(manifest):
     baseline = manifest.get("goal_worktree_baseline")
     if bindings is None:
         if any(key in manifest for key in ("worktree_binding", "goal_worktree_handoff", "goal_worktree_baseline",
-                                           "foreground_required_edits", "foreground_draft_checks")):
+                                           "foreground_required_edits", "foreground_required_edit_paths",
+                                           "foreground_draft_checks")):
             raise ValueError("Missing worktree assignments")
         return []
     if (
@@ -397,6 +402,9 @@ def _validate_foreground_required_edits(manifest, bindings):
     fresh = [position for position in positions if "checkpoint" not in bindings[position - 1]]
     validate_required_edit_baselines(manifest.get("required_edit_baselines", {}), fresh, bindings)
     validate_required_edit_policy(manifest, has_required_edits=True)
+    if "foreground_required_edit_paths" in manifest:
+        validate_required_path_grants(manifest["foreground_required_edit_paths"], bindings, positions)
+    validate_required_path_progress(manifest)
 
 
 def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None, verifications=None, operator=False):

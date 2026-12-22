@@ -2731,6 +2731,7 @@ class REPLCommandHandler:
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
             "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--require-reads] [--require-nested-reads] [--max-batches N] "
             "[--worktree ASSIGNMENT] [--worker-engine darwin] [--require-edit ASSIGNMENT] "
+            "[--require-edit-path ASSIGNMENT=PATH] "
             "[--draft-check ASSIGNMENT=CHECK] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
             "/swarm presets [NAME] | roles [ID]\n"
@@ -3009,9 +3010,9 @@ class REPLCommandHandler:
             if choice.split()[:1] == ["on"]:
                 from wairu.sessions.swarm_member_limits import parse_member_timeout
                 from wairu.sessions.swarm_parent import SWARM_BATCH_LIMIT, swarm_batch_limit
+                from wairu.sessions.swarm_required_paths import worktree_required_path_options
                 from wairu.sessions.swarm_routes import canonical_worker_route
 
-                tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
                 require_reads = require_nested_reads = False
@@ -3022,8 +3023,10 @@ class REPLCommandHandler:
                 max_batches = None
                 worker_engine = None
                 routes, roles, worktrees, required_edits = [], [], [], []
+                required_path_options = []
                 draft_checks = {}
                 try:
+                    tokens = shlex.split(args)[1:]
                     while tokens:
                         option = tokens.pop(0)
                         if option == "--fork" and not allow_fork:
@@ -3070,6 +3073,10 @@ class REPLCommandHandler:
                             worktrees.append(tokens.pop(0))
                         elif option == "--require-edit" and tokens and not tokens[0].startswith("-"):
                             required_edits.append(tokens.pop(0))
+                        elif option == "--require-edit-path" and tokens and not tokens[0].startswith("-"):
+                            required_path_options.append(tokens.pop(0))
+                        elif option.startswith("--require-edit-path="):
+                            required_path_options.append(option.partition("=")[2])
                         elif option == "--draft-check" and tokens and not tokens[0].startswith("-"):
                             assignment, _, check = tokens.pop(0).partition("=")
                             if not assignment or not check or assignment in draft_checks:
@@ -3079,6 +3086,7 @@ class REPLCommandHandler:
                             raise ValueError("Unknown or incomplete /swarm on option. See /help swarm.")
                     darwin = self.session.active_engine == "darwin" and self.session._recorded_darwin_swarm()
                     recorded = getattr(self.session, "_record_coding_turns", False) or darwin
+                    required_worktree_paths = worktree_required_path_options(required_path_options)
                     if max_batches is None:
                         profile = self.session._wairu_config_section("subagents")
                         max_batches = swarm_batch_limit(profile.get(SWARM_BATCH_LIMIT, 0))
@@ -3086,7 +3094,7 @@ class REPLCommandHandler:
                         raise ValueError("Record the parent turn to use a Swarm batch limit.")
                     if darwin and (allow_fork or board):
                         raise ValueError("Swarm history forks and specification boards use the recorded Lite parent.")
-                    if (required_edits or draft_checks) and not recorded:
+                    if (required_edits or required_worktree_paths or draft_checks) and not recorded:
                         raise ValueError("Record the parent turn to bind required edits or draft checks.")
                     if require_reads and not recorded:
                         raise ValueError("Record the parent turn to bind required source ranges.")
@@ -3128,6 +3136,7 @@ class REPLCommandHandler:
                         **({"worktree_grants": worktrees} if worktrees else {}),
                         **({"allow_darwin_workers": True} if worker_engine == "darwin" else {}),
                         **({"required_edit_worktrees": required_edits} if required_edits else {}),
+                        **({"required_worktree_paths": required_worktree_paths} if required_worktree_paths else {}),
                         **({"require_reads": True} if require_reads else {}),
                         **({("board_draft_checks" if board else "foreground_draft_checks"): check_pins} if check_pins else {}),
                         **({"allow_peers": True} if allow_peers else {}),

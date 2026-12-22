@@ -421,6 +421,22 @@ To give Darwin's reviewers a configured failover pool, use
 `--swarm-route pool:NAME --swarm-budget ID`. The recovery command
 keeps the original pool members and their destinations.
 
+To have the assistant delegate a required file edit in a recorded
+conversation, grant the checkout and name its file. Both the classic
+and NEXT composers accept this command. Repeat the file flag for every
+path the worker must change. Quote the whole value if a path contains
+spaces.
+
+```text
+/swarm on --worktree ASSIGNMENT --require-edit-path ASSIGNMENT=feed.py --require-edit-path "ASSIGNMENT=regression check.py"
+```
+
+Then describe the task in chat and review the Swarm proposal. The file
+requirements follow the worktree to whichever worker receives it.
+The worker must deliver a verified edit to every file. An interrupted
+turn keeps its original requirements. A new headless `--swarm` prompt
+uses `--swarm-worktree ASSIGNMENT --swarm-require-edit-path ASSIGNMENT=feed.py`.
+
 ## 3. Hand swarm evidence to the council
 
 Preview first. Nothing is sent to a model:
