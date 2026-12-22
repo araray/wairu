@@ -11,6 +11,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryFile
 from threading import Event
 
 import pytest
@@ -27,18 +28,24 @@ def invoke(workspace, env, profile, *args, timeout=35, cli=CLI):
 
 
 def cut(workspace, env, profile, args, stopped, *, cli=CLI, timeout=60):
-    with subprocess.Popen([*cli, "--config", str(profile), *args], cwd=workspace, env=env,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
-        try:
-            deadline = time.monotonic() + timeout
-            while not stopped() and owner.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.07)
-            reached = stopped() and owner.poll() is None
-        finally:
-            if owner.poll() is None:
-                owner.kill()
-            stdout, stderr = owner.communicate(timeout=6)
-        assert reached, stdout + stderr
+    # The child can write progress while this thread waits for its journal boundary.
+    with (TemporaryFile(mode="w+t", encoding="utf-8", dir=workspace.parent) as output,
+          TemporaryFile(mode="w+t", encoding="utf-8", dir=workspace.parent) as errors):
+        with subprocess.Popen([*cli, "--config", str(profile), *args], cwd=workspace, env=env,
+                              stdin=subprocess.DEVNULL, stdout=output, stderr=errors) as owner:
+            try:
+                deadline = time.monotonic() + timeout
+                while not stopped() and owner.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.07)
+                reached = stopped() and owner.poll() is None
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                owner.wait(timeout=6)
+        output.seek(0)
+        errors.seek(0)
+        stdout = output.read()
+        assert reached, stdout + errors.read()
     opened = next(row for line in stdout.splitlines() if (row := json.loads(line))["type"] == "turn.opened")
     return opened["turn_id"]
 
