@@ -202,8 +202,8 @@ async def council_tool_command(session, arguments: list[str], *, on_archive_prop
     engine = session.active_engine
     if dispatcher is None or client is None or engine not in {"lite", "darwin"}:
         raise ValueError("Select a working Lite or Darwin model before enabling the private Council tool.")
-    if engine == "darwin" and session._wairu_config_section("darwin").get("repl_record_turns") is not True:
-        raise ValueError("Enable [wairu.darwin] repl_record_turns for the private Council tool.")
+    if engine == "darwin" and not session.darwin_recording_enabled:
+        raise ValueError("Enable recorded Darwin turns for the private Council tool.")
     source_session = session.session_id
     workspace = Path.cwd().resolve()
     proposal_reference = None

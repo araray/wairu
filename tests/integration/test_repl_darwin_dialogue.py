@@ -19,6 +19,94 @@ from wairu.sessions.journal import SessionJournal
 DIALOGUE_TERMINAL_TIMEOUT = 100
 
 
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
+def test_engine_switch_keeps_recorded_dialogue_and_native_tools(tmp_path, monkeypatch, launcher):
+    if launcher == "wairu-next":
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "handoff.txt"
+    source.write_text("Handoff notes propose using elder timber.\n")
+    first_prompt = "Establish the handoff note location."
+    first_answer = "The working notes are in handoff.txt."
+    review_prompt = "Read the working notes and report the proposed material."
+    review_answer = "The notes propose elder timber."
+    last_prompt = "Confirm the material from the review."
+    last_answer = "The reviewed material is elder timber."
+    phase = "first"
+    provider = Script()
+
+    def answer(body):
+        context = json.dumps(body["messages"])
+        if phase == "first":
+            assert first_prompt in context
+            return first_answer
+        if phase == "review":
+            assert review_prompt in context and first_answer in context
+            if "strategic planning agent" in context:
+                return "1. Read the working notes.\n2. Report the material."
+            if "Handoff notes propose using elder timber." in context:
+                return f"Final Answer: {review_answer}"
+            assert any(tool["function"]["name"] == "read_file_lines" for tool in body["tools"])
+            return "read-handoff", "read_file_lines", {"path": source.name, "limit": 1}
+        assert last_prompt in context and review_answer in context
+        assert "strategic planning agent" not in context
+        return last_answer
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        entry = Path(sys.executable).with_name(launcher)
+        parent = "mixed-engine"
+        flags = [str(entry), "--config", str(profile), "run", "--session", parent]
+        classic = launcher == "wairu"
+        if classic:
+            flags += ["--no-tui", "--record-turns"]
+
+        with Peer(flags, env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "mixed.log", dimensions=(24, 80)) as peer:
+            peer.terminal(b"wairu [mixed-engine]>" if classic else b"Enter sends")
+
+            def switch(engine):
+                peer.send(f"/engine {engine}\r".encode())
+                changed = f"Engine switched to '{engine}'.".encode()
+                if peer.terminal(changed, "Command kept · Enter runs it".encode()) != changed:
+                    peer.send(b"\r")
+                    peer.terminal(changed)
+
+            def exchange(prompt, reply, engine):
+                peer.send(f"{prompt}\r".encode())
+                peer.terminal(reply.encode())
+                while time.monotonic() < peer.deadline and peer.process.poll() is None:
+                    rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                    if rows and rows[0]["response"] == reply:
+                        assert rows[0]["engine"] == engine
+                        return
+                    time.sleep(0.025)
+                pytest.fail(f"The {engine} turn did not settle after the switch")
+
+            exchange(first_prompt, first_answer, "lite")
+            switch("darwin")
+            phase = "review"
+            exchange(review_prompt, review_answer, "darwin")
+            switch("lite")
+            phase = "last"
+            exchange(last_prompt, last_answer, "lite")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+        assert not provider.failures
+        assert source.read_text() == "Handoff notes propose using elder timber.\n"
+        rows = read_dialogue(journal, str(workspace), parent, limit=3, lite_session=parent)
+        assert [row["response"] for row in rows] == [last_answer, review_answer, first_answer]
+        turns = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        assert [row.get("engine", "lite") for row in turns[:3]] == ["lite", "darwin", "lite"]
+
+
 def test_companion_follows_a_mixed_conversation_through_host_replacement(tmp_path, monkeypatch):
     import asyncio
 

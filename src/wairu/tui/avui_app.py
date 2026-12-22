@@ -5647,11 +5647,15 @@ class WairuAvui:
                 with commands.console.capture() as capture:
                     keep_running = await self.session._command_handler.handle(draft.strip())
                 output = Text.from_ansi(capture.get()).plain.strip()
+                if fields[0].casefold() == "/engine" and (queue := getattr(self.session, "recorded_followup_queue", None)):
+                    try:
+                        await self.followups.select_store(queue())
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        self.error(f"Could not save the live follow-up queue: {exc}")
+                    else:
+                        self._show_followups()
                 if output:
                     self._append(TranscriptRole.SYSTEM, output)
-                if fields[0].casefold() == "/engine" and (queue := getattr(self.session, "recorded_followup_queue", None)):
-                    await self.followups.select_store(queue())
-                    self._show_followups()
                 if not keep_running:
                     self.app.stop(reason="operator quit")
             else:

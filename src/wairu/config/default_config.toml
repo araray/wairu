@@ -238,7 +238,8 @@ repl_native_decision_prompt = true
 repl_record_verifier = false
 
 # Persist the whole interactive Darwin turn, including approved native effects.
-repl_record_turns = false
+# Explicit Darwin inherits the session's recorded preference when omitted.
+# repl_record_turns = true
 # Verify an authorized planning or decision resend against its original request.
 # repl_pin_provider_requests = true
 # Limit the pending request stored in the private journal. Zero uses only the fingerprint.

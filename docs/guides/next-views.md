@@ -18,7 +18,7 @@ The [live walkthrough](next-live-session.md) starts with a blank directory and a
 
 ## Send a screenshot through Darwin
 
-Start with `wairu run --engine darwin` or `wairu-next run --engine darwin`. Use `/model` to choose a direct vision route without a parent budget. Use `/image "path to screenshot.png"` to stage a file. In NEXT, `/image paste` also stages an image from the clipboard. Enter your question to send the staged images in order.
+Use `/engine darwin` in a settled conversation, or start either launcher with `run --engine darwin`. Use `/model` to choose a direct vision route without a parent budget. Use `/image "path to screenshot.png"` to stage a file. In NEXT, `/image paste` also stages an image from the clipboard. Enter your question to send the staged images in order.
 
 Darwin records the original image bytes when it admits the prompt. If the terminal stops mid-turn, reopen the same conversation and use `/recovery` then `/resume-turn`. A request whose outcome is unknown requires explicit resend approval. Recovery uses the saved bytes even if the original files moved.
 

@@ -106,6 +106,31 @@ class TestActiveEngine:
 
 
 class TestSetEngine:
+    def test_engine_switch_honors_an_explicit_darwin_recording_override(self):
+        session = REPLSession(record_turns=True, engine="lite")
+        session._config = {"wairu": {"darwin": {"repl_record_turns": False}}}
+        session._llmcore = MagicMock()
+
+        assert session.set_engine("darwin")[0]
+        assert not session.darwin_recording_enabled and not session._record_coding_turns
+        assert session.set_engine("lite")[0]
+        assert session._record_coding_turns
+
+    def test_budgeted_lite_keeps_its_engine(self):
+        session = REPLSession(record_turns=True, engine="lite", budget="bound")
+        session._llmcore = MagicMock()
+
+        changed, message = session.set_engine("darwin")
+        assert not changed and "budgeted run" in message
+        assert session.active_engine == "lite" and session._record_coding_turns
+
+    def test_saved_darwin_turn_keeps_recording_after_resume(self):
+        session = REPLSession(engine="darwin", resume_darwin_turn=SimpleNamespace())
+        session._llmcore = MagicMock()
+
+        assert session.darwin_recording_enabled and not session._record_coding_turns
+        assert session.set_engine("lite")[0] and session._record_coding_turns
+
     def test_switch_to_darwin_and_auto_and_lite(self):
         session = make_session()
         changed, msg = session.set_engine("darwin")
@@ -214,6 +239,17 @@ class TestEngineCommand:
         capsys.readouterr()
         assert await handler.handle("/engine lite") is True
         assert session.active_engine == "lite"
+
+    async def test_switch_keeps_a_pending_turn_on_its_original_engine(self, capsys):
+        session = make_session()
+        session._pending_recorded_turn = AsyncMock(return_value="saved-turn")
+        session._session_plan = AsyncMock()
+        handler = REPLCommandHandler(session)
+
+        assert await handler.handle("/engine darwin") is True
+        assert session.active_engine == "lite"
+        assert "Turn saved-turn is pending" in capsys.readouterr().out
+        session._session_plan.assert_not_awaited()
 
     async def test_invalid_arg_stays_put(self, capsys):
         session = make_session()
@@ -371,7 +407,8 @@ class TestRunEngineThreading:
 
 
 @pytest.mark.parametrize("engine", ["lite", "darwin", "auto"])
-def test_run_command_forwards_engine(engine, monkeypatch):
+@pytest.mark.parametrize("next_profile", [False, True])
+def test_run_command_forwards_engine(engine, next_profile, monkeypatch):
     """`run_command` forwards --engine down to `_run_interactive`."""
     import wairu.cli.commands.run as run_mod
 
@@ -381,5 +418,6 @@ def test_run_command_forwards_engine(engine, monkeypatch):
         captured.update(kwargs)
 
     monkeypatch.setattr(run_mod, "_run_interactive", fake_interactive)
-    run_mod.run_command(early_config={}, engine=engine)
+    run_mod.run_command(early_config={}, engine=engine, next_profile=next_profile)
     assert captured["engine"] == engine
+    assert captured.get("record_turns", False) == (next_profile and engine != "auto")

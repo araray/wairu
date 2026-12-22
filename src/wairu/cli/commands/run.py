@@ -123,7 +123,7 @@ def record_turns_enabled(
     if override is not None:
         return override
     if next_profile:
-        return engine is None or normalize_engine(engine) == "lite"
+        return normalize_engine(engine) != "auto"
     wairu = config.get("wairu", {})
     interactive = wairu.get("interactive", {}) if isinstance(wairu, dict) else {}
     return isinstance(interactive, dict) and interactive.get("record_turns") is True
@@ -184,10 +184,10 @@ def run_command(
         engine: Runtime engine to start in — "lite" (default), "darwin", or
             "auto". None defers to the config default ([wairu.darwin]
             repl_routing → auto, else lite). Switchable at runtime via /engine.
-        record_turns: Override the interactive profile's Lite recording setting.
+        record_turns: Override the interactive profile's recording preference.
         continue_session: Reopen the latest recorded conversation in this workspace.
         resume_session: Reopen a recorded conversation by ID in this workspace.
-        next_profile: Default to Lite recording, scoped instructions and terminal AVUI.
+        next_profile: Default to recorded turns, scoped instructions and terminal AVUI.
     """
     try:
         require_explicit_profile(config)
@@ -207,11 +207,10 @@ def run_command(
         if resume_turn is not None:
             raise ConfigurationError("Omit --require-check with --resume-turn. The pending turn uses its saved verifier.")
         if normalize_engine(engine) == "darwin":
-            if (record_turns is True and not guarded_darwin) or continue_session or resume_session is not None:
-                raise ConfigurationError("A Darwin verifier uses a new unrecorded interactive turn.")
+            if continue_session or resume_session is not None:
+                raise ConfigurationError("Omit --require-check when resuming a Darwin conversation with its saved verifier.")
             if reserve_check_round:
                 raise ConfigurationError("--reserve-check-round configures recorded Lite. Darwin runs its verifier at completion.")
-            record_turns = False
         else:
             if record_turns is False or (engine is not None and normalize_engine(engine) != "lite"):
                 raise ConfigurationError("--require-check requires recorded Lite or explicit --engine darwin.")
@@ -338,9 +337,9 @@ def run_command(
     if response_schema is not None:
         if normalize_engine(engine) == "darwin":
             darwin = early_config.get("wairu", {}).get("darwin", {})
-            if not guarded_darwin and (not isinstance(darwin, dict) or darwin.get("repl_record_turns") is not True):
+            darwin_records = isinstance(darwin, dict) and darwin.get("repl_record_turns", record_turns) is True
+            if not guarded_darwin and not darwin_records:
                 raise ConfigurationError("Set [wairu.darwin] repl_record_turns = true to select a response schema in Darwin.")
-            record_turns = False
         else:
             if (engine is not None and normalize_engine(engine) != "lite") or not record_turns:
                 raise ConfigurationError("Interactive response schemas require recorded Lite or Darwin turns.")
@@ -648,6 +647,7 @@ async def _prepare_interactive(
     provider_source = model_source = route_source
     receipts = None
     if (resume_turn is None and fresh is None and session_id is not None and record_turns and darwin is None
+            and normalize_engine(engine) != "darwin"
             and not resume_route_override and key_from_dotenv is None
             and all(value is None for value in (provider, model, launch_effort, named_launch_route, persona, budget, pool))):
         from wairu.repl.recovery import pending_conversation_answer

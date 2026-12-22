@@ -1677,7 +1677,7 @@ class REPLCommandHandler:
             "/engine          Show the active engine + Darwin availability\n"
             "/engine lite     Every turn uses the default tool loop (the default)\n"
             "/engine darwin   Force every turn through the Darwin cognitive cycle\n"
-            "/engine auto     Let the F5 router pick per turn (complex → darwin)"
+            "/engine auto     Let the F5 router pick per turn in a profile that allows unrecorded Lite"
         ),
     )
     async def _cmd_engine(self, args: str) -> bool:
@@ -1692,16 +1692,20 @@ class REPLCommandHandler:
                 "[green]available[/green]" if available else "[yellow]unavailable[/yellow]"
             )
             console.print(f"[bold]Darwin engine:[/bold] {state}")
+            recorded = (getattr(session, "darwin_recording_enabled", False) if active == "darwin"
+                        else getattr(session, "_record_coding_turns", False))
+            mode = "turn-dependent" if active == "auto" else ("enabled" if recorded is True else "optional")
+            console.print(f"[bold]Recording:[/bold] {mode}")
             console.print(
                 "[dim]lite = default tool loop · darwin = full cognitive cycle · "
                 "auto = router picks per turn[/dim]\n"
             )
             return True
-        switch = getattr(session, "set_engine", None)
+        switch = getattr(session, "select_engine", None)
         if not callable(switch):
             console.print("[red]Engine switching is not available in this session.[/red]")
             return True
-        changed, message = switch(args)
+        changed, message = await switch(args)
         if changed:
             console.print(f"[green]✓ {message}[/green]")
         else:

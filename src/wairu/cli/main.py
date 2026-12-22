@@ -1224,7 +1224,7 @@ def run(
     ),
     record_turns: bool | None = typer.Option(
         None, "--record-turns/--no-record-turns",
-        help="Override the profile setting for recording recoverable Lite conversation turns.",
+        help="Override the profile recording preference. Darwin can specify its own recording setting.",
     ),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
     response_schema: Path | None = typer.Option(None, "--response-schema", help="Require a JSON Schema for new recorded Lite or Darwin turns."),
