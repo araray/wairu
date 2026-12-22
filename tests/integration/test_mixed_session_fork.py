@@ -162,6 +162,7 @@ main()
         other = "wairu" if mixed else "wairu-next"
         with terminal(other, "child", "--resume", child) as peer:
             peer.terminal(b"wairu [" if mixed else b"Enter sends")
+            assert len(provider.requests) == count
             phase = "branch-lite"
             submit(peer, "What did we keep?", branch_lite)
             settled(child, branch_lite, "lite")
