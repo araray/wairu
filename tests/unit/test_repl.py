@@ -43,6 +43,28 @@ class TestREPLSession:
         assert info["turn_count"] == 0
         assert info["tokens_used"] == 0
 
+    def test_recorded_binding_allows_sqlite_tuning_without_relaxing_store_identity(self, session):
+        from wairu.sessions.coding_receipts import RECORDED_PROJECT_BINDING, RECORDED_SQLITE_CONNECTION_BINDING
+
+        store = {"type": "sqlite", "path": "sessions.db"}
+        session._config = {"storage": {
+            "session": store, "sqlite": {"journal_mode": "preserve", "busy_timeout_ms": 5000},
+        }}
+        policy = RECORDED_SQLITE_CONNECTION_BINDING
+        current = session._recorded_binding(policy)
+        legacy = session._recorded_binding(RECORDED_PROJECT_BINDING)
+        assert session._matches_recorded_binding(legacy, RECORDED_PROJECT_BINDING)
+
+        session._config["storage"]["sqlite"] = {"journal_mode": "wal", "busy_timeout_ms": 15000}
+        assert session._matches_recorded_binding(current, policy)
+        assert not session._matches_recorded_binding(legacy, RECORDED_PROJECT_BINDING)
+        session._config["storage"]["sqlite"]["future_option"] = True
+        assert not session._matches_recorded_binding(current, policy)
+        session._config["storage"].pop("sqlite")
+        assert session._matches_recorded_binding(current, policy)
+        session._config["storage"]["session"] = {**store, "path": "different.db"}
+        assert not session._matches_recorded_binding(current, policy)
+
     @pytest.mark.asyncio
     async def test_session_initialize(self, session, tmp_path):
         """Test session initialization."""

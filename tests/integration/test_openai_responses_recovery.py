@@ -167,17 +167,21 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk", provid
     return env, profile
 
 
-@pytest.mark.parametrize(("provider", "model", "launcher", "interactive"), [
-    ("deepseek", "deepseek-v4-flash", "wairu", False),
-    ("kimi", "kimi-k2.5", "wairu-next", False),
-    ("kimi", "kimi-k2.5", "wairu-next", True),
-], ids=["deepseek-responses", "kimi-chat", "kimi-chat-interactive"])
+@pytest.mark.parametrize(("provider", "model", "launcher", "interactive", "store"), [
+    pytest.param("deepseek", "deepseek-v4-flash", "wairu", False, "json", id="deepseek-responses"),
+    pytest.param("kimi", "kimi-k2.5", "wairu-next", False, "json", id="kimi-chat"),
+    pytest.param("kimi", "kimi-k2.5", "wairu-next", True, "json", id="kimi-chat-interactive"),
+    pytest.param("deepseek", "deepseek-v4-flash", "wairu", False, "sqlite", id="deepseek-responses-sqlite"),
+    pytest.param("kimi", "kimi-k2.5", "wairu-next", True, "sqlite", id="kimi-chat-interactive-sqlite"),
+])
 def test_budgeted_foreground_cutoff_replays_the_original_reply_without_an_edit(
-    tmp_path, monkeypatch, provider, model, launcher, interactive,
+    tmp_path, monkeypatch, provider, model, launcher, interactive, store,
 ):
     from wairu.sessions.tool_outcomes import EXIT_OUTPUT_TRUNCATED
 
     pytest.importorskip("openai")
+    if store == "sqlite":
+        pytest.importorskip("aiosqlite")
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
     script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
@@ -251,6 +255,12 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
         settings = profile.read_text()
         if not responses:
             settings = settings.replace('responses_api="always"', 'responses_api="never"')
+        if store == "sqlite":
+            session_db = tmp_path / "sessions.db"
+            settings = settings.replace(
+                f'type="json"\npath={json.dumps(str(tmp_path / "sessions"))}',
+                f'type="sqlite"\npath={json.dumps(str(session_db))}',
+            ) + '\n[storage.sqlite]\njournal_mode="wal"\nbusy_timeout_ms=5000\n'
         profile.write_text(settings + f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
         entry = Path(sys.executable).with_name(launcher)
 
@@ -286,13 +296,18 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
         saved = json.loads(invoke("budget", "show", budget, "--attempts"))["attempts"]
         assert len(saved) == len(script.requests) == 2 and all(row["state"] == "settled" for row in saved)
         assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
+        if store == "sqlite":
+            profile.write_text(profile.read_text().replace("busy_timeout_ms=5000", "busy_timeout_ms=15000"))
 
         if interactive:
             command = [str(entry.with_name(second_launcher)), "--config", str(profile), "--resume", "cutoff-owner"]
             with Peer(command, env, workspace, 90, tmp_path / "resume.log") as peer:
                 peer.terminal(b"during a tool proposal")
                 peer.send(b"/quit\r")
-                assert peer.process.wait(timeout=20) == 0
+                with pytest.raises(ValueError, match="Client closed"):
+                    while True:
+                        peer.read("terminal shutdown")
+                assert peer.process.wait(timeout=5) == 0
         else:
             resume = (*args, "--resume-turn", turn["id"])
             output = invoke(*resume, app=second_launcher, code=EXIT_OUTPUT_TRUNCATED)
@@ -317,6 +332,14 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
         assert closed["body"]["truncated_tool_stream"] is True
         [staged] = [event for event in events if event["kind"] == "attempt.started" and event["body"]["step"] == 1]
         assert staged["body"]["accept_truncated_tool_stream"] is True
+        if store == "sqlite":
+            import sqlite3
+            from contextlib import closing
+
+            assert session_db.is_file()
+            with closing(sqlite3.connect(session_db)) as database:
+                assert database.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                assert database.execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"], ids=["classic", "next"])

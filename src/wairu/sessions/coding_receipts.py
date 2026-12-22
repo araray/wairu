@@ -331,6 +331,8 @@ STRUCTURED_CODING_VERSIONS = {
 }
 _HEADLESS_CODING_VERSIONS = (*STRUCTURED_CODING_VERSIONS, *STRUCTURED_CODING_VERSIONS.values())
 RECORDED_PROJECT_BINDING = "stable-project-context-v2"
+RECORDED_SQLITE_CONNECTION_BINDING = "stable-project-context-v3"
+RECORDED_PROJECT_BINDINGS = (RECORDED_PROJECT_BINDING, RECORDED_SQLITE_CONNECTION_BINDING)
 _POOLED_VERSIONS = (
     POOLED_CODING_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION,
     STRUCTURED_CODING_VERSIONS[POOLED_CODING_RECEIPT_VERSION],
@@ -1516,7 +1518,7 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid recorded private Council scope")
             if "frozen_council_preset" in body and (
                 body["frozen_council_preset"] is not True or version not in _INTERACTIVE_VERSIONS
-                or body.get("binding_policy") != RECORDED_PROJECT_BINDING
+                or body.get("binding_policy") not in RECORDED_PROJECT_BINDINGS
                 or "launch" not in body.get("private_council_scope", {})
             ):
                 raise ValueError("A frozen Council preset requires an interactive turn with a saved Council launch")
@@ -1970,7 +1972,7 @@ class CodingReceipts(JournalWriter):
             elif "workspace_instructions" in body:
                 raise ValueError("Unsupported workspace instruction receipt version")
             if "binding_policy" in body and (
-                version not in _INTERACTIVE_VERSIONS or body["binding_policy"] != RECORDED_PROJECT_BINDING
+                version not in _INTERACTIVE_VERSIONS or body["binding_policy"] not in RECORDED_PROJECT_BINDINGS
             ):
                 raise ValueError("Invalid recorded project binding policy")
             if "managed_source_binding" in body and (

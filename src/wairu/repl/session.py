@@ -57,7 +57,8 @@ from wairu.sessions.coding_pool import CodingPool, bind_coding_pool, prepare_cod
 from wairu.sessions.followups import StaleFollowup
 from wairu.sessions.coding_receipts import (
     GRIMOIRE_SKILLDOC_PROFILE,
-    RECORDED_PROJECT_BINDING,
+    RECORDED_PROJECT_BINDINGS,
+    RECORDED_SQLITE_CONNECTION_BINDING,
     WORKSPACE_EDIT_PERMISSION,
     CodingReceipts,
     DialogueAdvanced,
@@ -1769,11 +1770,26 @@ class REPLSession:
             project_context = ProjectContextSnapshot() if self._scoped_recorded_instructions() else self._project_snapshot
         if managed_source:
             project = project_context.instructions
-        elif policy == RECORDED_PROJECT_BINDING:
+        elif policy in RECORDED_PROJECT_BINDINGS:
             project = project_context.binding
         else:
             project = project_context.prompt
         config = self._config if config is None else config
+        if (policy == RECORDED_SQLITE_CONNECTION_BINDING and isinstance(config, dict)
+                and isinstance(storage := config.get("storage"), dict)
+                and isinstance(sqlite_options := storage.get("sqlite"), dict)):
+            # Connection tuning can change at reopen. Preserve the store binding.
+            config, storage = dict(config), dict(storage)
+            remaining = {key: value for key, value in sqlite_options.items()
+                         if key not in {"journal_mode", "busy_timeout_ms"}}
+            if remaining:
+                storage["sqlite"] = remaining
+            else:
+                storage.pop("sqlite")
+            if storage:
+                config["storage"] = storage
+            else:
+                config.pop("storage")
         nested_keys = set()
         if frozen_nested_worker_guidance:
             nested_keys.add("nested_worker_guidance")
@@ -2622,7 +2638,7 @@ class REPLSession:
                 provider=self.provider, model=self.model,
                 persona=self._active_persona.name if self._active_persona else None,
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
-                options=options, binding_policy=RECORDED_PROJECT_BINDING,
+                options=options, binding_policy=RECORDED_SQLITE_CONNECTION_BINDING,
                 **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                 **({"participant_guidance": participant_guidance} if participant_guidance is not None else {}),
                 **response_fields,
@@ -2642,7 +2658,7 @@ class REPLSession:
                        and self._tool_dispatcher.tool_search_exact_names) else {}),
                 **tool_limits,
                 binding=self._recorded_binding(
-                    RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
+                    RECORDED_SQLITE_CONNECTION_BINDING, frozen_swarm_preset=frozen_swarm_preset,
                     frozen_council_preset=frozen_council_preset,
                     frozen_worker_tools=frozen_worker_tools, frozen_darwin_workers=frozen_darwin_workers,
                     frozen_nested_worker_guidance=frozen_nested_worker_guidance,
@@ -2675,7 +2691,7 @@ class REPLSession:
                 **({"frozen_council_preset": True} if frozen_council_preset else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"managed_source_binding": self._recorded_binding(
-                    managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
+                    RECORDED_SQLITE_CONNECTION_BINDING, managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
                     frozen_council_preset=frozen_council_preset,
                     frozen_worker_tools=frozen_worker_tools, frozen_darwin_workers=frozen_darwin_workers,
                     frozen_nested_worker_guidance=frozen_nested_worker_guidance,
@@ -3195,7 +3211,7 @@ class REPLSession:
                 for decision in receipts.approvals.values()
             )
             if not source_approved or not self._matches_recorded_binding(
-                opened.get("managed_source_binding"), managed_source=True, **binding_options,
+                opened.get("managed_source_binding"), opened.get("binding_policy"), managed_source=True, **binding_options,
             ):
                 from wairu.sessions.provider_replay import differing_replay_config, replay_change_labels
 
