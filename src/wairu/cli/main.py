@@ -1287,7 +1287,7 @@ def run(
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
     next_profile = (ctx.obj or {}).get("next_profile", False)
-    recording = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
+    recording = record_turns_enabled(early_config, record_turns, next_profile=next_profile)
     if require_check is not None:
         recording = normalize_engine(engine) != "darwin"
     if require_edit:

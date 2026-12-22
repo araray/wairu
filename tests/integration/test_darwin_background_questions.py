@@ -69,8 +69,10 @@ def _profile(tmp_path, endpoint, *, shared):
     return env, profile
 
 
-@pytest.mark.parametrize("mixed", [False, True], ids=["source", "conversation"])
-def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, monkeypatch, mixed):
+@pytest.mark.parametrize(("mixed", "automatic"), [
+    (False, False), (True, False), (True, True),
+], ids=["source", "conversation", "conversation-auto"])
+def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, monkeypatch, mixed, automatic):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -124,6 +126,10 @@ def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, 
         env, profile = _profile(tmp_path, endpoint, shared=True)
         options = [launcher, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "background-owner"]
+        delivery_options = options.copy()
+        if automatic:
+            delivery_options[delivery_options.index("--engine") + 1] = "auto"
+            delivery_options.append("--record-turns")
         with Peer(options, env, workspace, 120, tmp_path / "origin.log") as owner:
             owner.terminal(b"Enter sends")
             owner.send(b"Ask for the route in the background and prepare the parcel.\r")
@@ -139,12 +145,12 @@ def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, 
                 asyncio.run(wrong_engine.record("wrong-engine", "turn.opened", {}))
             original_profile = profile.read_text()
             profile.write_text(original_profile + "tool_argument_feedback = false\n")
-            with Peer(options, env, workspace, 90, tmp_path / "changed-profile.log") as owner:
+            with Peer(delivery_options, env, workspace, 90, tmp_path / "changed-profile.log") as owner:
                 owner.terminal(b"Restore the original Darwin model")
                 asyncio.run(check_receipt(host, identity, receipt, "queued"))
                 assert not followup_seen
             profile.write_text(original_profile)
-            with Peer([*options, "--model", "deliberately-different-model"], env, workspace, 120,
+            with Peer([*delivery_options, "--model", "deliberately-different-model"], env, workspace, 120,
                       tmp_path / "reopened.log") as owner:
                 owner.terminal(b"Background answer")
                 owner.terminal(_FOLLOWUP.encode())

@@ -25,6 +25,7 @@ import sys
 import threading
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -187,6 +188,11 @@ class FreshConversation:
 
 class _UnavailableReply(str):
     """Displayable failure text for a turn that produced no model reply."""
+
+
+def _includes_recorded_dialogue(submission) -> bool:
+    """Direct and locally queued prompts share the owner's settled dialogue."""
+    return submission is None or isinstance(submission, Followup) or getattr(submission, "include_darwin", False)
 
 
 # Display cleanup for model output shown in the REPL.  Reasoning models
@@ -393,7 +399,7 @@ class REPLSession:
         # SAME llmcore session instead of forking a parallel one.
         self.llmcore_session_id: str = self.session_id
         self._lite_recording = record_turns or resume_turn is not None or resume_darwin_turn is not None
-        self._record_coding_turns = self._lite_recording and normalize_engine(engine) != "darwin"
+        self._turn_engine: ContextVar[str | None] = ContextVar("wairu_turn_engine", default=None)
         self.next_profile = next_profile
         self._scoped_instructions_default = scoped_instructions_default
         self._batch_reads_default = batch_reads_default
@@ -566,6 +572,8 @@ class REPLSession:
         # status line report a concrete value.  Runtime /engine still overrides.
         if self._engine_override is None:
             self._engine_override = self._config_default_engine()
+        if self.active_engine == "auto" and self._recorded_budget is not None:
+            raise SessionError("Select --engine lite or --engine darwin for a budgeted run.")
         if self._supports_interactive_verifier() and self._required_check_override is None:
             self._required_check_selection = await asyncio.to_thread(
                 read_workspace_check_selection, default_journal(), str(Path.cwd().resolve()),
@@ -649,9 +657,6 @@ class REPLSession:
         # F7: resolve + apply the CLI --persona (or the [wairu.persona]
         # default). Off by default; a bad name warns and leaves no persona.
         self._apply_initial_persona()
-        if self._record_coding_turns and self.active_engine != "lite":
-            raise SessionError("Recorded interactive turns require the lite engine")
-
         # Initialize prompt toolkit session
         self._prompt_session = PromptSession(
             history=OperatorHistory(str(self._history_file)),
@@ -906,7 +911,7 @@ class REPLSession:
         from wairu.sessions.coding_handoff import restore_offloaded_images
         from wairu.sessions.handoff_images import MAX_IMAGES, require_vision_route
 
-        if not self._record_coding_turns or self.active_engine != "lite" or self._recorded_budget is not None:
+        if not self._record_coding_turns or self._recorded_budget is not None:
             raise ValueError("Open the recorded Lite conversation with a direct vision route")
         if not self._tool_dispatcher or not self._tool_dispatcher._supports_chat_field("require_inline_images"):
             raise ValueError("The active dispatcher needs llmcore support for required inline images")
@@ -995,9 +1000,39 @@ class REPLSession:
             return False
         return True
 
-    async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
-                    draft_images=None, model_prompt: str | None = None, spec_workflow_scope: dict | None = None,
-                    participant_guidance: dict | None = None, darwin_findings: dict | None = None) -> bool:
+    async def _chat(self, message: str, **options: Any) -> bool:
+        if self.active_engine != "auto" or not self._lite_recording:
+            return await self._chat_turn(message, **options)
+        engine = await self._recorded_auto_engine(message, options)
+        selected = self._turn_engine.set(engine)
+        try:
+            return await self._chat_turn(message, **options)
+        finally:
+            self._turn_engine.reset(selected)
+
+    async def _recorded_auto_engine(self, message: str, options: dict[str, Any]) -> str:
+        from wairu.sessions.background_questions import BackgroundFollowup
+        from wairu.sessions.turn_submissions import TurnSubmission
+
+        submission = options.get("submission")
+        if isinstance(submission, BackgroundFollowup):
+            return submission.engine
+        if options.get("darwin_findings") is not None:
+            return "darwin"
+        if (isinstance(submission, TurnSubmission) or options.get("draft_images") or self._has_classic_images()
+                or options.get("participant_guidance") or options.get("spec_workflow_scope")
+                or options.get("swarm_task") or self.required_check or self._required_edit_paths):
+            return "lite"
+        if not (self.darwin_recording_enabled and self.darwin_available and self._is_complex_goal(message)):
+            return "lite"
+        plan = await self._session_plan(execution=True)
+        if plan_pin(plan) or plan.get("execution"):
+            return "lite"
+        return "darwin" if await self._ensure_repl_darwin_manager() is not None else "lite"
+
+    async def _chat_turn(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
+                         draft_images=None, model_prompt: str | None = None, spec_workflow_scope: dict | None = None,
+                         participant_guidance: dict | None = None, darwin_findings: dict | None = None) -> bool:
         """
         Send a message through the cognitive cycle.
 
@@ -1049,9 +1084,11 @@ class REPLSession:
             else:
                 self._recorded_notice("Recorded interactive turns require the lite dispatcher")
             return False
-        if not self._record_coding_turns and plan_pin(await self._session_plan()):
-            self._recorded_notice("Reopen this planning session with --engine lite --record-turns")
-            return False
+        if not self._record_coding_turns:
+            plan = await self._session_plan(execution=True)
+            if plan_pin(plan) or plan.get("execution"):
+                self._recorded_notice("This plan requires recorded Lite. Use /engine lite or reopen with --record-turns.")
+                return False
         from wairu.repl.route_picker import check_selected_effort
         from wairu.sessions.darwin_dialogue import dialogue_refresh_retries
 
@@ -1062,6 +1099,8 @@ class REPLSession:
         except ValueError as exc:
             self._recorded_notice(str(exc))
             return False
+        if selected := self._turn_engine.get():
+            self._recorded_notice(f"Auto selected recorded {selected.title()}.")
         self._turn_count += 1
         if submission is None:
             self._record_turn("user", message)
@@ -1307,7 +1346,7 @@ class REPLSession:
         return selection.output_tail_lines if selection else None
 
     def _supports_interactive_verifier(self) -> bool:
-        return self.active_engine == ("lite" if self._record_coding_turns else "darwin")
+        return self._record_coding_turns or self.active_engine == "darwin"
 
     async def select_required_check(self, value: str) -> str | None:
         """Set the exact verifier for subsequent turns or manage the checkout default."""
@@ -1350,7 +1389,7 @@ class REPLSession:
         elif valid_check_command(value):
             selection = self._required_check_selection
             self._required_check_selection = self._required_check_override = RequiredCheckSelection(
-                value, reserve_round=selection.reserve_round if selection and self.active_engine == "lite" else None,
+                value, reserve_round=selection.reserve_round if selection and self._record_coding_turns else None,
             )
         else:
             raise ValueError("Enter a nonempty shell command of at most 8192 characters.")
@@ -1568,14 +1607,14 @@ class REPLSession:
         if self.active_engine == "darwin":
             return (self.can_admit_response_schema("darwin") and self._llmcore is not None
                     and not self._darwin_unavailable and not self.needs_model_selection)
-        return self.active_engine == "lite" and self._record_coding_turns and self._tool_dispatcher is not None
+        return self._record_coding_turns and self._tool_dispatcher is not None
 
     @property
     def can_admit_local_followups(self) -> bool:
         if self.active_engine == "darwin":
             return (not self._record_coding_turns and self.darwin_available
                     and getattr(self._ui, "requires_recorded_darwin", False) is not True)
-        return self.active_engine == "lite" and self._record_coding_turns and self._tool_dispatcher is not None
+        return self._record_coding_turns and self._tool_dispatcher is not None
 
     def recorded_followup_queue(self):
         from wairu.sessions.followups import ConversationFollowups
@@ -1623,7 +1662,8 @@ class REPLSession:
             require_vision_model(self._llmcore, route.provider if route else self.provider,
                                  route.model if route else self.model)
             return
-        if self.active_engine != "lite" or self._tool_dispatcher is None or self._recorded_budget is not None:
+        if (self.active_engine != "lite" and not self._record_coding_turns
+                or self._tool_dispatcher is None or self._recorded_budget is not None):
             raise ValueError("Use a direct Lite or Darwin vision route without a parent budget to send images")
         self._tool_dispatcher.require_attachment_route(
             route.provider if route else self.provider, route.model if route else self.model,
@@ -1634,12 +1674,18 @@ class REPLSession:
 
     @property
     def accepts_background_replies(self):
+        return bool(self._background_engines())
+
+    def _background_engines(self):
         enabled = self._wairu_config_section("protocol").get("background_questions", False)
-        if self.active_engine == "lite":
-            return self._record_coding_turns and self._tool_dispatcher is not None and enabled is True
         darwin = self._wairu_config_section("darwin")
-        return (self.active_engine == "darwin" and self.darwin_recording_enabled
-                and darwin.get("repl_background_questions", enabled) is True)
+        engines = []
+        if self._record_coding_turns and self._tool_dispatcher is not None and enabled is True:
+            engines.append("lite")
+        darwin_owner = self.active_engine == "darwin" or (self.active_engine == "auto" and self._record_coding_turns)
+        if darwin_owner and self.darwin_recording_enabled and darwin.get("repl_background_questions", enabled) is True:
+            engines.append("darwin")
+        return tuple(engines)
 
     def background_question_store(self):
         from wairu.sessions.background_questions import ConversationQuestions
@@ -1653,7 +1699,7 @@ class REPLSession:
 
         return await asyncio.to_thread(
             next_background_followup, default_journal(), str(Path.cwd().resolve()), self.session_id,
-            engine="lite" if self.active_engine == "lite" else "darwin",
+            engine=self._background_engines(),
         )
 
     async def next_attached_prompt(self):
@@ -1662,7 +1708,7 @@ class REPLSession:
         if self.accepts_attached_prompts:
             request = await asyncio.to_thread(
                 next_submission, default_journal(), str(Path.cwd().resolve()), self.session_id,
-                engine=self.active_engine,
+                engine="darwin" if self.active_engine == "darwin" else "lite",
             )
             if request is not None:
                 return request
@@ -1671,7 +1717,8 @@ class REPLSession:
     async def accept_attached_prompt(self, submission) -> bool:
         from wairu.sessions.background_questions import BackgroundFollowup
 
-        enabled = self.accepts_background_replies if isinstance(submission, BackgroundFollowup) else self.accepts_attached_prompts
+        enabled = (submission.engine in self._background_engines()
+                   if isinstance(submission, BackgroundFollowup) else self.accepts_attached_prompts)
         if self.active_engine == "darwin" and not isinstance(submission, BackgroundFollowup):
             enabled = enabled and getattr(submission, "include_darwin", False)
         if enabled:
@@ -2582,7 +2629,7 @@ class REPLSession:
                 instruction_options["workspace_instructions"] = await asyncio.to_thread(
                     capture_workspace_instructions, Path.cwd(),
                 )
-            if (submission is None or getattr(submission, "include_darwin", False)) and not restricted:
+            if _includes_recorded_dialogue(submission) and not restricted:
                 text, dialogue = await self._lite_prior_dialogue(
                     Path(receipts.workspace), instruction_options.get("workspace_instructions", {}).get("text"), display_prompt,
                 )
@@ -3629,7 +3676,7 @@ class REPLSession:
                 history = None
                 observed_dialogue = None
                 if self._record_coding_turns:
-                    if ((submission is None or getattr(submission, "include_darwin", False))
+                    if (_includes_recorded_dialogue(submission)
                             and spec_workflow_scope is None and participant_guidance is None):
                         from wairu.sessions.darwin_dialogue import dialogue_cursor, dialogue_limits
 
@@ -4403,13 +4450,12 @@ class REPLSession:
 
     @property
     def active_engine(self) -> str:
-        """The engine driving each turn — ``lite`` / ``darwin`` / ``auto`` (task).
+        """Return the turn's chosen engine or the terminal's selected mode."""
+        return self._turn_engine.get() or self._engine_override or self._config_default_engine()
 
-        Returns the explicit runtime override (``--engine`` or ``/engine``)
-        when one is set, otherwise the config-derived default.  Always a
-        concrete value after :meth:`initialize`.
-        """
-        return self._engine_override or self._config_default_engine()
+    @property
+    def _record_coding_turns(self) -> bool:
+        return self._lite_recording and self.active_engine != "darwin"
 
     @property
     def darwin_available(self) -> bool:
@@ -4422,7 +4468,7 @@ class REPLSession:
         return self._llmcore is not None and not self._darwin_unavailable
 
     def can_admit_response_schema(self, engine: str) -> bool:
-        if engine == "lite":
+        if engine in ("lite", "auto"):
             return self._lite_recording
         return engine == "darwin" and self.darwin_recording_enabled
 
@@ -4441,8 +4487,10 @@ class REPLSession:
         if target is not None and target != self.active_engine:
             if pending := await self._pending_recorded_turn():
                 return False, f"Turn {pending} is pending. Use /recovery before switching engines."
-            if target != "lite" and plan_pin(await self._session_plan()):
-                return False, "Finish or leave the active plan with /plan before switching engines."
+            if target != "lite" and not (target == "auto" and self._lite_recording):
+                plan = await self._session_plan(execution=True)
+                if plan_pin(plan) or plan.get("execution"):
+                    return False, "Finish or leave the active plan with /plan before switching engines."
         return self.set_engine(engine)
 
     def set_engine(self, engine: str) -> tuple[bool, str]:
@@ -4467,16 +4515,17 @@ class REPLSession:
             return False, f"Engine already '{normalized}'."
         if self._recorded_budget is not None:
             return False, "Open a new conversation to change engines for this budgeted run."
-        if normalized == "auto" and self._lite_recording:
-            return False, "Choose Lite or Darwin for this recorded profile. Auto can dispatch an unrecorded Lite turn."
-        if self._required_edit_paths and normalized != "lite":
+        recorded = self._lite_recording and normalized != "darwin"
+        if self._required_edit_paths and not recorded:
             return False, "The named edit requirements are bound to Lite for this conversation."
-        if self.required_check is not None and normalized != ("lite" if self._record_coding_turns else "darwin"):
+        if self.required_check is not None and (recorded != self._record_coding_turns
+                                                or (not recorded and normalized != "darwin")):
             return False, "Clear the required shell check with /verify off before switching engines."
         if self.response_schema is not None and not self.can_admit_response_schema(normalized):
             return False, "Use /schema off before switching to an engine without recorded schema support."
         # darwin/auto both need a working Darwin manager; lite never does.
-        if normalized in ("darwin", "auto") and not self.darwin_available:
+        if ((normalized == "darwin" and not self.darwin_available)
+                or (normalized == "auto" and self._llmcore is None)):
             reason = (
                 "no LLM is configured"
                 if self._llmcore is None
@@ -4486,7 +4535,6 @@ class REPLSession:
                 f"Cannot switch to '{normalized}' — {reason}. "
                 f"Staying on '{self.active_engine}'."
             )
-        recorded = self._lite_recording and normalized == "lite"
         if self._tool_dispatcher is not None:
             protocol = self._wairu_config_section("protocol")
             rounds = protocol if self._tool_round_limit is None else {"max_tool_rounds": self._tool_round_limit}
@@ -4500,12 +4548,22 @@ class REPLSession:
         if self._swarm is not None:
             self._swarm.set_enabled(False)
         self._engine_override = normalized
-        self._record_coding_turns = recorded
         return True, f"Engine switched to '{normalized}'."
 
     # ------------------------------------------------------------------
     # F4: COMPLEX-turn routing to the streaming Darwin engine
     # ------------------------------------------------------------------
+
+    def _is_complex_goal(self, message: str) -> bool:
+        if self._router is None:
+            return False
+        try:
+            classification = self._router.classify(message)
+            complexity = getattr(classification, "complexity", None)
+            return getattr(complexity, "value", complexity) == "complex"
+        except Exception as exc:
+            logger.debug("Darwin routing classification skipped: %s", exc)
+            return False
 
     async def _maybe_run_darwin_turn(
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
@@ -4535,18 +4593,8 @@ class REPLSession:
             return None
         if self._llmcore is None or self._darwin_unavailable:
             return None
-        if engine == "auto" and background_reply is None:
-            # F5 router gate: only COMPLEX turns route in auto mode.
-            if self._router is None:
-                return None
-            try:
-                classification = self._router.classify(message)
-                complexity = getattr(classification, "complexity", None)
-                if str(getattr(complexity, "value", complexity) or "") != "complex":
-                    return None
-            except Exception as e:
-                logger.debug(f"Darwin routing classification skipped: {e}")
-                return None
+        if engine == "auto" and background_reply is None and not self._is_complex_goal(message):
+            return None
         # engine == "darwin" falls through here unconditionally (all turns).
 
         # SF-1: the Darwin path drives llmcore's cognitive cycle directly and

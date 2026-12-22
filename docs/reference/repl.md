@@ -87,7 +87,7 @@ help refer to project milestones. They do not assign keys to these commands.
 | `/findings` | — | Run and reopen a source-checked review in recorded Darwin |
 | `/editor` | — | Choose the editor launched by Ctrl+G in AVUI. `/editor` [COMMAND\|auto] |
 | `/effort` | — | Show reasoning levels or use `/effort` LEVEL (default clears) |
-| `/engine` | — | Show the engine and recording mode, or switch with `/engine lite`, `/engine darwin` or `/engine auto` |
+| `/engine` | — | Show the engine and recording mode, or switch with `/engine lite`, `/engine darwin` or `/engine auto`. Auto can route recorded turns |
 | `/export-md` | `/export` | Export the visible conversation. `/export-md` [PATH] |
 | `/fork` | — | Fork a settled turn with `/fork` [TURN] [--name NAME] |
 

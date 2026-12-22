@@ -1456,9 +1456,11 @@ class DarwinRecording:
 
         def require_idle(db):
             from wairu.sessions.coding_receipts import require_current_dialogue, require_idle_recorded_conversation
+            from wairu.sessions.session_plans import require_plan_pin
             from wairu.sessions.turn_submissions import bind_submission
 
             require_idle_recorded_conversation(db, self.writer.workspace, self.writer.parent)
+            require_plan_pin(db, self.writer.workspace, self.writer.parent, None, None)
             if dialogue_scope is not None:
                 require_current_dialogue(db, self.writer.workspace, self.writer.parent, *dialogue_scope)
             bind_submission(

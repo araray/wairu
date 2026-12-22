@@ -291,11 +291,13 @@ def active_question_turn(db, workspace, parent):
 
 
 def _next(db, workspace, parent, *, engine):
+    engines = (engine,) if isinstance(engine, str) else engine
+    categories = ["darwin-interactive" if selected == "darwin" else "coding" for selected in engines]
     return db.execute("""
         SELECT d.* FROM coding_question_deliveries d JOIN streams s ON s.id=d.origin
-        WHERE d.workspace=? AND d.parent=? AND s.category=?
+        WHERE d.workspace=? AND d.parent=? AND s.category IN (SELECT value FROM json_each(?))
         AND delivery_order IS NOT NULL AND admitted=0 ORDER BY delivery_order LIMIT 1
-    """, (workspace, parent, "darwin-interactive" if engine == "darwin" else "coding")).fetchone()
+    """, (workspace, parent, json.dumps(categories))).fetchone()
 
 
 def _followup(db, row):

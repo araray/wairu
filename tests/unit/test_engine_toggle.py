@@ -420,4 +420,25 @@ def test_run_command_forwards_engine(engine, next_profile, monkeypatch):
     monkeypatch.setattr(run_mod, "_run_interactive", fake_interactive)
     run_mod.run_command(early_config={}, engine=engine, next_profile=next_profile)
     assert captured["engine"] == engine
-    assert captured.get("record_turns", False) == (next_profile and engine != "auto")
+    assert captured.get("record_turns", False) == next_profile
+
+
+async def test_recorded_auto_uses_a_turn_local_engine_and_keeps_lite_fallback():
+    session = REPLSession(record_turns=True, engine="auto")
+    session._llmcore = MagicMock()
+    session._router = SimpleNamespace(classify=MagicMock(return_value=SimpleNamespace(complexity="complex")))
+    session._session_plan = AsyncMock(return_value={"state": "inactive"})
+    session._ensure_repl_darwin_manager = AsyncMock(side_effect=[None, object()])
+    chosen = []
+
+    async def chat_turn(prompt, **options):
+        chosen.append((session.active_engine, session._record_coding_turns))
+        return True
+
+    session._chat_turn = chat_turn
+    assert await session._chat("Use Lite when Darwin cannot start")
+    assert await session._chat("Use Darwin when its manager is ready")
+    assert await session._chat("Inspect the staged file", draft_images=[{"saved_ref": "test"}])
+    assert chosen == [("lite", True), ("darwin", False), ("lite", True)]
+    assert session.active_engine == "auto" and session._record_coding_turns
+    assert session._router.classify.call_count == 2

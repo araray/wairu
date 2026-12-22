@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 from select import select
+from threading import Event
 
 import pytest
 
@@ -17,6 +18,112 @@ from wairu.sessions.darwin_dialogue import read_dialogue
 from wairu.sessions.journal import SessionJournal
 
 DIALOGUE_TERMINAL_TIMEOUT = 100
+
+
+@pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])
+def test_recorded_auto_recovers_the_selected_engine_and_keeps_the_queue(tmp_path, monkeypatch, launcher):
+    classic = launcher == "wairu"
+    if not classic:
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "sales.csv"
+    source.write_text("quarter,units\nQ4,19\n")
+    warmup = "Hello"
+    warm_answer = "Ready to review the sales fixture."
+    complex_prompt = "Analyze the sales data and create a comprehensive report with visualizations. First read sales.csv."
+    review = "The saved sales report found 19 units."
+    queued_prompt = "Read the sales note."
+    queued_answer = "The report confirms nineteen units."
+    provider = Script()
+    started, release = Event(), Event()
+    phase = "hello"
+
+    def hold_plan():
+        started.set()
+        release.wait(40)
+
+    def answer(body):
+        context = json.dumps(body["messages"])
+        if phase == "hello":
+            assert warmup in context and "strategic planning agent" not in context
+            return warm_answer
+        if phase == "review":
+            assert complex_prompt in context and warm_answer in context
+            if "strategic planning agent" in context:
+                if not started.is_set():
+                    return hold_plan
+                return "1. Read sales.csv."
+            if "Q4,19" in context:
+                return f"Final Answer: {review}"
+            return "sales-evidence", "read_file_lines", {"path": source.name, "limit": 2}
+        assert queued_prompt in context and review in context and "strategic planning agent" not in context
+        return queued_answer
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        parent = "auto-fixture"
+        entry = str(Path(sys.executable).with_name(launcher))
+        flags = [entry, "--config", str(profile), "run", "--session", parent]
+        if classic:
+            flags += ["--no-tui", "--record-turns"]
+        ready = b"wairu [auto-fixture]>" if classic else b"Enter sends"
+
+        def settled(peer, response, engine):
+            while time.monotonic() < peer.deadline and peer.process.poll() is None:
+                rows = read_dialogue(journal, str(workspace), parent, limit=1, lite_session=parent)
+                if rows and rows[0]["response"] == response:
+                    assert rows[0]["engine"] == engine
+                    return
+                time.sleep(0.025)
+            pytest.fail(f"The {engine} receipt did not settle.")
+
+        try:
+            engine = "lite" if classic else "auto"
+            with Peer([*flags, "--engine", engine], env, workspace, 60, tmp_path / "auto.log", dimensions=(24, 80)) as peer:
+                peer.terminal(ready)
+                if classic:
+                    peer.send(b"/engine auto\r")
+                    peer.terminal(b"Engine switched to 'auto'.")
+                peer.send(f"{warmup}\r".encode())
+                peer.terminal(warm_answer.encode())
+                settled(peer, warm_answer, "lite")
+                phase = "review"
+                peer.send(f"{complex_prompt}\r".encode())
+                assert started.wait(25), "The complex turn did not reach a Darwin plan"
+                peer.kill()
+        finally:
+            release.set()
+
+        assert len(provider.requests) == 2
+        saved = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        [pending] = [row for row in saved if row.get("engine") == "darwin"]
+        with Peer([*flags, "--engine", "auto"], env, workspace, 65, tmp_path / "resume.log", dimensions=(24, 80)) as peer:
+            peer.terminal(ready)
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Darwin model attempt 1 is unconfirmed")
+            assert len(provider.requests) == 2
+            peer.send(b"/resume-turn --retry-provider-at 1\r")
+            peer.terminal(review.encode())
+            settled(peer, review, "darwin")
+            phase = "queue"
+            peer.send(f"/queue add {queued_prompt}\r".encode())
+            if not classic and peer.terminal(b"Follow-ups", "Command kept · Enter runs it".encode()) != b"Follow-ups":
+                peer.send(b"\r")
+            peer.terminal(queued_answer.encode())
+            settled(peer, queued_answer, "lite")
+
+        assert not provider.failures
+        assert provider.requests[1] == provider.requests[2]
+        rows = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        assert [row.get("engine", "lite") for row in rows] == ["lite", "darwin", "lite"]
+        assert rows[1]["id"] == pending["id"]
 
 
 @pytest.mark.parametrize("launcher", ["wairu", "wairu-next"])

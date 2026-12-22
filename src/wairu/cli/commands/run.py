@@ -118,12 +118,12 @@ def _resolve_textual_launch(tui: Optional[bool], early_config: dict[str, Any]) -
 
 
 def record_turns_enabled(
-    config: dict[str, Any], override: bool | None, *, next_profile: bool = False, engine: str | None = None,
+    config: dict[str, Any], override: bool | None, *, next_profile: bool = False,
 ) -> bool:
     if override is not None:
         return override
     if next_profile:
-        return normalize_engine(engine) != "auto"
+        return True
     wairu = config.get("wairu", {})
     interactive = wairu.get("interactive", {}) if isinstance(wairu, dict) else {}
     return isinstance(interactive, dict) and interactive.get("record_turns") is True
@@ -194,6 +194,8 @@ def run_command(
     except ExplicitProfileError as error:
         raise ConfigurationError(str(error)) from None
     guarded_darwin = budget is not None and normalize_engine(engine) == "darwin"
+    if budget is not None and normalize_engine(engine) == "auto":
+        raise ConfigurationError("Select --engine lite or --engine darwin for a budgeted run.")
     if guarded_darwin and record_turns is False:
         raise ConfigurationError("Guarded Darwin requires recording. Omit --no-record-turns.")
     if reserve_check_round and required_check is None:
@@ -333,7 +335,7 @@ def run_command(
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
         early_config = _load_config_early(config)
-    record_turns = not guarded_darwin and record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
+    record_turns = not guarded_darwin and record_turns_enabled(early_config, record_turns, next_profile=next_profile)
     if response_schema is not None:
         if normalize_engine(engine) == "darwin":
             darwin = early_config.get("wairu", {}).get("darwin", {})
@@ -341,9 +343,9 @@ def run_command(
             if not guarded_darwin and not darwin_records:
                 raise ConfigurationError("Set [wairu.darwin] repl_record_turns = true to select a response schema in Darwin.")
         else:
-            if (engine is not None and normalize_engine(engine) != "lite") or not record_turns:
-                raise ConfigurationError("Interactive response schemas require recorded Lite or Darwin turns.")
-            engine = "lite"
+            if (engine is not None and normalize_engine(engine) not in ("lite", "auto")) or not record_turns:
+                raise ConfigurationError("Interactive response schemas require a recorded engine profile.")
+            engine = engine or "lite"
     engine_is_default = next_profile and engine is None
     if engine_is_default:
         engine = "lite"

@@ -119,6 +119,10 @@ async def test_council_plan_requires_an_explicit_choice_and_current_replacement_
 
 
 async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(tmp_path):
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+
     journal = SessionJournal(tmp_path / "journal")
     workspace, session = str(tmp_path), "owner"
     state = change_plan(journal, workspace, session, "on")
@@ -131,6 +135,12 @@ async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(
             expected_tail=0, command="turn.opened/", kind="turn.opened", body={"version": 4},
         )
     assert not journal.streams(workspace, "coding")
+
+    darwin = DarwinRecording(JournalWriter(journal, workspace, session, INTERACTIVE_DARWIN_RECORDING))
+    route = FlyDarwinRoute("fixture", "model", "0" * 64)
+    with pytest.raises(JournalConflict, match="Plan mode changed"):
+        await darwin.open({"prompt": "Unplanned execution."}, route, None)
+    assert not journal.streams(workspace, INTERACTIVE_DARWIN_RECORDING)
 
     other = CodingReceipts(journal, workspace, parent="different-session")
     await other.open_interactive(llmcore_session_id="different-session")
@@ -170,6 +180,8 @@ async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(
     execution = read_plan(journal, workspace, session, execution=True)["execution"]
     with pytest.raises(JournalConflict, match="Plan mode changed"):
         await action.open_interactive(llmcore_session_id=session)
+    with pytest.raises(JournalConflict, match="Plan mode changed"):
+        await darwin.open({"prompt": "Execution outside the accepted plan."}, route, None)
     await action.open_interactive(llmcore_session_id=session, accepted_plan=execution)
     assert not action.planning
     inspected = CodingReceipts(journal, workspace, action.id)
