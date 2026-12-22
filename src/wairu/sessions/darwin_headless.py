@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
+from wairu.sessions.darwin_history import darwin_history_limits
 from wairu.sessions.darwin_read_observation import READ_POST_HOOK
 from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK
 
@@ -186,6 +187,7 @@ async def run_headless_darwin_turn(
     private_council=None,
     parent_spend=None,
     max_phase_input_tokens: int = 0,
+    history_limits: dict[str, int] | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -298,6 +300,7 @@ async def run_headless_darwin_turn(
     supports_reflection_context = getattr(cycle, "supports_initial_context_in_reflection", False) is True
     if recording is not None:
         reflect_initial_context = recording.opening["darwin_config"].get("reflect_initial_context", False)
+        history_limits = darwin_history_limits(recording.opening["darwin_config"])
     try:
         reflect_context = reflection_context_enabled(
             {"reflect_initial_context": reflect_initial_context} if reflect_initial_context is not None else {},
@@ -1288,6 +1291,7 @@ async def run_headless_darwin_turn(
                 decision_resume=decision_resume,
                 observe_resume=observe_resume,
                 reflect_initial_context=reflect_context,
+                history_limits=history_limits,
                 **({"history_summary_projection": project_history}
                    if source_history is not None or swarm_reports is not None or findings is not None else {}),
                 **({"prepare_history_projection": prepare_history}

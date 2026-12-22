@@ -2310,6 +2310,7 @@ async def _run_headless(
 
                 from wairu.sessions.darwin_approval import edit_preview_bytes
                 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
+                from wairu.sessions.darwin_history import darwin_history_limits
                 from wairu.sessions.darwin_read_observation import (
                     check_read_decision_policy,
                     observe_workspace_searches,
@@ -2352,6 +2353,8 @@ async def _run_headless(
                 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
 
                 recorded_config = dict(darwin_config or {})
+                if history_limits := darwin_history_limits(recorded_config):
+                    recorded_config["history_limits"] = history_limits
                 recorded_config.pop("repl_swarm_result_observation_bytes", None)
                 if (native_prompt := headless_native_prompt(recorded_config)) is not None:
                     recorded_config[HEADLESS_NATIVE_PROMPT] = native_prompt
@@ -3482,6 +3485,8 @@ async def _run_headless_darwin(
             return value.strip().lower() in ("1", "true", "yes", "on")
         return default
 
+    from wairu.sessions.darwin_history import darwin_history_limits
+
     skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
     try:
         argument_feedback = tool_argument_feedback_enabled(darwin_config)
@@ -3491,6 +3496,7 @@ async def _run_headless_darwin(
             if recording is None and darwin_state_option(darwin_config, name)
         }
         max_phase_input_tokens = phase_input_limit(darwin_config)
+        history_limits = darwin_history_limits(darwin_config) if recording is None else None
         stall_synthesis = darwin_config.get("headless_synthesis_on_progress_stall", True)
         if type(stall_synthesis) is not bool:
             raise ValueError("[wairu.darwin].headless_synthesis_on_progress_stall must be a boolean.")
@@ -3551,6 +3557,7 @@ async def _run_headless_darwin(
                 pin_route=pin_route,
                 limits=limits,
                 max_phase_input_tokens=max_phase_input_tokens,
+                history_limits=history_limits,
                 tool_argument_feedback=argument_feedback,
                 synthesis_on_progress_stall=stall_synthesis,
                 **({"native_decision_prompt": native_prompt} if native_prompt is not None else {}),

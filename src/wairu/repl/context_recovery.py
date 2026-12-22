@@ -114,6 +114,7 @@ def inspect_context_recovery(journal, workspace: str, parent: str, session_id: s
 
 def _darwin_recovery(db, journal, workspace, parent, turn_id):
     from wairu.sessions.darwin_attempts import format_input_refusal
+    from wairu.sessions.darwin_history import darwin_history_limits, darwin_history_rows
     from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.recorded_provider import format_native_input
 
@@ -121,6 +122,7 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
     turn.load_in(db)
     state = "archived" if turn.abandoned else "pending" if turn.pending else "settled"
     rows = ["Context recovery · Darwin", f"Turn {turn_id} · {state} · receipt {turn.writer.tail}"]
+    rows.extend(darwin_history_rows(darwin_history_limits(turn.opening.get("darwin_config", {}))))
     if dialogue := turn.opening.get("prior_dialogue"):
         rows.append(f"Bound prior dialogue · {dialogue['bytes']:,} bytes")
     totals = turn.native_input_summary()

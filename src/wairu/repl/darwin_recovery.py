@@ -264,6 +264,7 @@ async def start_recorded_darwin(
     participant_guidance: dict | None = None,
 ) -> str:
     from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
+    from wairu.sessions.darwin_history import darwin_history_limits
 
     cfg = session._wairu_config_section("darwin")
     if attached_submission is not None:
@@ -426,6 +427,8 @@ async def start_recorded_darwin(
     for name in DARWIN_RECORDED_OPTIONS:
         if darwin_state_option(cfg, name):
             darwin_config[name] = True
+    if history_limits := darwin_history_limits(cfg):
+        darwin_config["history_limits"] = history_limits
     darwin_config[SEARCH_POLICY] = search_history_enabled(cfg, bool(source_limits))
     grouped = cfg.get("repl_grouped_patches", observe_edits)
     if type(grouped) is not bool or (grouped and not observe_edits):

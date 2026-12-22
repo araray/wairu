@@ -235,6 +235,7 @@ instructions and each model attempt keeps the receipt digest.
 | `[wairu.subagents]` | Worker limits and maximum size of opening Git excerpts for fresh managed writers. |
 | `[wairu.context]` | Prompt bounding for the Lite loop. |
 | `[wairu.autonomous]`, `[wairu.darwin]`, `[wairu.solver]` | Fly and engine behavior, Darwin headless limits. |
+| `[wairu.darwin.history_limits]` | [Foreground Darwin decision and synthesis history](../../USAGE.md#limit-darwins-working-history), shared by Classic, NEXT and headless. |
 | `[wairu.council]`, `[wairu.coordination]` | Council generation policy; limits for the in-chat Council tool. |
 | `[wairu.budget]` | Usage warnings. |
 | `[wairu.hooks]`, `[wairu.moderation]`, `[wairu.router]`, `[wairu.model_tiers]` | Tool hooks, moderation gateway, model routing. |

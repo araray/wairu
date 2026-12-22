@@ -1412,6 +1412,7 @@ async def stream_cognitive_updates(
     decision_resume: NativeDecisionCheckpoint | None = None,
     observe_resume: ObserveResumeCheckpoint | None = None,
     reflect_initial_context: bool = False,
+    history_limits: dict[str, int] | None = None,
     history_summary_projection: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
     prepare_history_projection: Callable[[Any, tuple[int, ...]], Awaitable[None]] | None = None,
     project_source_observation: Callable[[Any, Any, int], Awaitable[str | None]] | None = None,
@@ -1456,6 +1457,7 @@ async def stream_cognitive_updates(
         decision_resume: The saved buffered decision to pass through validation.
         observe_resume: The settled native result to observe in the saved iteration.
         reflect_initial_context: Include admitted run context in reflection requests.
+        history_limits: Limits on prior iterations and excerpt text for this run.
         history_summary_projection: Apply a recorded run's prompt-only history projection.
         prepare_history_projection: Take bounded workspace snapshots for one history rendering.
         project_source_observation: Supply current source guidance before observing a saved read.
@@ -1469,6 +1471,10 @@ async def stream_cognitive_updates(
     cycle = cognitive_cycle_of(manager)
     if cycle is None or not callable(getattr(cycle, "run_streaming", None)):
         raise RuntimeError("Darwin streaming surface unavailable on this llmcore")
+    if history_limits:
+        from wairu.sessions.darwin_history import limit_darwin_history
+
+        cycle = limit_darwin_history(cycle, history_limits)
     if history_summary_projection is not None:
         cycle = cycle.with_history_summary_projection(
             history_summary_projection,

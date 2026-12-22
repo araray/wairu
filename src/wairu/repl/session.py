@@ -4998,6 +4998,7 @@ class REPLSession:
             or ``None`` when the cycle cannot be set up.
         """
         from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS, phase_input_limit
+        from wairu.sessions.darwin_history import darwin_history_limits
         from wairu.sessions.darwin_stream import (
             DARWIN_INTERRUPTED_MESSAGE,
             DarwinStop,
@@ -5031,6 +5032,7 @@ class REPLSession:
             return _UnavailableReply("[wairu.darwin].repl_record_turns must be a boolean.")
         try:
             input_limit = phase_input_limit(section)
+            history_limits = darwin_history_limits(section)
         except ValueError as exc:
             return _UnavailableReply(str(exc))
         record_turn = (record_turn or self.guarded_darwin or bool(inline_images) or local_followup is not None
@@ -5171,6 +5173,7 @@ class REPLSession:
             native_decision_prompt=native_decision_prompt,
             synthesis_on_progress_stall=stall_synthesis,
             reflect_initial_context=reflect_context,
+            history_limits=history_limits,
             before_publish=verify_before_publish if verifier is not None else None,
         )
         # The legacy cycle can act before its first update. Only pre-cycle

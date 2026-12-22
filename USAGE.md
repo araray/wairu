@@ -6727,6 +6727,30 @@ currently published history. After sending, `/trace context latest` can show
 the recorded pressure decision sequence and the handoff observed in the provider
 input when context capture is enabled.
 
+### Limit Darwin's working history
+
+Set `[wairu.darwin.history_limits]` to control how many recent completed
+iterations and how much text per observation or tool result Darwin puts
+into a decision request. Final synthesis can use its own larger window.
+
+```toml
+[wairu.darwin.history_limits]
+iterations = 2
+excerpt_chars = 768
+finalize_iterations = 4
+finalize_excerpt_chars = 1800
+```
+
+All four settings accept positive integers. Omitted keys use llmcore's
+defaults, including its usual synthesis allowances. Classic,
+`wairu-next` and headless Darwin read the same profile section.
+Recorded turns keep their original settings when resumed. Use
+`/context --recovery` in either terminal or
+`wairu turn show TURN_ID` to compare the saved limits with measured
+request size. The limits apply to iteration history. The current task,
+tool definitions and other admitted context still contribute to each
+request's total size.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

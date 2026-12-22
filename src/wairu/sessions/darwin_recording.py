@@ -29,6 +29,7 @@ from wairu.sessions.darwin_edit_gate import (
     repair_evidence_limit, scope_focused_patch_schema,
     terminal_verifier_edit_images, terminal_verifier_edit_plan,
 )
+from wairu.sessions.darwin_history import darwin_history_limits
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import (
     PARENT_ATTEMPT, PARENT_POOL_RETRY, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED,
@@ -137,6 +138,7 @@ _DARWIN_STREAM_SOURCE_OFFSET = 137438953472
 _DARWIN_TERMINAL_RETRY_OFFSET = 274877906944
 _DARWIN_TERMINAL_IMAGES_OFFSET = 549755813888
 _DARWIN_PARTICIPANT_REVIEW_OFFSET = 1 << 40
+_DARWIN_HISTORY_LIMITS_OFFSET = 1 << 41
 _DARWIN_STATE_FEATURES = {
     "typed_history_arguments": _DARWIN_TYPED_HISTORY_OFFSET,
     "markdown_plan_steps": _DARWIN_MARKDOWN_PLAN_OFFSET,
@@ -158,7 +160,7 @@ _DARWIN_RECORDING_FEATURE_BITS = (
     | _DARWIN_SWARM_REPORT_CARRY_OFFSET | _DARWIN_SWARM_REPORT_COVERAGE_OFFSET | _DARWIN_FINDINGS_OFFSET
     | _DARWIN_BUFFERED_RETRY_OFFSET | _DARWIN_BUFFERED_SOURCE_OFFSET | _DARWIN_STREAM_SOURCE_OFFSET
     | _DARWIN_TERMINAL_RETRY_OFFSET
-    | _DARWIN_TERMINAL_IMAGES_OFFSET | _DARWIN_PARTICIPANT_REVIEW_OFFSET
+    | _DARWIN_TERMINAL_IMAGES_OFFSET | _DARWIN_PARTICIPANT_REVIEW_OFFSET | _DARWIN_HISTORY_LIMITS_OFFSET
 )
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -205,6 +207,13 @@ def snapshot_limits(config: dict) -> dict[str, int]:
         if type(limit) is not int or limit <= 0:
             raise ValueError(f"[wairu.darwin].headless_resume_snapshot.{name} must be a positive integer.")
         limits[name] = limit
+    history = darwin_history_limits(config)
+    limits["max_iterations"] = max(
+        limits["max_iterations"], history.get("iterations", 0), history.get("finalize_iterations", 0),
+    )
+    limits["max_observation_chars"] = max(
+        limits["max_observation_chars"], history.get("excerpt_chars", 0), history.get("finalize_excerpt_chars", 0),
+    )
     return limits
 
 
@@ -583,6 +592,10 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
+            if not isinstance(config, dict):
+                raise ValueError("Invalid recorded Darwin configuration.")
+            if bool(body["version"] & _DARWIN_HISTORY_LIMITS_OFFSET) != bool(darwin_history_limits(config)):
+                raise ValueError("The Darwin recording version and history limits disagree.")
             from wairu.sessions.darwin_swarm_reports import (
                 SWARM_COVERAGE_LIMIT,
                 SWARM_REPORT_CARRY,
@@ -1551,6 +1564,8 @@ class DarwinRecording:
         if phase_input_limit(body.get("darwin_config", {})):
             # Older readers must fail closed instead of resuming without the pinned limit.
             version += _DARWIN_INPUT_LIMIT_OFFSET
+        if darwin_history_limits(body.get("darwin_config", {})):
+            version += _DARWIN_HISTORY_LIMITS_OFFSET
         if recover_read_decisions(body.get("darwin_config", {})):
             version += _DARWIN_READ_DECISION_OFFSET
         if self.writer.category == DARWIN_RECORDING and pin_headless_buffered_requests(body.get("darwin_config", {})):
@@ -2052,6 +2067,7 @@ class DarwinRecording:
             **({"paused": self.paused} if self.paused and self.pending else {}),
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
+            **({"history_limits": history} if (history := darwin_history_limits(config)) else {}),
             **({"required_findings": self.completed["required_findings"],
                 "findings_repair_attempts": self.completed["findings_repair_attempts"]}
                if self.findings is not None and self.completed is not None else {}),

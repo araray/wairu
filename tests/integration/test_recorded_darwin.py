@@ -123,6 +123,138 @@ headless_max_model_attempts = 12
     return env, profile
 
 
+@pytest.mark.parametrize("terminal", [False, True], ids=["headless", "classic-to-next"])
+def test_recorded_darwin_keeps_separate_history_limits_after_restart(tmp_path, monkeypatch, terminal):
+    if terminal:
+        pytest.importorskip("avui")
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        from replacement_interactive import Peer
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    sources = ("alpha", "beta", "gamma")
+    for name in sources:
+        (workspace / f"{name}.txt").write_text(f"{name}_start " + name[0] * 900 + f" {name}_end\n")
+
+    prompt = "Read each of the three numbered exhibits before reporting."
+    final = "All three exhibits were read."
+    phases = []
+    provider = Script()
+
+    def answer(body):
+        messages = "\n".join(row.get("content") or "" for row in body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Read the exhibits.\n2. Report the evidence."
+        tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+        assert prompt in messages
+        if not tools or tools == {"finish"}:
+            assert phases == ["alpha", "beta", "gamma"]
+            assert all(f"{name}_end" in messages for name in sources), [
+                name for name in sources if f"{name}_end" not in messages
+            ]
+            phases.append("finalize")
+            return final
+        index = len(phases)
+        assert "read_file_lines" in tools and index < len(sources)
+        if index:
+            previous = sources[index - 1]
+            assert f"{previous}_start" in messages and f"{previous}_end" not in messages
+        if index == 2:
+            assert "alpha_start" not in messages
+        name = sources[index]
+        phases.append(name)
+        return name, "read_file_lines", {"path": f"{name}.txt", "offset": 1, "limit": 1}
+
+    provider.answer = answer
+    barrier = tmp_path / "second-read-saved"
+    launcher = [sys.executable, "-B", "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+saved = DarwinRecording.checkpoint
+
+async def checkpoint(self, *, extra, **options):
+    await saved(self, extra=extra, **options)
+    if extra.get("iteration") == 2 and len(extra.get("state", {{}}).get("iterations", [])) == 2:
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+
+DarwinRecording.checkpoint = checkpoint
+main()
+"""]
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        config = (profile.read_text().replace("finalize_when_remaining = 0", "finalize_when_remaining = 1")
+                  .replace("headless_max_iterations = 6", "headless_max_iterations = 4"))
+        config += """
+repl_max_iterations = 4
+repl_record_turns = true
+retire_stale_tool_sources = false
+
+[wairu.darwin.history_limits]
+"""
+        limits = {"iterations": 1, "excerpt_chars": 500, "finalize_iterations": 3, "finalize_excerpt_chars": 2000}
+        profile.write_text(config + "".join(f"{key} = {value}\n" for key, value in limits.items()))
+        terminal_flags = ["--config", str(profile), "run", "--engine", "darwin", "--session", "owner"]
+        if terminal:
+            with Peer([*launcher, *terminal_flags, "--no-tui"], env, workspace, 45,
+                      tmp_path / "classic.log", dimensions=(24, 80)) as peer:
+                peer.terminal(b"wairu [owner]>")
+                peer.send(prompt.encode() + b"\r")
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.04)
+                assert barrier.is_file(), provider.failures
+                peer.kill()
+            [recorded] = json.loads(invoke(workspace, env, profile, "turn", "list", cli=[str(entry)]).stdout)
+            turn = recorded["id"]
+        else:
+            turn = cut(workspace, env, profile, [
+                "--engine", "darwin", "--record-turn", "--allowed-tools", "read_file_lines",
+                "--output-format", "jsonl", "-p", prompt,
+            ], barrier.is_file, cli=launcher, timeout=45)
+        assert phases == ["alpha", "beta"] and not provider.failures
+        profile.write_text(config + """iterations = 3
+excerpt_chars = 2000
+finalize_iterations = 1
+finalize_excerpt_chars = 200
+""")
+
+        if terminal:
+            with Peer([str(entry.with_name("wairu-next")), *terminal_flags], env, workspace, 55,
+                      tmp_path / "next.log", dimensions=(24, 80)) as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\x1bv")
+                peer.terminal(b"FAROL")
+                peer.send(b"\r")
+                assert peer.terminal(final.encode(), b"Darwin stopped") == final.encode(), provider.failures
+                peer.send(b"/context --recovery\r")
+                peer.terminal(b"Decision history \xc2\xb7 1 iteration")
+                peer.terminal(b"Synthesis history \xc2\xb7 3 iterations")
+                peer.send(b"/quit --after-turn\r")
+                assert peer.process.wait(timeout=12) == 0
+            with Peer([str(entry), *terminal_flags, "--no-tui"], env, workspace, 35,
+                      tmp_path / "classic-inspect.log", dimensions=(24, 80)) as peer:
+                peer.terminal(b"wairu [owner]>")
+                peer.send(b"/context --recovery\r")
+                peer.terminal(b"Decision history \xc2\xb7 1 iteration")
+                peer.terminal(b"Synthesis history \xc2\xb7 3 iterations")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        else:
+            result = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json",
+                            cli=[str(entry)])
+            assert result.returncode == 0 and final in result.stdout, (provider.failures, result.stdout, result.stderr)
+
+        assert phases == [*sources, "finalize"] and not provider.failures
+        shown = invoke(workspace, env, profile, "turn", "show", turn, cli=[str(entry)])
+        saved = json.loads(shown.stdout)
+        assert saved["state"] == "completed" and saved["history_limits"] == limits
+        assert saved["native_input_summary"]["measured_attempts"] == 5
+
+
 def hold_verifier_pre_guard(marker, boundary):
     return [sys.executable, "-IB", "-c", f"""
 import asyncio
