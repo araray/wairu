@@ -30,6 +30,23 @@ WORKER_READ_PAGE = "wairu.swarm.read-page.v1"
 READ_PAGE_SIZE = 12
 
 
+def _page_span(page, *, required):
+    rows = page["lines"]
+    first, column = page["offset"], page.get("column_offset", 0)
+    last = first + len(rows) - 1
+    span = {
+        "first": first, "last": last, "first_column": column,
+        "end_column": len(rows[-1].partition("|")[2]) + (column if first == last else 0),
+        "rows_sha256": contract_digest({"lines": rows}),
+    }
+    if required:
+        next_read = page.get("next_read") or {}
+        span["end_position"] = (
+            [last, next_read["column_offset"]] if next_read.get("offset") == last else [last + 1, 0]
+        )
+    return span
+
+
 def _read_page_receipt(inbox, page, feedback, *, committed, checkout=None):
     rows = page.get("lines") if isinstance(page, dict) and "error" not in page else None
     if not rows or not page.get("revision") or not page.get("path"):
@@ -43,13 +60,9 @@ def _read_page_receipt(inbox, page, feedback, *, committed, checkout=None):
             source = Path(page["path"]).relative_to(checkout.root if checkout else inbox.workspace).as_posix()
         except ValueError:
             return None
-    first, column = page["offset"], page.get("column_offset", 0)
-    last = first + len(rows) - 1
     body = {
-        **feedback, "source": source, "revision": page["revision"], "first": first, "last": last,
-        "first_column": column,
-        "end_column": len(rows[-1].partition("|")[2]) + (column if first == last else 0),
-        "rows_sha256": contract_digest({"lines": rows}),
+        **feedback, "source": source, "revision": page["revision"],
+        **_page_span(page, required=bool(getattr(inbox, "required_reads", ()))),
     }
     if committed:
         body["committed_source"] = {key: page[key] for key in ("side", "commit", "blob")}
@@ -62,11 +75,6 @@ def _read_page_receipt(inbox, page, feedback, *, committed, checkout=None):
                 or page["path"] != bound["path"] or page["revision"] != bound["revision"]):
             raise ValueError("The numbered read differs from its approved workflow Git source")
         body["workflow_git"] = expected
-    if getattr(inbox, "required_reads", ()):
-        next_read = page.get("next_read") or {}
-        body["end_position"] = (
-            [last, next_read["column_offset"]] if next_read.get("offset") == last else [last + 1, 0]
-        )
     return {**body, "id": contract_digest(body)}
 
 
@@ -145,7 +153,7 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
             if guarded:
                 previous = [json.loads(row["body"]) for row in db.execute(
                     """SELECT body FROM swarm_file_reads WHERE batch=? AND member=?
-                    AND json_extract(body,'$.feedback')=? ORDER BY seq""",
+                    AND json_extract(body,'$.feedback')=? AND json_type(body,'$.projection_of') IS NULL ORDER BY seq""",
                     (inbox.batch, inbox.member, feedback),
                 )]
                 if previous:
@@ -370,7 +378,7 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_
 
 
 def confirm_recorded_reads(
-    db, worker, feedback_ids, completion, spending, observations, *, request_generation, recovered,
+    db, worker, feedback_ids, completion, spending, observations, *, request_generation, recovered, turn=None,
 ):
     observed = completion.usage.tool_results or observations
     if not feedback_ids or not observed:
@@ -384,6 +392,8 @@ def confirm_recorded_reads(
         record = json.loads(row["body"])
         pending[record["feedback"]].append(record)
     matched = _matching_reads(pending, observed)
+    if turn is not None:
+        matched.extend(_record_retry_reads(db, turn, pending, observed))
     _commit_confirmed_reads(db, worker, matched, completion.assistant.id, {
         "provider": completion.usage.adapter_provider,
         "configured_instance": completion.usage.configured_instance,
@@ -394,6 +404,60 @@ def confirm_recorded_reads(
         "recovered": recovered,
         **({"spend_attempt": spending} if spending else {}),
     })
+
+
+def _record_retry_reads(db, turn, pending, observations):
+    """Archive only numbered fragments sent in the settled native retry."""
+    from wairu.plugins.line_reader import compact_line_feedback, numbered_row_fragments
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+    from wairu.sessions.worktree_read_context import native_numbered_pages
+
+    attempt, retry = turn.provider_attempt, turn.context_retry or {}
+    step = attempt["step"]
+    if retry.get("step") != step or retry["sequence"] != attempt.get("context_retry_sequence"):
+        return []
+    feedback = retry.get("feedback", {})
+    request = turn.steps[step - 1].get("request_id") if feedback else None
+    if not request:
+        return []
+    matched = []
+    for observed in observations:
+        content = feedback.get(observed.call_id)
+        if content is None or getattr(observed, "request_id", None) != request:
+            continue
+        encoded = content.encode()
+        digest = hashlib.sha256(encoded).hexdigest()
+        if len(encoded) > MAX_ARCHIVED_READ_BYTES or digest != observed.content_sha256:
+            continue
+        saved = turn.results.get(turn.call_key(step - 1, observed.call_id), {})
+        pages = native_numbered_pages(saved)
+        if not pages or pages[0][0] is not None or compact_line_feedback(pages[0][1]) != content:
+            continue
+        result = saved["result"]
+        if turn.step_scoped:
+            result = json.loads(contract_bytes(result))
+        original_digest = hashlib.sha256(format_tool_result_content(result).encode()).hexdigest()
+        originals = [record for record in pending.get(observed.message_id, ())
+                     if "range_index" not in record and "projection_of" not in record
+                     and (record["session"], record["request"], record["call"], record["feedback_sha256"])
+                     == (turn.worker.session, request, observed.call_id, original_digest)]
+        page = json.loads(content)
+        if len(originals) != 1 or not any(numbered_row_fragments(page)):
+            continue
+        [original] = originals
+        body = {key: value for key, value in original.items() if key != "id"}
+        if contract_digest(body) != original["id"]:
+            raise ValueError("Stored worker read differs from its receipt")
+        body.update(_page_span(page, required="end_position" in body), feedback_sha256=digest,
+                    projection_of=original["id"], context_retry_sequence=retry["sequence"])
+        receipt = {**body, "id": contract_digest(body)}
+        db.execute(
+            "INSERT INTO swarm_file_reads(id,batch,member,generation,body) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+            (receipt["id"], receipt["batch"], receipt["member"], receipt["generation"], json.dumps(receipt)),
+        )
+        db.execute("INSERT INTO swarm_read_feedback VALUES(?,?) ON CONFLICT(id) DO NOTHING", (receipt["id"], encoded))
+        matched.append(receipt)
+    return matched
 
 
 def _commit_confirmed_reads(db, worker, matched, response_id, service):

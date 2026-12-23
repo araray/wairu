@@ -2957,7 +2957,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 self.check_spend(ledger, spend, db=db)
             confirm_recorded_reads(
                 db, self.worker, attempt["observe_results"], completion, spend["attempt"] if spend else None, observations,
-                request_generation=attempt["worker_generation"], recovered=recovered,
+                request_generation=attempt["worker_generation"], recovered=recovered, turn=self,
             )
             self._confirm_input(db, attempt, query)
 

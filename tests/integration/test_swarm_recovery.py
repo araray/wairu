@@ -1106,7 +1106,9 @@ def test_direct_lite_worker_recovers_from_a_local_input_refusal(tmp_path, transp
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "report.txt").write_text("Start " + "word " * 119 + "OMITTED-VERIFY-42 " + "word " * 300 + "\n")
+    # The measured preparation window must also fit the native adapter's tool framing on retry.
+    trailing_words = 500 if transport == "preparation" else 300
+    (workspace / "report.txt").write_text("Start " + "word " * 119 + "OMITTED-VERIFY-42 " + "word " * trailing_words + "\n")
     task = "Inspect report.txt and quote the marker from its saved page."
 
     class Reviewer(Script):
@@ -1237,6 +1239,118 @@ next_main()
         reason = "phase_preparation_limit" if transport == "preparation" else "phase_input_limit"
         [unsent] = [row for row in json.loads(out)["attempts"] if row.get("reason") == reason]
         assert unsent["state"] == "not_sent" and unsent["configured_instance"] == instance
+
+
+@pytest.mark.parametrize(("required_line", "launcher"), [
+    pytest.param(1, "classic", id="visible-line-classic"),
+    pytest.param(1, "next", id="visible-line-next"),
+    pytest.param(6, "next", id="partial-line"),
+    pytest.param(20, "next", id="omitted-line"),
+])
+def test_lite_review_confirms_only_the_numbered_lines_delivered_after_a_context_retry(tmp_path, required_line, launcher):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    marker = "default = 100"
+    rows = [marker, *["unrelated " * 10] * 18, marker]
+    rows[5] = marker + " " + "unrelated " * 12
+    (workspace / "report.txt").write_text("\n".join(rows) + "\n")
+    contract = tmp_path / "findings.json"
+    contract.write_text(json.dumps({"correction_excerpt_bytes": 0, "checks": [{
+        "id": "default", "question": "What is the default?", "ranges": [1], "expected_value": 100,
+    }]}))
+
+    class Reviewer(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "review", "read_file_lines", {"path": "report.txt", "offset": 1, "limit": len(rows)}
+            assert len(self.requests) == 2
+            call, result = fixture.native_feedback(body["messages"], "review")
+            page = json.loads(result[1])
+            assert call == ("call", "read_file_lines") and page["compacted"]
+            assert f"1|{marker}" in page["lines"] and f"20|{marker}" not in page["lines"]
+            assert page["lines"][-1].startswith(f"6|{marker}") and page["next_read"]["offset"] == 6
+            return json.dumps({"findings": [{"id": "default", "claim": "Observed the default", "value": 100,
+                                            "citation": {"range": 1, "line": required_line, "quote": marker}}]}) + "\nGOAL_COMPLETE"
+
+    host = """
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+from wairu.cli.main import main, next_main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = ContextRecoveryDispatch.check
+def check(self, body, **kwargs):
+    if any(msg.get('tool_call_id') == 'review' for msg in body['messages']):
+        path = Path('serving-window')
+        if not path.exists():
+            usage = original(replace(self, policy=ContextRecovery()), body, **kwargs)
+            path.write_text(str(usage.input_tokens + usage.reserved_tokens - 1))
+        self = replace(self, context_window=int(path.read_text()))
+    return original(self, body, **kwargs)
+
+add = RecordedWorkerTurn.add
+async def record(self, kind, *args, **fields):
+    await add(self, kind, *args, **fields)
+    if kind == 'context.retry.prepared' and Path('interrupt').exists():
+        os._exit(74)
+
+ContextRecoveryDispatch.check = check
+RecordedWorkerTurn.add = record
+launch = {'classic': main, 'next': next_main}[sys.argv.pop(1)]
+launch()
+"""
+    with fixture.serve(script := Reviewer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write('\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
+                         'direct_input_window_preflight=true\n\n[wairu.subagents]\nmax_iterations_per_child=1\n')
+
+        def invoke(*args):
+            command = ["-B", "-c", host, launcher, *flags[:2], *args]
+            code, expired, out, err = fixture.invoke(sys.executable, command, env, workspace, 60)
+            assert not expired, (out, err)
+            return code, out, err
+
+        (workspace / "interrupt").touch()
+        code, out, err = invoke("swarm", "run", "--task", "Check the default setting", "--model", f"deepseek:{fixture.MODEL}",
+                                "--require-workspace-read", f"report.txt:{required_line}-{required_line}",
+                                "--findings", str(contract), "--evidence-retry-turns", "0")
+        assert code == 74 and len(script.requests) == 1, (out, err.decode(), script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        batch_id = batch["id"]
+        [original] = read_receipts(journal, str(workspace), batch_id, member=1)
+        assert original["first"] == 1 and original["last"] == 20 and not original["confirmation"]
+        (workspace / "interrupt").unlink()
+        code, out, err = invoke("swarm", "resume", batch_id, "--member", "1", "--generation", "1")
+        assert code == (0 if required_line == 1 else 1) and len(script.requests) == 2 and not script.failures, (
+            out.decode(), err.decode(), script.failures,
+        )
+
+    [member] = read_swarm(journal, str(workspace), batch_id)["members"]
+    if required_line == 1:
+        assert member["state"] == "completed", member["result"]
+        [finding] = member["result"]["finding_evidence"]["findings"]
+        assert finding["checked_value"] == 100
+    else:
+        assert member["state"] == "failed" and member["result"]["error"] == "required_read_evidence_missing"
+    reads = read_receipts(journal, str(workspace), batch_id, member=1)
+    assert reads[0] == original
+    [projection] = [read for read in reads if read["confirmation"]]
+    assert projection["projection_of"] == original["id"] and projection["last"] == projection["end_position"][0] == 6
+    [worker] = journal.streams(str(workspace), "swarm-turn")
+    [retry] = [row for row in journal.replay(str(workspace), "swarm-turn", worker["id"]) if row["kind"] == "context.retry.prepared"]
+    assert projection["context_retry_sequence"] == retry["seq"]
+    report = inspect_read_evidence(journal, str(workspace), batch_id, projection["id"])
+    assert f"1|{marker}" in report["lines"] and f"20|{marker}" not in report["lines"]
 
 
 @pytest.mark.parametrize("mode", ["direct", "pool", "opt-out", "guarded-window", "guarded-no-fit"])
